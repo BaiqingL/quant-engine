@@ -344,135 +344,88 @@ class CopyTradingEngine:
         perp_cfg = self.config.perp
         now_ep = time.time()
 
-        # Step A: Mark-to-market open Perp positions & enforce Stepped ATR Trail + 10h Stale Scratch
+        # Step A: Execute Perp position mark-to-market, Stepped ATR Ratchet, TP1, and SL/Scratch in Native Rust
         closed_coins = []
         for coin, pos in list(self.state["perp_positions"].items()):
-            mark_px = mids.get(coin, pos["mark_px"])
+            mark_px = float(mids.get(coin, pos["mark_px"]))
             pos["mark_px"] = mark_px
-            direction = 1.0 if pos["side"] == "LONG" else -1.0
+            side_sign = 1 if pos["side"] == "LONG" else -1
             entry_px = float(pos["entry_px"])
-            price_chg_pct = ((mark_px - entry_px) / max(entry_px, 1e-9)) * direction
-            margin_roi = price_chg_pct * pos["leverage"]
-            upnl = round(pos["margin_usd"] * margin_roi, 2)
-            pos["unrealized_pnl_usd"] = upnl
-            pos["margin_roi_pct"] = round(margin_roi * 100, 2)
-
-            tp1_px = pos.get("tp1_50pct_at_2_2_atr_px")
-            atr_abs = (
-                abs(float(tp1_px) - entry_px) / perp_cfg.tp1_atr_mult
-                if tp1_px
-                else entry_px * (float(pos.get("hourly_atr_14_pct") or 0.90) / 100.0)
-            )
-            atr_abs = max(atr_abs, entry_px * 0.002)
-
-            prev_peak_favor = float(pos.get("peak_favor_px") or entry_px)
-            peak_favor_px = max(prev_peak_favor, mark_px) if pos["side"] == "LONG" else min(prev_peak_favor, mark_px)
-            pos["peak_favor_px"] = round(peak_favor_px, 6)
-            peak_atr_mult = ((peak_favor_px - entry_px) * direction) / atr_abs
-            current_atr_mult = ((mark_px - entry_px) * direction) / atr_abs
-            pos["peak_favor_atr_mult"] = round(peak_atr_mult, 2)
-            pos["current_atr_mult"] = round(current_atr_mult, 2)
-
-            # Pre-TP1 Step Ratchet (+1.3x ATR -> -0.8x ATR SL)
-            if peak_atr_mult >= perp_cfg.step1_ratchet_trigger_atr_mult and not pos.get("tp1_triggered"):
-                step1_sl_px = round(entry_px - direction * (perp_cfg.step1_ratchet_sl_atr_mult * atr_abs), 6)
-                old_sl = float(pos.get("stop_loss_px") or step1_sl_px)
-                new_sl = round(max(old_sl, step1_sl_px) if pos["side"] == "LONG" else min(old_sl, step1_sl_px), 6)
-                if new_sl != old_sl or not pos.get("step1_1_3_atr_ratchet_triggered"):
-                    pos["stop_loss_px"] = new_sl
-                    pos["step1_1_3_atr_ratchet_triggered"] = True
-                    pos["step1_sl_0_8_atr_px"] = step1_sl_px
-                    self._log_event("SLEEVE_2_PERP_P8", "STEP1_1_3_ATR_SL_RATCHET_TO_-0.8_ATR", {
-                        "coin": coin,
-                        "side": pos["side"],
-                        "mark_px": mark_px,
-                        "peak_favor_atr_mult": pos["peak_favor_atr_mult"],
-                        "old_stop_loss_px": old_sl,
-                        "new_stop_loss_px": new_sl,
-                    })
-
-            # TP1 at +2.2x ATR -> lock 50% cash profit
-            if tp1_px and not pos.get("tp1_triggered"):
-                tp1_hit = (mark_px >= tp1_px) if pos["side"] == "LONG" else (mark_px <= tp1_px)
-                if tp1_hit:
-                    pos["tp1_triggered"] = True
-                    pos["stop_loss_px"] = pos.get("breakeven_ratchet_at_0_3_atr_px", pos["entry_px"])
-                    trim_margin = round(pos["margin_usd"] * perp_cfg.tp1_close_fraction, 2)
-                    trim_notional = round(pos["notional_usd"] * perp_cfg.tp1_close_fraction, 2)
-                    tp1_fee_usd = round(trim_notional * (perp_cfg.hl_taker_fee_bps / 10_000.0), 2)
-                    gross_trim_pnl = round(upnl * perp_cfg.tp1_close_fraction, 2)
-                    trim_pnl = round(gross_trim_pnl - tp1_fee_usd, 2)
-                    pos["fees_paid_usd"] = round(float(pos.get("fees_paid_usd") or 0.0) + tp1_fee_usd, 2)
-                    pos["margin_usd"] = round(pos["margin_usd"] - trim_margin, 2)
-                    pos["notional_usd"] = round(pos["margin_usd"] * pos["leverage"], 2)
-                    pos["size_coins"] = round(pos["notional_usd"] / mark_px, 6)
-                    pos["unrealized_pnl_usd"] = round(upnl - gross_trim_pnl, 2)
-                    self.state["balances"]["perp_cash_usd"] = round(
-                        self.state["balances"]["perp_cash_usd"] + trim_margin + trim_pnl, 2
-                    )
-                    self.state["balances"]["perp_margin_used_usd"] = round(
-                        max(0.0, self.state["balances"]["perp_margin_used_usd"] - trim_margin), 2
-                    )
-                    self.state["balances"]["realized_pnl_usd"] = round(
-                        self.state["balances"]["realized_pnl_usd"] + trim_pnl, 2
-                    )
-                    self._log_event("SLEEVE_2_PERP_P8", "TP1_2_2_ATR_RATCHET_LOCK", {
-                        "coin": coin,
-                        "mark_px": mark_px,
-                        "gross_pnl_usd": gross_trim_pnl,
-                        "fee_paid_usd": tp1_fee_usd,
-                        "realized_pnl_usd": trim_pnl,
-                        "new_breakeven_ratchet_sl_px": pos["stop_loss_px"],
-                    })
-
-            # Post-TP1 Stepped Runner Trail (tightens from 1.4x -> 0.85x ATR at >= 3.8x ATR)
-            if pos.get("tp1_triggered"):
-                trail_mult = (
-                    perp_cfg.super_runner_tight_trail_atr_mult
-                    if peak_atr_mult >= perp_cfg.super_runner_trigger_atr_mult
-                    else perp_cfg.runner_trail_atr_mult
-                )
-                trail_sl_px = round(peak_favor_px - direction * (trail_mult * atr_abs), 6)
-                be_px = float(
-                    pos.get("breakeven_ratchet_at_0_3_atr_px")
-                    or (entry_px + direction * perp_cfg.breakeven_ratchet_atr_mult * atr_abs)
-                )
-                cur_sl = float(pos.get("stop_loss_px") or be_px)
-                if pos["side"] == "LONG":
-                    pos["stop_loss_px"] = round(max(cur_sl, be_px, trail_sl_px), 6)
-                else:
-                    pos["stop_loss_px"] = round(min(cur_sl, be_px, trail_sl_px), 6)
-                pos["runner_trail_sl_px"] = trail_sl_px
-
-            # 10-Hour Stale Underwater Scratch
             perp_hold_hours = 0.0
             try:
                 p_open_ep = float(calendar.timegm(time.strptime(str(pos.get("opened_at") or ""), "%Y-%m-%dT%H:%M:%SZ")))
                 perp_hold_hours = (now_ep - p_open_ep) / 3600.0
             except Exception:
                 perp_hold_hours = 0.0
-            if (
-                perp_hold_hours >= perp_cfg.stale_scratch_hold_hours
-                and peak_atr_mult < perp_cfg.stale_scratch_max_peak_atr
-                and current_atr_mult <= perp_cfg.stale_scratch_trigger_atr
-            ):
-                self._close_perp_position(coin, mark_px, "P8_10H_STALE_UNDERWATER_SCRATCH")
-                closed_coins.append(coin)
-                continue
 
-            sl_px = pos.get("stop_loss_px")
-            tp2_px = pos.get("take_profit_px")
-            sl_hit = (mark_px <= sl_px) if (sl_px and pos["side"] == "LONG") else (mark_px >= sl_px if sl_px else False)
-            tp2_hit = (mark_px >= tp2_px) if (tp2_px and pos["side"] == "LONG") else (mark_px <= tp2_px if tp2_px else False)
+            tick_res = self.rust_core.lib.rust_evaluate_perp_tick(
+                side_sign,
+                entry_px,
+                mark_px,
+                float(pos.get("peak_favor_px") or entry_px),
+                float(pos.get("stop_loss_px") or 0.0),
+                float(pos.get("tp1_50pct_at_2_2_atr_px") or 0.0),
+                float(pos.get("breakeven_ratchet_at_0_3_atr_px") or 0.0),
+                float(pos.get("take_profit_px") or 0.0),
+                float(pos["margin_usd"]),
+                float(pos["leverage"]),
+                float(pos.get("hourly_atr_14_pct") or 0.90),
+                1 if pos.get("tp1_triggered") else 0,
+                1 if pos.get("step1_1_3_atr_ratchet_triggered") else 0,
+                perp_hold_hours,
+                perp_cfg.hl_taker_fee_bps,
+                perp_cfg.hl_network_latency_drift_bps,
+            )
 
-            if sl_hit or margin_roi <= perp_cfg.stop_loss_margin_pct:
-                self._close_perp_position(coin, mark_px, "ATR_STOP_LOSS_OR_RATCHET_HIT")
-                closed_coins.append(coin)
-            elif tp2_hit or margin_roi >= perp_cfg.take_profit_margin_pct:
-                self._close_perp_position(coin, mark_px, "ATR_TP2_TARGET_HIT")
+            pos["unrealized_pnl_usd"] = round(tick_res.unrealized_pnl_usd, 2)
+            pos["margin_roi_pct"] = round(tick_res.margin_roi_pct, 2)
+            pos["peak_favor_px"] = round(tick_res.peak_favor_px, 6)
+            pos["peak_favor_atr_mult"] = round(tick_res.peak_favor_atr_mult, 2)
+            pos["current_atr_mult"] = round(tick_res.current_atr_mult, 2)
+            pos["stop_loss_px"] = round(tick_res.new_stop_loss_px, 6)
+
+            if tick_res.action_code == 1:
+                pos["step1_1_3_atr_ratchet_triggered"] = True
+                self._log_event("PERP_ENGINE", "STEP1_ATR_SL_RATCHET", {
+                    "coin": coin,
+                    "side": pos["side"],
+                    "mark_px": mark_px,
+                    "new_stop_loss_px": pos["stop_loss_px"],
+                })
+            elif tick_res.action_code == 2:
+                old_margin = float(pos["margin_usd"])
+                trim_margin = round(old_margin - tick_res.new_margin_usd, 2)
+                pos["tp1_triggered"] = True
+                pos["margin_usd"] = round(tick_res.new_margin_usd, 2)
+                pos["notional_usd"] = round(tick_res.new_notional_usd, 2)
+                pos["size_coins"] = round(tick_res.new_size_coins, 6)
+                pos["fees_paid_usd"] = round(float(pos.get("fees_paid_usd") or 0.0) + tick_res.fee_paid_usd, 2)
+                self.state["balances"]["perp_cash_usd"] = round(
+                    self.state["balances"]["perp_cash_usd"] + tick_res.cash_returned_usd, 2
+                )
+                self.state["balances"]["perp_margin_used_usd"] = round(
+                    max(0.0, self.state["balances"]["perp_margin_used_usd"] - trim_margin), 2
+                )
+                self.state["balances"]["realized_pnl_usd"] = round(
+                    self.state["balances"]["realized_pnl_usd"] + tick_res.net_realized_pnl_usd, 2
+                )
+                self._log_event("PERP_ENGINE", "TP1_RATCHET_LOCK", {
+                    "coin": coin,
+                    "mark_px": mark_px,
+                    "gross_pnl_usd": round(tick_res.gross_realized_pnl_usd, 2),
+                    "fee_paid_usd": round(tick_res.fee_paid_usd, 2),
+                    "realized_pnl_usd": round(tick_res.net_realized_pnl_usd, 2),
+                })
+            elif tick_res.action_code in (3, 4, 5):
+                reason = (
+                    "STALE_10H_UNDERWATER_SCRATCH"
+                    if tick_res.action_code == 5
+                    else ("ATR_TP2_TARGET_HIT" if tick_res.action_code == 4 else "ATR_STOP_LOSS_OR_RATCHET_HIT")
+                )
+                self._close_perp_position(coin, mark_px, reason)
                 closed_coins.append(coin)
 
-        # Step B: Enforce 75-Minute Hard Expiry + +2.0% Runaway Cancel Gate on Resting Limits
+        # Step B: Evaluate Resting Limits in Native Rust (75m TTL + +2.0% Runaway Cancel Gate)
         cooldowns = self.state.setdefault("canceled_limit_cooldowns", {})
         for ck, exp_ts in list(cooldowns.items()):
             if now_ep > float(exp_ts):
@@ -484,11 +437,11 @@ class CopyTradingEngine:
                 continue
             if coin not in mids:
                 continue
-            mark_px = mids[coin]
+            mark_px = float(mids[coin])
             lim["current_mark_px"] = mark_px
             limit_px = float(lim["limit_px"])
             side = lim["side"]
-            direction = 1.0 if side == "LONG" else -1.0
+            side_sign = 1 if side == "LONG" else -1
 
             q_ep = float(lim.get("queued_at_epoch") or 0.0)
             if q_ep <= 0.0:
@@ -499,60 +452,42 @@ class CopyTradingEngine:
                 lim["queued_at_epoch"] = q_ep
 
             ttl_secs = float(perp_cfg.limit_order_ttl_minutes) * 60.0
-            age_mins = round((now_ep - q_ep) / 60.0, 1)
-            lim["age_minutes"] = age_mins
-            lim["expires_in_minutes"] = round(max(0.0, (ttl_secs - (now_ep - q_ep)) / 60.0), 1)
-
-            prev_best = float(lim.get("best_favorable_px_seen") or mark_px)
-            best_fav = max(prev_best, mark_px) if side == "LONG" else min(prev_best, mark_px)
-            lim["best_favorable_px_seen"] = best_fav
-            runaway_pct = ((best_fav - limit_px) / max(limit_px, 1e-9)) * direction
-            tp1_px = float(lim.get("tp1_50pct_at_2_2_atr_px") or 0.0)
-            hit_tp1_without_fill = (
-                (best_fav >= tp1_px) if (tp1_px > 0 and side == "LONG")
-                else ((best_fav <= tp1_px) if (tp1_px > 0 and side == "SHORT") else False)
+            age_secs = now_ep - q_ep
+            lim_res = self.rust_core.lib.rust_evaluate_perp_limit(
+                side_sign,
+                limit_px,
+                mark_px,
+                float(lim.get("best_favorable_px_seen") or mark_px),
+                float(lim.get("tp1_50pct_at_2_2_atr_px") or 0.0),
+                age_secs,
+                ttl_secs,
+                perp_cfg.max_runaway_cancel_pct,
+                perp_cfg.adverse_gap_knife_overshoot_pct,
+                float(lim["margin_usd"]),
+                float(lim["volatility_scaled_leverage"]),
+                perp_cfg.hl_maker_fee_bps,
             )
 
-            if runaway_pct >= perp_cfg.max_runaway_cancel_pct or hit_tp1_without_fill:
-                self.state["perp_resting_limit_orders"].pop(coin, None)
-                cooldowns[f"{coin}:{side}"] = now_ep + perp_cfg.signal_cooldown_seconds
-                self._log_event("SLEEVE_2_PERP_P8_LIMIT_GUARD", "CANCEL_LIMIT_RUNAWAY_MOVE_COMPLETED", {
-                    "coin": coin,
-                    "side": side,
-                    "limit_px": limit_px,
-                    "best_favorable_px_seen": best_fav,
-                    "current_mark_px": mark_px,
-                    "runaway_move_pct": round(runaway_pct * 100.0, 2),
-                })
-                continue
+            lim["best_favorable_px_seen"] = round(lim_res.best_favorable_px, 6)
+            lim["expires_in_minutes"] = round(lim_res.expires_in_minutes, 1)
 
-            if (now_ep - q_ep) >= ttl_secs:
+            if lim_res.action_code < 0:
                 self.state["perp_resting_limit_orders"].pop(coin, None)
                 cooldowns[f"{coin}:{side}"] = now_ep + perp_cfg.signal_cooldown_seconds
-                self._log_event("SLEEVE_2_PERP_P8_LIMIT_GUARD", "CANCEL_LIMIT_EXPIRED_TTL", {
+                cancel_act = (
+                    "CANCEL_LIMIT_RUNAWAY_MOVE_COMPLETED"
+                    if lim_res.action_code == -1
+                    else ("CANCEL_LIMIT_EXPIRED_TTL" if lim_res.action_code == -2 else "CANCEL_LIMIT_ADVERSE_GAP_KNIFE")
+                )
+                self._log_event("PERP_ENGINE", cancel_act, {
                     "coin": coin,
                     "side": side,
                     "limit_px": limit_px,
                     "current_mark_px": mark_px,
-                    "age_minutes": age_mins,
-                    "ttl_minutes": perp_cfg.limit_order_ttl_minutes,
                 })
                 continue
 
-            filled = (mark_px <= limit_px) if side == "LONG" else (mark_px >= limit_px)
-            if filled and self.state["balances"]["perp_cash_usd"] >= lim["margin_usd"]:
-                overshoot_pct = ((limit_px - mark_px) / max(limit_px, 1e-9)) * direction
-                if overshoot_pct > perp_cfg.adverse_gap_knife_overshoot_pct:
-                    self.state["perp_resting_limit_orders"].pop(coin, None)
-                    cooldowns[f"{coin}:{side}"] = now_ep + perp_cfg.signal_cooldown_seconds
-                    self._log_event("SLEEVE_2_PERP_P8_LIMIT_GUARD", "CANCEL_LIMIT_ADVERSE_GAP_KNIFE", {
-                        "coin": coin,
-                        "side": side,
-                        "limit_px": limit_px,
-                        "mark_px": mark_px,
-                        "overshoot_pct": round(overshoot_pct * 100.0, 2),
-                    })
-                    continue
+            if lim_res.action_code == 1 and self.state["balances"]["perp_cash_usd"] >= lim["margin_usd"]:
                 self.state["perp_resting_limit_orders"].pop(coin, None)
                 self._open_p8_perp_position(lim, limit_px)
 
@@ -887,101 +822,61 @@ class CopyTradingEngine:
                 pos["current_px_usd"] = live_px
             elif live_token:
                 pos["current_px_usd"] = live_token["price_usd"]
-            cur_px = pos["current_px_usd"]
-            entry_px = max(pos["entry_px_usd"], 1e-12)
-            prev_peak_gain_pct = float(pos.get("peak_gain_pct") or 0.0)
-            implied_prev_peak_px = entry_px * (1.0 + prev_peak_gain_pct / 100.0)
-            peak_px = max(float(pos.get("peak_px_usd") or entry_px), implied_prev_peak_px, cur_px)
-            pos["peak_px_usd"] = peak_px
-            gain_pct = (cur_px - entry_px) / entry_px
-            pos["gain_pct"] = round(gain_pct * 100, 2)
-            pos["peak_gain_pct"] = round(max(prev_peak_gain_pct, ((peak_px - entry_px) / entry_px) * 100.0), 2)
-            pos["current_value_usd"] = round(pos["remaining_cost_usd"] * (1.0 + gain_pct), 2)
-            pos["unrealized_pnl_usd"] = round(pos["current_value_usd"] - pos["remaining_cost_usd"], 2)
-
+            cur_px = float(pos["current_px_usd"])
+            entry_px = max(float(pos["entry_px_usd"]), 1e-12)
             opened_ts = float(pos.get("opened_at_epoch") or now_ts)
             hold_hours = round((now_ts - opened_ts) / 3600.0, 2)
             pos["hold_hours"] = hold_hours
 
-            # Live 25% AMM Pool Liquidity-Drain Front-Runner
             entry_liq = float(pos.get("entry_liquidity_usd") or pos.get("liquidity_usd") or 0.0)
             live_liq = float(live_token.get("liquidity_usd") if live_token else entry_liq)
-            if entry_liq > 20_000.0 and live_liq > 0.0 and live_liq <= entry_liq * (1.0 - spot_cfg.lp_drain_emergency_drop_pct):
-                self._close_spot_position(token_addr, cur_px, 1.0, "S8_LP_DRAIN_25PCT_EMERGENCY_EXIT")
+            is_sol = 1 if pos.get("chain", "solana") == "solana" else 0
+
+            s_res = self.rust_core.lib.rust_evaluate_spot_tick(
+                is_sol,
+                entry_px,
+                cur_px,
+                float(pos.get("peak_px_usd") or entry_px),
+                float(pos.get("peak_gain_pct") or 0.0),
+                float(pos.get("stop_loss_35pct_px_usd") or 0.0),
+                float(pos["remaining_cost_usd"]),
+                entry_liq,
+                live_liq,
+                hold_hours,
+                1 if pos.get("tp0_triggered") else 0,
+                1 if pos.get("tp1_triggered") else 0,
+                1 if pos.get("tp2_triggered") else 0,
+                1 if pos.get("stage_1_5_winner_lock_triggered") else 0,
+                1 if pos.get("stage_2_peak_trail_82pct_triggered") else 0,
+            )
+
+            pos["peak_px_usd"] = s_res.peak_px_usd
+            pos["gain_pct"] = round(s_res.gain_pct, 2)
+            pos["peak_gain_pct"] = round(s_res.peak_gain_pct, 2)
+            pos["current_value_usd"] = round(s_res.current_value_usd, 2)
+            pos["unrealized_pnl_usd"] = round(s_res.unrealized_pnl_usd, 2)
+            pos["stop_loss_35pct_px_usd"] = s_res.new_stop_loss_px_usd
+            pos["stage_1_5_winner_lock_triggered"] = bool(s_res.stage1_5_locked == 1)
+            pos["stage_2_peak_trail_82pct_triggered"] = bool(s_res.stage2_locked == 1)
+
+            if s_res.action_code != 0 and s_res.fraction_to_sell > 0.0:
+                if s_res.action_code == 1:
+                    pos["tp0_triggered"] = True
+                    reason = "SPOT_TP0_+22%_SELL_35PCT"
+                elif s_res.action_code == 2:
+                    pos["tp1_triggered"] = True
+                    reason = "SPOT_TP1_+55%_SELL_50PCT"
+                elif s_res.action_code == 3:
+                    pos["tp2_triggered"] = True
+                    reason = "SPOT_TP2_+140%_SELL_50PCT"
+                elif s_res.action_code == 6:
+                    reason = "SPOT_LP_DRAIN_25PCT_EMERGENCY_EXIT"
+                elif s_res.action_code == 5:
+                    reason = "SPOT_TIME_STOP_EVICTION"
+                else:
+                    reason = "SPOT_STOP_LOSS_OR_PROFIT_FLOOR"
+                self._close_spot_position(token_addr, cur_px, float(s_res.fraction_to_sell), reason)
                 closed_or_trimmed.append(token_addr)
-                continue
-
-            cur_sl_px = float(pos.get("stop_loss_35pct_px_usd") or round(entry_px * (1.0 + spot_cfg.hard_stop_loss_pct), 10))
-            if pos["peak_gain_pct"] >= spot_cfg.stage1_5_winner_lock_trigger_pct:
-                lock_floor_px = round(entry_px * spot_cfg.stage1_5_winner_lock_floor_mult, 10)
-                if lock_floor_px > cur_sl_px or not pos.get("stage_1_5_winner_lock_triggered"):
-                    cur_sl_px = max(cur_sl_px, lock_floor_px)
-                    pos["stage_1_5_winner_lock_triggered"] = True
-                    pos["winner_lock_floor_px_usd"] = lock_floor_px
-            if pos["peak_gain_pct"] >= spot_cfg.stage2_peak_trail_trigger_pct:
-                trail_84_px = round(peak_px * spot_cfg.stage2_peak_trail_retain_mult, 10)
-                if trail_84_px > cur_sl_px:
-                    cur_sl_px = trail_84_px
-                pos["stage_2_peak_trail_82pct_triggered"] = True
-            pos["stop_loss_35pct_px_usd"] = cur_sl_px
-
-            if (
-                hold_hours >= spot_cfg.time_stop_hours
-                and (pos["peak_gain_pct"] / 100.0) < spot_cfg.time_stop_min_peak_gain_pct
-                and gain_pct < 0.03
-            ):
-                self._close_spot_position(token_addr, cur_px, 1.0, "S8_TIME_STOP_2_5H_STALE_BAG_EVICTION")
-                closed_or_trimmed.append(token_addr)
-                continue
-
-            if hold_hours >= spot_cfg.max_hold_hours_sub_tp1 and gain_pct < 0.35:
-                self._close_spot_position(token_addr, cur_px, 1.0, "S8_5H_SLOW_GRINDER_PROFIT_HARVEST")
-                closed_or_trimmed.append(token_addr)
-                continue
-
-            if cur_px <= cur_sl_px or gain_pct <= spot_cfg.hard_stop_loss_pct:
-                reason = (
-                    "S8_STAGE2_PEAK_TRAIL_84PCT_PROFIT_LOCK"
-                    if pos.get("stage_2_peak_trail_82pct_triggered")
-                    else (
-                        "S8_STAGE1_5_WINNER_PROFIT_LOCK_+3.5%"
-                        if pos.get("stage_1_5_winner_lock_triggered")
-                        else "S8_TIGHT_HARD_STOP_LOSS_-18%"
-                    )
-                )
-                self._close_spot_position(token_addr, cur_px, 1.0, reason)
-                closed_or_trimmed.append(token_addr)
-                continue
-
-            if (pos["peak_gain_pct"] / 100.0) >= spot_cfg.breakeven_ratchet_gain_pct and gain_pct <= 0.04:
-                self._close_spot_position(token_addr, cur_px, 1.0, "S8_BREAKEVEN_PLUS_4PCT_SHIELD_EXIT")
-                closed_or_trimmed.append(token_addr)
-                continue
-
-            if (gain_pct >= spot_cfg.tp0_gain_pct or (pos["peak_gain_pct"] / 100.0) >= spot_cfg.tp0_gain_pct) and gain_pct >= 0.08 and not pos.get("tp0_triggered"):
-                pos["tp0_triggered"] = True
-                self._close_spot_position(token_addr, cur_px, spot_cfg.tp0_sell_fraction, "S8_TP0_+22%_SELL_35PCT_INTO_STRENGTH")
-                closed_or_trimmed.append(token_addr)
-
-            if token_addr in self.state["spot_positions"] and gain_pct >= spot_cfg.tp1_gain_pct and not pos.get("tp1_triggered"):
-                pos["tp1_triggered"] = True
-                self._close_spot_position(token_addr, cur_px, spot_cfg.tp1_sell_fraction, "S8_TP1_+55%_SELL_50PCT")
-                closed_or_trimmed.append(token_addr)
-
-            if (
-                token_addr in self.state["spot_positions"]
-                and gain_pct >= spot_cfg.tp2_gain_pct
-                and not pos.get("tp2_triggered")
-            ):
-                pos["tp2_triggered"] = True
-                self._close_spot_position(token_addr, cur_px, spot_cfg.tp2_sell_fraction, "S8_TP2_+140%_SELL_50PCT")
-                closed_or_trimmed.append(token_addr)
-
-            if token_addr in self.state["spot_positions"] and pos.get("tp1_triggered"):
-                dd_from_peak = (pos["peak_px_usd"] - cur_px) / max(pos["peak_px_usd"], 1e-12)
-                if dd_from_peak >= spot_cfg.runner_trail_pct:
-                    self._close_spot_position(token_addr, cur_px, 1.0, "S8_RUNNER_TRAIL_-16%_FROM_PEAK")
-                    closed_or_trimmed.append(token_addr)
 
         # Enforce 45-Minute TTL & Runaway/Crash Cancel Gate on Spot Resting Limits
         spot_lim_addrs = list(self.state.get("spot_resting_limit_orders", {}).keys())

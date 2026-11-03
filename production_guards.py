@@ -367,82 +367,182 @@ from typing import Any, Dict, List, Optional, Tuple
 
 
 
-class RegimeDecisionC(ctypes.Structure):
-    _fields_ = [
-        ("regime_code", ctypes.c_int32),
-        ("weight_s1_vaults", ctypes.c_double),
-        ("weight_s2_perps", ctypes.c_double),
-        ("weight_s3_spot", ctypes.c_double),
-        ("weight_s4_poly", ctypes.c_double),
-        ("weight_s5_yield", ctypes.c_double),
-        ("hl_cross_margin_mult", ctypes.c_double),
-        ("hlp_ratchet_skim_rate", ctypes.c_double),
-    ]
-
-
-class PerpSignalDecisionC(ctypes.Structure):
+class PerpEntryDecisionC(ctypes.Structure):
     _fields_ = [
         ("action_code", ctypes.c_int32),
         ("leverage", ctypes.c_double),
         ("size_boost_mult", ctypes.c_double),
-        ("total_margin_usd", ctypes.c_double),
-        ("tranche1_immediate_usd", ctypes.c_double),
-        ("tranche2_limit_usd", ctypes.c_double),
-        ("limit_entry_px", ctypes.c_double),
+        ("margin_usd", ctypes.c_double),
+        ("notional_usd", ctypes.c_double),
+        ("recommended_entry_px", ctypes.c_double),
         ("stop_loss_px", ctypes.c_double),
-        ("tp1_2_2_atr_px", ctypes.c_double),
+        ("tp1_px", ctypes.c_double),
         ("breakeven_ratchet_px", ctypes.c_double),
-        ("tp2_trail_px", ctypes.c_double),
+        ("tp2_px", ctypes.c_double),
     ]
 
 
-class SpotSignalDecisionC(ctypes.Structure):
+class PerpTickResultC(ctypes.Structure):
     _fields_ = [
         ("action_code", ctypes.c_int32),
-        ("crowded_rt_cost_pct", ctypes.c_double),
-        ("dynamic_bullet_usd", ctypes.c_double),
-        ("recommended_entry_px", ctypes.c_double),
-        ("tp1_80pct_px", ctypes.c_double),
-        ("tp2_200pct_px", ctypes.c_double),
-        ("hard_sl_35pct_px", ctypes.c_double),
-        ("adaptive_jito_tip_sol", ctypes.c_double),
+        ("unrealized_pnl_usd", ctypes.c_double),
+        ("margin_roi_pct", ctypes.c_double),
+        ("peak_favor_px", ctypes.c_double),
+        ("peak_favor_atr_mult", ctypes.c_double),
+        ("current_atr_mult", ctypes.c_double),
+        ("new_stop_loss_px", ctypes.c_double),
+        ("new_margin_usd", ctypes.c_double),
+        ("new_notional_usd", ctypes.c_double),
+        ("new_size_coins", ctypes.c_double),
+        ("gross_realized_pnl_usd", ctypes.c_double),
+        ("fee_paid_usd", ctypes.c_double),
+        ("net_realized_pnl_usd", ctypes.c_double),
+        ("cash_returned_usd", ctypes.c_double),
     ]
 
 
-class QuantumV5RustBridge:
-    REGIME_NAMES = {
-        0: "RANGE_DISPERSION",
-        1: "BULL_EXPANSION",
-        2: "ALT_SHORT_SQUEEZE",
-        3: "HIGH_VOL_WHIPSAW",
-        4: "BEAR_LIQUIDATION",
-    }
+class LimitTickResultC(ctypes.Structure):
+    _fields_ = [
+        ("action_code", ctypes.c_int32),
+        ("best_favorable_px", ctypes.c_double),
+        ("runaway_pct", ctypes.c_double),
+        ("expires_in_minutes", ctypes.c_double),
+        ("maker_fee_usd", ctypes.c_double),
+        ("size_coins", ctypes.c_double),
+    ]
 
-    def __init__(self, so_path: str = "rust_core/target/release/libquantum_v5_core.so") -> None:
+
+class SpotTickResultC(ctypes.Structure):
+    _fields_ = [
+        ("action_code", ctypes.c_int32),
+        ("fraction_to_sell", ctypes.c_double),
+        ("gain_pct", ctypes.c_double),
+        ("peak_gain_pct", ctypes.c_double),
+        ("peak_px_usd", ctypes.c_double),
+        ("current_value_usd", ctypes.c_double),
+        ("unrealized_pnl_usd", ctypes.c_double),
+        ("new_stop_loss_px_usd", ctypes.c_double),
+        ("stage1_5_locked", ctypes.c_int32),
+        ("stage2_locked", ctypes.c_int32),
+        ("cost_sold_usd", ctypes.c_double),
+        ("gross_proceeds_usd", ctypes.c_double),
+        ("sell_fee_usd", ctypes.c_double),
+        ("net_proceeds_usd", ctypes.c_double),
+        ("gross_realized_pnl_usd", ctypes.c_double),
+        ("net_realized_pnl_usd", ctypes.c_double),
+    ]
+
+
+class L2WalkResultC(ctypes.Structure):
+    _fields_ = [
+        ("fillable", ctypes.c_int32),
+        ("mid_px", ctypes.c_double),
+        ("spread_bps", ctypes.c_double),
+        ("bid_depth_10bps_usd", ctypes.c_double),
+        ("ask_depth_10bps_usd", ctypes.c_double),
+        ("opposing_depth_10bps_usd", ctypes.c_double),
+        ("raw_vwap_px", ctypes.c_double),
+        ("fee_and_latency_adjusted_px", ctypes.c_double),
+        ("slippage_bps", ctypes.c_double),
+        ("obi", ctypes.c_double),
+        ("aligned_obi", ctypes.c_double),
+        ("micro_px", ctypes.c_double),
+        ("execution_score", ctypes.c_double),
+        ("levels_consumed", ctypes.c_int32),
+    ]
+
+
+class AmmFillResultC(ctypes.Structure):
+    _fields_ = [
+        ("fillable", ctypes.c_int32),
+        ("quote_reserve_usd", ctypes.c_double),
+        ("effective_fill_px_usd", ctypes.c_double),
+        ("one_way_friction_bps", ctypes.c_double),
+        ("amm_impact_bps", ctypes.c_double),
+        ("buy_fee_usd", ctypes.c_double),
+    ]
+
+
+class DualitySweepResultC(ctypes.Structure):
+    _fields_ = [
+        ("downswing_mode", ctypes.c_int32),
+        ("perp_short_ratio", ctypes.c_double),
+        ("eff_min_liquidity_usd", ctypes.c_double),
+        ("eff_min_buy_sell_ratio", ctypes.c_double),
+        ("max_spot_slots", ctypes.c_int32),
+        ("kamino_usdc_swept_usd", ctypes.c_double),
+        ("jitosol_swept_usd", ctypes.c_double),
+        ("hl_carry_swept_usd", ctypes.c_double),
+        ("total_idle_swept_usd", ctypes.c_double),
+        ("annual_sweep_yield_usd", ctypes.c_double),
+        ("accrued_tick_yield_usd", ctypes.c_double),
+    ]
+
+
+class Web3QuantRustCore:
+    """Native Rust Execution & Decision Core Bridge (`libweb3_quant_core.so`)."""
+
+    def __init__(self, so_path: str = "rust_core/target/release/libweb3_quant_core.so") -> None:
         base_dir = os.path.dirname(os.path.abspath(__file__))
         full_path = so_path if os.path.isabs(so_path) else os.path.join(base_dir, so_path)
+        if not os.path.exists(full_path):
+            fallback = os.path.join(base_dir, "rust_core/target/release/libquantum_v5_core.so")
+            if os.path.exists(fallback):
+                full_path = fallback
         self.so_path = full_path
         self.lib = ctypes.CDLL(full_path)
 
-        self.lib.rust_classify_regime_r4.argtypes = [
-            ctypes.c_double, ctypes.c_double, ctypes.c_double, ctypes.c_double, ctypes.c_double
+        self.lib.rust_evaluate_perp_entry.argtypes = [
+            ctypes.c_int32, ctypes.c_int32, ctypes.c_double, ctypes.c_double,
+            ctypes.c_double, ctypes.c_int32, ctypes.c_int32, ctypes.c_int32,
+            ctypes.c_double, ctypes.c_double, ctypes.c_double, ctypes.c_double,
+            ctypes.c_double, ctypes.c_double,
         ]
-        self.lib.rust_classify_regime_r4.restype = RegimeDecisionC
+        self.lib.rust_evaluate_perp_entry.restype = PerpEntryDecisionC
 
-        self.lib.rust_evaluate_perp_p7.argtypes = [
+        self.lib.rust_evaluate_perp_tick.argtypes = [
             ctypes.c_int32, ctypes.c_double, ctypes.c_double, ctypes.c_double,
+            ctypes.c_double, ctypes.c_double, ctypes.c_double, ctypes.c_double,
+            ctypes.c_double, ctypes.c_double, ctypes.c_double, ctypes.c_int32,
+            ctypes.c_int32, ctypes.c_double, ctypes.c_double, ctypes.c_double,
+        ]
+        self.lib.rust_evaluate_perp_tick.restype = PerpTickResultC
+
+        self.lib.rust_evaluate_perp_limit.argtypes = [
+            ctypes.c_int32, ctypes.c_double, ctypes.c_double, ctypes.c_double,
+            ctypes.c_double, ctypes.c_double, ctypes.c_double, ctypes.c_double,
+            ctypes.c_double, ctypes.c_double, ctypes.c_double, ctypes.c_double,
+        ]
+        self.lib.rust_evaluate_perp_limit.restype = LimitTickResultC
+
+        self.lib.rust_evaluate_spot_tick.argtypes = [
+            ctypes.c_int32, ctypes.c_double, ctypes.c_double, ctypes.c_double,
+            ctypes.c_double, ctypes.c_double, ctypes.c_double, ctypes.c_double,
+            ctypes.c_double, ctypes.c_double, ctypes.c_int32, ctypes.c_int32,
             ctypes.c_int32, ctypes.c_int32, ctypes.c_int32,
-            ctypes.c_double, ctypes.c_double, ctypes.c_double, ctypes.c_double,
-            ctypes.c_double, ctypes.c_double, ctypes.c_double, ctypes.c_double,
         ]
-        self.lib.rust_evaluate_perp_p7.restype = PerpSignalDecisionC
+        self.lib.rust_evaluate_spot_tick.restype = SpotTickResultC
 
-        self.lib.rust_evaluate_spot_s7.argtypes = [
-            ctypes.c_int32, ctypes.c_double, ctypes.c_double, ctypes.c_double,
-            ctypes.c_double, ctypes.c_double, ctypes.c_double, ctypes.c_double,
+        self.lib.rust_walk_l2_book.argtypes = [
+            ctypes.c_int32, ctypes.c_double,
+            ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double), ctypes.c_size_t,
+            ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double), ctypes.c_size_t,
             ctypes.c_double, ctypes.c_double, ctypes.c_double, ctypes.c_double,
         ]
-        self.lib.rust_evaluate_spot_s7.restype = SpotSignalDecisionC
+        self.lib.rust_walk_l2_book.restype = L2WalkResultC
+
+        self.lib.rust_verify_amm_fill.argtypes = [
+            ctypes.c_double, ctypes.c_double, ctypes.c_double,
+            ctypes.c_int32, ctypes.c_int32, ctypes.c_double,
+        ]
+        self.lib.rust_verify_amm_fill.restype = AmmFillResultC
+
+        self.lib.rust_compute_duality_sweep.argtypes = [
+            ctypes.c_int32, ctypes.c_int32, ctypes.c_double,
+            ctypes.c_double, ctypes.c_double, ctypes.c_double,
+            ctypes.c_double, ctypes.c_double,
+        ]
+        self.lib.rust_compute_duality_sweep.restype = DualitySweepResultC
 
         self.lib.rust_evaluate_l2_microstructure.argtypes = [
             ctypes.c_double, ctypes.c_double, ctypes.c_double, ctypes.c_double,
@@ -451,10 +551,7 @@ class QuantumV5RustBridge:
         self.lib.rust_evaluate_l2_microstructure.restype = ctypes.c_double
 
         self.lib.rust_io_uring_write_state.argtypes = [
-            ctypes.c_char_p,
-            ctypes.c_size_t,
-            ctypes.c_char_p,
-            ctypes.c_size_t,
+            ctypes.c_char_p, ctypes.c_size_t, ctypes.c_char_p, ctypes.c_size_t,
         ]
         self.lib.rust_io_uring_write_state.restype = ctypes.c_int64
 
@@ -501,7 +598,8 @@ class QuantumV5RustBridge:
         }
 
 
-RustCoreBridge = QuantumV5RustBridge
+RustCoreBridge = Web3QuantRustCore
+QuantumV5RustBridge = Web3QuantRustCore
 
 HL_INFO_URL = "https://api.hyperliquid.xyz/info"
 HL_WS_URL = "wss://api.hyperliquid.xyz/ws"
@@ -783,16 +881,22 @@ class SharedMemoryOrderbookAdapter:
 
 class OrderbookFillVerifier:
     """
-    Real-Time L2 Orderbook & AMM Reserve Fill Verifier for Paper Trading:
-      - Walks Hyperliquid's live `l2Book` (`bids` or `asks`) level-by-level to verify that
-        concrete opposing offers exist for the full `notional_usd` size, and computes the
-        exact VWAP fill price + exchange fee.
-      - Computes exact AMM constant-product (x * y = k) reserve impact + LP fee + Jito tip
-        for Solana and Base DEX swaps so paper trades never assume zero-slippage mid-price fills.
+    Real-Time L2 Orderbook & AMM Reserve Fill Verifier backed by Native Rust (`Web3QuantRustCore`):
+      - Calls `rust_walk_l2_book` in compiled machine code to walk Hyperliquid L2 levels,
+        compute VWAP fill price, 4.8 bps Tokyo latency drift, and OBI micro-price.
+      - Calls `rust_verify_amm_fill` in compiled machine code for Solana/Base AMM swaps.
     """
 
-    def __init__(self, session: Optional[HttpSession] = None) -> None:
+    _rust_singleton: Optional[Web3QuantRustCore] = None
+
+    def __init__(self, session: Optional[HttpSession] = None, rust_core: Optional[Web3QuantRustCore] = None) -> None:
         self.session = session or HttpSession()
+        if rust_core is not None:
+            self.rust_core = rust_core
+        else:
+            if OrderbookFillVerifier._rust_singleton is None:
+                OrderbookFillVerifier._rust_singleton = Web3QuantRustCore()
+            self.rust_core = OrderbookFillVerifier._rust_singleton
 
     def verify_and_walk_hl_l2_book(
         self,
@@ -822,87 +926,58 @@ class OrderbookFillVerifier:
         if not bids or not asks:
             return {"fillable": False, "reason": "EMPTY_L2_BOOK"}
 
-        best_bid = float(bids[0]["px"])
-        best_ask = float(asks[0]["px"])
-        best_bid_sz = float(bids[0]["sz"])
-        best_ask_sz = float(asks[0]["sz"])
-        mid_px = (best_bid + best_ask) / 2.0
-        spread_bps = ((best_ask - best_bid) / mid_px) * 10000.0
+        n_b = min(len(bids), 10)
+        n_a = min(len(asks), 10)
+        b_px_arr = (ctypes.c_double * n_b)(*(float(bids[i]["px"]) for i in range(n_b)))
+        b_sz_arr = (ctypes.c_double * n_b)(*(float(bids[i]["sz"]) for i in range(n_b)))
+        a_px_arr = (ctypes.c_double * n_a)(*(float(asks[i]["px"]) for i in range(n_a)))
+        a_sz_arr = (ctypes.c_double * n_a)(*(float(asks[i]["sz"]) for i in range(n_a)))
 
-        bid_depth_10bps_usd = 0.0
-        for lvl in bids:
-            px, sz = float(lvl["px"]), float(lvl["sz"])
-            if ((mid_px - px) / mid_px) * 10000.0 <= 10.0:
-                bid_depth_10bps_usd += px * sz
-
-        ask_depth_10bps_usd = 0.0
-        for lvl in asks:
-            px, sz = float(lvl["px"]), float(lvl["sz"])
-            if ((px - mid_px) / mid_px) * 10000.0 <= 10.0:
-                ask_depth_10bps_usd += px * sz
-
-        # When buying (opening LONG or closing SHORT), we match against resting ASKs.
-        # When selling (opening SHORT or closing LONG), we match against resting BIDs.
-        book_side = asks if is_buy else bids
-        depth_10bps_usd = ask_depth_10bps_usd if is_buy else bid_depth_10bps_usd
-
-        remaining_usd = notional_usd
-        total_cost_usd = 0.0
-        total_coins = 0.0
-        levels_consumed = 0
-
-        for lvl in book_side:
-            px = float(lvl["px"])
-            sz = float(lvl["sz"])
-            lvl_usd = px * sz
-            take_usd = min(remaining_usd, lvl_usd)
-            total_cost_usd += take_usd
-            total_coins += take_usd / px
-            remaining_usd -= take_usd
-            levels_consumed += 1
-            if remaining_usd <= 1e-6:
-                break
-
-        if remaining_usd > 1e-2 or total_coins <= 0:
-            return {
-                "fillable": False,
-                "reason": f"INSUFFICIENT_L2_OFFERS (Needed ${notional_usd:,.0f}, unfilled ${remaining_usd:,.0f})",
-            }
-
-        raw_vwap_px = total_cost_usd / total_coins
-        slippage_bps = (abs(raw_vwap_px - mid_px) / mid_px) * 10000.0
-        # Model 865ms Nuremberg -> Tokyo L1 transit & block inclusion adverse drift (4.8 bps)
-        network_latency_drift_bps = 4.8
-        total_friction_bps = fee_bps + network_latency_drift_bps
-        fee_mult = 1.0 + (total_friction_bps / 10000.0) if is_buy else 1.0 - (total_friction_bps / 10000.0)
-        net_fill_px = raw_vwap_px * fee_mult
-
-        fillable = (depth_10bps_usd >= min_10bps_depth_usd) and (slippage_bps <= max_slippage_bps)
+        res = self.rust_core.lib.rust_walk_l2_book(
+            1 if is_buy else 0,
+            float(notional_usd),
+            b_px_arr,
+            b_sz_arr,
+            n_b,
+            a_px_arr,
+            a_sz_arr,
+            n_a,
+            float(max_slippage_bps),
+            float(min_10bps_depth_usd),
+            float(fee_bps),
+            4.8,
+        )
+        fillable = bool(res.fillable == 1)
         return {
             "fillable": fillable,
             "coin": coin,
             "side": "BUY_ASK" if is_buy else "SELL_BID",
             "notional_usd": notional_usd,
-            "mid_px": round(mid_px, 6),
-            "best_bid": best_bid,
-            "best_ask": best_ask,
-            "best_bid_sz": best_bid_sz,
-            "best_ask_sz": best_ask_sz,
-            "bid_depth_10bps_usd": round(bid_depth_10bps_usd, 2),
-            "ask_depth_10bps_usd": round(ask_depth_10bps_usd, 2),
-            "spread_bps": round(spread_bps, 2),
-            "opposing_depth_10bps_usd": round(depth_10bps_usd, 2),
-            "levels_consumed": levels_consumed,
-            "raw_vwap_fill_px": round(raw_vwap_px, 6),
-            "fee_adjusted_fill_px": round(net_fill_px, 6),
-            "slippage_from_mid_bps": round(slippage_bps, 2),
-            "network_latency_drift_bps": network_latency_drift_bps,
+            "mid_px": round(res.mid_px, 6),
+            "best_bid": float(bids[0]["px"]),
+            "best_ask": float(asks[0]["px"]),
+            "best_bid_sz": float(bids[0]["sz"]),
+            "best_ask_sz": float(asks[0]["sz"]),
+            "bid_depth_10bps_usd": round(res.bid_depth_10bps_usd, 2),
+            "ask_depth_10bps_usd": round(res.ask_depth_10bps_usd, 2),
+            "spread_bps": round(res.spread_bps, 2),
+            "opposing_depth_10bps_usd": round(res.opposing_depth_10bps_usd, 2),
+            "levels_consumed": int(res.levels_consumed),
+            "raw_vwap_fill_px": round(res.raw_vwap_px, 6),
+            "fee_adjusted_fill_px": round(res.fee_and_latency_adjusted_px, 6),
+            "slippage_from_mid_bps": round(res.slippage_bps, 2),
+            "network_latency_drift_bps": 4.8,
             "fee_bps": fee_bps,
-            "reason": "VERIFIED_L2_OFFER_MATCHED" if fillable else f"SLIPPAGE_OR_DEPTH_FAIL (Slip={slippage_bps:.2f}bps, Depth=${depth_10bps_usd:,.0f})",
+            "obi": round(res.obi, 4),
+            "aligned_obi": round(res.aligned_obi, 4),
+            "micro_px": round(res.micro_px, 6),
+            "execution_score": round(res.execution_score, 4),
+            "reason": "VERIFIED_L2_OFFER_MATCHED" if fillable else "SLIPPAGE_OR_DEPTH_OR_OBI_FAIL",
         }
 
-    @staticmethod
+    @classmethod
     def verify_amm_pool_fill(
+        cls,
         spot_px_usd: float,
         total_liquidity_usd: float,
         bullet_usd: float,
@@ -910,25 +985,26 @@ class OrderbookFillVerifier:
         chain: str = "solana",
         lp_fee_bps: float = 30.0,
     ) -> Dict[str, Any]:
-        quote_reserve_usd = max(total_liquidity_usd * 0.50, 1.0)
-        # Constant-product price impact + 1.65s Solana / 2.45s Base network & block-inclusion copy-race drift
-        amm_impact_bps = (2.0 * (bullet_usd / quote_reserve_usd)) * 10000.0
-        latency_drift_bps = 65.0 if chain == "solana" else 45.0
-        jito_tip_usd = 0.12 if chain == "solana" else 0.04
-        jito_bps = (jito_tip_usd / max(bullet_usd, 1.0)) * 10000.0
-
-        total_one_way_bps = lp_fee_bps + amm_impact_bps + latency_drift_bps + jito_bps
-        fillable = (total_liquidity_usd >= 110_000.0) and (total_one_way_bps <= 220.0)
-        eff_px = spot_px_usd * (1.0 + total_one_way_bps / 10000.0) if is_buy else spot_px_usd * (1.0 - total_one_way_bps / 10000.0)
-
+        if cls._rust_singleton is None:
+            cls._rust_singleton = Web3QuantRustCore()
+        is_sol = 1 if chain.lower() == "solana" else 0
+        res = cls._rust_singleton.lib.rust_verify_amm_fill(
+            float(spot_px_usd),
+            float(total_liquidity_usd),
+            float(bullet_usd),
+            1 if is_buy else 0,
+            is_sol,
+            float(lp_fee_bps),
+        )
         return {
-            "fillable": fillable,
-            "quote_reserve_usd": round(quote_reserve_usd, 2),
+            "fillable": bool(res.fillable == 1),
+            "quote_reserve_usd": round(res.quote_reserve_usd, 2),
             "spot_mid_px_usd": spot_px_usd,
-            "effective_amm_fill_px_usd": eff_px,
-            "one_way_friction_bps": round(total_one_way_bps, 2),
-            "network_latency_drift_bps": latency_drift_bps,
-            "amm_impact_bps": round(amm_impact_bps, 2),
+            "effective_amm_fill_px_usd": res.effective_fill_px_usd,
+            "one_way_friction_bps": round(res.one_way_friction_bps, 2),
+            "network_latency_drift_bps": 65.0 if is_sol else 45.0,
+            "amm_impact_bps": round(res.amm_impact_bps, 2),
             "lp_fee_bps": lp_fee_bps,
-            "jito_tip_usd": jito_tip_usd,
+            "jito_tip_usd": 0.12 if is_sol else 0.04,
+            "buy_fee_usd": round(res.buy_fee_usd, 2),
         }
