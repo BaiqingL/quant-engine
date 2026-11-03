@@ -125,11 +125,11 @@ pub fn walk_l2_book(
 
     let raw_vwap = cost / coins;
     let slip_bps = ((raw_vwap - mid).abs() / mid) * 10000.0;
-    let total_friction_bps = fee_bps + latency_drift_bps;
+    // Apply only network latency drift to fill price; explicit exchange fee_bps is accounted in fees_paid_usd
     let mult = if is_buy != 0 {
-        1.0 + total_friction_bps / 10000.0
+        1.0 + latency_drift_bps / 10000.0
     } else {
-        1.0 - total_friction_bps / 10000.0
+        1.0 - latency_drift_bps / 10000.0
     };
     let adj_px = raw_vwap * mult;
 
@@ -188,10 +188,12 @@ pub fn verify_amm_fill(
 
     let total_bps = lp_fee_bps + amm_impact_bps + latency_bps + gas_bps;
     let fillable = if total_liquidity_usd >= 110_000.0 && total_bps <= 220.0 { 1 } else { 0 };
+    // Apply AMM price impact + block latency drift to execution price; explicit LP fee + gas is accounted in fees_paid_usd
+    let price_Select_bps = amm_impact_bps + latency_bps;
     let eff_px = if is_buy != 0 {
-        spot_px_usd * (1.0 + total_bps / 10000.0)
+        spot_px_usd * (1.0 + price_Select_bps / 10000.0)
     } else {
-        spot_px_usd * (1.0 - total_bps / 10000.0)
+        spot_px_usd * (1.0 - price_Select_bps / 10000.0)
     };
     let buy_fee_usd = ((bullet_usd * (lp_fee_bps / 10000.0) + gas_usd) * 100.0).round() / 100.0;
 

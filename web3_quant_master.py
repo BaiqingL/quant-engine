@@ -113,7 +113,7 @@ class Web3QuantSupervisor:
         while not self.stop_event.is_set():
             try:
                 def _run_sync_tick() -> str:
-                    if os.path.exists(watchlist_path) and (time.time() - os.path.getmtime(watchlist_path)) < 600:
+                    if os.path.exists(watchlist_path) and (time.time() - os.path.getmtime(watchlist_path)) < 180:
                         with open(watchlist_path, "r", encoding="utf-8") as f:
                             data = json.load(f)
                     else:

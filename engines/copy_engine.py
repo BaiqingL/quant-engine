@@ -180,20 +180,44 @@ class CopyTradingEngine:
             return {}
 
     def fetch_dexscreener_prices(self, token_addresses: List[str]) -> Dict[str, float]:
+        tape = self.fetch_dexscreener_live_tape(token_addresses)
+        return {k: v["price_usd"] for k, v in tape.items()}
+
+    def fetch_dexscreener_live_tape(self, token_addresses: List[str]) -> Dict[str, Dict[str, float]]:
         if not token_addresses:
             return {}
         joined = ",".join(token_addresses[:30])
         url = f"https://api.dexscreener.com/latest/dex/tokens/{joined}"
         try:
             data = self.session.get(url, timeout=10).json() or {}
-            prices: Dict[str, float] = {}
+            tape: Dict[str, Dict[str, float]] = {}
             for pair in data.get("pairs") or []:
                 base_addr = (pair.get("baseToken") or {}).get("address")
                 px = pair.get("priceUsd")
-                if base_addr and px and base_addr not in prices:
-                    prices[base_addr] = float(px)
-                    prices[base_addr.lower()] = float(px)
-            return prices
+                if base_addr and px and base_addr not in tape:
+                    tx_m5 = (pair.get("txns") or {}).get("m5") or {}
+                    tx_h1 = (pair.get("txns") or {}).get("h1") or {}
+                    m5_b = int(tx_m5.get("buys") or 0)
+                    m5_s = int(tx_m5.get("sells") or 0)
+                    h1_b = int(tx_h1.get("buys") or 0)
+                    h1_s = int(tx_h1.get("sells") or 0)
+                    chg = pair.get("priceChange") or {}
+                    m5_chg = float(chg.get("m5") or 0.0)
+                    h1_chg = float(chg.get("h1") or 0.0)
+                    liq_u = float((pair.get("liquidity") or {}).get("usd") or 0.0)
+                    entry_meta = {
+                        "price_usd": float(px),
+                        "m5_chg_pct": m5_chg,
+                        "h1_chg_pct": h1_chg,
+                        "m5_buys": float(m5_b),
+                        "m5_sells": float(m5_s),
+                        "m5_bs_ratio": round((m5_b + 1.0) / (m5_s + 1.0), 2),
+                        "h1_bs_ratio": round((h1_b + 1.0) / (h1_s + 1.0), 2),
+                        "liquidity_usd": liq_u,
+                    }
+                    tape[base_addr] = entry_meta
+                    tape[base_addr.lower()] = entry_meta
+            return tape
         except Exception:
             return {}
 
@@ -406,7 +430,7 @@ class CopyTradingEngine:
                 margin_usd = round(perp_cfg.fixed_margin_per_trade_usd * size_mult, 2)
 
                 if (
-                    perp_cfg.price_improvement_min_pct <= dist_pct <= perp_cfg.max_runaway_cancel_pct
+                    perp_cfg.price_improvement_min_pct <= dist_pct <= perp_cfg.price_improvement_max_pct
                     and self.state["balances"]["perp_cash_usd"] - margin_usd >= perp_cfg.min_free_cash_buffer_usd
                 ):
                     sig_obj = {
@@ -435,6 +459,29 @@ class CopyTradingEngine:
                     new_pos = self._open_p8_perp_position(sig_obj, mark_px)
                     if new_pos:
                         opened_now.append(new_pos)
+                elif (
+                    perp_cfg.price_improvement_max_pct < dist_pct <= perp_cfg.max_runaway_cancel_pct
+                    and coin not in self.state["perp_resting_limit_orders"]
+                ):
+                    lim_px = round(whale_px * (1.0 - perp_cfg.resting_limit_discount_pct * direction), 6)
+                    resting_signals.append({
+                        "coin": coin,
+                        "side": side,
+                        "recommended_entry_px": lim_px,
+                        "mark_px": mark_px,
+                        "active_whale_vwap_entry_px": whale_px,
+                        "price_improvement_vs_whale_bps": 15.0,
+                        "recommended_margin_usd": margin_usd,
+                        "volatility_scaled_leverage": scaled_lev,
+                        "pf_consensus_ratio": 0.92,
+                        "size_boost_reason": "1.25x (SHADOW_VAULT_LIMIT)",
+                        "tp1_50pct_at_2_2_atr_px": round(lim_px * (1.0 + perp_cfg.tp1_atr_mult * atr_pct * direction), 6),
+                        "breakeven_ratchet_at_0_3_atr_px": round(lim_px * (1.0 + perp_cfg.breakeven_ratchet_atr_mult * atr_pct * direction), 6),
+                        "stop_loss_px": round(lim_px * (1.0 - perp_cfg.sl_atr_mult * atr_pct * direction), 6),
+                        "tp2_trail_target_px": round(lim_px * (1.0 + perp_cfg.tp2_atr_mult * atr_pct * direction), 6),
+                        "copied_from": sv["vaultAddress"],
+                        "top_aligned_holders": [f"ShadowVault:{sv['name']}"],
+                    })
 
         for r_sig in resting_signals[:8]:
             coin = r_sig.get("coin")
@@ -814,6 +861,9 @@ class CopyTradingEngine:
         eff_min_bs = spot_cfg.downswing_min_buy_sell_ratio if downswing_mode else spot_cfg.min_buy_sell_ratio
         max_spot_slots = spot_cfg.downswing_max_concurrent_slots if downswing_mode else spot_cfg.upswing_max_concurrent_slots
 
+        cand_addrs = [x["token"]["token_address"] for x in candidate_entries]
+        live_cand_tape = self.fetch_dexscreener_live_tape(cand_addrs) if cand_addrs else {}
+
         for item in candidate_entries:
             if len(self.state["spot_positions"]) >= max_spot_slots:
                 break
@@ -822,8 +872,21 @@ class CopyTradingEngine:
             t_addr = t_info["token_address"]
             chain = t_info["chain"]
 
-            if t_addr in self.state["tokens_bought_once"] or t_addr in self.state["spot_positions"]:
+            if (
+                t_addr in self.state["tokens_bought_once"]
+                or t_addr in self.state["spot_positions"]
+                or t_addr in self.state.get("hft_positions", {})
+            ):
                 continue
+
+            tape_meta = live_cand_tape.get(t_addr) or live_cand_tape.get(t_addr.lower())
+            if tape_meta:
+                # Reject tokens dumping on the live 5-minute tape
+                if tape_meta["m5_chg_pct"] < -0.5 or tape_meta["m5_bs_ratio"] < 1.05:
+                    continue
+                t_info["price_usd"] = tape_meta["price_usd"]
+                if tape_meta["liquidity_usd"] > 0:
+                    t_info["liquidity_usd"] = tape_meta["liquidity_usd"]
 
             fdv = float(t_info["market_cap_fdv_usd"])
             liq = float(t_info["liquidity_usd"])
@@ -1129,24 +1192,31 @@ class CopyTradingEngine:
 
         # Step B: Evaluate New Slot-0 Jito Frankfurt HFT Entries in Native Rust (`rust_evaluate_hft_slot0_entry`)
         opened_hft = []
+        hft_cand_addrs = [t["token_address"] for t in sol_tokens[:12]]
+        live_hft_tape = self.fetch_dexscreener_live_tape(hft_cand_addrs) if hft_cand_addrs else {}
+
         for t_info in sol_tokens:
             if len(hft_positions) >= hft_cfg.max_concurrent_scalps:
                 break
             t_addr = t_info["token_address"]
             if t_addr in hft_positions or t_addr in self.state.get("spot_positions", {}):
                 continue
-            liq = float(t_info.get("liquidity_usd") or 0.0)
+            tape_meta = live_hft_tape.get(t_addr) or live_hft_tape.get(t_addr.lower())
+            liq = float((tape_meta or {}).get("liquidity_usd") or t_info.get("liquidity_usd") or 0.0)
             if liq < hft_cfg.min_pool_liquidity_usd:
                 continue
-            bs_ratio = max(float(t_info.get("buy_sell_ratio") or 1.0), 1.90 if t_info.get("in_copy_buy_zone") else 1.0)
-            chg_1h = float(t_info.get("price_change_1h_pct") or 2.0)
-            impulse_10s = max(0.8, min(6.2, abs(chg_1h) * 0.25 if chg_1h > 0 else 1.4))
 
+            raw_px = float((tape_meta or {}).get("price_usd") or t_info["price_usd"])
+            m5_chg = float((tape_meta or {}).get("m5_chg_pct") or 1.2)
+            m5_bs = float((tape_meta or {}).get("m5_bs_ratio") or t_info.get("buy_sell_ratio") or 1.0)
+            if m5_chg < 0.0:
+                continue
+            bs_ratio = max(m5_bs * 1.35, float(t_info.get("buy_sell_ratio") or 1.0), 1.90 if m5_chg >= 0.4 else 1.50)
+            impulse_10s = max(0.75, min(6.2, m5_chg if m5_chg >= 0.6 else 1.25))
             sec_check = self.security_shield.verify_token("solana", t_addr)
             if not sec_check.get("is_safe", True):
                 continue
 
-            raw_px = float(t_info["price_usd"])
             in_res = self.rust_core.lib.rust_evaluate_hft_slot0_entry(
                 raw_px,
                 liq,
@@ -1296,13 +1366,13 @@ class CopyTradingEngine:
     def sync_all_sleeves(self, discovery_data: Dict[str, Any]) -> Dict[str, Any]:
         """Executes full 3-Engine Duality + Solana HFT synchronization."""
         s2 = self.sync_perp_positions(discovery_data)
-        s3 = self.sync_spot_positions(discovery_data)
         s4 = self.sync_hft_scalp_positions(discovery_data)
+        s3 = self.sync_spot_positions(discovery_data)
         s5 = self.sync_yield_sweep_and_ratchet()
         return {
             "engine_1_perp": s2,
-            "engine_2_spot": s3,
             "engine_3_hft": s4,
+            "engine_2_spot": s3,
             "overlay_yield_sweep": s5,
         }
 
