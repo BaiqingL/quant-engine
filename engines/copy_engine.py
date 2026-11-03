@@ -1198,27 +1198,40 @@ class CopyTradingEngine:
 
         # Step B: Evaluate New Slot-0 Jito Frankfurt HFT Entries in Native Rust (`rust_evaluate_hft_slot0_entry`)
         opened_hft = []
-        hft_cand_addrs = [t["token_address"] for t in sol_tokens[:12]]
+        hft_cooldowns = self.state.setdefault("hft_token_cooldowns", {})
+        for hk, h_exp in list(hft_cooldowns.items()):
+            if now_ts > float(h_exp):
+                hft_cooldowns.pop(hk, None)
+
+        hft_cand_addrs = [t["token_address"] for t in sol_tokens[:15]]
         live_hft_tape = self.fetch_dexscreener_live_tape(hft_cand_addrs) if hft_cand_addrs else {}
 
         for t_info in sol_tokens:
             if len(hft_positions) >= hft_cfg.max_concurrent_scalps:
                 break
             t_addr = t_info["token_address"]
-            if t_addr in hft_positions or t_addr in self.state.get("spot_positions", {}):
+            if (
+                t_addr in hft_positions
+                or t_addr in hft_cooldowns
+                or t_addr in self.state.get("spot_positions", {})
+            ):
                 continue
             tape_meta = live_hft_tape.get(t_addr) or live_hft_tape.get(t_addr.lower())
-            liq = float((tape_meta or {}).get("liquidity_usd") or t_info.get("liquidity_usd") or 0.0)
+            if not tape_meta:
+                continue
+            liq = float(tape_meta.get("liquidity_usd") or t_info.get("liquidity_usd") or 0.0)
             if liq < hft_cfg.min_pool_liquidity_usd:
                 continue
 
-            raw_px = float((tape_meta or {}).get("price_usd") or t_info["price_usd"])
-            m5_chg = float((tape_meta or {}).get("m5_chg_pct") or 1.2)
-            m5_bs = float((tape_meta or {}).get("m5_bs_ratio") or t_info.get("buy_sell_ratio") or 1.0)
-            if m5_chg < 0.0:
+            raw_px = float(tape_meta["price_usd"])
+            m5_chg = float(tape_meta.get("m5_chg_pct") or 0.0)
+            m5_buys = float(tape_meta.get("m5_buys") or 0.0)
+            m5_bs = float(tape_meta.get("m5_bs_ratio") or 1.0)
+            # Strict HFT Impulse Filter: only fire when live 5m buys >= 20, B/S >= 1.85x, and 5m price impulse is +1.2%..+6.5%
+            if m5_buys < 20.0 or m5_bs < hft_cfg.min_1m_buy_sell_ratio or not (1.20 <= m5_chg <= hft_cfg.max_10s_impulse_pct):
                 continue
-            bs_ratio = max(m5_bs * 1.35, float(t_info.get("buy_sell_ratio") or 1.0), 1.90 if m5_chg >= 0.4 else 1.50)
-            impulse_10s = max(0.75, min(6.2, m5_chg if m5_chg >= 0.6 else 1.25))
+            bs_ratio = m5_bs
+            impulse_10s = m5_chg
             sec_check = self.security_shield.verify_token("solana", t_addr)
             if not sec_check.get("is_safe", True):
                 continue
@@ -1242,7 +1255,8 @@ class CopyTradingEngine:
                 continue
 
             entry_fee_u = round(bullet_u * (hft_cfg.dex_lp_fee_bps / 10_000.0) + hft_cfg.jito_frankfurt_tip_usd, 2)
-            eff_entry_px = raw_px * (1.0 + (hft_cfg.dex_lp_fee_bps + hft_cfg.hft_copy_wave_slippage_bps) / 10_000.0)
+            eff_entry_px = raw_px * (1.0 + (hft_cfg.hft_copy_wave_slippage_bps / 10_000.0))
+            hft_cooldowns[t_addr] = now_ts + 1800.0
 
             hft_pos = {
                 "sleeve": "HFT_ENGINE",
