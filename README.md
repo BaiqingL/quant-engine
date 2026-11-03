@@ -15,7 +15,7 @@ Institutional low-latency DeFi auto-discovery and copy-trading engine with a nat
 ```text
 defi-copy-trader/
 ├── config.py                   # Centralized ablated hyperparameters, fee models & latency configs (zero magic numbers)
-├── quantum_master.py           # Unified systemd supervisor (3-chain WS + Sync Loop + HTTP UI + Freqtrade subprocess)
+├── web3_quant_master.py        # Unified systemd supervisor (`web3-quant.service`)
 ├── copy_engine.py              # V6.0 Dual-Engine Duality state machine (P8 Perps + S8 Spot + Y2 Sweep) & pod registry
 ├── discovery.py                # Self-contained 229-pair Hyperliquid & Solana/Base DEX auto-discovery scanner
 ├── ws_streamer.py              # Sub-second 3-chain WebSocket streamer + /dev/shm RAM orderbook cache

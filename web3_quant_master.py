@@ -1,7 +1,7 @@
 """
-Unified Master Runtime (`quantum-v5.service`) for Quantum V6.0 Dual-Engine Duality.
+Unified Master Runtime (`web3-quant.service`) for the Dual-Engine Upswing / Downswing Trading System.
 Runs the entire stack inside a single managed service:
-  1. In-Process HTTP Server Thread (`127.0.0.1:8080`): Serves shadcn/ui Command Center (/sleeves),
+  1. In-Process HTTP Server Thread (`127.0.0.1:8080`): Serves Web UI (/sleeves),
      /api/v5/status, and Prometheus /metrics exporter.
   2. In-Process uvloop Coroutine 1: 3-Chain Sub-Second Push WebSocket Streamer
      (Hyperliquid L1 + Solana Helius + Base L2 + Telegram @defi_quant_bot command listener).
@@ -52,7 +52,7 @@ def write_live_status_markdown(summary: Dict[str, Any], report_path: str) -> Non
         pass
 
 
-class QuantumMasterSupervisor:
+class Web3QuantSupervisor:
     def __init__(self, sync_interval: int = 45) -> None:
         self.sync_interval = sync_interval
         self.cfg = AppConfig()
@@ -167,7 +167,7 @@ class QuantumMasterSupervisor:
 
 
 def main() -> None:
-    supervisor = QuantumMasterSupervisor(sync_interval=45)
+    supervisor = Web3QuantSupervisor(sync_interval=45)
     if uvloop is not None:
         uvloop.run(supervisor.run_forever())
     else:

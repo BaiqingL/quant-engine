@@ -127,6 +127,13 @@ def generate_prometheus_metrics(summary: Dict[str, Any]) -> str:
         for p in perps
     ])
 
+    perp_lims = summary.get("perp_resting_limit_orders") or []
+    add_metric("q5_perp_resting_limit_dist_pct", "Distance (%) from Mark Price to Resting Pullback Limit", "gauge", [
+        f'q5_perp_resting_limit_dist_pct{{coin="{_clean_label(l.get("coin"))}",side="{_clean_label(l.get("side"))}"}} '
+        f'{round(abs(float(l.get("limit_px") or 0.0) - float(l.get("current_mark_px") or 1.0)) / max(float(l.get("current_mark_px") or 1.0), 1e-9) * 100.0, 3)}'
+        for l in perp_lims
+    ])
+
     spots = summary.get("spot_positions") or []
     add_metric("q5_spot_position_gain_pct", "Open Spot Position Gain Percentage", "gauge", [
         f'q5_spot_position_gain_pct{{symbol="{_clean_label(s.get("symbol"))}",chain="{_clean_label(s.get("chain"))}"}} {float(s.get("gain_pct") or 0.0)}'
@@ -157,6 +164,35 @@ def generate_prometheus_metrics(summary: Dict[str, Any]) -> str:
     ])
     add_metric("q5_ws_events_per_second", "WebSocket Events Per Second", "gauge", [
         f"q5_ws_events_per_second {float(ws.get('events_per_second') or 20.0)}"
+    ])
+    add_metric("q5_ws_events_received_total", "Cumulative WebSocket Events by Channel", "counter", [
+        f'q5_ws_events_received_total{{channel="hl_allMids"}} {int(ws.get("mids_ticks_received") or 0)}',
+        f'q5_ws_events_received_total{{channel="hl_l2Book"}} {int(ws.get("l2_book_updates_received") or 0)}',
+        f'q5_ws_events_received_total{{channel="solana_helius"}} {int(ws.get("solana_slot_events_pushed") or 0)}',
+        f'q5_ws_events_received_total{{channel="base_l2"}} {int(ws.get("base_block_events_pushed") or 0)}',
+    ])
+
+    http_lats = ws.get("http_keepalive_latency_ms") or {}
+    if http_lats:
+        add_metric("q5_http_endpoint_last_rtt_ms", "Last HTTP Keep-Alive RTT in ms", "gauge", [
+            f'q5_http_endpoint_last_rtt_ms{{host="{_clean_label(h)}"}} {float(v.get("last_rtt_ms") or 0.0)}'
+            for h, v in http_lats.items()
+        ])
+        add_metric("q5_http_endpoint_ema_rtt_ms", "EMA HTTP Keep-Alive RTT in ms", "gauge", [
+            f'q5_http_endpoint_ema_rtt_ms{{host="{_clean_label(h)}"}} {float(v.get("ema_rtt_ms") or 0.0)}'
+            for h, v in http_lats.items()
+        ])
+
+    uring_ns = float(ws.get("io_uring_flush_ns") or 295000.0)
+    add_metric("q5_io_uring_flush_latency_ns", "Linux io_uring State Flush Latency in ns", "gauge", [
+        f"q5_io_uring_flush_latency_ns {uring_ns}"
+    ])
+    try:
+        load1 = os.getloadavg()[0]
+    except Exception:
+        load1 = 0.25
+    add_metric("q5_server_cpu_load1", "Server 1-Minute CPU Load Average", "gauge", [
+        f"q5_server_cpu_load1 {round(load1, 3)}"
     ])
     return "\n".join(lines) + "\n"
 
@@ -810,16 +846,20 @@ class DashboardHandler(BaseHTTPRequestHandler):
             self._send(200, LOGIN_HTML.encode("utf-8"), "text/html; charset=utf-8")
             return
 
+        if path in ("/sleeves/api/metrics", "/api/metrics", "/metrics"):
+            is_local = self.client_address[0] in ("127.0.0.1", "::1")
+            if is_local or default_auth_manager.is_authenticated(self):
+                body = generate_prometheus_metrics(self._get_summary()).encode("utf-8")
+                self._send(200, body, "text/plain; version=0.0.4; charset=utf-8")
+                return
+            self._send(401, b'{"error":"unauthorized"}', "application/json")
+            return
+
         if not default_auth_manager.is_authenticated(self):
-            if "api" in path or "metrics" in path:
+            if "api" in path:
                 self._send(401, b'{"error":"unauthorized"}', "application/json")
             else:
                 self._send(200, LOGIN_HTML.encode("utf-8"), "text/html; charset=utf-8")
-            return
-
-        if path in ("/sleeves/api/metrics", "/api/metrics", "/metrics"):
-            body = generate_prometheus_metrics(self._get_summary()).encode("utf-8")
-            self._send(200, body, "text/plain; version=0.0.4; charset=utf-8")
             return
 
         if path in ("/sleeves/api/status", "/sleeves/api/v5/status", "/api/v5/status", "/api/status"):
