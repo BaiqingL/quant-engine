@@ -213,7 +213,7 @@ class CopyTradingEngine:
                 with open(read_target, "rb") as f:
                     raw_bytes = f.read()
                 existing = orjson.loads(raw_bytes) if orjson is not None else json.loads(raw_bytes.decode("utf-8"))
-                if existing.get("version") in ("3.0", "4.0", "5.0", "5.2", "5.4", "6.0"):
+                if isinstance(existing, dict) and "balances" in existing:
                     return existing
             except Exception:
                 if os.path.exists(self.state_path):
