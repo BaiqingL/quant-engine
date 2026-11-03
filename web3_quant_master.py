@@ -128,10 +128,10 @@ class Web3QuantSupervisor:
                     now_utc = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
                     return (
                         f"[{now_utc}] Equity=${summary['total_equity_usd']:,.2f} "
-                        f"(PnL=${summary['net_pnl_usd']:+,.2f} | Alpha=${summary['live_scorecard']['net_alpha_vs_btc_usd']:+,.2f}) | "
-                        f"PerpPos={summary['open_perp_positions_count']} | "
-                        f"SpotPos={summary['open_spot_positions_count']} | "
-                        f"Trades={summary.get('trade_log_total_count', 0)}"
+                        f"(Net=${summary['net_pnl_usd']:+,.2f} | uPnL=${summary['live_scorecard']['combined_unrealized_pnl_usd']:+,.2f} | "
+                        f"rPnL=${summary['live_scorecard']['realized_trading_pnl_usd']:+,.2f} | Fees=-${summary['total_fees_paid_usd']:,.2f}) | "
+                        f"PerpPos={summary['open_perp_positions_count']} | SpotPos={summary['open_spot_positions_count']} | "
+                        f"HftPos={summary.get('open_hft_positions_count', 0)}"
                     )
 
                 log_line = await asyncio.to_thread(_run_sync_tick)

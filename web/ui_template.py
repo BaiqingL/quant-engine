@@ -448,7 +448,8 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
                 <th>Market</th>
                 <th>Allocated</th>
                 <th>Current Equity</th>
-                <th>Gross PnL</th>
+                <th>Realized PnL</th>
+                <th>Unrealized PnL</th>
                 <th>Fees Paid</th>
                 <th>Net PnL</th>
                 <th>Open Positions</th>
@@ -835,7 +836,9 @@ function handleChartPointer(clientX) {
   const item = hist[bestIdx] || {};
   const eqVal = Number(item.total_equity_usd ?? pEq.v);
   const btcVal = Number(item.btc_benchmark_usd ?? pBtc.v);
-  const netPnl = item.net_pnl_usd != null ? Number(item.net_pnl_usd) : (eqVal - 10000);
+  const netPnl = item.net_pnl_usd != null ? Number(item.net_pnl_usd) : (eqVal - 15000);
+  const upnlVal = Number(item.unrealized_pnl_usd || 0);
+  const rpnlVal = Number(item.realized_pnl_usd || 0);
   const netAlpha = eqVal - btcVal;
 
   cross.setAttribute('x1', pEq.x.toFixed(1));
@@ -868,7 +871,7 @@ function handleChartPointer(clientX) {
       <span class="mono"><b>${fmtUsd(eqVal)}</b></span>
     </div>
     <div class="tt-row">
-      <span class="tt-label"><span class="legend-dot" style="background:#a1a1aa;"></span>Hold $10k BTC</span>
+      <span class="tt-label"><span class="legend-dot" style="background:#a1a1aa;"></span>Hold $15k BTC</span>
       <span class="mono">${fmtUsd(btcVal)}</span>
     </div>
     <div class="tt-divider"></div>
@@ -877,7 +880,15 @@ function handleChartPointer(clientX) {
       <span class="mono ${netAlpha >= 0 ? 'pos' : 'neg'}"><b>${fmtUsd(netAlpha, true)}</b></span>
     </div>
     <div class="tt-row">
-      <span class="tt-label">Net PnL</span>
+      <span class="tt-label">Unrealized PnL (Open)</span>
+      <span class="mono ${upnlVal >= 0 ? 'pos' : 'neg'}">${fmtUsd(upnlVal, true)}</span>
+    </div>
+    <div class="tt-row">
+      <span class="tt-label">Realized PnL (Closed)</span>
+      <span class="mono ${rpnlVal >= 0 ? 'pos' : 'neg'}">${fmtUsd(rpnlVal, true)}</span>
+    </div>
+    <div class="tt-row">
+      <span class="tt-label">Total Net PnL</span>
       <span class="mono ${netPnl >= 0 ? 'pos' : 'neg'}"><b>${fmtUsd(netPnl, true)}</b></span>
     </div>
   `;
@@ -929,15 +940,16 @@ async function refresh() {
     if (res.status === 401) { window.location.reload(); return; }
     const d = await res.json();
 
-    const eq = Number(d.total_equity_usd || 10000);
+    const eq = Number(d.total_equity_usd || 15000);
     const pnl = Number(d.net_pnl_usd || 0);
     const sc = d.live_scorecard || {};
     const alpha = Number(sc.net_alpha_vs_btc_usd || 0);
-    const btcEq = Number(sc.btc_benchmark_equity_usd || 10000);
+    const btcEq = Number(sc.btc_benchmark_equity_usd || 15000);
+    const combUpnl = Number(sc.combined_unrealized_pnl_usd || 0);
 
     document.getElementById('kpi-equity').textContent = fmtUsd(eq);
     const pnlEl = document.getElementById('kpi-pnl');
-    pnlEl.textContent = `Net PnL: ${fmtUsd(pnl, true)} (${(pnl/100).toFixed(2)}%) · Fees: -${fmtUsd(d.total_fees_paid_usd || 0)}`;
+    pnlEl.textContent = `Net: ${fmtUsd(pnl, true)} (${(pnl/150).toFixed(2)}%) · uPnL: ${fmtUsd(combUpnl, true)} · Fees: -${fmtUsd(d.total_fees_paid_usd || 0)}`;
     pnlEl.className = 'kpi-sub mono ' + (pnl >= 0 ? 'pos' : 'neg');
 
     const alphaEl = document.getElementById('kpi-alpha');
@@ -982,12 +994,15 @@ async function refresh() {
 
     document.getElementById('pods-tbody').innerHTML = pods.map(p => {
       const np = Number(p.net_pnl_usd || 0);
+      const rp = Number(p.realized_pnl_usd || 0);
+      const up = Number(p.unrealized_pnl_usd || 0);
       return `<tr>
         <td><b>${p.short_name}</b></td>
         <td>${p.market}</td>
         <td class="mono">${fmtUsd(p.allocated_capital_usd)}</td>
         <td class="mono">${fmtUsd(p.current_equity_usd)}</td>
-        <td class="mono">${fmtUsd(p.gross_pnl_usd, true)}</td>
+        <td class="mono ${rp >= 0 ? 'pos' : 'neg'}">${fmtUsd(rp, true)}</td>
+        <td class="mono ${up >= 0 ? 'pos' : 'neg'}">${fmtUsd(up, true)}</td>
         <td class="mono neg">-${fmtUsd(p.fees_paid_usd)}</td>
         <td class="mono ${np >= 0 ? 'pos' : 'neg'}"><b>${fmtUsd(np, true)}</b></td>
         <td class="mono">${p.open_positions_count}</td>

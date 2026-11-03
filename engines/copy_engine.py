@@ -1325,6 +1325,11 @@ class CopyTradingEngine:
         base_cap = self.config.total_capital_usd
         btc_bench_eq = round(base_cap * (btc_mark / 78426.50), 2)
 
+        sc = summary.get("live_scorecard") or {}
+        upnl_now = round(float(sc.get("combined_unrealized_pnl_usd") or 0.0), 2)
+        rpnl_now = round(float(sc.get("realized_trading_pnl_usd") or 0.0), 2)
+        fees_now = round(float(summary.get("total_fees_paid_usd") or 0.0), 2)
+
         if not hist:
             hist.append({
                 "epoch": now_ep - 24300,
@@ -1332,6 +1337,9 @@ class CopyTradingEngine:
                 "total_equity_usd": base_cap,
                 "btc_benchmark_usd": base_cap,
                 "net_pnl_usd": 0.00,
+                "unrealized_pnl_usd": 0.00,
+                "realized_pnl_usd": 0.00,
+                "fees_paid_usd": 0.00,
             })
 
         hist.append({
@@ -1340,6 +1348,9 @@ class CopyTradingEngine:
             "total_equity_usd": summary["total_equity_usd"],
             "btc_benchmark_usd": btc_bench_eq,
             "net_pnl_usd": summary["net_pnl_usd"],
+            "unrealized_pnl_usd": upnl_now,
+            "realized_pnl_usd": rpnl_now,
+            "fees_paid_usd": fees_now,
         })
         if len(hist) > 1440:
             hist = hist[-1440:]

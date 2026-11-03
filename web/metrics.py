@@ -62,6 +62,14 @@ def generate_prometheus_metrics(summary: Dict[str, Any]) -> str:
             f'q5_strategy_pod_net_pnl_usd{{pod_id="{p["pod_id"]}",strategy="{_clean_label(p["short_name"])}"}} {float(p["net_pnl_usd"])}'
             for p in pods
         ])
+        add_metric("q5_strategy_pod_unrealized_pnl_usd", "Engine Open Unrealized PnL in USD", "gauge", [
+            f'q5_strategy_pod_unrealized_pnl_usd{{pod_id="{p["pod_id"]}",strategy="{_clean_label(p["short_name"])}"}} {float(p.get("unrealized_pnl_usd") or 0.0)}'
+            for p in pods
+        ])
+        add_metric("q5_strategy_pod_realized_pnl_usd", "Engine Closed Realized PnL in USD", "gauge", [
+            f'q5_strategy_pod_realized_pnl_usd{{pod_id="{p["pod_id"]}",strategy="{_clean_label(p["short_name"])}"}} {float(p.get("realized_pnl_usd") or 0.0)}'
+            for p in pods
+        ])
         add_metric("q5_strategy_pod_gross_pnl_usd", "Engine Gross PnL in USD", "gauge", [
             f'q5_strategy_pod_gross_pnl_usd{{pod_id="{p["pod_id"]}",strategy="{_clean_label(p["short_name"])}"}} {float(p.get("gross_pnl_usd") or p["net_pnl_usd"])}'
             for p in pods
@@ -124,6 +132,16 @@ def generate_prometheus_metrics(summary: Dict[str, Any]) -> str:
     add_metric("q5_spot_position_hold_hours", "Open Spot Position Hold Duration in Hours", "gauge", [
         f'q5_spot_position_hold_hours{{symbol="{_clean_label(s.get("symbol"))}",chain="{_clean_label(s.get("chain"))}"}} {float(s.get("hold_hours") or 0.0)}'
         for s in spots
+    ])
+
+    hfts = summary.get("hft_positions") or []
+    add_metric("q5_hft_position_upnl_usd", "Open Solana HFT Position Unrealized PnL in USD", "gauge", [
+        f'q5_hft_position_upnl_usd{{symbol="{_clean_label(h.get("symbol"))}"}} {float(h.get("unrealized_pnl_usd") or 0.0)}'
+        for h in hfts
+    ])
+    add_metric("q5_hft_position_gain_pct", "Open Solana HFT Position Gain Percentage", "gauge", [
+        f'q5_hft_position_gain_pct{{symbol="{_clean_label(h.get("symbol"))}"}} {float(h.get("gain_pct") or 0.0)}'
+        for h in hfts
     ])
 
     brk = ys.get("idle_cash_swept_breakdown") or {}
