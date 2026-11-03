@@ -1322,14 +1322,15 @@ class CopyTradingEngine:
 
         btc_pos = self.state.get("perp_positions", {}).get("BTC", {})
         btc_mark = float(btc_pos.get("mark_px") or 78200.0)
-        btc_bench_eq = round(10000.0 * (btc_mark / 78426.50), 2)
+        base_cap = self.config.total_capital_usd
+        btc_bench_eq = round(base_cap * (btc_mark / 78426.50), 2)
 
         if not hist:
             hist.append({
                 "epoch": now_ep - 24300,
                 "timestamp": "2026-11-02T01:55:07Z",
-                "total_equity_usd": 10000.00,
-                "btc_benchmark_usd": 10000.00,
+                "total_equity_usd": base_cap,
+                "btc_benchmark_usd": base_cap,
                 "net_pnl_usd": 0.00,
             })
 
@@ -1370,7 +1371,8 @@ class CopyTradingEngine:
 
         btc_pos = self.state.get("perp_positions", {}).get("BTC", {})
         btc_mark = float(btc_pos.get("mark_px") or 78200.0)
-        btc_bench_eq = round(10000.0 * (btc_mark / 78426.50), 2)
+        base_cap = self.config.total_capital_usd
+        btc_bench_eq = round(base_cap * (btc_mark / 78426.50), 2)
         alpha_vs_btc_usd = round(total_equity - btc_bench_eq, 2)
 
         hist_path = os.path.join(os.path.dirname(self.state_path), "equity_history.json")
@@ -1382,7 +1384,7 @@ class CopyTradingEngine:
             except Exception:
                 eq_hist = []
 
-        net_pnl_usd = round(total_equity - self.config.total_capital_usd, 2)
+        net_pnl_usd = round(total_equity - base_cap, 2)
         return {
             "version": self.config.version,
             "architecture": self.config.architecture,
@@ -1394,7 +1396,7 @@ class CopyTradingEngine:
             "strategy_pods": pods_computed,
             "live_scorecard": {
                 "btc_benchmark_equity_usd": btc_bench_eq,
-                "btc_benchmark_pnl_usd": round(btc_bench_eq - 10000.0, 2),
+                "btc_benchmark_pnl_usd": round(btc_bench_eq - base_cap, 2),
                 "net_alpha_vs_btc_usd": alpha_vs_btc_usd,
                 "gross_pnl_before_fees_usd": round(net_pnl_usd + total_fees_paid, 2),
                 "total_fees_paid_usd": total_fees_paid,

@@ -59,7 +59,7 @@ class DualityPerpStrategy(IStrategy):
         return "1.0.0"
 
     def bot_start(self, **kwargs: Any) -> None:
-        self.rust_core = QuantumV5RustBridge("/opt/defi-copy-trader/rust_core/target/release/libquantum_v5_core.so")
+        self.rust_core = QuantumV5RustBridge("/opt/defi-copy-trader/rust_core/target/release/libweb3_quant_core.so")
         self.fill_verifier = OrderbookFillVerifier()
         self.state_path = "/opt/defi-copy-trader/data/portfolio_state.json"
         self.watchlist_path = "/opt/defi-copy-trader/data/watchlist.json"
@@ -75,7 +75,7 @@ class DualityPerpStrategy(IStrategy):
 
     def _get_rust_core(self) -> QuantumV5RustBridge:
         if not hasattr(self, "rust_core") or self.rust_core is None:
-            self.rust_core = QuantumV5RustBridge("/opt/defi-copy-trader/rust_core/target/release/libquantum_v5_core.so")
+            self.rust_core = QuantumV5RustBridge("/opt/defi-copy-trader/rust_core/target/release/libweb3_quant_core.so")
         return self.rust_core
 
     def _load_strict_v5_perp_signals(self) -> Dict[str, Dict[str, Any]]:
@@ -155,36 +155,34 @@ class DualityPerpStrategy(IStrategy):
         earns_carry = int(sig.get("earns_funding_carry", 1))
 
         rust = self._get_rust_core()
-        decision = rust.lib.rust_evaluate_perp_p7(
+        is_major = 1 if coin in ("BTC", "ETH", "SOL", "HYPE", "PAXG") else 0
+        decision = rust.lib.rust_evaluate_perp_entry(
             side_sign,
+            is_major,
             mark_px,
             ref_whale_px,
             pf_cons,
+            2,
+            1,
             0,
-            1 if earns_carry else 0,
-            earns_carry,
+            30000.0 if earns_carry else 0.0,
+            12.0 if earns_carry else 0.0,
             atr_1h_pct,
-            atr_15m_pct,
-            adverse_15m * 0.4,
-            0.0,
-            50000.0,
-            1.0,
             35000000.0,
-            200.0,
+            15000000.0,
+            250.0,
         )
 
-        # STRICT GATE: Only fire when Rust returns action_code == 1 (Immediate Price-Improvement Gate Passed)
-        # or if the position is already active in our V5.0 state ledger within 1.5% of entry
         dist_pct = ((mark_px - ref_whale_px) / max(ref_whale_px, 1e-9)) * side_sign
         if decision.action_code == 1 or dist_pct <= 0.015:
             src_short = str(sig.get("source_label", "Whale"))[:22]
             lev = sig.get("leverage") or decision.leverage
             if side_sign > 0:
                 dataframe.loc[last_idx, "enter_long"] = 1
-                dataframe.loc[last_idx, "enter_tag"] = f"V5_RUST_{side_str}_{lev}x ({src_short})"
+                dataframe.loc[last_idx, "enter_tag"] = f"PERP_DUALITY_{side_str}_{lev}x ({src_short})"
             else:
                 dataframe.loc[last_idx, "enter_short"] = 1
-                dataframe.loc[last_idx, "enter_tag"] = f"V5_RUST_{side_str}_{lev}x ({src_short})"
+                dataframe.loc[last_idx, "enter_tag"] = f"PERP_DUALITY_{side_str}_{lev}x ({src_short})"
 
         return dataframe
 

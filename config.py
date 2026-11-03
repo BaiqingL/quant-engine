@@ -149,14 +149,14 @@ class PerpRiskConfig:
 
 @dataclass
 class SpotRiskConfig:
-    """Engine 2 ($2,500 / 25%): Upswing & Breakout Cabal Spot Swing Engine."""
+    """Engine 2 ($5,000 / 33.3%): Upswing & Breakout Cabal Spot Swing Engine."""
 
     strategy_id: str = "SPOT_DUALITY_ENGINE"
-    allocated_capital_usd: float = 2500.0
-    solana_allocation_usd: float = 1500.0
-    base_allocation_usd: float = 1000.0
-    min_solana_cash_reserve_usd: float = 350.0
-    min_base_cash_reserve_usd: float = 200.0
+    allocated_capital_usd: float = 5000.0
+    solana_allocation_usd: float = 3000.0
+    base_allocation_usd: float = 2000.0
+    min_solana_cash_reserve_usd: float = 500.0
+    min_base_cash_reserve_usd: float = 300.0
 
     # Cross-Pod Duality Downswing Brake Parameters (Ablation Family 3 Winner: 65% Whale Short Ratio)
     downswing_whale_short_ratio_trigger: float = 0.65
@@ -225,10 +225,10 @@ class SpotRiskConfig:
 
 @dataclass
 class HftScalpConfig:
-    """Engine 3 ($2,500 / 25%): Solana Sub-Slot (<400ms) Jito Frankfurt HFT Scalp Engine."""
+    """Engine 3 ($5,000 / 33.3%): Solana Sub-Slot (<400ms) Jito Frankfurt HFT Scalp Engine."""
 
     strategy_id: str = "SOLANA_JITO_SUBSLOT_HFT_ENGINE"
-    allocated_capital_usd: float = 2500.0
+    allocated_capital_usd: float = 5000.0
     min_cash_reserve_usd: float = 300.0
     max_concurrent_scalps: int = 6
     base_bullet_usd: float = 140.0
@@ -271,9 +271,9 @@ class YieldSweepConfig:
 @dataclass
 class AppConfig:
     version: str = "1.0"
-    architecture: str = "Dual-Engine Upswing / Downswing Trading System"
+    architecture: str = "Dual-Engine Upswing / Downswing + Solana Sub-Slot HFT System ($5k Perps / $5k Spot / $5k HFT)"
     mode: str = "PAPER"
-    total_capital_usd: float = 10_000.0
+    total_capital_usd: float = 15_000.0
 
     perp: PerpRiskConfig = field(default_factory=PerpRiskConfig)
     spot: SpotRiskConfig = field(default_factory=SpotRiskConfig)

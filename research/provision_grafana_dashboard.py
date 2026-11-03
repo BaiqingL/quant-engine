@@ -194,7 +194,7 @@ def provision_all_dashboards() -> List[Dict[str, Any]]:
     # 1. MASTER DUALITY DASHBOARD (`quantum-v5-master`)
     master_panels = [
         row_header(100, "PORTFOLIO OVERVIEW & DUAL-ENGINE HEAD-TO-HEAD", 0),
-        spark_stat_panel(1, "Total Portfolio Equity ($)", "q5_portfolio_total_equity_usd", "currencyUSD", 0, 1, 4, 4, [{"color": "red", "value": None}, {"color": "green", "value": 10000}]),
+        spark_stat_panel(1, "Total Portfolio Equity ($)", "q5_portfolio_total_equity_usd", "currencyUSD", 0, 1, 4, 4, [{"color": "red", "value": None}, {"color": "green", "value": 15000}]),
         spark_stat_panel(2, "Net Portfolio PnL ($)", "q5_portfolio_net_pnl_usd", "currencyUSD", 4, 1, 4, 4),
         spark_stat_panel(3, "Net Alpha vs. $10k BTC ($)", "q5_portfolio_net_alpha_vs_btc_usd", "currencyUSD", 8, 1, 4, 4),
         spark_stat_panel(4, "Total Fees Paid ($)", "q5_portfolio_total_fees_paid_usd", "currencyUSD", 12, 1, 4, 4, [{"color": "blue", "value": None}, {"color": "orange", "value": 1}]),
@@ -264,9 +264,9 @@ def provision_all_dashboards() -> List[Dict[str, Any]]:
     pod_dashboards = [
         (
             "quantum-pod-2-p7",
-            "01 · Perps Engine ($6,000 — Downswing & Macro Trend)",
+            "01 · Perps Engine ($5,000 — Downswing & Macro Trend)",
             [
-                spark_stat_panel(1, "Perps Engine Equity ($)", 'q5_strategy_pod_equity_usd{pod_id="PERP_ENGINE"}', "currencyUSD", 0, 0, 6, 4, [{"color": "red", "value": None}, {"color": "green", "value": 6000}]),
+                spark_stat_panel(1, "Perps Engine Equity ($)", 'q5_strategy_pod_equity_usd{pod_id="PERP_ENGINE"}', "currencyUSD", 0, 0, 6, 4, [{"color": "red", "value": None}, {"color": "green", "value": 5000}]),
                 spark_stat_panel(2, "Perps Net PnL ($)", 'q5_strategy_pod_net_pnl_usd{pod_id="PERP_ENGINE"}', "currencyUSD", 6, 0, 6, 4),
                 spark_stat_panel(3, "Perps Fees Paid ($)", 'q5_strategy_pod_fees_paid_usd{pod_id="PERP_ENGINE"}', "currencyUSD", 12, 0, 6, 4),
                 spark_stat_panel(4, "Open Perp Positions", 'q5_strategy_pod_open_positions{pod_id="PERP_ENGINE"}', "short", 18, 0, 6, 4),
@@ -278,9 +278,9 @@ def provision_all_dashboards() -> List[Dict[str, Any]]:
         ),
         (
             "quantum-pod-3-s7",
-            "02 · Spot Engine ($4,000 — Upswing DEX Breakouts)",
+            "02 · Spot Swing Engine ($5,000 — Upswing DEX Breakouts)",
             [
-                spark_stat_panel(1, "Spot Engine Equity ($)", 'q5_strategy_pod_equity_usd{pod_id="SPOT_ENGINE"}', "currencyUSD", 0, 0, 6, 4, [{"color": "red", "value": None}, {"color": "green", "value": 4000}]),
+                spark_stat_panel(1, "Spot Engine Equity ($)", 'q5_strategy_pod_equity_usd{pod_id="SPOT_ENGINE"}', "currencyUSD", 0, 0, 6, 4, [{"color": "red", "value": None}, {"color": "green", "value": 5000}]),
                 spark_stat_panel(2, "Spot Net PnL ($)", 'q5_strategy_pod_net_pnl_usd{pod_id="SPOT_ENGINE"}', "currencyUSD", 6, 0, 6, 4),
                 spark_stat_panel(3, "Spot Fees Paid ($)", 'q5_strategy_pod_fees_paid_usd{pod_id="SPOT_ENGINE"}', "currencyUSD", 12, 0, 6, 4),
                 spark_stat_panel(4, "Open Spot Positions", 'q5_strategy_pod_open_positions{pod_id="SPOT_ENGINE"}', "short", 18, 0, 6, 4),
@@ -296,9 +296,9 @@ def provision_all_dashboards() -> List[Dict[str, Any]]:
         ),
         (
             "quantum-pod-4-pm2",
-            "03 · Solana HFT Engine ($2,500 — Jito Frankfurt <400ms Wave Scalper)",
+            "03 · Solana HFT Engine ($5,000 — Jito Frankfurt <400ms Wave Scalper)",
             [
-                spark_stat_panel(1, "HFT Engine Equity ($)", 'q5_strategy_pod_equity_usd{pod_id="HFT_ENGINE"}', "currencyUSD", 0, 0, 6, 4, [{"color": "red", "value": None}, {"color": "green", "value": 2500}]),
+                spark_stat_panel(1, "HFT Engine Equity ($)", 'q5_strategy_pod_equity_usd{pod_id="HFT_ENGINE"}', "currencyUSD", 0, 0, 6, 4, [{"color": "red", "value": None}, {"color": "green", "value": 5000}]),
                 spark_stat_panel(2, "HFT Net PnL ($)", 'q5_strategy_pod_net_pnl_usd{pod_id="HFT_ENGINE"}', "currencyUSD", 6, 0, 6, 4),
                 spark_stat_panel(3, "HFT Fees & Jito Tips ($)", 'q5_strategy_pod_fees_paid_usd{pod_id="HFT_ENGINE"}', "currencyUSD", 12, 0, 6, 4),
                 spark_stat_panel(4, "Active HFT Scalps", 'q5_strategy_pod_open_positions{pod_id="HFT_ENGINE"}', "short", 18, 0, 6, 4),

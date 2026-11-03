@@ -6,7 +6,7 @@
   "fiat_display_currency": "USD",
   "timeframe": "15m",
   "dry_run": true,
-  "dry_run_wallet": 2800,
+  "dry_run_wallet": 5000,
   "cancel_open_orders_on_exit": true,
   "trading_mode": "futures",
   "margin_mode": "isolated",
@@ -82,7 +82,7 @@
     "username": "admin",
     "password": "${FREQTRADE_API_PASSWORD}"
   },
-  "bot_name": "QuantumV5-Rust-Strict",
+  "bot_name": "Web3-Quant-Perps",
   "initial_state": "running",
   "force_entry_enable": true,
   "internals": {

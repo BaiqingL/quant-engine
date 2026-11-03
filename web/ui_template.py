@@ -378,14 +378,14 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
     <!-- Top 4 KPI Cards -->
     <div class="kpi-grid">
       <div class="card">
-        <div class="kpi-label">Portfolio Equity</div>
-        <div class="kpi-val mono" id="kpi-equity">$10,000.00</div>
+        <div class="kpi-label">Portfolio Equity ($15k Base)</div>
+        <div class="kpi-val mono" id="kpi-equity">$15,000.00</div>
         <div class="kpi-sub mono" id="kpi-pnl">Net PnL: +$0.00 (0.00%)</div>
       </div>
       <div class="card">
-        <div class="kpi-label">Benchmark Alpha (vs. Hold $10k BTC)</div>
+        <div class="kpi-label">Benchmark Alpha (vs. Hold $15k BTC)</div>
         <div class="kpi-val mono" id="kpi-alpha">+$0.00</div>
-        <div class="kpi-sub mono" id="kpi-btc">Hold BTC: $10,000.00</div>
+        <div class="kpi-sub mono" id="kpi-btc">Hold BTC: $15,000.00</div>
       </div>
       <div class="card">
         <div class="kpi-label">Perps Engine ($5,000 Base)</div>
@@ -393,8 +393,8 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         <div class="kpi-sub mono" id="kpi-perp-sub">0 Open · 0 Limits</div>
       </div>
       <div class="card">
-        <div class="kpi-label">Spot Swing ($2.5k) + Solana HFT ($2.5k)</div>
-        <div class="kpi-val mono" id="kpi-spot-eq">$5,000.00</div>
+        <div class="kpi-label">Spot Swing ($5k) + Solana HFT ($5k)</div>
+        <div class="kpi-val mono" id="kpi-spot-eq">$10,000.00</div>
         <div class="kpi-sub mono" id="kpi-spot-sub">0 Swing · 0 HFT · $0 Swept</div>
       </div>
     </div>
@@ -403,15 +403,15 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
     <div class="card" style="margin-bottom: 20px;">
       <div class="chart-header">
         <div class="chart-title-wrap">
-          <div class="section-title" style="margin:0;">Portfolio Equity vs. Hold $10,000 BTC</div>
+          <div class="section-title" style="margin:0;">Portfolio Equity vs. Hold $15,000 BTC</div>
           <div class="chart-legend">
             <span class="legend-item">
               <span class="legend-dot" style="background:var(--green);"></span>
-              <span>Portfolio Equity (<span class="mono" id="leg-eq">$10,000.00</span>)</span>
+              <span>Portfolio Equity (<span class="mono" id="leg-eq">$15,000.00</span>)</span>
             </span>
             <span class="legend-item">
               <span class="legend-dash"></span>
-              <span>Hold $10k BTC (<span class="mono" id="leg-btc">$10,000.00</span>)</span>
+              <span>Hold $15k BTC (<span class="mono" id="leg-btc">$15,000.00</span>)</span>
             </span>
           </div>
         </div>
