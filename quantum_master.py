@@ -82,7 +82,7 @@ class QuantumMasterSupervisor:
             ft_bin,
             "trade",
             "--config", ft_cfg,
-            "--strategy", "QuantumV5RustStrategy",
+            "--strategy", "DualityPerpStrategy",
             "--strategy-path", "/opt/freqtrade/user_data/strategies",
             "--db-url", "sqlite:////opt/freqtrade/user_data/tradesv3.dryrun.sqlite",
         ]

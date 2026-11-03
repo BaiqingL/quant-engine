@@ -22,9 +22,8 @@ try:
 except ImportError:
     uvloop = None  # type: ignore
 
-from http_client import HttpSession
-from rust_bridge import QuantumV5RustBridge
-from production_guards import OrderbookFillVerifier
+from production_guards import HttpSession
+from production_guards import OrderbookFillVerifier, QuantumV5RustBridge
 from telegram_notifier import default_telegram_notifier, load_env_vars
 
 _ENV_VARS = load_env_vars()

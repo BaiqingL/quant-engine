@@ -16,7 +16,7 @@ import time
 from typing import Any, Dict, List, Optional
 
 from config import AppConfig
-from http_client import HttpSession
+from production_guards import HttpSession
 
 HL_INFO_URL = "https://api.hyperliquid.xyz/info"
 HL_STATS_VAULTS_URL = "https://stats-data.hyperliquid.xyz/Mainnet/vaults"

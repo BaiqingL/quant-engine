@@ -9,11 +9,10 @@ from freqtrade.strategy import IStrategy
 from freqtrade.persistence import Trade
 
 sys.path.insert(0, "/opt/defi-copy-trader")
-from rust_bridge import QuantumV5RustBridge
-from production_guards import OrderbookFillVerifier
+from production_guards import OrderbookFillVerifier, QuantumV5RustBridge
 
 
-class QuantumV5RustStrategy(IStrategy):
+class DualityPerpStrategy(IStrategy):
     """
     STRICT V5.0 Rust-Powered Hyperliquid Perpetual Strategy for Freqtrade + FreqUI.
     - ZERO EMA/Indicator Fallbacks: Only enters trades backed by verified Multi-Whale &
