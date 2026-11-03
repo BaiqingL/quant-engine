@@ -227,9 +227,14 @@ class MultiChainPushStreamer:
         self.last_spot_dex_push_ts = now
 
         spot_positions = state.get("spot_positions") or {}
+        hft_positions = state.get("hft_positions") or {}
         spot_limits = state.get("spot_resting_limit_orders") or {}
         balances = state.get("balances") or {}
-        addrs = list(spot_positions.keys()) + [lim.get("token_address") for lim in spot_limits.values() if lim.get("token_address")]
+        addrs = (
+            list(spot_positions.keys())
+            + list(hft_positions.keys())
+            + [lim.get("token_address") for lim in spot_limits.values() if lim.get("token_address")]
+        )
         if not addrs:
             return False
 
@@ -251,6 +256,73 @@ class MultiChainPushStreamer:
             return False
 
         changed = False
+        self._update_cross_chain_sol_impulse()
+
+        # 0. Update open Solana Sub-Slot HFT Scalps on every 3s Solana WS push (`rust_evaluate_hft_scalp_tick`)
+        for h_addr, h_pos in list(hft_positions.items()):
+            cur_px = px_map.get(h_addr) or px_map.get(h_addr.lower())
+            if not cur_px:
+                continue
+            h_pos["current_px_usd"] = cur_px
+            entry_px = max(float(h_pos["entry_px_usd"]), 1e-12)
+            peak_px = max(float(h_pos.get("peak_px_usd") or entry_px), cur_px)
+            h_pos["peak_px_usd"] = peak_px
+            gain = (cur_px - entry_px) / entry_px
+            h_pos["gain_pct"] = round(gain * 100.0, 2)
+            h_pos["peak_gain_pct"] = round(((peak_px - entry_px) / entry_px) * 100.0, 2)
+            h_pos["current_value_usd"] = round(float(h_pos["remaining_cost_usd"]) * (1.0 + gain), 2)
+            h_pos["unrealized_pnl_usd"] = round(h_pos["current_value_usd"] - float(h_pos["remaining_cost_usd"]), 2)
+            hold_secs = max(0.0, now - float(h_pos.get("opened_at_epoch") or now))
+            h_pos["hold_seconds"] = round(hold_secs, 1)
+            changed = True
+
+            hft_res = self.rust_core.lib.rust_evaluate_hft_scalp_tick(
+                entry_px,
+                cur_px,
+                peak_px,
+                float(h_pos.get("stop_loss_px_usd") or (entry_px * 0.962)),
+                float(h_pos["remaining_cost_usd"]),
+                liq_map.get(h_addr, float(h_pos.get("liquidity_usd") or 150000.0)),
+                hold_secs,
+                float(h_pos.get("max_hold_seconds") or 300.0),
+                1 if h_pos.get("wave_tp_triggered") else 0,
+                self.sol_perp_3s_impulse_pct,
+                self.sol_perp_l2_obi,
+            )
+            h_pos["stop_loss_px_usd"] = hft_res.new_stop_loss_px
+
+            if hft_res.action_code != 0 and hft_res.fraction_to_sell > 0.0:
+                frac = float(hft_res.fraction_to_sell)
+                cost_sold = round(float(h_pos["remaining_cost_usd"]) * frac, 2)
+                fee_u = round(hft_res.fee_and_jito_usd, 2)
+                pnl = round(hft_res.net_realized_pnl_usd, 2)
+                proceeds = round(max(0.0, cost_sold + pnl), 2)
+                h_pos["remaining_cost_usd"] = round(max(0.0, float(h_pos["remaining_cost_usd"]) - cost_sold), 2)
+                balances["hft_cash_usd"] = round(float(balances.get("hft_cash_usd") or 0.0) + proceeds, 2)
+                balances["hft_invested_usd"] = round(max(0.0, float(balances.get("hft_invested_usd") or 0.0) - cost_sold), 2)
+                balances["realized_pnl_usd"] = round(float(balances.get("realized_pnl_usd") or 0.0) + pnl, 2)
+                if hft_res.action_code == 1:
+                    h_pos["wave_tp_triggered"] = True
+                    act_label = "WS_HFT_WAVE_TP_60PCT"
+                elif hft_res.action_code == 3:
+                    hft_positions.pop(h_addr, None)
+                    act_label = "WS_HFT_CROSS_CHAIN_SOL_DUMP_EJECT"
+                else:
+                    hft_positions.pop(h_addr, None)
+                    act_label = "WS_HFT_SCALP_EXIT"
+                if frac >= 0.99 or h_pos["remaining_cost_usd"] <= 1.0:
+                    hft_positions.pop(h_addr, None)
+                state.setdefault("trade_log", []).append({
+                    "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                    "mode": state.get("mode", "PAPER"),
+                    "engine": "HFT_ENGINE",
+                    "action": act_label,
+                    "symbol": h_pos.get("symbol"),
+                    "fee_paid_usd": fee_u,
+                    "realized_pnl_usd": pnl,
+                    "hold_seconds": h_pos["hold_seconds"],
+                })
+
         # 1. Update open Solana & Base Spot positions + check Stage-1.5 Winner Profit Lock, TP1 (+80%), TP2 (+200%), SL
         for t_addr, pos in list(spot_positions.items()):
             cur_px = px_map.get(t_addr) or px_map.get(t_addr.lower())

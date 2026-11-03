@@ -48,7 +48,7 @@ pub fn walk_l2_book(
     asks_len: usize,
     max_slippage_bps: f64,
     min_10bps_depth_usd: f64,
-    fee_bps: f64,
+    _fee_bps: f64,
     latency_drift_bps: f64,
 ) -> L2WalkResultC {
     let empty = L2WalkResultC {
@@ -189,11 +189,11 @@ pub fn verify_amm_fill(
     let total_bps = lp_fee_bps + amm_impact_bps + latency_bps + gas_bps;
     let fillable = if total_liquidity_usd >= 110_000.0 && total_bps <= 220.0 { 1 } else { 0 };
     // Apply AMM price impact + block latency drift to execution price; explicit LP fee + gas is accounted in fees_paid_usd
-    let price_Select_bps = amm_impact_bps + latency_bps;
+    let price_select_bps = amm_impact_bps + latency_bps;
     let eff_px = if is_buy != 0 {
-        spot_px_usd * (1.0 + price_Select_bps / 10000.0)
+        spot_px_usd * (1.0 + price_select_bps / 10000.0)
     } else {
-        spot_px_usd * (1.0 - price_Select_bps / 10000.0)
+        spot_px_usd * (1.0 - price_select_bps / 10000.0)
     };
     let buy_fee_usd = ((bullet_usd * (lp_fee_bps / 10000.0) + gas_usd) * 100.0).round() / 100.0;
 
