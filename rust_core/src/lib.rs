@@ -515,12 +515,15 @@ pub extern "C" fn rust_io_uring_write_state(
     #[cfg(target_os = "linux")]
     {
         let pid = std::process::id();
-        let tid = unsafe { libc::syscall(libc::SYS_gettid) };
-        let shm_tmp = format!("/dev/shm/q5_portfolio_state.json.{}.{}.tmp", pid, tid);
+        let ns_id = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let shm_tmp = format!("/dev/shm/q5_portfolio_state.json.{}.{}.tmp", pid, ns_id);
         if linux_uring::uring_write_file(&shm_tmp, data_slice).is_ok() {
             let _ = std::fs::rename(&shm_tmp, "/dev/shm/q5_portfolio_state.json");
         }
-        let tmp_path = format!("{}.{}.{}.uring.tmp", path_str, pid, tid);
+        let tmp_path = format!("{}.{}.{}.uring.tmp", path_str, pid, ns_id);
         match linux_uring::uring_write_file(&tmp_path, data_slice) {
             Ok(ns) => {
                 let _ = std::fs::rename(&tmp_path, path_str);
