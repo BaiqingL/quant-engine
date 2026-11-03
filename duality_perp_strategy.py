@@ -9,7 +9,11 @@ from freqtrade.strategy import IStrategy
 from freqtrade.persistence import Trade
 
 sys.path.insert(0, "/opt/defi-copy-trader")
-from production_guards import OrderbookFillVerifier, QuantumV5RustBridge
+from production_guards import (
+    OrderbookFillVerifier,
+    QuantumV5RustBridge,
+    SharedMemoryOrderbookAdapter,
+)
 
 
 class DualityPerpStrategy(IStrategy):
@@ -52,102 +56,17 @@ class DualityPerpStrategy(IStrategy):
     }
 
     def version(self) -> str:
-        return "5.0.1-rust-strict"
+        return "1.0.0"
 
     def bot_start(self, **kwargs: Any) -> None:
         self.rust_core = QuantumV5RustBridge("/opt/defi-copy-trader/rust_core/target/release/libquantum_v5_core.so")
         self.fill_verifier = OrderbookFillVerifier()
         self.state_path = "/opt/defi-copy-trader/data/portfolio_state.json"
         self.watchlist_path = "/opt/defi-copy-trader/data/watchlist.json"
-        self._install_shm_ws_exchange_patch()
+        SharedMemoryOrderbookAdapter.bind_ccxt_exchange(getattr(getattr(self, "dp", None), "_exchange", None))
 
     def bot_loop_start(self, current_time: datetime, **kwargs: Any) -> None:
-        self._install_shm_ws_exchange_patch()
-
-    def _install_shm_ws_exchange_patch(self) -> None:
-        if getattr(self, "_shm_patch_installed", False):
-            return
-        exch = getattr(getattr(self, "dp", None), "_exchange", None)
-        if exch is None:
-            return
-        orig_fetch_ticker = exch.fetch_ticker
-        orig_fetch_l2 = exch.fetch_l2_order_book
-
-        def _shm_read() -> Dict[str, Any]:
-            shm_p = "/dev/shm/q5_live_l2_books.json"
-            if os.path.exists(shm_p):
-                try:
-                    with open(shm_p, "rb") as bf:
-                        return json.loads(bf.read().decode("utf-8"))
-                except Exception:
-                    pass
-            return {}
-
-        def _patched_fetch_ticker(pair: str) -> Dict[str, Any]:
-            coin = pair.split("/")[0].strip()
-            shm = _shm_read()
-            mids = shm.get("mids") or {}
-            if coin in mids:
-                mid = float(mids[coin])
-                book = (shm.get("books") or {}).get(coin) or {}
-                levels = book.get("levels") or [[], []]
-                bids = levels[0] if len(levels) > 0 else []
-                asks = levels[1] if len(levels) > 1 else []
-                bid_px = float(bids[0]["px"]) if bids else mid * 0.9998
-                bid_sz = float(bids[0]["sz"]) if bids else 10.0
-                ask_px = float(asks[0]["px"]) if asks else mid * 1.0002
-                ask_sz = float(asks[0]["sz"]) if asks else 10.0
-                now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
-                return {
-                    "symbol": pair,
-                    "timestamp": now_ms,
-                    "datetime": datetime.now(timezone.utc).isoformat(),
-                    "high": mid * 1.01,
-                    "low": mid * 0.99,
-                    "bid": bid_px,
-                    "bidVolume": bid_sz,
-                    "ask": ask_px,
-                    "askVolume": ask_sz,
-                    "vwap": mid,
-                    "open": mid,
-                    "close": mid,
-                    "last": mid,
-                    "previousClose": mid,
-                    "change": 0.0,
-                    "percentage": 0.0,
-                    "average": mid,
-                    "baseVolume": 10000.0,
-                    "quoteVolume": 10000.0 * mid,
-                    "info": {},
-                }
-            return orig_fetch_ticker(pair)
-
-        def _patched_fetch_l2_order_book(pair: str, limit: int = 100) -> Dict[str, Any]:
-            coin = pair.split("/")[0].strip()
-            shm = _shm_read()
-            book = (shm.get("books") or {}).get(coin)
-            mids = shm.get("mids") or {}
-            if book or coin in mids:
-                mid = float(mids.get(coin) or 1.0)
-                levels = (book or {}).get("levels") or [[], []]
-                bids_raw = levels[0] if len(levels) > 0 else []
-                asks_raw = levels[1] if len(levels) > 1 else []
-                bids = [[float(b["px"]), float(b["sz"])] for b in bids_raw[:limit]] or [[mid * 0.9998, 100.0]]
-                asks = [[float(a["px"]), float(a["sz"])] for a in asks_raw[:limit]] or [[mid * 1.0002, 100.0]]
-                now_ms = int(datetime.now(timezone.utc).timestamp() * 1000)
-                return {
-                    "symbol": pair,
-                    "bids": bids,
-                    "asks": asks,
-                    "timestamp": now_ms,
-                    "datetime": datetime.now(timezone.utc).isoformat(),
-                    "nonce": None,
-                }
-            return orig_fetch_l2(pair, limit)
-
-        exch.fetch_ticker = _patched_fetch_ticker
-        exch.fetch_l2_order_book = _patched_fetch_l2_order_book
-        self._shm_patch_installed = True
+        SharedMemoryOrderbookAdapter.bind_ccxt_exchange(getattr(getattr(self, "dp", None), "_exchange", None))
 
     def _get_fill_verifier(self) -> OrderbookFillVerifier:
         if not hasattr(self, "fill_verifier") or self.fill_verifier is None:

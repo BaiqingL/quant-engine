@@ -29,15 +29,12 @@ except ImportError:
     orjson = None  # type: ignore
 
 from config import AppConfig
-from production_guards import HttpSession
 from production_guards import (
     ContractSecurityShield,
     DualChainRatchetSplitter,
-    GlobalPortfolioBetaAggregator,
+    HttpSession,
     OrderbookFillVerifier,
     QuantumV5RustBridge,
-    RollingExpectancyCUSUMTracker,
-    ZeroBridgeRegimeRouter,
 )
 from telegram_notifier import default_telegram_notifier
 
@@ -196,8 +193,6 @@ class CopyTradingEngine:
         self.session = HttpSession()
         self.rust_core = QuantumV5RustBridge()
         self.security_shield = ContractSecurityShield(self.session)
-        self.beta_aggregator = GlobalPortfolioBetaAggregator(self.session)
-        self.cusum_tracker = RollingExpectancyCUSUMTracker()
         self.fill_verifier = OrderbookFillVerifier(self.session)
         self.state = self._load_or_init_state()
 
@@ -1438,7 +1433,6 @@ class CopyTradingEngine:
         pods_computed = StrategyPodRegistry.compute_all_pod_metrics(self.state, {})
         total_fees_paid = round(sum(float(p.get("fees_paid_usd") or 0.0) for p in pods_computed), 2)
         ratchet_split = DualChainRatchetSplitter.split_ratchet_skim(b.get("skimmed_profit_hlp_vault_usd", 0.0))
-        stationary_routing = ZeroBridgeRegimeRouter.compute_stationary_routing("RANGE_DISPERSION", total_equity)
 
         btc_pos = self.state.get("perp_positions", {}).get("BTC", {})
         btc_mark = float(btc_pos.get("mark_px") or 78200.0)
@@ -1475,14 +1469,7 @@ class CopyTradingEngine:
                 "combined_unrealized_pnl_usd": round(perp_upnl + spot_upnl, 2),
             },
             "equity_history": eq_hist,
-            "production_hardening_guards": {
-                "upgrade_1_ws_streaming": "ARMED (wss://api.hyperliquid.xyz/ws + Solana Helius logsSubscribe)",
-                "upgrade_2_contract_shield": "ARMED (Solana Mint/Freeze RPC + RugCheck + Base GoPlus Tax/Honeypot)",
-                "upgrade_3_global_beta_cap": "ARMED (Cross-Pod Downswing Brake @ >=65% Whale Short Ratio)",
-                "upgrade_4_zero_bridge_routing": stationary_routing,
-                "upgrade_5_cusum_expectancy_gate": "ARMED (Rolling 10-Trade PF >= 1.10x & 2-Strike Spot / 3-Strike Perp Blacklist)",
-                "upgrade_6_dual_chain_ratchet_split": ratchet_split,
-            },
+            "ratchet_reserve_split": ratchet_split,
             "sleeve_equities_usd": {
                 "sleeve_1_calmar_open_vaults_usd": 0.0,
                 "sleeve_2_active_perp_p6_usd": sleeve_2_eq,

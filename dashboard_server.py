@@ -846,20 +846,16 @@ class DashboardHandler(BaseHTTPRequestHandler):
             self._send(200, LOGIN_HTML.encode("utf-8"), "text/html; charset=utf-8")
             return
 
-        if path in ("/sleeves/api/metrics", "/api/metrics", "/metrics"):
-            is_local = self.client_address[0] in ("127.0.0.1", "::1")
-            if is_local or default_auth_manager.is_authenticated(self):
-                body = generate_prometheus_metrics(self._get_summary()).encode("utf-8")
-                self._send(200, body, "text/plain; version=0.0.4; charset=utf-8")
-                return
-            self._send(401, b'{"error":"unauthorized"}', "application/json")
-            return
-
         if not default_auth_manager.is_authenticated(self):
-            if "api" in path:
+            if "api" in path or "metrics" in path:
                 self._send(401, b'{"error":"unauthorized"}', "application/json")
             else:
                 self._send(200, LOGIN_HTML.encode("utf-8"), "text/html; charset=utf-8")
+            return
+
+        if path in ("/sleeves/api/metrics", "/api/metrics", "/metrics"):
+            body = generate_prometheus_metrics(self._get_summary()).encode("utf-8")
+            self._send(200, body, "text/plain; version=0.0.4; charset=utf-8")
             return
 
         if path in ("/sleeves/api/status", "/sleeves/api/v5/status", "/api/v5/status", "/api/status"):

@@ -514,9 +514,13 @@ pub extern "C" fn rust_io_uring_write_state(
 
     #[cfg(target_os = "linux")]
     {
-        // Stage hot-path snapshot in `/dev/shm` (zero-block RAM tmpfs) via `io_uring` first
-        let _ = linux_uring::uring_write_file("/dev/shm/q5_portfolio_state.json", data_slice);
-        let tmp_path = format!("{}.uring.tmp", path_str);
+        let pid = std::process::id();
+        let tid = unsafe { libc::syscall(libc::SYS_gettid) };
+        let shm_tmp = format!("/dev/shm/q5_portfolio_state.json.{}.{}.tmp", pid, tid);
+        if linux_uring::uring_write_file(&shm_tmp, data_slice).is_ok() {
+            let _ = std::fs::rename(&shm_tmp, "/dev/shm/q5_portfolio_state.json");
+        }
+        let tmp_path = format!("{}.{}.{}.uring.tmp", path_str, pid, tid);
         match linux_uring::uring_write_file(&tmp_path, data_slice) {
             Ok(ns) => {
                 let _ = std::fs::rename(&tmp_path, path_str);

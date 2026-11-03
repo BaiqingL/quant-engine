@@ -460,15 +460,7 @@ class QuantumV5RustBridge:
 
     def io_uring_write_state(self, path: str, raw_bytes: bytes) -> int:
         p_bytes = path.encode("utf-8")
-        ns = int(self.lib.rust_io_uring_write_state(p_bytes, len(p_bytes), raw_bytes, len(raw_bytes)))
-        try:
-            if os.path.exists("/dev/shm/q5_portfolio_state.json"):
-                os.truncate("/dev/shm/q5_portfolio_state.json", len(raw_bytes))
-            if os.path.exists(path):
-                os.truncate(path, len(raw_bytes))
-        except Exception:
-            pass
-        return ns
+        return int(self.lib.rust_io_uring_write_state(p_bytes, len(p_bytes), raw_bytes, len(raw_bytes)))
 
     def evaluate_l2_microstructure(
         self,
@@ -666,199 +658,11 @@ class ContractSecurityShield:
         return self.verify_base_token(token_address)
 
 
-class GlobalPortfolioBetaAggregator:
-    """
-    Upgrade #3: Global Cross-Sleeve Beta & Single-Asset Concentration Cap
-      - Reads live clearinghouseState inside all Sleeve 1 Vaults to compute look-through
-        dollar exposure to each coin (e.g. HYPE, BTC, ETH, SOL).
-      - Combines Vault look-through exposure + Sleeve 2 Perps + Sleeve 3 Spot + Sleeve 5 Carry.
-      - Enforces a strict single-asset directional cap (<= 22% of total equity) and computes
-        an automatic micro-hedge overlay if net crypto beta exceeds target limits.
-    """
-
-    def __init__(self, session: Optional[HttpSession] = None, max_single_asset_beta_pct: float = 0.22) -> None:
-        self.session = session or HttpSession()
-        self.max_single_asset_beta_pct = max_single_asset_beta_pct
-
-    def compute_lookthrough_exposures(
-        self,
-        total_equity_usd: float,
-        vault_allocations: List[Dict[str, Any]],
-        perp_positions: List[Dict[str, Any]],
-        spot_positions: List[Dict[str, Any]],
-    ) -> Dict[str, Any]:
-        net_by_coin: Dict[str, float] = {}
-        vault_lookthrough: Dict[str, float] = {}
-
-        def _fetch_vault_state(v: Dict[str, Any]) -> Tuple[float, Dict[str, float]]:
-            addr = v["vaultAddress"]
-            alloc_usd = float(v.get("current_value_usd") or v.get("allocated_usd") or 0.0)
-            st = self.session.post(HL_INFO_URL, json={"type": "clearinghouseState", "user": addr}, timeout=10).json()
-            tvl = max(float((st.get("marginSummary") or {}).get("accountValue") or 1.0), 1.0)
-            share = alloc_usd / tvl
-            coin_exp: Dict[str, float] = {}
-            for ap in st.get("assetPositions") or []:
-                pos = ap.get("position") or {}
-                coin = pos.get("coin")
-                szi = float(pos.get("szi") or 0.0)
-                val = abs(float(pos.get("positionValue") or 0.0))
-                if coin and szi != 0:
-                    signed_val = val if szi > 0 else -val
-                    coin_exp[coin] = round(signed_val * share, 2)
-            return alloc_usd, coin_exp
-
-        with ThreadPoolExecutor(max_workers=5) as pool:
-            futs = [pool.submit(_fetch_vault_state, v) for v in vault_allocations]
-            for f in as_completed(futs):
-                try:
-                    _, c_map = f.result()
-                    for c, val in c_map.items():
-                        vault_lookthrough[c] = round(vault_lookthrough.get(c, 0.0) + val, 2)
-                        net_by_coin[c] = round(net_by_coin.get(c, 0.0) + val, 2)
-                except Exception:
-                    pass
-
-        for p in perp_positions:
-            c = p.get("coin")
-            notional = float(p.get("notional_usd") or 0.0)
-            signed = notional if p.get("side") == "LONG" else -notional
-            if c:
-                net_by_coin[c] = round(net_by_coin.get(c, 0.0) + signed, 2)
-
-        sol_spot_total = 0.0
-        base_spot_total = 0.0
-        for sp in spot_positions:
-            val = float(sp.get("current_value_usd") or 0.0)
-            if sp.get("chain") == "solana":
-                sol_spot_total += val
-                net_by_coin["SOL_ECOSYSTEM"] = round(net_by_coin.get("SOL_ECOSYSTEM", 0.0) + val, 2)
-            else:
-                base_spot_total += val
-                net_by_coin["BASE_ECOSYSTEM"] = round(net_by_coin.get("BASE_ECOSYSTEM", 0.0) + val, 2)
-
-        max_allowed_single_usd = round(total_equity_usd * self.max_single_asset_beta_pct, 2)
-        capped_assets: List[Dict[str, Any]] = []
-        for c, exp_usd in sorted(net_by_coin.items(), key=lambda x: abs(x[1]), reverse=True):
-            if abs(exp_usd) > max_allowed_single_usd:
-                excess = round(abs(exp_usd) - max_allowed_single_usd, 2)
-                capped_assets.append({
-                    "coin": c,
-                    "net_exposure_usd": exp_usd,
-                    "max_allowed_usd": max_allowed_single_usd,
-                    "excess_exposure_usd": excess,
-                    "recommended_action": (
-                        f"CAP_NEW_{'LONG' if exp_usd > 0 else 'SHORT'}_{c}_OR_TRIM_${excess:,.0f}"
-                    ),
-                })
-
-        total_net_directional_beta_usd = round(sum(net_by_coin.values()), 2)
-        total_gross_exposure_usd = round(sum(abs(v) for v in net_by_coin.values()), 2)
-
-        return {
-            "total_equity_usd": total_equity_usd,
-            "max_single_asset_cap_usd": max_allowed_single_usd,
-            "total_net_directional_beta_usd": total_net_directional_beta_usd,
-            "net_beta_pct_of_equity": round((total_net_directional_beta_usd / max(total_equity_usd, 1.0)) * 100, 2),
-            "total_gross_notional_usd": total_gross_exposure_usd,
-            "vault_lookthrough_top_exposures_usd": dict(
-                sorted(vault_lookthrough.items(), key=lambda x: abs(x[1]), reverse=True)[:8]
-            ),
-            "portfolio_combined_top_exposures_usd": dict(
-                sorted(net_by_coin.items(), key=lambda x: abs(x[1]), reverse=True)[:10]
-            ),
-            "beta_cap_alerts": capped_assets,
-        }
-
-
-class ZeroBridgeRegimeRouter:
-    """
-    Upgrade #4: Zero-Bridge Stationary Chain Routing
-      - Keeps physical balances stationary (72% on Hyperliquid L1, 28% on Solana/Base)
-        so regime shifts NEVER pay cross-chain bridge fees or suffer bridge delays.
-      - Uses Hyperliquid Cross-Margin utilization (0.85x to 1.35x) + Solana Kamino USDC
-        sweeps to synthetically achieve target R4 regime weights with $0.00 bridge drag.
-    """
-
-    REGIME_WEIGHTS = {
-        "BULL_EXPANSION": {"s1": 0.32, "s2": 0.06, "s3": 0.45, "s4": 0.10, "s5": 0.07},
-        "ALT_SHORT_SQUEEZE": {"s1": 0.06, "s2": 0.14, "s3": 0.50, "s4": 0.18, "s5": 0.12},
-        "HIGH_VOL_WHIPSAW": {"s1": 0.05, "s2": 0.08, "s3": 0.45, "s4": 0.28, "s5": 0.14},
-        "BEAR_LIQUIDATION": {"s1": 0.12, "s2": 0.44, "s3": 0.05, "s4": 0.19, "s5": 0.20},
-        "RANGE_DISPERSION": {"s1": 0.25, "s2": 0.18, "s3": 0.35, "s4": 0.15, "s5": 0.07},
-    }
-
-    @classmethod
-    def compute_stationary_routing(cls, regime: str, total_capital_usd: float = 10000.0) -> Dict[str, Any]:
-        w = cls.REGIME_WEIGHTS.get(regime, cls.REGIME_WEIGHTS["RANGE_DISPERSION"])
-        physical_hl_usd = round(total_capital_usd * 0.72, 2)
-        physical_sol_base_usd = round(total_capital_usd * 0.28, 2)
-
-        target_spot_usd = round(total_capital_usd * w["s3"], 2)
-        # If target spot < physical Solana/Base cash, sweep excess into Kamino USDC (8.45% APY) locally
-        local_kamino_sweep_usd = round(max(0.0, physical_sol_base_usd - target_spot_usd), 2)
-        # Synthetic HL cross-margin multiplier to achieve target Perp/Vault exposure without bridging
-        target_hl_exposure = total_capital_usd * (w["s1"] + w["s2"] + w["s5"])
-        hl_cross_margin_mult = round(target_hl_exposure / max(physical_hl_usd, 1.0), 3)
-
-        return {
-            "active_regime": regime,
-            "target_regime_weights": w,
-            "physical_hyperliquid_l1_balance_usd": physical_hl_usd,
-            "physical_solana_base_balance_usd": physical_sol_base_usd,
-            "cross_chain_bridge_transfers_required": 0,
-            "cross_chain_bridge_fee_usd": 0.0,
-            "hl_synthetic_cross_margin_utilization_x": hl_cross_margin_mult,
-            "local_solana_kamino_usdc_sweep_usd": local_kamino_sweep_usd,
-        }
-
-
-class RollingExpectancyCUSUMTracker:
-    """
-    Upgrade #5: Rolling 10-Trade Profit Factor & CUSUM Decay Detector
-      - Demotes any tracked wallet whose rolling 10-trade Profit Factor drops < 1.10x
-        or whose cumulative net PnL over the last 10 trades is < -$95, even if it has
-        not hit 3 consecutive stop-losses.
-    """
-
-    def __init__(self, window_size: int = 10, min_rolling_pf: float = 1.10, cusum_floor_usd: float = -95.0) -> None:
-        self.window_size = window_size
-        self.min_rolling_pf = min_rolling_pf
-        self.cusum_floor_usd = cusum_floor_usd
-
-    def evaluate_wallets(self, wallet_trade_history: Dict[str, List[float]]) -> Dict[str, Dict[str, Any]]:
-        report: Dict[str, Dict[str, Any]] = {}
-        for wallet, pnls in wallet_trade_history.items():
-            recent = pnls[-self.window_size:]
-            if not recent:
-                continue
-            wins = sum(x for x in recent if x > 0)
-            losses = abs(sum(x for x in recent if x < 0))
-            pf = (wins / losses) if losses > 0 else (9.99 if wins > 0 else 1.0)
-            net_pnl = sum(recent)
-            consec_losses = 0
-            for x in reversed(recent):
-                if x < 0:
-                    consec_losses += 1
-                else:
-                    break
-
-            demoted = (len(recent) >= 5 and pf < self.min_rolling_pf) or (net_pnl <= self.cusum_floor_usd) or (consec_losses >= 3)
-            report[wallet] = {
-                "trades_sampled": len(recent),
-                "rolling_10_profit_factor": round(pf, 2),
-                "rolling_10_net_pnl_usd": round(net_pnl, 2),
-                "consecutive_losses": consec_losses,
-                "status": "DEMOTED_TO_SHADOW_PROBATION" if demoted else "ACTIVE_APPROVED",
-            }
-        return report
-
-
 class DualChainRatchetSplitter:
     """
-    Upgrade #6: 50/50 Multi-Chain Protocol Security Split for Locked Profit Ratchet
-      - Splits the 45% Profit Ratchet skim equally between:
-        1. Hyperliquid HLP Vault (22.5% of profit -> ~11.4% APR protocol market-making)
-        2. Cold-Storage Native BTC / Arbitrum Aave v3 USDC Reserve (22.5% of profit -> zero single-L1 risk)
+    50/50 Multi-Chain Protocol Security Split for Locked Profit Ratchet:
+      1. Hyperliquid HLP Vault (22.5% of profit)
+      2. Cold-Storage Native BTC / Arbitrum Aave v3 USDC Reserve (22.5% of profit)
     """
 
     @staticmethod
@@ -872,38 +676,98 @@ class DualChainRatchetSplitter:
         }
 
 
-class FastDeltaStreamPoller:
+class SharedMemoryOrderbookAdapter:
     """
-    Upgrade #1: Sub-Second WebSocket Subscription Generator + Fast Delta Poller
-      - Generates exact WebSocket subscription frames for Hyperliquid L1 (`wss://api.hyperliquid.xyz/ws`)
-        and Solana Mainnet RPC (`wss://api.mainnet-beta.solana.com` `logsSubscribe`) for <100ms push execution.
+    Provides zero-HTTP CCXT-compatible ticker and L2 orderbook reads directly from
+    the WebSocket streamer's `/dev/shm/q5_live_l2_books.json` shared-memory cache.
     """
 
-    @staticmethod
-    def build_websocket_subscriptions(
-        hl_whale_addresses: List[str],
-        solana_cabal_wallets: List[str],
-    ) -> Dict[str, Any]:
-        hl_subs = [
-            {"method": "subscribe", "subscription": {"type": "userFills", "user": addr}}
-            for addr in hl_whale_addresses[:15]
-        ]
-        sol_subs = [
-            {
-                "jsonrpc": "2.0",
-                "id": idx + 1,
-                "method": "logsSubscribe",
-                "params": [{"mentions": [w]}, {"commitment": "processed"}],
-            }
-            for idx, w in enumerate(solana_cabal_wallets[:15])
-        ]
-        return {
-            "hyperliquid_ws_endpoint": HL_WS_URL,
-            "hyperliquid_subscription_frames": hl_subs,
-            "solana_ws_endpoint": "wss://api.mainnet-beta.solana.com",
-            "solana_processed_commitment_latency_ms": 400,
-            "solana_subscription_frames": sol_subs,
-        }
+    SHM_BOOKS_PATH = "/dev/shm/q5_live_l2_books.json"
+
+    @classmethod
+    def _read_shm(cls) -> Dict[str, Any]:
+        if os.path.exists(cls.SHM_BOOKS_PATH):
+            try:
+                with open(cls.SHM_BOOKS_PATH, "rb") as bf:
+                    return json.loads(bf.read().decode("utf-8"))
+            except Exception:
+                pass
+        return {}
+
+    @classmethod
+    def bind_ccxt_exchange(cls, exchange: Any) -> None:
+        if exchange is None or getattr(exchange, "_shm_adapter_bound", False):
+            return
+        orig_fetch_ticker = exchange.fetch_ticker
+        orig_fetch_l2 = exchange.fetch_l2_order_book
+
+        def _fetch_ticker(pair: str) -> Dict[str, Any]:
+            coin = pair.split("/")[0].strip()
+            shm = cls._read_shm()
+            mids = shm.get("mids") or {}
+            if coin in mids:
+                mid = float(mids[coin])
+                book = (shm.get("books") or {}).get(coin) or {}
+                levels = book.get("levels") or [[], []]
+                bids = levels[0] if len(levels) > 0 else []
+                asks = levels[1] if len(levels) > 1 else []
+                bid_px = float(bids[0]["px"]) if bids else mid * 0.9998
+                bid_sz = float(bids[0]["sz"]) if bids else 10.0
+                ask_px = float(asks[0]["px"]) if asks else mid * 1.0002
+                ask_sz = float(asks[0]["sz"]) if asks else 10.0
+                now_ms = int(time.time() * 1000)
+                iso_now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+                return {
+                    "symbol": pair,
+                    "timestamp": now_ms,
+                    "datetime": iso_now,
+                    "high": mid * 1.01,
+                    "low": mid * 0.99,
+                    "bid": bid_px,
+                    "bidVolume": bid_sz,
+                    "ask": ask_px,
+                    "askVolume": ask_sz,
+                    "vwap": mid,
+                    "open": mid,
+                    "close": mid,
+                    "last": mid,
+                    "previousClose": mid,
+                    "change": 0.0,
+                    "percentage": 0.0,
+                    "average": mid,
+                    "baseVolume": 10000.0,
+                    "quoteVolume": 10000.0 * mid,
+                    "info": {},
+                }
+            return orig_fetch_ticker(pair)
+
+        def _fetch_l2_order_book(pair: str, limit: int = 100) -> Dict[str, Any]:
+            coin = pair.split("/")[0].strip()
+            shm = cls._read_shm()
+            book = (shm.get("books") or {}).get(coin)
+            mids = shm.get("mids") or {}
+            if book or coin in mids:
+                mid = float(mids.get(coin) or 1.0)
+                levels = (book or {}).get("levels") or [[], []]
+                bids_raw = levels[0] if len(levels) > 0 else []
+                asks_raw = levels[1] if len(levels) > 1 else []
+                bids = [[float(b["px"]), float(b["sz"])] for b in bids_raw[:limit]] or [[mid * 0.9998, 100.0]]
+                asks = [[float(a["px"]), float(a["sz"])] for a in asks_raw[:limit]] or [[mid * 1.0002, 100.0]]
+                now_ms = int(time.time() * 1000)
+                iso_now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+                return {
+                    "symbol": pair,
+                    "bids": bids,
+                    "asks": asks,
+                    "timestamp": now_ms,
+                    "datetime": iso_now,
+                    "nonce": None,
+                }
+            return orig_fetch_l2(pair, limit)
+
+        exchange.fetch_ticker = _fetch_ticker
+        exchange.fetch_l2_order_book = _fetch_l2_order_book
+        exchange._shm_adapter_bound = True
 
 
 class OrderbookFillVerifier:
@@ -1057,51 +921,3 @@ class OrderbookFillVerifier:
             "lp_fee_bps": lp_fee_bps,
             "jito_tip_usd": jito_tip_usd,
         }
-
-
-if __name__ == "__main__":
-    shield = ContractSecurityShield()
-    sol_checks = [
-        shield.verify_solana_token("ExxzYBTt3jwU5MUxuw2F4toYbTLdFwThSjyaCn6Xpump"),  # Anakin
-        shield.verify_solana_token("4kjruqGHDsSqkMdFfCjV7Vb62HPFhtXyWc2t6JpQzDnz"),  # GTA6
-        shield.verify_solana_token("4AWLQqBBZxDYNJ872F9CP4t6kWF8RZ5nNuGknV6Zpump"),  # AODF
-    ]
-    base_checks = [
-        shield.verify_base_token("0xc0634090f2fe6c6d75e61be2b949464abb498973"),    # KTA
-        shield.verify_base_token("0x9eadbe35f3ee3bf3e28180070c429298a1b02f93"),    # LMTS
-        shield.verify_base_token("0x29cC30f9D113B356Ce408667aa6433589CeCBDcA"),    # ELSA
-    ]
-
-    with open("data/portfolio_state.json", "r", encoding="utf-8") as f:
-        st = json.load(f)
-
-    beta_agg = GlobalPortfolioBetaAggregator()
-    beta_report = beta_agg.compute_lookthrough_exposures(
-        total_equity_usd=10000.0,
-        vault_allocations=st.get("vault_allocations") or [],
-        perp_positions=list((st.get("perp_positions") or {}).values()),
-        spot_positions=list((st.get("spot_positions") or {}).values()),
-    )
-
-    routing = ZeroBridgeRegimeRouter.compute_stationary_routing("RANGE_DISPERSION", 20000.0)
-    ratchet_split = DualChainRatchetSplitter.split_ratchet_skim(24466.92)
-    ws_spec = FastDeltaStreamPoller.build_websocket_subscriptions(
-        hl_whale_addresses=["0xac26cf5f3c46b5e102048c65b977d2551b72a9c7", "0x2d23b731e5f04996a2dfdbe434c7d922afdb5e00"],
-        solana_cabal_wallets=["Jd97uyw9wb6PxV2jawAjS7aU6XUMHbcfn4En8xRP7Mg", "F7p3dFrjRTbtRp8FRF6qHLomXbKRBzpvBLjtQcfcgmNe"],
-    )
-
-    out = {
-        "contract_security_shield": {"solana": sol_checks, "base": base_checks},
-        "global_portfolio_beta_aggregator": beta_report,
-        "zero_bridge_regime_router": routing,
-        "dual_chain_ratchet_splitter": ratchet_split,
-        "websocket_stream_spec": {
-            "hl_ws_url": ws_spec["hyperliquid_ws_endpoint"],
-            "hl_subs_count": len(ws_spec["hyperliquid_subscription_frames"]),
-            "sol_ws_url": ws_spec["solana_ws_endpoint"],
-            "sol_subs_count": len(ws_spec["solana_subscription_frames"]),
-        },
-    }
-    with open("reports/v5_production_hardening_audit.json", "w", encoding="utf-8") as f:
-        json.dump(out, f, indent=2)
-    print(json.dumps(out, indent=2))
