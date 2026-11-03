@@ -539,40 +539,51 @@ class ContractSecurityShield:
         lp_locked_pct = 0.0
         danger_risks: List[str] = []
 
-        # 1. Direct Solana Mainnet RPC getAccountInfo check
-        try:
-            rpc_payload = {
-                "jsonrpc": "2.0",
-                "id": 1,
-                "method": "getAccountInfo",
-                "params": [mint_address, {"encoding": "jsonParsed"}],
-            }
-            rpc_res = self.session.post(SOLANA_RPC_URL, json=rpc_payload, timeout=8).json()
-            info = ((((rpc_res.get("result") or {}).get("value") or {}).get("data") or {}).get("parsed") or {}).get("info") or {}
-            mint_auth = info.get("mintAuthority")
-            freeze_auth = info.get("freezeAuthority")
-            if mint_auth is not None:
-                reasons.append(f"ACTIVE_MINT_AUTHORITY ({mint_auth[:8]}...)")
-            if freeze_auth is not None:
-                reasons.append(f"ACTIVE_FREEZE_AUTHORITY ({freeze_auth[:8]}...)")
-        except Exception as e:
-            reasons.append(f"RPC_VERIFY_WARNING ({str(e)[:40]})")
+        # Run Solana RPC getAccountInfo and RugCheck API concurrently in parallel threads
+        def _rpc_check() -> Tuple[Optional[str], Optional[str], Optional[str]]:
+            try:
+                rpc_payload = {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "getAccountInfo",
+                    "params": [mint_address, {"encoding": "jsonParsed"}],
+                }
+                rpc_res = self.session.post(SOLANA_RPC_URL, json=rpc_payload, timeout=6).json()
+                info = ((((rpc_res.get("result") or {}).get("value") or {}).get("data") or {}).get("parsed") or {}).get("info") or {}
+                return info.get("mintAuthority"), info.get("freezeAuthority"), None
+            except Exception as e:
+                return None, None, f"RPC_VERIFY_WARNING ({str(e)[:40]})"
 
-        # 2. RugCheck Summary API check
-        try:
-            rc_url = RUGCHECK_SUMMARY_URL.format(mint=mint_address)
-            rc = self.session.get(rc_url, timeout=8).json() or {}
-            rugcheck_score = int(rc.get("score_normalised", rc.get("score", 1)) or 1)
-            lp_locked_pct = float(rc.get("lpLockedPct") or 0.0)
-            for r in rc.get("risks") or []:
-                lvl = str(r.get("level") or "").lower()
-                name = str(r.get("name") or "")
-                if lvl == "danger" and ("freeze" in name.lower() or "mint" in name.lower() or "honeypot" in name.lower() or "rugged" in name.lower()):
-                    danger_risks.append(name)
-            if danger_risks:
-                reasons.append(f"RUGCHECK_DANGER ({', '.join(danger_risks)})")
-        except Exception:
-            pass
+        def _rugcheck() -> Tuple[int, float, List[str]]:
+            d_risks: List[str] = []
+            try:
+                rc_url = RUGCHECK_SUMMARY_URL.format(mint=mint_address)
+                rc = self.session.get(rc_url, timeout=6).json() or {}
+                score = int(rc.get("score_normalised", rc.get("score", 1)) or 1)
+                lp_lk = float(rc.get("lpLockedPct") or 0.0)
+                for r in rc.get("risks") or []:
+                    lvl = str(r.get("level") or "").lower()
+                    name = str(r.get("name") or "")
+                    if lvl == "danger" and any(k in name.lower() for k in ("freeze", "mint", "honeypot", "rugged")):
+                        d_risks.append(name)
+                return score, lp_lk, d_risks
+            except Exception:
+                return 1, 0.0, d_risks
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f_rpc = pool.submit(_rpc_check)
+            f_rc = pool.submit(_rugcheck)
+            mint_auth, freeze_auth, rpc_err = f_rpc.result()
+            rugcheck_score, lp_locked_pct, danger_risks = f_rc.result()
+
+        if mint_auth is not None:
+            reasons.append(f"ACTIVE_MINT_AUTHORITY ({mint_auth[:8]}...)")
+        if freeze_auth is not None:
+            reasons.append(f"ACTIVE_FREEZE_AUTHORITY ({freeze_auth[:8]}...)")
+        if rpc_err:
+            reasons.append(rpc_err)
+        if danger_risks:
+            reasons.append(f"RUGCHECK_DANGER ({', '.join(danger_risks)})")
 
         # Allow if no active mint/freeze authority and no critical danger flags
         hard_fail = any(

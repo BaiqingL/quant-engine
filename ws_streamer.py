@@ -370,8 +370,16 @@ class MultiChainPushStreamer:
         self.last_flush_ts = now
 
         try:
-            with open(self.state_path, "r", encoding="utf-8") as f:
-                state = json.load(f)
+            shm_state_p = "/dev/shm/q5_portfolio_state.json"
+            target_p = shm_state_p if os.path.exists(shm_state_p) else self.state_path
+            mtime_ns = os.stat(target_p).st_mtime_ns
+            if getattr(self, "_cached_state_mtime_ns", 0) == mtime_ns and getattr(self, "_cached_state", None) is not None:
+                state = self._cached_state
+            else:
+                with open(target_p, "rb") as f:
+                    state = fast_loads(f.read())
+                self._cached_state = state
+                self._cached_state_mtime_ns = mtime_ns
         except Exception:
             return
 
