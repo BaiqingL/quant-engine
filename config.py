@@ -21,12 +21,12 @@ from typing import Any, Dict, List, Tuple
 
 @dataclass
 class PerpRiskConfig:
-    """Engine 1 ($6,000 / 60%): Downswing & Macro Trend Perp Engine."""
+    """Engine 1 ($5,000 / 50%): Downswing & Macro Trend Perp Engine."""
 
     strategy_id: str = "PERP_DUALITY_ENGINE"
-    allocated_capital_usd: float = 6000.0
-    active_copy_allocation_usd: float = 6000.0
-    fixed_margin_per_trade_usd: float = 260.0
+    allocated_capital_usd: float = 5000.0
+    active_copy_allocation_usd: float = 5000.0
+    fixed_margin_per_trade_usd: float = 250.0
     min_free_cash_buffer_usd: float = 300.0
     max_concurrent_positions: int = 12
     max_same_side_perp_positions: int = 8
@@ -149,14 +149,14 @@ class PerpRiskConfig:
 
 @dataclass
 class SpotRiskConfig:
-    """Engine 2 ($4,000 / 40%): Upswing & Breakout Cabal Spot Engine."""
+    """Engine 2 ($2,500 / 25%): Upswing & Breakout Cabal Spot Swing Engine."""
 
     strategy_id: str = "SPOT_DUALITY_ENGINE"
-    allocated_capital_usd: float = 4000.0
-    solana_allocation_usd: float = 2400.0
-    base_allocation_usd: float = 1600.0
-    min_solana_cash_reserve_usd: float = 650.0
-    min_base_cash_reserve_usd: float = 280.0
+    allocated_capital_usd: float = 2500.0
+    solana_allocation_usd: float = 1500.0
+    base_allocation_usd: float = 1000.0
+    min_solana_cash_reserve_usd: float = 350.0
+    min_base_cash_reserve_usd: float = 200.0
 
     # Cross-Pod Duality Downswing Brake Parameters (Ablation Family 3 Winner: 65% Whale Short Ratio)
     downswing_whale_short_ratio_trigger: float = 0.65
@@ -224,6 +224,30 @@ class SpotRiskConfig:
 
 
 @dataclass
+class HftScalpConfig:
+    """Engine 3 ($2,500 / 25%): Solana Sub-Slot (<400ms) Jito Frankfurt HFT Scalp Engine."""
+
+    strategy_id: str = "SOLANA_JITO_SUBSLOT_HFT_ENGINE"
+    allocated_capital_usd: float = 2500.0
+    min_cash_reserve_usd: float = 300.0
+    max_concurrent_scalps: int = 6
+    base_bullet_usd: float = 140.0
+    min_pool_liquidity_usd: float = 120_000.0
+    max_cabal_slots_delta: int = 8
+    min_1m_buy_sell_ratio: float = 1.85
+    min_10s_impulse_pct: float = 0.60
+    max_10s_impulse_pct: float = 6.50
+    wave_tp_gain_pct: float = 0.085
+    wave_tp_sell_fraction: float = 0.60
+    runner_trail_pct: float = 0.035
+    hard_stop_loss_pct: float = -0.038
+    max_hold_seconds: float = 300.0
+    jito_frankfurt_tip_usd: float = 0.18
+    dex_lp_fee_bps: float = 30.0
+    hft_copy_wave_slippage_bps: float = 18.0
+
+
+@dataclass
 class YieldSweepConfig:
     """Zero-Capital Autonomous Idle-Cash Sweep & 45% Dual-Chain Profit Ratchet Overlay."""
 
@@ -247,6 +271,7 @@ class AppConfig:
 
     perp: PerpRiskConfig = field(default_factory=PerpRiskConfig)
     spot: SpotRiskConfig = field(default_factory=SpotRiskConfig)
+    hft: HftScalpConfig = field(default_factory=HftScalpConfig)
     yield_sweep: YieldSweepConfig = field(default_factory=YieldSweepConfig)
 
     blacklisted_wallets: List[str] = field(default_factory=lambda: [

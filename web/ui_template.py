@@ -85,14 +85,14 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         <div class="kpi-sub mono" id="kpi-btc">Hold BTC: $10,000.00</div>
       </div>
       <div class="card">
-        <div class="kpi-label">Perps Engine ($6,000 Base)</div>
-        <div class="kpi-val mono" id="kpi-perp-eq">$6,000.00</div>
+        <div class="kpi-label">Perps Engine ($5,000 Base)</div>
+        <div class="kpi-val mono" id="kpi-perp-eq">$5,000.00</div>
         <div class="kpi-sub mono" id="kpi-perp-sub">0 Open · 0 Limits</div>
       </div>
       <div class="card">
-        <div class="kpi-label">Spot Engine ($4,000 Base)</div>
-        <div class="kpi-val mono" id="kpi-spot-eq">$4,000.00</div>
-        <div class="kpi-sub mono" id="kpi-spot-sub">0 Open · $0 Swept in Yield</div>
+        <div class="kpi-label">Spot Swing ($2.5k) + Solana HFT ($2.5k)</div>
+        <div class="kpi-val mono" id="kpi-spot-eq">$5,000.00</div>
+        <div class="kpi-sub mono" id="kpi-spot-sub">0 Swing · 0 HFT · $0 Swept</div>
       </div>
     </div>
 
@@ -102,11 +102,12 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       <div id="chart-box" style="width:100%; height:220px;"></div>
     </div>
 
-    <!-- Clean 4-Tab Workspace -->
+    <!-- Clean 5-Tab Workspace -->
     <div class="tabs">
       <button class="tab-btn active" onclick="showTab('overview', this)">Overview</button>
       <button class="tab-btn" onclick="showTab('perps', this)">Perps Engine (<span id="tab-perp-cnt">0</span>)</button>
-      <button class="tab-btn" onclick="showTab('spot', this)">Spot Engine (<span id="tab-spot-cnt">0</span>)</button>
+      <button class="tab-btn" onclick="showTab('spot', this)">Spot Swing (<span id="tab-spot-cnt">0</span>)</button>
+      <button class="tab-btn" onclick="showTab('hft', this)">Solana HFT (<span id="tab-hft-cnt">0</span>)</button>
       <button class="tab-btn" onclick="showTab('trades', this)">Trade Log (<span id="tab-trade-cnt">0</span>)</button>
     </div>
 
@@ -223,7 +224,33 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       </div>
     </section>
 
-    <!-- Tab 4: Trade Log -->
+    <!-- Tab 4: Solana HFT Engine -->
+    <section id="tab-hft" class="tab-panel">
+      <div class="card">
+        <div class="section-title">Open Solana Sub-Slot HFT Scalps (Jito Frankfurt 4.45ms · +8.5% Wave TP · 5m Max Hold)</div>
+        <div style="overflow-x:auto;">
+          <table>
+            <thead>
+              <tr>
+                <th>Symbol</th>
+                <th>Bullet Cost</th>
+                <th>Entry Price</th>
+                <th>Current Price</th>
+                <th>Wave TP (+8.5%)</th>
+                <th>Stop Loss (-3.8%)</th>
+                <th>Gain %</th>
+                <th>Hold (Sec)</th>
+                <th>Impulse Score</th>
+                <th>Unrealized PnL</th>
+              </tr>
+            </thead>
+            <tbody id="hft-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- Tab 5: Trade Log -->
     <section id="tab-trades" class="tab-panel">
       <div class="card">
         <div class="section-title">Recent Trade Activity</div>
@@ -315,8 +342,10 @@ async function refresh() {
     const pods = d.strategy_pods || [];
     const perpPod = pods.find(p => p.pod_id === 'PERP_ENGINE') || {};
     const spotPod = pods.find(p => p.pod_id === 'SPOT_ENGINE') || {};
+    const hftPod = pods.find(p => p.pod_id === 'HFT_ENGINE') || {};
     const perps = d.perp_positions || [];
     const spots = d.spot_positions || [];
+    const hfts = d.hft_positions || [];
     const perpLims = d.perp_resting_limit_orders || [];
     const spotLims = d.spot_resting_limit_orders || [];
 
@@ -326,18 +355,20 @@ async function refresh() {
     if (shortRatio >= 0.65) {
       regBadge.textContent = `Downswing Mode (${Math.round(shortRatio*100)}% Perp Short · Spot Throttled)`;
     } else {
-      regBadge.textContent = `Upswing Mode (Full Perp + Spot Active)`;
+      regBadge.textContent = `Upswing Mode (Full Perp + Spot + HFT Active)`;
     }
 
-    document.getElementById('kpi-perp-eq').textContent = fmtUsd(perpPod.current_equity_usd || 6000);
+    document.getElementById('kpi-perp-eq').textContent = fmtUsd(perpPod.current_equity_usd || 5000);
     document.getElementById('kpi-perp-sub').textContent = `${perps.length} Open (${shortCnt}S/${perps.length-shortCnt}L) · ${perpLims.length} Limits`;
 
     const swept = Number((d.balances || {}).idle_cash_swept_total_usd || 0);
-    document.getElementById('kpi-spot-eq').textContent = fmtUsd(spotPod.current_equity_usd || 4000);
-    document.getElementById('kpi-spot-sub').textContent = `${spots.length} Open · ${fmtUsd(swept)} Swept in Yield`;
+    const combSpotHftEq = Number(spotPod.current_equity_usd || 2500) + Number(hftPod.current_equity_usd || 2500);
+    document.getElementById('kpi-spot-eq').textContent = fmtUsd(combSpotHftEq);
+    document.getElementById('kpi-spot-sub').textContent = `${spots.length} Swing · ${hfts.length} HFT · ${fmtUsd(swept)} Swept`;
 
     document.getElementById('tab-perp-cnt').textContent = perps.length;
     document.getElementById('tab-spot-cnt').textContent = spots.length;
+    document.getElementById('tab-hft-cnt').textContent = hfts.length;
     document.getElementById('tab-trade-cnt').textContent = (d.recent_trades || []).length;
 
     renderChart(d.equity_history || []);
@@ -406,6 +437,22 @@ async function refresh() {
       <td class="mono">${fmtUsd(l.s6_dynamic_bullet_usd)}</td>
       <td class="mono">${l.expires_in_minutes ?? 45}m</td>
     </tr>`).join('') : '<tr><td colspan="6" style="color:#a1a1aa;text-align:center;">No resting spot limits</td></tr>';
+
+    document.getElementById('hft-tbody').innerHTML = hfts.length ? hfts.map(h => {
+      const up = Number(h.unrealized_pnl_usd || 0);
+      return `<tr>
+        <td class="mono"><b>${h.symbol}</b></td>
+        <td class="mono">${fmtUsd(h.remaining_cost_usd)}</td>
+        <td class="mono">$${h.entry_px_usd}</td>
+        <td class="mono">$${h.current_px_usd}</td>
+        <td class="mono">$${h.target_wave_tp_px_usd}</td>
+        <td class="mono">$${h.stop_loss_px_usd}</td>
+        <td class="mono ${h.gain_pct >= 0 ? 'pos' : 'neg'}">${h.gain_pct}%</td>
+        <td class="mono">${Math.round(h.hold_seconds || 0)}s / 300s</td>
+        <td class="mono">${h.impulse_score || 85}</td>
+        <td class="mono ${up >= 0 ? 'pos' : 'neg'}"><b>${fmtUsd(up, true)}</b></td>
+      </tr>`;
+    }).join('') : '<tr><td colspan="10" style="color:#a1a1aa;text-align:center;">Scanning Solana Slot-0 Cabal & Jito Frankfurt HFT impulses...</td></tr>';
 
     const trades = (d.recent_trades || []).slice().reverse();
     document.getElementById('trades-tbody').innerHTML = trades.length ? trades.map(t => {

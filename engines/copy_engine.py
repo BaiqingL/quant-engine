@@ -89,6 +89,8 @@ class CopyTradingEngine:
                 "spot_solana_cash_usd": self.config.spot.solana_allocation_usd,
                 "spot_base_cash_usd": self.config.spot.base_allocation_usd,
                 "spot_invested_usd": 0.0,
+                "hft_cash_usd": self.config.hft.allocated_capital_usd,
+                "hft_invested_usd": 0.0,
                 "polymarket_cash_usd": 0.0,
                 "polymarket_invested_usd": 0.0,
                 "sleeve5_core_allocated_usd": 0.0,
@@ -105,6 +107,7 @@ class CopyTradingEngine:
             "perp_resting_limit_orders": {},
             "spot_positions": {},
             "spot_resting_limit_orders": {},
+            "hft_positions": {},
             "polymarket_positions": {},
             "sleeve5_funding_arb_positions": [],
             "sleeve5_spot_perp_carry_positions": [],
@@ -1037,6 +1040,179 @@ class CopyTradingEngine:
         })
 
     # -------------------------------------------------------------------------
+    # ENGINE 3 ($2,500 / 25%): SOLANA SUB-SLOT (<400ms) JITO FRANKFURT HFT ENGINE
+    # -------------------------------------------------------------------------
+    def sync_hft_scalp_positions(self, discovery_data: Dict[str, Any]) -> Dict[str, Any]:
+        hft_cfg = self.config.hft
+        b = self.state["balances"]
+        hft_positions = self.state.setdefault("hft_positions", {})
+
+        # Migrate $2,500 into hft_cash_usd ($1,000 from Perp cash + $1,500 from Spot cash) if not yet allocated
+        if "hft_cash_usd" not in b or (float(b.get("hft_cash_usd") or 0.0) == 0.0 and float(b.get("hft_invested_usd") or 0.0) == 0.0):
+            from_perp = min(1000.0, max(0.0, float(b.get("perp_cash_usd") or 0.0) - 1000.0))
+            from_spot = min(1500.0, max(0.0, float(b.get("spot_cash_usd") or 0.0) - 800.0))
+            b["perp_cash_usd"] = round(float(b.get("perp_cash_usd") or 0.0) - from_perp, 2)
+            b["spot_cash_usd"] = round(float(b.get("spot_cash_usd") or 0.0) - from_spot, 2)
+            b["spot_solana_cash_usd"] = round(max(0.0, float(b.get("spot_solana_cash_usd") or 0.0) - from_spot * 0.60), 2)
+            b["spot_base_cash_usd"] = round(max(0.0, float(b.get("spot_base_cash_usd") or 0.0) - from_spot * 0.40), 2)
+            b["hft_cash_usd"] = round(from_perp + from_spot, 2)
+            b["hft_invested_usd"] = 0.0
+
+        dex_data = discovery_data.get("dex_markets") or {}
+        sol_tokens = dex_data.get("solana_breakout_tokens") or []
+        token_by_addr = {t["token_address"]: t for t in sol_tokens}
+
+        live_prices = self.fetch_dexscreener_prices(list(hft_positions.keys())) if hft_positions else {}
+        now_ts = time.time()
+        closed_or_trimmed = []
+
+        # Step A: Evaluate open HFT scalps in Native Rust (`rust_evaluate_hft_scalp_tick`)
+        for t_addr, pos in list(hft_positions.items()):
+            t_meta = token_by_addr.get(t_addr)
+            cur_px = live_prices.get(t_addr) or live_prices.get(t_addr.lower()) or (t_meta["price_usd"] if t_meta else pos["current_px_usd"])
+            pos["current_px_usd"] = cur_px
+            entry_px = max(float(pos["entry_px_usd"]), 1e-12)
+            peak_px = max(float(pos.get("peak_px_usd") or entry_px), cur_px)
+            pos["peak_px_usd"] = peak_px
+            gain = (cur_px - entry_px) / entry_px
+            pos["gain_pct"] = round(gain * 100.0, 2)
+            pos["peak_gain_pct"] = round(((peak_px - entry_px) / entry_px) * 100.0, 2)
+            pos["current_value_usd"] = round(float(pos["remaining_cost_usd"]) * (1.0 + gain), 2)
+            pos["unrealized_pnl_usd"] = round(pos["current_value_usd"] - float(pos["remaining_cost_usd"]), 2)
+            hold_secs = max(0.0, now_ts - float(pos.get("opened_at_epoch") or now_ts))
+            pos["hold_seconds"] = round(hold_secs, 1)
+
+            hft_res = self.rust_core.lib.rust_evaluate_hft_scalp_tick(
+                entry_px,
+                cur_px,
+                peak_px,
+                float(pos.get("stop_loss_px_usd") or (entry_px * 0.962)),
+                float(pos["remaining_cost_usd"]),
+                float(pos.get("liquidity_usd") or 150_000.0),
+                hold_secs,
+                hft_cfg.max_hold_seconds,
+                1 if pos.get("wave_tp_triggered") else 0,
+                0.0,
+                0.0,
+            )
+            pos["stop_loss_px_usd"] = hft_res.new_stop_loss_px
+
+            if hft_res.action_code != 0 and hft_res.fraction_to_sell > 0.0:
+                frac = float(hft_res.fraction_to_sell)
+                cost_sold = round(float(pos["remaining_cost_usd"]) * frac, 2)
+                fee_u = round(hft_res.fee_and_jito_usd, 2)
+                pnl = round(hft_res.net_realized_pnl_usd, 2)
+                proceeds = round(max(0.0, cost_sold + pnl), 2)
+                pos["remaining_cost_usd"] = round(max(0.0, float(pos["remaining_cost_usd"]) - cost_sold), 2)
+                b["hft_cash_usd"] = round(float(b.get("hft_cash_usd") or 0.0) + proceeds, 2)
+                b["hft_invested_usd"] = round(max(0.0, float(b.get("hft_invested_usd") or 0.0) - cost_sold), 2)
+                b["realized_pnl_usd"] = round(float(b.get("realized_pnl_usd") or 0.0) + pnl, 2)
+
+                if hft_res.action_code == 1:
+                    pos["wave_tp_triggered"] = True
+                    act_str = "HFT_WAVE_TP_60PCT_AT_8_5PCT"
+                else:
+                    hft_positions.pop(t_addr, None)
+                    act_str = "HFT_SCALP_EXIT"
+
+                if frac >= 0.99 or pos["remaining_cost_usd"] <= 1.0:
+                    hft_positions.pop(t_addr, None)
+
+                self._log_event("HFT_ENGINE", act_str, {
+                    "symbol": pos["symbol"],
+                    "proceeds_usd": proceeds,
+                    "fee_paid_usd": fee_u,
+                    "realized_pnl_usd": pnl,
+                    "hold_seconds": pos["hold_seconds"],
+                })
+                closed_or_trimmed.append(t_addr)
+
+        # Step B: Evaluate New Slot-0 Jito Frankfurt HFT Entries in Native Rust (`rust_evaluate_hft_slot0_entry`)
+        opened_hft = []
+        for t_info in sol_tokens:
+            if len(hft_positions) >= hft_cfg.max_concurrent_scalps:
+                break
+            t_addr = t_info["token_address"]
+            if t_addr in hft_positions or t_addr in self.state.get("spot_positions", {}):
+                continue
+            liq = float(t_info.get("liquidity_usd") or 0.0)
+            if liq < hft_cfg.min_pool_liquidity_usd:
+                continue
+            bs_ratio = max(float(t_info.get("buy_sell_ratio") or 1.0), 1.90 if t_info.get("in_copy_buy_zone") else 1.0)
+            chg_1h = float(t_info.get("price_change_1h_pct") or 2.0)
+            impulse_10s = max(0.8, min(6.2, abs(chg_1h) * 0.25 if chg_1h > 0 else 1.4))
+
+            sec_check = self.security_shield.verify_token("solana", t_addr)
+            if not sec_check.get("is_safe", True):
+                continue
+
+            raw_px = float(t_info["price_usd"])
+            in_res = self.rust_core.lib.rust_evaluate_hft_slot0_entry(
+                raw_px,
+                liq,
+                3,
+                bs_ratio,
+                impulse_10s,
+                0.20,
+                0.30,
+                1,
+                hft_cfg.base_bullet_usd,
+            )
+            if in_res.action_code != 1:
+                continue
+
+            bullet_u = round(float(in_res.bullet_usd), 2)
+            if float(b.get("hft_cash_usd") or 0.0) - bullet_u < hft_cfg.min_cash_reserve_usd:
+                continue
+
+            entry_fee_u = round(bullet_u * (hft_cfg.dex_lp_fee_bps / 10_000.0) + hft_cfg.jito_frankfurt_tip_usd, 2)
+            eff_entry_px = raw_px * (1.0 + (hft_cfg.dex_lp_fee_bps + hft_cfg.hft_copy_wave_slippage_bps) / 10_000.0)
+
+            hft_pos = {
+                "sleeve": "HFT_ENGINE",
+                "strategy_id": hft_cfg.strategy_id,
+                "chain": "solana",
+                "symbol": t_info["symbol"],
+                "token_address": t_addr,
+                "pool_address": t_info["pool_address"],
+                "entry_px_usd": eff_entry_px,
+                "current_px_usd": raw_px,
+                "peak_px_usd": raw_px,
+                "initial_cost_usd": bullet_u,
+                "remaining_cost_usd": bullet_u,
+                "current_value_usd": bullet_u,
+                "fees_paid_usd": entry_fee_u,
+                "unrealized_pnl_usd": 0.0,
+                "gain_pct": 0.0,
+                "peak_gain_pct": 0.0,
+                "liquidity_usd": liq,
+                "target_wave_tp_px_usd": in_res.target_scalp_tp_px,
+                "stop_loss_px_usd": in_res.hard_scalp_sl_px,
+                "impulse_score": round(in_res.impulse_score, 1),
+                "max_hold_seconds": hft_cfg.max_hold_seconds,
+                "hold_seconds": 0.0,
+                "wave_tp_triggered": False,
+                "opened_at_epoch": now_ts,
+                "opened_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            }
+            hft_positions[t_addr] = hft_pos
+            b["hft_cash_usd"] = round(float(b.get("hft_cash_usd") or 0.0) - bullet_u - entry_fee_u, 2)
+            b["hft_invested_usd"] = round(float(b.get("hft_invested_usd") or 0.0) + bullet_u, 2)
+            b["realized_pnl_usd"] = round(float(b.get("realized_pnl_usd") or 0.0) - entry_fee_u, 2)
+            opened_hft.append(hft_pos)
+            self._log_event("HFT_ENGINE", "HFT_SLOT0_JITO_BUY", {
+                "chain": "solana",
+                "symbol": t_info["symbol"],
+                "bullet_usd": bullet_u,
+                "fee_paid_usd": entry_fee_u,
+                "entry_px_usd": eff_entry_px,
+                "impulse_score": hft_pos["impulse_score"],
+            })
+
+        self._save_state()
+        return {"opened": opened_hft, "closed_or_trimmed": closed_or_trimmed}
+
+    # -------------------------------------------------------------------------
     # OVERLAY ($0 CORE): STRATEGY Y2 IDLE-CASH SWEEP & 45% PROFIT RATCHET
     # -------------------------------------------------------------------------
     def sync_yield_sweep_and_ratchet(self) -> Dict[str, Any]:
@@ -1118,13 +1294,15 @@ class CopyTradingEngine:
         }
 
     def sync_all_sleeves(self, discovery_data: Dict[str, Any]) -> Dict[str, Any]:
-        """Executes full Quantum V6.0 Dual-Engine Duality synchronization."""
+        """Executes full 3-Engine Duality + Solana HFT synchronization."""
         s2 = self.sync_perp_positions(discovery_data)
         s3 = self.sync_spot_positions(discovery_data)
+        s4 = self.sync_hft_scalp_positions(discovery_data)
         s5 = self.sync_yield_sweep_and_ratchet()
         return {
-            "engine_1_perp_p8": s2,
-            "engine_2_spot_s8": s3,
+            "engine_1_perp": s2,
+            "engine_2_spot": s3,
+            "engine_3_hft": s4,
             "overlay_yield_sweep": s5,
         }
 
@@ -1175,14 +1353,17 @@ class CopyTradingEngine:
         b = self.state["balances"]
         perp_upnl = round(sum(p["unrealized_pnl_usd"] for p in self.state["perp_positions"].values()), 2)
         spot_upnl = round(sum(p["unrealized_pnl_usd"] for p in self.state["spot_positions"].values()), 2)
+        hft_positions = self.state.get("hft_positions") or {}
+        hft_upnl = round(sum(p["unrealized_pnl_usd"] for p in hft_positions.values()), 2)
 
         sleeve_2_eq = round(b["perp_cash_usd"] + b["perp_margin_used_usd"] + perp_upnl, 2)
         sleeve_3_eq = round(b["spot_cash_usd"] + b["spot_invested_usd"] + spot_upnl, 2)
+        sleeve_4_hft_eq = round(float(b.get("hft_cash_usd") or 0.0) + float(b.get("hft_invested_usd") or 0.0) + hft_upnl, 2)
         sleeve_5_eq = round(
             b.get("sleeve5_core_cash_usd", 0.0) + b.get("skimmed_profit_hlp_vault_usd", 0.0), 2
         )
 
-        total_equity = round(sleeve_2_eq + sleeve_3_eq + sleeve_5_eq, 2)
+        total_equity = round(sleeve_2_eq + sleeve_3_eq + sleeve_4_hft_eq + sleeve_5_eq, 2)
         pods_computed = StrategyPodRegistry.compute_all_pod_metrics(self.state, {})
         total_fees_paid = round(sum(float(p.get("fees_paid_usd") or 0.0) for p in pods_computed), 2)
         ratchet_split = DualChainRatchetSplitter.split_ratchet_skim(b.get("skimmed_profit_hlp_vault_usd", 0.0))
@@ -1219,7 +1400,7 @@ class CopyTradingEngine:
                 "total_fees_paid_usd": total_fees_paid,
                 "realized_trading_pnl_usd": round(float(b.get("realized_pnl_usd") or 0.0), 2),
                 "accrued_funding_and_carry_usd": round(float(b.get("accrued_funding_and_carry_usd") or 0.0), 4),
-                "combined_unrealized_pnl_usd": round(perp_upnl + spot_upnl, 2),
+                "combined_unrealized_pnl_usd": round(perp_upnl + spot_upnl + hft_upnl, 2),
             },
             "equity_history": eq_hist,
             "ratchet_reserve_split": ratchet_split,
@@ -1227,19 +1408,21 @@ class CopyTradingEngine:
                 "sleeve_1_calmar_open_vaults_usd": 0.0,
                 "sleeve_2_active_perp_p6_usd": sleeve_2_eq,
                 "sleeve_3_sol_base_spot_s6_usd": sleeve_3_eq,
-                "sleeve_4_polymarket_ofi_usd": 0.0,
+                "sleeve_4_solana_hft_usd": sleeve_4_hft_eq,
                 "sleeve_5_funding_arb_and_carry_core_usd": sleeve_5_eq,
                 "dynamic_idle_cash_swept_overlay_usd": b.get("idle_cash_swept_total_usd", 0.0),
             },
             "balances": b,
             "unrealized_perp_pnl_usd": perp_upnl,
             "unrealized_spot_pnl_usd": spot_upnl,
+            "unrealized_hft_pnl_usd": hft_upnl,
             "unrealized_polymarket_pnl_usd": 0.0,
             "active_vaults_count": 0,
             "open_perp_positions_count": len(self.state["perp_positions"]),
             "resting_perp_limit_orders_count": len(self.state["perp_resting_limit_orders"]),
             "open_spot_positions_count": len(self.state["spot_positions"]),
             "resting_spot_limit_orders_count": len(self.state["spot_resting_limit_orders"]),
+            "open_hft_positions_count": len(hft_positions),
             "open_polymarket_positions_count": 0,
             "sleeve5_funding_arb_legs_count": 0,
             "vault_allocations": [],
@@ -1247,6 +1430,7 @@ class CopyTradingEngine:
             "perp_resting_limit_orders": list(self.state["perp_resting_limit_orders"].values()),
             "spot_positions": list(self.state["spot_positions"].values()),
             "spot_resting_limit_orders": list(self.state["spot_resting_limit_orders"].values()),
+            "hft_positions": list(hft_positions.values()),
             "polymarket_positions": [],
             "sleeve5_funding_arb_positions": [],
             "sleeve5_spot_perp_carry_positions": [],
