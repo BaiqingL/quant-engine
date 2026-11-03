@@ -25,10 +25,10 @@ except ImportError:
     uvloop = None  # type: ignore
 
 from config import AppConfig
-from copy_engine import CopyTradingEngine
-from dashboard_server import run_dashboard
-from discovery import AutoDiscoveryEngine
-from ws_streamer import MultiChainPushStreamer
+from engines.copy_engine import CopyTradingEngine
+from web.server import run_dashboard
+from engines.discovery import AutoDiscoveryEngine
+from network.ws_streamer import MultiChainPushStreamer
 
 
 def write_live_status_markdown(summary: Dict[str, Any], report_path: str) -> None:

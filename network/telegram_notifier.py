@@ -12,7 +12,7 @@ import threading
 import time
 from typing import Any, Callable, Dict, Optional, Tuple
 
-from production_guards import HttpSession
+from network.http_client import HttpSession
 
 ENV_FILE_PATHS = [
     "/opt/defi-copy-trader/.env",

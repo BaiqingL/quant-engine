@@ -9,7 +9,7 @@ from freqtrade.strategy import IStrategy
 from freqtrade.persistence import Trade
 
 sys.path.insert(0, "/opt/defi-copy-trader")
-from production_guards import (
+from core import (
     OrderbookFillVerifier,
     QuantumV5RustBridge,
     SharedMemoryOrderbookAdapter,

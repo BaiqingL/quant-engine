@@ -22,9 +22,10 @@ try:
 except ImportError:
     uvloop = None  # type: ignore
 
-from production_guards import HttpSession
-from production_guards import OrderbookFillVerifier, QuantumV5RustBridge
-from telegram_notifier import default_telegram_notifier, load_env_vars
+from core.guards import OrderbookFillVerifier
+from core.rust_ffi import Web3QuantRustCore as QuantumV5RustBridge
+from network.http_client import HttpSession
+from network.telegram_notifier import default_telegram_notifier, load_env_vars
 
 _ENV_VARS = load_env_vars()
 HL_WS_URL = os.getenv("HL_WS_URL") or _ENV_VARS.get("HL_WS_URL", "wss://api.hyperliquid.xyz/ws")
@@ -761,7 +762,7 @@ class MultiChainPushStreamer:
 
     async def stream_telegram_commands(self) -> None:
         from config import AppConfig
-        from copy_engine import CopyTradingEngine
+        from engines.copy_engine import CopyTradingEngine
         cfg = AppConfig()
         while True:
             try:
