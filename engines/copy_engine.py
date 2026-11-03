@@ -880,13 +880,19 @@ class CopyTradingEngine:
                 continue
 
             tape_meta = live_cand_tape.get(t_addr) or live_cand_tape.get(t_addr.lower())
-            if tape_meta:
-                # Reject tokens dumping on the live 5-minute tape
-                if tape_meta["m5_chg_pct"] < -0.5 or tape_meta["m5_bs_ratio"] < 1.05:
-                    continue
-                t_info["price_usd"] = tape_meta["price_usd"]
-                if tape_meta["liquidity_usd"] > 0:
-                    t_info["liquidity_usd"] = tape_meta["liquidity_usd"]
+            if not tape_meta:
+                continue
+            # Require genuine positive 5-minute & 1-hour live orderflow before opening a Spot Swing
+            if (
+                tape_meta["m5_chg_pct"] < 0.25
+                or tape_meta["h1_chg_pct"] < 1.0
+                or tape_meta["m5_bs_ratio"] < 1.20
+                or tape_meta["m5_buys"] < 10
+            ):
+                continue
+            t_info["price_usd"] = tape_meta["price_usd"]
+            if tape_meta["liquidity_usd"] > 0:
+                t_info["liquidity_usd"] = tape_meta["liquidity_usd"]
 
             fdv = float(t_info["market_cap_fdv_usd"])
             liq = float(t_info["liquidity_usd"])
