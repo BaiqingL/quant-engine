@@ -21,9 +21,9 @@ from typing import Any, Dict, List, Tuple
 
 @dataclass
 class PerpRiskConfig:
-    """Engine 1 ($6,000 / 60%): Strategy P8 Downswing & Macro Trend Perp Engine."""
+    """Engine 1 ($6,000 / 60%): Downswing & Macro Trend Perp Engine."""
 
-    strategy_id: str = "P8_DOWNSWING_AND_MACRO_TREND_PERP_DUALITY"
+    strategy_id: str = "PERP_DUALITY_ENGINE"
     allocated_capital_usd: float = 6000.0
     active_copy_allocation_usd: float = 6000.0
     fixed_margin_per_trade_usd: float = 260.0
@@ -149,9 +149,9 @@ class PerpRiskConfig:
 
 @dataclass
 class SpotRiskConfig:
-    """Engine 2 ($4,000 / 40%): Strategy S8 Upswing & Breakout Cabal Spot Engine."""
+    """Engine 2 ($4,000 / 40%): Upswing & Breakout Cabal Spot Engine."""
 
-    strategy_id: str = "S8_UPSWING_CABAL_BREAKOUT_DUALITY"
+    strategy_id: str = "SPOT_DUALITY_ENGINE"
     allocated_capital_usd: float = 4000.0
     solana_allocation_usd: float = 2400.0
     base_allocation_usd: float = 1600.0
@@ -227,7 +227,7 @@ class SpotRiskConfig:
 class YieldSweepConfig:
     """Zero-Capital Autonomous Idle-Cash Sweep & 45% Dual-Chain Profit Ratchet Overlay."""
 
-    strategy_id: str = "Y2_ZERO_CAPITAL_CASH_SWEEP_AND_DUAL_CHAIN_RATCHET"
+    strategy_id: str = "CASH_SWEEP_OVERLAY"
     allocated_capital_usd: float = 0.0
     kamino_usdc_apy_pct: float = 8.45
     jitosol_apy_pct: float = 4.86
@@ -240,8 +240,8 @@ class YieldSweepConfig:
 
 @dataclass
 class AppConfig:
-    version: str = "6.0"
-    architecture: str = "2-Engine Upswing/Downswing Duality (P8 Downswing Perps $6k + S8 Upswing Spot $4k + Zero-Cap Sweep)"
+    version: str = "1.0"
+    architecture: str = "Dual-Engine Upswing / Downswing Trading System"
     mode: str = "PAPER"
     total_capital_usd: float = 10_000.0
 

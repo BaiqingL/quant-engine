@@ -61,17 +61,13 @@ def save_chat_id_to_env(chat_id: str) -> None:
 
 class TelegramTradeNotifier:
     POD_LABELS = {
-        "SLEEVE_1": "Pod 1 · Strategy V4 (Calmar HL Vaults)",
-        "VAULT": "Pod 1 · Strategy V4 (Calmar HL Vaults)",
-        "SLEEVE_2": "Pod 2 · Strategy P7 (Perp Whale & Shadow Copy)",
-        "PERP": "Pod 2 · Strategy P7 (Perp Whale & Shadow Copy)",
-        "WS_SUBSECOND_STREAM_P7": "Pod 2 · Strategy P7 (Sub-Second WS Perp Engine)",
-        "SLEEVE_3": "Pod 3 · Strategy S7 (Solana & Base Cabal Sniper)",
-        "SPOT": "Pod 3 · Strategy S7 (Solana & Base Cabal Sniper)",
-        "WS_SOL_BASE_PUSH_S7": "Pod 3 · Strategy S7 (Sub-Second WS Cabal Spot)",
-        "SLEEVE_4": "Pod 4 · Strategy PM2 (Polymarket 15c–85c OFI)",
-        "POLY": "Pod 4 · Strategy PM2 (Polymarket 15c–85c OFI)",
-        "SLEEVE_5": "Pod 5 · Strategy Y2 (72h Basis Carry & Idle Sweep)",
+        "SLEEVE_2": "Perps Engine ($6,000)",
+        "PERP": "Perps Engine ($6,000)",
+        "WS_SUBSECOND_STREAM_P7": "Perps Engine ($6,000 · WS)",
+        "SLEEVE_3": "Spot Engine ($4,000)",
+        "SPOT": "Spot Engine ($4,000)",
+        "WS_SOL_BASE_PUSH_S7": "Spot Engine ($4,000 · WS)",
+        "SLEEVE_5": "Cash Sweep & Reserve",
     }
 
     NOTIFY_ACTIONS = {
@@ -289,13 +285,13 @@ class TelegramTradeNotifier:
         total_fees = float(sc.get("total_fees_paid_usd") or summary.get("total_fees_paid_usd") or 0.0)
         gross_pnl = float(sc.get("gross_pnl_before_fees_usd") or (pnl + total_fees))
         lines = [
-            f"🤖 <b>Quantum V5.2 Multi-Pod DeFi Engine ({summary.get('mode', 'PAPER')})</b>",
+            f"🤖 <b>Duality Trading Engine ({summary.get('mode', 'PAPER')})</b>",
             f"<b>Total Equity:</b> <code>${eq:,.2f}</code> (<b>Net {'+' if pnl>=0 else '-'}${abs(pnl):.2f}</b> · Gross <code>${gross_pnl:+.2f}</code> · Fees <code>-${total_fees:.2f}</code>)",
             f"<b>Hold $10k BTC Benchmark:</b> <code>${btc_eq:,.2f}</code>",
             f"<b>Live Net Alpha vs. BTC:</b> <b>{'+' if alpha>=0 else '-'}${abs(alpha):.2f}</b>",
-            f"<b>WS Push Rate:</b> <code>{ws.get('events_per_second', 25.0)} ticks/s</code> (Helius + HL + Base)",
+            f"<b>WS Push Rate:</b> <code>{ws.get('events_per_second', 25.0)} ticks/s</code>",
             "",
-            "<b>5-Strategy Pod Scoreboard (Net of All Fees):</b>",
+            "<b>Engine Scoreboard (Net of Fees):</b>",
         ]
         for p in summary.get("strategy_pods") or []:
             p_pnl = float(p.get("net_pnl_usd") or 0.0)

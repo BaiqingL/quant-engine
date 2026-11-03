@@ -52,37 +52,37 @@ class StrategyPodRegistry:
 
     POD_DEFINITIONS = [
         {
-            "pod_id": "STRAT_2_P7_PERP_ENSEMBLE",
-            "short_name": "P8 · Downswing & Trend Perp Engine ($6,000)",
+            "pod_id": "PERP_ENGINE",
+            "short_name": "Perps Engine ($6,000)",
             "sleeve_key": "2_perps",
-            "engine_tag": "SLEEVE_2",
-            "market": "Hyperliquid L1 Perpetuals (Weak-Alt Shorts + Leader Longs)",
+            "engine_tag": "PERP",
+            "market": "Hyperliquid L1 Perpetuals",
             "allocated_capital_usd": 6000.0,
             "target_weight_pct": 60.0,
-            "fee_model": "1.5 bps Maker / 4.5 bps Taker + 4.8 bps Tokyo Latency Drift (0% Vault Fee on 6 Shadow Vaults)",
-            "thesis": "DOWNSWING ENGINE: Top 24 $150k+ Whales + 6 Shadow Vaults, Top 25 Toxic Loser Fade (PF<=0.72), 75m TTL + +2.0% Runaway Cancel, 0.85x ATR Super-Runner Trail",
+            "fee_model": "1.5 bps Maker / 4.5 bps Taker + 4.8 bps Latency Drift",
+            "thesis": "Downswing & macro trend perpetuals copying top $150k+ whales and shadow vaults",
         },
         {
-            "pod_id": "STRAT_3_S7_CABAL_SPOT",
-            "short_name": "S8 · Upswing Cabal Spot Engine ($4,000)",
+            "pod_id": "SPOT_ENGINE",
+            "short_name": "Spot Engine ($4,000)",
             "sleeve_key": "3_spot",
-            "engine_tag": "SLEEVE_3",
-            "market": "Solana ($2,400 / 60%) & Base ($1,600 / 40%) DEX Breakouts",
+            "engine_tag": "SPOT",
+            "market": "Solana (60%) & Base (40%) DEX",
             "allocated_capital_usd": 4000.0,
             "target_weight_pct": 40.0,
-            "fee_model": "30 bps DEX LP Fee + AMM Impact + 65/45 bps Block Latency Drift + Jito Bribes",
-            "thesis": "UPSWING ENGINE: Horizontal Zero-MEV Scaling (12 Slots @ $135-$180), Cross-Pod Downswing Brakes (Auto-Throttles when Perp Short Ratio >=65%), 25% LP-Drain Front-Runner, TP0 35% @ +22%, -18% SL",
+            "fee_model": "30 bps LP Fee + AMM Impact + Block Latency Drift + Gas",
+            "thesis": "Upswing DEX breakouts with automatic downswing brakes when Perp Short Ratio >= 65%",
         },
         {
-            "pod_id": "STRAT_5_Y2_BASIS_AND_SWEEP",
-            "short_name": "Y2 · Duality Cash Sweep & 45% Profit Ratchet Overlay ($0 Core)",
+            "pod_id": "CASH_SWEEP_OVERLAY",
+            "short_name": "Cash Sweep & Reserve",
             "sleeve_key": "5_yield_carry",
-            "engine_tag": "SLEEVE_5",
-            "market": "Kamino USDC (8.45%) + JitoSOL (4.86%) + HL Carry + 50/50 Dual-Chain Floor",
+            "engine_tag": "SWEEP",
+            "market": "Kamino USDC + JitoSOL + HL Carry",
             "allocated_capital_usd": 0.0,
             "target_weight_pct": 0.0,
-            "fee_model": "0 bps Atomic Lending Sweep ($0 Dedicated Capital Drag)",
-            "thesis": "ZERO-CAPITAL OVERLAY: Sweeps Idle Perp & Throttled Downswing Spot Cash into Kamino/JitoSOL/HL Carry + Locks 45% of New High-Water-Mark Profits in HLP & Cold BTC/Aave",
+            "fee_model": "0 bps Atomic Lending Sweep",
+            "thesis": "Sweeps uninvested Perp & Spot cash into yield and locks 45% of high-water-mark profits",
         },
     ]
 
@@ -119,19 +119,19 @@ class StrategyPodRegistry:
             explicit_fee = float(entry.get("fee_paid_usd") or 0.0)
 
             if "PERP" in eng or "SLEEVE_2" in eng or "P6" in eng or "P7" in eng or "P8" in eng:
-                target_id = "STRAT_2_P7_PERP_ENSEMBLE"
+                target_id = "PERP_ENGINE"
                 if explicit_fee == 0.0 and ("OPEN_" in act or "CLOSE_" in act or "TP1" in act or "LIMIT_FILLED" in act):
                     notional = float(entry.get("notional_usd") or (float(entry.get("margin_usd") or 260.0) * float(entry.get("leverage") or 4.5)))
                     if "TP1" in act:
                         notional *= 0.50
                     explicit_fee = round(notional * (0.00015 if "LIMIT" in act else 0.00045), 2)
             elif "SPOT" in eng or "SLEEVE_3" in eng or "S6" in eng or "S7" in eng or "S8" in eng:
-                target_id = "STRAT_3_S7_CABAL_SPOT"
+                target_id = "SPOT_ENGINE"
                 if explicit_fee == 0.0 and ("BUY" in act or "SELL" in act or "TP0" in act or "TP1" in act):
                     vol = float(entry.get("s6_dynamic_bullet_usd") or entry.get("bullet_usd") or entry.get("proceeds_usd") or 135.0)
                     explicit_fee = round(vol * 0.0095 + 0.12, 2)
             else:
-                target_id = "STRAT_5_Y2_BASIS_AND_SWEEP"
+                target_id = "CASH_SWEEP_OVERLAY"
 
             ps = pod_stats[target_id]
             ps["trades_executed"] += 1
@@ -142,7 +142,7 @@ class StrategyPodRegistry:
             elif rpnl < 0:
                 ps["losing_positions"] += 1
 
-        p2 = pod_stats["STRAT_2_P7_PERP_ENSEMBLE"]
+        p2 = pod_stats["PERP_ENGINE"]
         perps = list((state.get("perp_positions") or {}).values())
         perp_lims = list((state.get("perp_resting_limit_orders") or {}).values())
         p2["open_positions_count"] = len(perps)
@@ -154,7 +154,7 @@ class StrategyPodRegistry:
             else:
                 p2["losing_positions"] += 1
 
-        p3 = pod_stats["STRAT_3_S7_CABAL_SPOT"]
+        p3 = pod_stats["SPOT_ENGINE"]
         spots = list((state.get("spot_positions") or {}).values())
         spot_lims = list((state.get("spot_resting_limit_orders") or {}).values())
         p3["open_positions_count"] = len(spots)
@@ -166,7 +166,7 @@ class StrategyPodRegistry:
             else:
                 p3["losing_positions"] += 1
 
-        p5 = pod_stats["STRAT_5_Y2_BASIS_AND_SWEEP"]
+        p5 = pod_stats["CASH_SWEEP_OVERLAY"]
         p5["open_positions_count"] = 3
         accrued_carry = float(b.get("accrued_funding_and_carry_usd") or 0.0)
         p5["realized_pnl_usd"] = round(accrued_carry - p5["fees_paid_usd"], 4)
