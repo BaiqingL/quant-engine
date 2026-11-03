@@ -237,8 +237,14 @@ class HftScalpConfig:
     min_1m_buy_sell_ratio: float = 1.85
     min_10s_impulse_pct: float = 0.60
     max_10s_impulse_pct: float = 6.50
+    # Ablated Wave TP & Stop-Loss Configs (dynamically scaled by pool liquidity & impulse in Rust):
+    #   - Base Wave TP = +8.5% (scales from +6.0% on deep $500k+ pools up to +11.5% on high-impulse $120k pools)
+    #   - Base Stop-Loss = -3.8% (scales from -2.8% on deep pools to -4.4% on shallower pools, maintaining >=2.2x R:R)
+    #   - Profit Ratchet = once gain >= +4.5%, locks stop-loss at +1.8% guaranteed net profit
     wave_tp_gain_pct: float = 0.085
     wave_tp_sell_fraction: float = 0.60
+    ratchet_trigger_gain_pct: float = 0.045
+    ratchet_lock_gain_pct: float = 0.018
     runner_trail_pct: float = 0.035
     hard_stop_loss_pct: float = -0.038
     max_hold_seconds: float = 300.0

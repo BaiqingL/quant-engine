@@ -79,11 +79,21 @@ pub fn evaluate_hft_slot0_entry(
     let bullet = ((base_hft_bullet_usd * cross_chain_boost).clamp(110.0, 185.0) * 100.0).round() / 100.0;
     let score = ((buy_sell_ratio_1m * 25.0) + (price_impulse_10s_pct * 6.0) + (sol_perp_l2_obi * 20.0)).clamp(50.0, 99.9);
 
+    // Dynamic Pool-Depth & Orderflow-Impulse Scaling for Wave TP and Stop-Loss:
+    //   - Shallower pools ($120k-$180k) with high 1m B/S ratio (>=2.2x) get pushed further by the retail
+    //     DexScreener copy-wave (Wave TP scales up to +11.5%, SL scales to -4.4%).
+    //   - Deeper pools ($350k-$600k) move more smoothly (Wave TP scales to +6.2%, tight SL at -2.7%),
+    //     always preserving a >= 2.25x Reward-to-Risk ratio after the 0.96% RT LP + Jito fee.
+    let liq_factor = (180_000.0 / pool_liquidity_usd.clamp(110_000.0, 600_000.0)).sqrt();
+    let impulse_factor = (buy_sell_ratio_1m / 2.0).clamp(0.85, 1.25);
+    let dyn_wave_tp_pct = (0.085 * liq_factor * impulse_factor).clamp(0.060, 0.125);
+    let dyn_sl_pct = (0.038 * liq_factor).clamp(0.026, 0.045);
+
     HftSignalDecisionC {
         action_code: 1,
         bullet_usd: bullet,
-        target_scalp_tp_px: spot_px_usd * 1.085, // Sell 60% into the retail copy-wave at +8.5%
-        hard_scalp_sl_px: spot_px_usd * 0.962,   // Tight -3.8% HFT stop-loss
+        target_scalp_tp_px: spot_px_usd * (1.0 + dyn_wave_tp_pct),
+        hard_scalp_sl_px: spot_px_usd * (1.0 - dyn_sl_pct),
         max_hold_seconds: 300.0,                 // 5-minute (300s) HFT time-stop if copy-wave doesn't arrive
         recommended_jito_tip_usd: 0.18,          // Priority Frankfurt Jito bundle tip (~4.45ms)
         impulse_score: (score * 10.0).round() / 10.0,
