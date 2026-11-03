@@ -183,7 +183,7 @@ def publish_dashboard(uid: str, title: str, panels: List[Dict[str, Any]]) -> Dic
 
 def provision_all_dashboards() -> List[Dict[str, Any]]:
     # Remove obsolete pruned dashboards
-    for old_uid in ("quantum-pod-1-v4", "quantum-pod-4-pm2"):
+    for old_uid in ("quantum-pod-1-v4",):
         try:
             gf_request("DELETE", f"/api/dashboards/uid/{old_uid}")
         except Exception:
@@ -205,13 +205,13 @@ def provision_all_dashboards() -> List[Dict[str, Any]]:
             {"expr": "q5_portfolio_total_equity_usd", "legend": "Portfolio Equity ($)"},
             {"expr": "q5_benchmark_btc_hold_equity_usd", "legend": "Hold $10k BTC Benchmark ($)"},
         ], "currencyUSD", 0, 5, 8, 8, 20),
-        timeseries_panel(8, "2. Perps Engine ($6k) vs. Spot Engine ($4k) — Net PnL ($) & Fees ($)", [
-            {"expr": 'q5_strategy_pod_net_pnl_usd{pod_id=~"PERP_ENGINE|SPOT_ENGINE|CASH_SWEEP_OVERLAY"}', "legend": "Net PnL: {{strategy}}"},
-            {"expr": '-q5_strategy_pod_fees_paid_usd{pod_id=~"PERP_ENGINE|SPOT_ENGINE"}', "legend": "Fees Paid: {{strategy}}"},
+        timeseries_panel(8, "2. Perps ($5k) vs. Spot Swing ($2.5k) vs. Solana HFT ($2.5k) — Net PnL ($)", [
+            {"expr": 'q5_strategy_pod_net_pnl_usd{pod_id=~"PERP_ENGINE|SPOT_ENGINE|HFT_ENGINE|CASH_SWEEP_OVERLAY"}', "legend": "Net PnL: {{strategy}}"},
+            {"expr": '-q5_strategy_pod_fees_paid_usd{pod_id=~"PERP_ENGINE|SPOT_ENGINE|HFT_ENGINE"}', "legend": "Fees Paid: {{strategy}}"},
         ], "currencyUSD", 8, 5, 8, 8, 16),
         timeseries_panel(9, "3. Engine Return (%) & Win Rate (%)", [
-            {"expr": 'q5_strategy_pod_roi_pct{pod_id=~"PERP_ENGINE|SPOT_ENGINE"}', "legend": "ROI%: {{strategy}}"},
-            {"expr": 'q5_strategy_pod_win_rate_pct{pod_id=~"PERP_ENGINE|SPOT_ENGINE"}', "legend": "WinRate%: {{strategy}}"},
+            {"expr": 'q5_strategy_pod_roi_pct{pod_id=~"PERP_ENGINE|SPOT_ENGINE|HFT_ENGINE"}', "legend": "ROI%: {{strategy}}"},
+            {"expr": 'q5_strategy_pod_win_rate_pct{pod_id=~"PERP_ENGINE|SPOT_ENGINE|HFT_ENGINE"}', "legend": "WinRate%: {{strategy}}"},
         ], "percent", 16, 5, 8, 8, 12),
 
         # PERPS ENGINE ROW ($6,000)
@@ -295,8 +295,25 @@ def provision_all_dashboards() -> List[Dict[str, Any]]:
             ],
         ),
         (
+            "quantum-pod-4-pm2",
+            "03 · Solana HFT Engine ($2,500 — Jito Frankfurt <400ms Wave Scalper)",
+            [
+                spark_stat_panel(1, "HFT Engine Equity ($)", 'q5_strategy_pod_equity_usd{pod_id="HFT_ENGINE"}', "currencyUSD", 0, 0, 6, 4, [{"color": "red", "value": None}, {"color": "green", "value": 2500}]),
+                spark_stat_panel(2, "HFT Net PnL ($)", 'q5_strategy_pod_net_pnl_usd{pod_id="HFT_ENGINE"}', "currencyUSD", 6, 0, 6, 4),
+                spark_stat_panel(3, "HFT Fees & Jito Tips ($)", 'q5_strategy_pod_fees_paid_usd{pod_id="HFT_ENGINE"}', "currencyUSD", 12, 0, 6, 4),
+                spark_stat_panel(4, "Active HFT Scalps", 'q5_strategy_pod_open_positions{pod_id="HFT_ENGINE"}', "short", 18, 0, 6, 4),
+                timeseries_panel(5, "HFT Engine Net PnL ($) vs. Gross PnL ($)", [
+                    {"expr": 'q5_strategy_pod_net_pnl_usd{pod_id="HFT_ENGINE"}', "legend": "HFT Net PnL ($)"},
+                    {"expr": 'q5_strategy_pod_gross_pnl_usd{pod_id="HFT_ENGINE"}', "legend": "HFT Gross PnL ($)"},
+                ], "currencyUSD", 0, 4, 12, 9, 18),
+                timeseries_panel(6, "Jito Frankfurt & Helius EU Edge Latency (ms)", [
+                    {"expr": 'q5_http_endpoint_ema_rtt_ms{host=~"frankfurt.*|mainnet.helius.*|api.dexscreener.*"}', "legend": "EMA RTT: {{host}}"},
+                ], "ms", 12, 4, 12, 9, 16),
+            ],
+        ),
+        (
             "quantum-pod-5-y2",
-            "03 · Cash Sweep Overlay & Infrastructure Telemetry",
+            "04 · Cash Sweep Overlay & Infrastructure Telemetry",
             [
                 spark_stat_panel(1, "Accrued Carry Yield ($)", "q5_accrued_funding_and_carry_usd", "currencyUSD", 0, 0, 6, 4),
                 spark_stat_panel(2, "Annual Carry Run-Rate ($/yr)", "q5_combined_annual_carry_runrate_usd", "currencyUSD", 6, 0, 6, 4),
