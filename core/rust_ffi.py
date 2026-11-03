@@ -119,6 +119,28 @@ class DualitySweepResultC(ctypes.Structure):
     ]
 
 
+class HftSignalDecisionC(ctypes.Structure):
+    _fields_ = [
+        ("action_code", ctypes.c_int32),
+        ("bullet_usd", ctypes.c_double),
+        ("target_scalp_tp_px", ctypes.c_double),
+        ("hard_scalp_sl_px", ctypes.c_double),
+        ("max_hold_seconds", ctypes.c_double),
+        ("recommended_jito_tip_usd", ctypes.c_double),
+        ("impulse_score", ctypes.c_double),
+    ]
+
+
+class HftTickExitC(ctypes.Structure):
+    _fields_ = [
+        ("action_code", ctypes.c_int32),
+        ("fraction_to_sell", ctypes.c_double),
+        ("new_stop_loss_px", ctypes.c_double),
+        ("net_realized_pnl_usd", ctypes.c_double),
+        ("fee_and_jito_usd", ctypes.c_double),
+    ]
+
+
 class Web3QuantRustCore:
     """Native Rust Execution & Decision Core Bridge (`libweb3_quant_core.so`)."""
 
@@ -183,6 +205,20 @@ class Web3QuantRustCore:
             ctypes.c_double, ctypes.c_double,
         ]
         self.lib.rust_compute_duality_sweep.restype = DualitySweepResultC
+
+        self.lib.rust_evaluate_hft_slot0_entry.argtypes = [
+            ctypes.c_double, ctypes.c_double, ctypes.c_int32,
+            ctypes.c_double, ctypes.c_double, ctypes.c_double,
+            ctypes.c_double, ctypes.c_int32, ctypes.c_double,
+        ]
+        self.lib.rust_evaluate_hft_slot0_entry.restype = HftSignalDecisionC
+
+        self.lib.rust_evaluate_hft_scalp_tick.argtypes = [
+            ctypes.c_double, ctypes.c_double, ctypes.c_double, ctypes.c_double,
+            ctypes.c_double, ctypes.c_double, ctypes.c_double,
+            ctypes.c_double, ctypes.c_int32, ctypes.c_double, ctypes.c_double,
+        ]
+        self.lib.rust_evaluate_hft_scalp_tick.restype = HftTickExitC
 
         self.lib.rust_evaluate_l2_microstructure.argtypes = [
             ctypes.c_double, ctypes.c_double, ctypes.c_double, ctypes.c_double,

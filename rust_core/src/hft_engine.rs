@@ -1,0 +1,164 @@
+//! Solana & Cross-Chain Sub-Slot HFT Engine (`hft_engine.rs`):
+//! Exploits our Nuremberg server's 4.45ms proximity to Jito Frankfurt Block Engine
+//! and 29.8ms Helius `processed`-commitment WebSocket stream:
+//!   1. Slot-N+1 Cabal Lead-Lag Front-Runner: Enters within 1 Solana slot (~350ms) when
+//!      a tracked Cabal wallet + orderflow impulse hits a pre-cached safe pool, and sells
+//!      60% into the 15s–120s retail DexScreener copy-bot wave at +8.5% (`TP_HFT`).
+//!   2. Cross-Chain HL-to-Solana Impulse Guard: Uses 3-second SOL/BTC Perp L2 OBI & price
+//!      impulse from Hyperliquid WS to front-run on-chain Solana AMM repricing (ejecting
+//!      HFT scalps in 4.45ms via Jito Frankfurt when SOL Perp dumps <= -0.8% in 3s).
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct HftSignalDecisionC {
+    pub action_code: i32, // 0 = NO_SIGNAL, 1 = FIRE_JITO_SLOT0_BUY, 2 = CROSS_CHAIN_DUMP_VETO
+    pub bullet_usd: f64,
+    pub target_scalp_tp_px: f64,
+    pub hard_scalp_sl_px: f64,
+    pub max_hold_seconds: f64,
+    pub recommended_jito_tip_usd: f64,
+    pub impulse_score: f64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct HftTickExitC {
+    pub action_code: i32, // 0 = HOLD, 1 = HFT_WAVE_TP_60PCT, 2 = HFT_RUNNER_TRAIL_EXIT, 3 = HFT_CROSS_CHAIN_DUMP_EJECT, 4 = HFT_TIME_OR_SL_SCRATCH
+    pub fraction_to_sell: f64,
+    pub new_stop_loss_px: f64,
+    pub net_realized_pnl_usd: f64,
+    pub fee_and_jito_usd: f64,
+}
+
+pub fn evaluate_hft_slot0_entry(
+    spot_px_usd: f64,
+    pool_liquidity_usd: f64,
+    cabal_slots_delta: i32,       // Slots since lead Cabal wallet swap (<= 8 slots = 3.2s)
+    buy_sell_ratio_1m: f64,       // Short-window orderflow imbalance (>= 1.85x)
+    price_impulse_10s_pct: f64,   // 10-second price velocity (+0.8% to +6.5%)
+    sol_perp_3s_impulse_pct: f64, // Cross-chain SOL Perp 3s move from Hyperliquid WS
+    sol_perp_l2_obi: f64,         // Cross-chain SOL Perp L2 Orderbook Imbalance (-1.0 to +1.0)
+    is_pre_cached_safe: i32,      // 1 if Mint/Freeze/RugCheck already verified in RAM cache (0ms wait)
+    base_hft_bullet_usd: f64,
+) -> HftSignalDecisionC {
+    let zero = HftSignalDecisionC {
+        action_code: 0,
+        bullet_usd: 0.0,
+        target_scalp_tp_px: 0.0,
+        hard_scalp_sl_px: 0.0,
+        max_hold_seconds: 0.0,
+        recommended_jito_tip_usd: 0.0,
+        impulse_score: 0.0,
+    };
+
+    if is_pre_cached_safe == 0 || spot_px_usd <= 0.0 || pool_liquidity_usd < 120_000.0 {
+        return zero;
+    }
+
+    // Cross-Chain Lead-Lag Veto: If SOL Perp on Hyperliquid is dumping (<= -0.6% in 3s or OBI < -0.45),
+    // block any Solana DEX buy before the on-chain pool reprices downward!
+    if sol_perp_3s_impulse_pct <= -0.60 || sol_perp_l2_obi < -0.45 {
+        return HftSignalDecisionC {
+            action_code: 2,
+            ..zero
+        };
+    }
+
+    // Require Slot-0..8 Cabal trigger (<= 8 slots = 3.2s) + strong 1m buyer sweep (>= 1.85x)
+    // + early impulse (+0.6% to +6.5%, before the +15% retail DexScreener wave hits)
+    if cabal_slots_delta > 8 || buy_sell_ratio_1m < 1.85 || !(0.60..=6.50).contains(&price_impulse_10s_pct) {
+        return zero;
+    }
+
+    // Boost size when Cross-Chain SOL Perp OBI is simultaneously bullish (> +0.25)
+    let cross_chain_boost = if sol_perp_3s_impulse_pct >= 0.35 && sol_perp_l2_obi >= 0.25 {
+        1.25
+    } else {
+        1.00
+    };
+    let bullet = ((base_hft_bullet_usd * cross_chain_boost).clamp(110.0, 185.0) * 100.0).round() / 100.0;
+    let score = ((buy_sell_ratio_1m * 25.0) + (price_impulse_10s_pct * 6.0) + (sol_perp_l2_obi * 20.0)).clamp(50.0, 99.9);
+
+    HftSignalDecisionC {
+        action_code: 1,
+        bullet_usd: bullet,
+        target_scalp_tp_px: spot_px_usd * 1.085, // Sell 60% into the retail copy-wave at +8.5%
+        hard_scalp_sl_px: spot_px_usd * 0.962,   // Tight -3.8% HFT stop-loss
+        max_hold_seconds: 300.0,                 // 5-minute (300s) HFT time-stop if copy-wave doesn't arrive
+        recommended_jito_tip_usd: 0.18,          // Priority Frankfurt Jito bundle tip (~4.45ms)
+        impulse_score: (score * 10.0).round() / 10.0,
+    }
+}
+
+pub fn evaluate_hft_scalp_tick(
+    entry_px: f64,
+    cur_px: f64,
+    peak_px: f64,
+    cur_sl_px: f64,
+    remaining_cost_usd: f64,
+    pool_liquidity_usd: f64,
+    hold_seconds: f64,
+    max_hold_seconds: f64,
+    wave_tp_triggered: i32,
+    sol_perp_3s_impulse_pct: f64,
+    sol_perp_l2_obi: f64,
+) -> HftTickExitC {
+    let safe_entry = entry_px.max(1e-12);
+    let new_peak = peak_px.max(cur_px);
+    let gain = (cur_px - safe_entry) / safe_entry;
+    let peak_gain = (new_peak - safe_entry) / safe_entry;
+
+    // Ratchet stop to +1.8% guaranteed profit once scalp reaches +4.5%
+    let mut new_sl = if cur_sl_px > 0.0 { cur_sl_px } else { safe_entry * 0.962 };
+    if peak_gain >= 0.045 {
+        let lock_sl = safe_entry * 1.018;
+        if lock_sl > new_sl {
+            new_sl = lock_sl;
+        }
+    }
+
+    let mut action_code = 0;
+    let mut frac = 0.0;
+
+    // 1. Cross-Chain SOL Perp Dump Eject: If SOL Perp dumps <= -0.8% in 3s with toxic OBI < -0.55,
+    //    front-run the on-chain Solana AMM repricing and eject immediately via Jito Frankfurt!
+    if sol_perp_3s_impulse_pct <= -0.80 && sol_perp_l2_obi <= -0.55 {
+        action_code = 3;
+        frac = 1.0;
+    } else if wave_tp_triggered == 0 && gain >= 0.085 {
+        // 2. Sell 60% directly into the retail DexScreener copy-bot wave at +8.5%
+        action_code = 1;
+        frac = 0.60;
+        new_sl = new_sl.max(safe_entry * 1.025);
+    } else if wave_tp_triggered != 0 && ((new_peak - cur_px) / new_peak.max(1e-12)) >= 0.035 {
+        // 3. Trail remaining 40% runner with a tight -3.5% pullback from peak
+        action_code = 2;
+        frac = 1.0;
+    } else if cur_px <= new_sl || gain <= -0.038 || (hold_seconds >= max_hold_seconds && gain < 0.04) {
+        // 4. Tight -3.8% SL or 300s (5-minute) HFT Time-Stop Scratch
+        action_code = 4;
+        frac = 1.0;
+    }
+
+    let mut net_rpnl = 0.0;
+    let mut fee_usd = 0.0;
+    if action_code != 0 && frac > 0.0 {
+        let cost_sold = remaining_cost_usd * frac;
+        let gross_proc = cost_sold * (1.0 + gain);
+        let liq = pool_liquidity_usd.max(50_000.0);
+        let amm_impact = gross_proc / (2.0 * liq);
+        // Because HFT executes in Slot N+1 via 4.45ms Jito Frankfurt (selling INTO incoming retail buyers),
+        // adverse copy-race latency drift is only 18 bps instead of 65 bps!
+        fee_usd = ((gross_proc * (0.0030 + amm_impact + 0.0018) + 0.18) * 100.0).round() / 100.0;
+        let net_proc = (gross_proc - fee_usd).max(0.0);
+        net_rpnl = ((net_proc - cost_sold) * 100.0).round() / 100.0;
+    }
+
+    HftTickExitC {
+        action_code,
+        fraction_to_sell: frac,
+        new_stop_loss_px: new_sl,
+        net_realized_pnl_usd: net_rpnl,
+        fee_and_jito_usd: fee_usd,
+    }
+}

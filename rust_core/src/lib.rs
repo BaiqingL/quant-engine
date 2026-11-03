@@ -8,12 +8,14 @@
 //!   - `io_uring_writer`: Persistent thread-local Linux `io_uring` ring & atomic `/dev/shm` rename
 
 pub mod duality_sweep;
+pub mod hft_engine;
 pub mod io_uring_writer;
 pub mod orderbook;
 pub mod perp_engine;
 pub mod spot_engine;
 pub mod types;
 
+use hft_engine::{HftSignalDecisionC, HftTickExitC};
 use types::{
     AmmFillResultC, DualitySweepResultC, L2WalkResultC, LimitTickResultC, PerpEntryDecisionC,
     PerpTickResultC, SpotTickResultC,
@@ -116,6 +118,33 @@ pub extern "C" fn rust_compute_duality_sweep(
     duality_sweep::compute_duality_sweep(
         short_perps_count, total_perps_count, downswing_trigger_ratio, idle_perp_usd,
         idle_sol_spot_usd, idle_base_spot_usd, short_perp_notional_usd, dt_hours,
+    )
+}
+
+#[no_mangle]
+pub extern "C" fn rust_evaluate_hft_slot0_entry(
+    spot_px_usd: f64, pool_liquidity_usd: f64, cabal_slots_delta: i32,
+    buy_sell_ratio_1m: f64, price_impulse_10s_pct: f64, sol_perp_3s_impulse_pct: f64,
+    sol_perp_l2_obi: f64, is_pre_cached_safe: i32, base_hft_bullet_usd: f64,
+) -> HftSignalDecisionC {
+    hft_engine::evaluate_hft_slot0_entry(
+        spot_px_usd, pool_liquidity_usd, cabal_slots_delta, buy_sell_ratio_1m,
+        price_impulse_10s_pct, sol_perp_3s_impulse_pct, sol_perp_l2_obi,
+        is_pre_cached_safe, base_hft_bullet_usd,
+    )
+}
+
+#[no_mangle]
+pub extern "C" fn rust_evaluate_hft_scalp_tick(
+    entry_px: f64, cur_px: f64, peak_px: f64, cur_sl_px: f64,
+    remaining_cost_usd: f64, pool_liquidity_usd: f64, hold_seconds: f64,
+    max_hold_seconds: f64, wave_tp_triggered: i32, sol_perp_3s_impulse_pct: f64,
+    sol_perp_l2_obi: f64,
+) -> HftTickExitC {
+    hft_engine::evaluate_hft_scalp_tick(
+        entry_px, cur_px, peak_px, cur_sl_px, remaining_cost_usd, pool_liquidity_usd,
+        hold_seconds, max_hold_seconds, wave_tp_triggered, sol_perp_3s_impulse_pct,
+        sol_perp_l2_obi,
     )
 }
 

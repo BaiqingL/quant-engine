@@ -113,6 +113,28 @@ class MultiChainPushStreamer:
         self.last_flush_ts: float = time.time()
         self.last_spot_dex_push_ts: float = 0.0
         self.started_at: float = time.time()
+        self.sol_px_history: List[Any] = []
+        self.sol_perp_3s_impulse_pct: float = 0.0
+        self.sol_perp_l2_obi: float = 0.0
+
+    def _update_cross_chain_sol_impulse(self) -> None:
+        now = time.time()
+        sol_px = self.live_mids.get("SOL", 0.0)
+        if sol_px > 0.0:
+            self.sol_px_history.append((now, sol_px))
+            self.sol_px_history = [x for x in self.sol_px_history if (now - x[0]) <= 4.0]
+            if len(self.sol_px_history) >= 2:
+                old_px = self.sol_px_history[0][1]
+                self.sol_perp_3s_impulse_pct = round(((sol_px - old_px) / max(old_px, 1e-9)) * 100.0, 3)
+
+        sol_book = self.live_l2_books.get("SOL")
+        if sol_book:
+            lvls = sol_book.get("levels") or [[], []]
+            bids, asks = lvls[0] or [], lvls[1] or []
+            if bids and asks:
+                b_d = sum(float(x["px"]) * float(x["sz"]) for x in bids[:5])
+                a_d = sum(float(x["px"]) * float(x["sz"]) for x in asks[:5])
+                self.sol_perp_l2_obi = round((b_d - a_d) / max(b_d + a_d, 1e-9), 4)
 
     def _check_l2_fillable(self, coin: str, is_buy: bool, notional_usd: float) -> Dict[str, Any]:
         book = self.live_l2_books.get(coin)
@@ -263,6 +285,52 @@ class MultiChainPushStreamer:
                 pos["stage_2_peak_trail_82pct_triggered"] = True
             pos["stop_loss_35pct_px_usd"] = cur_sl_px
             changed = True
+
+            # HFT Sub-Slot & Cross-Chain Lead-Lag Check in Native Rust (`rust_evaluate_hft_scalp_tick`)
+            self._update_cross_chain_sol_impulse()
+            hold_secs = max(0.0, now - float(pos.get("opened_at_epoch") or now))
+            hft_res = self.rust_core.lib.rust_evaluate_hft_scalp_tick(
+                entry_px,
+                cur_px,
+                peak_px,
+                cur_sl_px,
+                float(pos["remaining_cost_usd"]),
+                liq_map.get(t_addr, float(pos.get("liquidity_usd") or 120000.0)),
+                hold_secs,
+                300.0,
+                1 if pos.get("hft_wave_tp_triggered") else 0,
+                self.sol_perp_3s_impulse_pct,
+                self.sol_perp_l2_obi,
+            )
+            if hft_res.action_code in (1, 3) and float(pos["remaining_cost_usd"]) >= 25.0:
+                frac_hft = float(hft_res.fraction_to_sell)
+                cost_sold = round(float(pos["remaining_cost_usd"]) * frac_hft, 2)
+                fee_u = round(hft_res.fee_and_jito_usd, 2)
+                pnl = round(hft_res.net_realized_pnl_usd, 2)
+                proceeds = round(cost_sold + pnl, 2)
+                if hft_res.action_code == 1:
+                    pos["hft_wave_tp_triggered"] = True
+                    pos["remaining_cost_usd"] = round(float(pos["remaining_cost_usd"]) - cost_sold, 2)
+                    act_label = "HFT_SLOT0_WAVE_TP_60PCT_AT_8_5PCT"
+                else:
+                    spot_positions.pop(t_addr, None)
+                    act_label = "HFT_CROSS_CHAIN_SOL_DUMP_FRONT_RUN_EJECT"
+                balances["spot_cash_usd"] = round(balances.get("spot_cash_usd", 0.0) + proceeds, 2)
+                balances["spot_invested_usd"] = round(max(0.0, balances.get("spot_invested_usd", 0.0) - cost_sold), 2)
+                balances["realized_pnl_usd"] = round(balances.get("realized_pnl_usd", 0.0) + pnl, 2)
+                state.setdefault("trade_log", []).append({
+                    "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                    "mode": state.get("mode", "PAPER"),
+                    "engine": "SPOT_ENGINE_HFT_JITO_FRA",
+                    "action": act_label,
+                    "symbol": pos.get("symbol"),
+                    "fee_paid_usd": fee_u,
+                    "realized_pnl_usd": pnl,
+                    "sol_perp_3s_impulse_pct": self.sol_perp_3s_impulse_pct,
+                    "sol_perp_l2_obi": self.sol_perp_l2_obi,
+                })
+                if hft_res.action_code == 3:
+                    continue
 
             # Check TP0 (+22% -> lock 40% into strength) and TP1 (+55% -> lock 50% of remaining) on real-time push
             if gain >= 0.22 and not pos.get("tp0_triggered"):
