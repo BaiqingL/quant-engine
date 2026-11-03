@@ -1,0 +1,8 @@
+__pycache__/
+*.py[cod]
+*$py.class
+.env
+rust_core/target/
+data/*.tmp
+data/*_cache.json
+data/portfolio_state_v1_backup.json

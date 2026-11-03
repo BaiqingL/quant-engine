@@ -1,0 +1,19 @@
+[package]
+name = "quantum_v5_core"
+version = "5.0.0"
+edition = "2021"
+description = "Native Rust V5.0 Strategy Core (R4 Regime Switcher, P7 Dual-Tranche Perps, S7 Cabal Spot, L2/AMM Liquidity Gates)"
+
+[lib]
+name = "quantum_v5_core"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "quantum-v5-cli"
+path = "src/main.rs"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true
