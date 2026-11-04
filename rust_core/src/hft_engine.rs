@@ -200,13 +200,13 @@ pub fn evaluate_l2_hft_entry(bp: &[f64], bs: &[f64], ap: &[f64], az: &[f64], old
     r.depth_usd = b+a;
     if !r.depth_usd.is_finite() || r.depth_usd <= 1000.0 { return crate::types::L2HftEntryC::default(); }
     r.obi_5 = (b-a)/(b+a);
-    let micro = (bs[0]*ap[0]+az[0]*bp[0])/(bs[0]+az[0]);
+    let micro = (b*ap[0]+a*bp[0])/(b+a);
     r.micro_edge_bps = (micro-r.mid)/r.mid*10000.0;
     if samples >= 2 && old_mid.is_finite() && old_mid > 0.0 { r.vel_8s_bps = (r.mid-old_mid)/old_mid*10000.0; }
     r.entry_fee = 0.14; // $200 margin * 4x * 1.5bps + $0.02
     let dir = if r.obi_5>0.0 {1.0} else {-1.0};
     r.tp_px = r.mid*(1.0+0.002*dir); r.sl_px=r.mid*(1.0-0.0015*dir);
-    if samples >= 3 && r.spread_bps <= 2.2 && r.depth_usd >= 25000.0 && r.obi_5.abs() >= 0.55 && r.obi_5*r.vel_8s_bps > 0.0 && (2.5..=35.0).contains(&r.vel_8s_bps.abs()) && r.obi_5*r.micro_edge_bps > 0.0 {
+    if samples >= 3 && r.spread_bps <= 2.5 && r.depth_usd >= 8000.0 && r.obi_5.abs() >= 0.52 && r.obi_5*r.vel_8s_bps > 0.0 && (2.0..=35.0).contains(&r.vel_8s_bps.abs()) && r.obi_5*r.micro_edge_bps > 0.0 {
         r.action_code = if dir > 0.0 {1} else {-1};
         r.score = ((r.obi_5.abs()*65.0+r.vel_8s_bps.abs()*2.5+r.micro_edge_bps.abs()*15.0)*10.0).round()/10.0;
         r.score=r.score.min(99.9);
