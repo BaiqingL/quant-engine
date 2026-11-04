@@ -9,6 +9,8 @@ Real-Time Non-Blocking Telegram Trade Notifier & Interactive Command Bot (@defi_
 import json
 import os
 import threading
+import queue
+import logging
 import time
 from typing import Any, Callable, Dict, Optional, Tuple
 
@@ -94,6 +96,21 @@ class TelegramTradeNotifier:
     def __init__(self, session: Optional[HttpSession] = None) -> None:
         self.session = session or HttpSession()
         self.last_update_id: int = 0
+        self._notifications = queue.Queue(maxsize=512)
+        self.dropped_notifications = 0
+        self._worker = threading.Thread(target=self._notification_worker, daemon=True,
+                                        name="telegram-notifications")
+        self._worker.start()
+
+    def _notification_worker(self):
+        while True:
+            msg = self._notifications.get()
+            try:
+                self.send_message_sync(msg)
+            except Exception:
+                logging.getLogger(__name__).exception("Notification delivery failed")
+            finally:
+                self._notifications.task_done()
 
     def _get_credentials(self) -> Tuple[str, str]:
         env_map = load_env_vars()
@@ -373,10 +390,10 @@ class TelegramTradeNotifier:
         msg = self.format_trade_message(entry)
         if not msg:
             return
-        token, chat_id = self._get_credentials()
-        if not token or not chat_id:
-            return
-        threading.Thread(target=self.send_message_to_chat, args=(token, chat_id, msg), daemon=True).start()
+        try:
+            self._notifications.put_nowait(msg)
+        except queue.Full:
+            self.dropped_notifications += 1
 
 
 default_telegram_notifier = TelegramTradeNotifier()

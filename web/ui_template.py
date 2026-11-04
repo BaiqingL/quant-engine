@@ -431,7 +431,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         <button class="tab-btn active" onclick="showTab('overview', this)">Overview</button>
         <button class="tab-btn" onclick="showTab('perps', this)">Perps Engine <span class="tab-cnt" id="tab-perp-cnt">0</span></button>
         <button class="tab-btn" onclick="showTab('spot', this)">Spot Swing <span class="tab-cnt" id="tab-spot-cnt">0</span></button>
-        <button class="tab-btn" onclick="showTab('hft', this)">Solana HFT <span class="tab-cnt" id="tab-hft-cnt">0</span></button>
+        <button class="tab-btn" onclick="showTab('hft', this)">HFT <span class="tab-cnt" id="tab-hft-cnt">0</span></button>
         <button class="tab-btn" onclick="showTab('trades', this)">Trade Log <span class="tab-cnt" id="tab-trade-cnt">0</span></button>
       </div>
     </div>
@@ -456,6 +456,48 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
               </tr>
             </thead>
             <tbody id="pods-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+      <div class="section-title" style="margin-top:24px;">Live HFT &amp; Execution <span id="hft-refresh-status" role="status" style="font-size:12px;color:var(--muted);">Connecting…</span></div>
+      <div class="card" style="margin-bottom:16px;">
+        <div class="section-title">Live HFT Trades — Solana &amp; Hyperliquid L2</div>
+        <div style="overflow-x:auto;">
+          <table>
+            <thead>
+              <tr>
+                <th>Symbol</th>
+                <th>Bullet Cost</th>
+                <th>Entry Price</th>
+                <th>Current Price</th>
+                <th>Dynamic Wave TP</th>
+                <th>Dynamic Stop Loss</th>
+                <th>Gain %</th>
+                <th>Hold Progress</th>
+                <th>Impulse Score</th>
+                <th>Unrealized PnL</th>
+              </tr>
+            </thead>
+            <tbody id="overview-hft-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+      <div class="card">
+        <div class="section-title">HFT Executions — Entries, Partial TPs &amp; Completed Exits</div>
+        <div style="overflow-x:auto;">
+          <table>
+            <thead>
+              <tr>
+                <th>Time (UTC)</th>
+                <th>Symbol</th>
+                <th>Execution Action</th>
+                <th>Bullet / Entry</th>
+                <th>Hold Time</th>
+                <th>Execution Fee</th>
+                <th>Net Realized PnL</th>
+              </tr>
+            </thead>
+            <tbody id="overview-hft-history-tbody"></tbody>
           </table>
         </div>
       </div>
@@ -553,7 +595,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
     <!-- Tab 4: Solana HFT Engine -->
     <section id="tab-hft" class="tab-panel">
       <div class="card" style="margin-bottom:16px;">
-        <div class="section-title">Open Solana Sub-Slot HFT Scalps (Jito Frankfurt 4.45ms · Dynamic Wave TP · 900s Max Hold)</div>
+        <div class="section-title">Live HFT Trades — Solana &amp; Hyperliquid L2</div>
         <div style="overflow-x:auto;">
           <table>
             <thead>
@@ -575,7 +617,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         </div>
       </div>
       <div class="card">
-        <div class="section-title">Completed Solana HFT Scalp Executions (Entries, +8.5% Wave TPs &amp; Runner Exits)</div>
+        <div class="section-title">HFT Executions — Entries, Partial TPs &amp; Completed Exits</div>
         <div style="overflow-x:auto;">
           <table>
             <thead>
@@ -585,7 +627,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
                 <th>Execution Action</th>
                 <th>Bullet / Entry</th>
                 <th>Hold Time</th>
-                <th>LP + Jito Fee</th>
+                <th>Execution Fee</th>
                 <th>Net Realized PnL</th>
               </tr>
             </thead>
@@ -952,11 +994,76 @@ function hideChartPointer() {
   });
 })();
 
+function escapeHtml(value) {
+  return String(value ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;'}[c]));
+}
+function isHftEntry(action) {
+  return /(?:^|_)(BUY|LONG|SHORT)(?:_|$)/.test(String(action || ''));
+}
+function renderHftPositions(hfts) {
+  return hfts.length ? hfts.map(h => {
+      const up = Number(h.unrealized_pnl_usd || 0);
+      const holdSec = Math.round(Number(h.hold_seconds || 0));
+      const maxHold = Number(h.max_hold_seconds || 900);
+      const holdPct = Math.max(2, Math.min(100, Math.round((holdSec / maxHold) * 100)));
+      const barCol = holdPct > 80 ? 'var(--amber)' : 'var(--green)';
+      const imp = Number(h.impulse_score ?? 0);
+      const impClass = imp >= 80 ? 'badge-green' : 'badge-blue';
+      return `<tr>
+        <td class="mono"><b>${escapeHtml(h.symbol || h.coin || '-')}</b></td>
+        <td class="mono">${fmtUsd(h.remaining_cost_usd)}</td>
+        <td class="mono">$${h.entry_px_usd}</td>
+        <td class="mono">$${h.current_px_usd}</td>
+        <td class="mono pos">$${h.target_wave_tp_px_usd}</td>
+        <td class="mono neg">$${h.stop_loss_px_usd}</td>
+        <td class="mono ${h.gain_pct >= 0 ? 'pos' : 'neg'}">${h.gain_pct}%</td>
+        <td class="mono">
+          <div class="prog-cell">
+            <span>${holdSec}s / ${maxHold}s</span>
+            <div class="prog-track"><div class="prog-fill" style="width:${holdPct}%;background:${barCol};"></div></div>
+          </div>
+        </td>
+        <td><span class="badge ${impClass} mono">${imp.toFixed(1)}</span></td>
+        <td class="mono ${up >= 0 ? 'pos' : 'neg'}"><b>${fmtUsd(up, true)}</b></td>
+      </tr>`;
+    }).join('') : '<tr><td colspan="10" style="color:#a1a1aa;text-align:center;">No open HFT trades — monitoring Solana and Hyperliquid L2</td></tr>';
+}
+
+function renderHftHistory(hftTrades) {
+  return hftTrades.length ? hftTrades.map(t => {
+      const isBuy = isHftEntry(t.action);
+      const actBadge = isBuy ? 'badge-blue' : (Number(t.realized_pnl_usd || 0) >= 0 ? 'badge-green' : 'badge-red');
+      const bulletOrEntry = isBuy
+        ? `${fmtUsd(t.bullet_usd ?? 0)} @ $${t.entry_px_usd || '-'} (Score ${t.impulse_score ?? '-'})`
+        : (t.proceeds_usd != null ? `Proceeds: ${fmtUsd(t.proceeds_usd)}` : 'Wave / Runner Exit');
+      const holdStr = t.hold_seconds != null ? `${Number(t.hold_seconds).toFixed(1)}s` : (isBuy ? 'Entry' : '-');
+      const fp = t.fee_paid_usd != null ? ('-' + fmtUsd(t.fee_paid_usd)) : '-';
+      const rp = isBuy ? 'Entry' : (t.realized_pnl_usd != null ? fmtUsd(t.realized_pnl_usd, true) : '-');
+      const rpClass = t.realized_pnl_usd == null ? '' : (Number(t.realized_pnl_usd) >= 0 ? 'pos' : 'neg');
+      return `<tr>
+        <td class="mono">${escapeHtml((t.timestamp || '').replace('T', ' ').replace('Z', ''))}</td>
+        <td class="mono"><b>${escapeHtml(t.symbol || t.coin || '-')}</b></td>
+        <td><span class="badge ${actBadge} mono">${escapeHtml(t.action)}</span></td>
+        <td class="mono">${bulletOrEntry}</td>
+        <td class="mono">${holdStr}</td>
+        <td class="mono neg">${fp}</td>
+        <td class="mono ${rpClass}"><b>${rp}</b></td>
+      </tr>`;
+    }).join('') : '<tr><td colspan="7" style="color:#a1a1aa;text-align:center;">No HFT scalps executed yet in this session</td></tr>';
+}
+
+let refreshInFlight = false;
+let lastChartSnapshot = null;
 async function refresh() {
+  if (refreshInFlight) return;
+  refreshInFlight = true;
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 8000);
   try {
     const url = window.location.pathname.startsWith('/sleeves') ? '/sleeves/api/status' : '/api/v5/status';
-    const res = await fetch(url, {credentials: 'same-origin'});
+    const res = await fetch(url, {credentials: 'same-origin', signal: controller.signal});
     if (res.status === 401) { window.location.reload(); return; }
+    if (!res.ok) throw new Error(`Status HTTP ${res.status}`);
     const d = await res.json();
 
     const eq = Number(d.total_equity_usd || 15000);
@@ -1011,39 +1118,43 @@ async function refresh() {
     document.getElementById('tab-hft-cnt').textContent = hfts.length > 0 ? `${hfts.length} Open` : (hftTrades.length > 0 ? `${hftTrades.length} Fills` : '0');
     document.getElementById('tab-trade-cnt').textContent = allTrades.length;
 
-    rawEquityHistory = d.equity_history || [];
-    renderChart(rawEquityHistory);
+    const chartSnapshot = JSON.stringify(d.equity_history || []);
+    if (chartSnapshot !== lastChartSnapshot) {
+      rawEquityHistory = d.equity_history || [];
+      renderChart(rawEquityHistory);
+      lastChartSnapshot = chartSnapshot;
+    }
 
     document.getElementById('pods-tbody').innerHTML = pods.map(p => {
       const np = Number(p.net_pnl_usd || 0);
       const rp = Number(p.realized_pnl_usd || 0);
       const up = Number(p.unrealized_pnl_usd || 0);
       return `<tr>
-        <td><b>${p.short_name}</b></td>
-        <td>${p.market}</td>
-        <td class="mono">${fmtUsd(p.allocated_capital_usd)}</td>
-        <td class="mono">${fmtUsd(p.current_equity_usd)}</td>
-        <td class="mono ${rp >= 0 ? 'pos' : 'neg'}">${fmtUsd(rp, true)}</td>
-        <td class="mono ${up >= 0 ? 'pos' : 'neg'}">${fmtUsd(up, true)}</td>
-        <td class="mono neg">-${fmtUsd(p.fees_paid_usd)}</td>
-        <td class="mono ${np >= 0 ? 'pos' : 'neg'}"><b>${fmtUsd(np, true)}</b></td>
-        <td class="mono">${p.open_positions_count}</td>
+        <td><b>${escapeHtml(p.short_name)}</b></td>
+        <td>${escapeHtml(p.market)}</td>
+        <td class="mono">${escapeHtml(fmtUsd(p.allocated_capital_usd))}</td>
+        <td class="mono">${escapeHtml(fmtUsd(p.current_equity_usd))}</td>
+        <td class="mono ${escapeHtml(rp >= 0 ? 'pos' : 'neg')}">${escapeHtml(fmtUsd(rp, true))}</td>
+        <td class="mono ${escapeHtml(up >= 0 ? 'pos' : 'neg')}">${escapeHtml(fmtUsd(up, true))}</td>
+        <td class="mono neg">-${escapeHtml(fmtUsd(p.fees_paid_usd))}</td>
+        <td class="mono ${escapeHtml(np >= 0 ? 'pos' : 'neg')}"><b>${escapeHtml(fmtUsd(np, true))}</b></td>
+        <td class="mono">${escapeHtml(p.open_positions_count)}</td>
       </tr>`;
     }).join('');
 
     document.getElementById('perps-tbody').innerHTML = perps.length ? perps.map(p => {
       const up = Number(p.unrealized_pnl_usd || 0);
       return `<tr>
-        <td class="mono"><b>${p.coin}</b></td>
-        <td><span class="badge ${p.side === 'LONG' ? 'badge-green' : 'badge-red'}">${p.side}</span></td>
-        <td class="mono">${p.leverage}x</td>
-        <td class="mono">${fmtUsd(p.margin_usd)}</td>
-        <td class="mono">${fmtUsd(p.notional_usd)}</td>
-        <td class="mono">$${p.entry_px}</td>
-        <td class="mono">$${p.mark_px}</td>
-        <td class="mono">$${p.stop_loss_px || '-'}</td>
-        <td class="mono">$${p.tp1_50pct_at_2_2_atr_px || '-'}</td>
-        <td class="mono ${up >= 0 ? 'pos' : 'neg'}"><b>${fmtUsd(up, true)} (${p.margin_roi_pct}%)</b></td>
+        <td class="mono"><b>${escapeHtml(p.coin)}</b></td>
+        <td><span class="badge ${escapeHtml(p.side === 'LONG' ? 'badge-green' : 'badge-red')}">${escapeHtml(p.side)}</span></td>
+        <td class="mono">${escapeHtml(p.leverage)}x</td>
+        <td class="mono">${escapeHtml(fmtUsd(p.margin_usd))}</td>
+        <td class="mono">${escapeHtml(fmtUsd(p.notional_usd))}</td>
+        <td class="mono">$${escapeHtml(p.entry_px)}</td>
+        <td class="mono">$${escapeHtml(p.mark_px)}</td>
+        <td class="mono">$${escapeHtml(p.stop_loss_px || '-')}</td>
+        <td class="mono">$${escapeHtml(p.tp1_50pct_at_2_2_atr_px || '-')}</td>
+        <td class="mono ${escapeHtml(up >= 0 ? 'pos' : 'neg')}"><b>${escapeHtml(fmtUsd(up, true))} (${escapeHtml(p.margin_roi_pct)}%)</b></td>
       </tr>`;
     }).join('') : '<tr><td colspan="10" style="color:#a1a1aa;text-align:center;">No open perp positions</td></tr>';
 
@@ -1051,34 +1162,34 @@ async function refresh() {
       const expMin = Number(l.expires_in_minutes ?? 75);
       const expPct = Math.max(4, Math.min(100, Math.round((expMin / 75) * 100)));
       return `<tr>
-        <td class="mono"><b>${l.coin}</b></td>
-        <td><span class="badge ${l.side === 'LONG' ? 'badge-green' : 'badge-red'}">${l.side}</span></td>
-        <td class="mono">$${l.limit_px}</td>
-        <td class="mono">$${l.current_mark_px}</td>
-        <td class="mono">${fmtUsd(l.margin_usd)}</td>
+        <td class="mono"><b>${escapeHtml(l.coin)}</b></td>
+        <td><span class="badge ${escapeHtml(l.side === 'LONG' ? 'badge-green' : 'badge-red')}">${escapeHtml(l.side)}</span></td>
+        <td class="mono">$${escapeHtml(l.limit_px)}</td>
+        <td class="mono">$${escapeHtml(l.current_mark_px)}</td>
+        <td class="mono">${escapeHtml(fmtUsd(l.margin_usd))}</td>
         <td class="mono">
           <div class="prog-cell">
-            <span>${expMin}m</span>
-            <div class="prog-track"><div class="prog-fill" style="width:${expPct}%;background:var(--blue);"></div></div>
+            <span>${escapeHtml(expMin)}m</span>
+            <div class="prog-track"><div class="prog-fill" style="width:${escapeHtml(expPct)}%;background:var(--blue);"></div></div>
           </div>
         </td>
-        <td>${l.copied_from_label || ''}</td>
+        <td>${escapeHtml(l.copied_from_label || '')}</td>
       </tr>`;
     }).join('') : '<tr><td colspan="7" style="color:#a1a1aa;text-align:center;">No resting limit orders</td></tr>';
 
     document.getElementById('spot-tbody').innerHTML = spots.length ? spots.map(s => {
       const up = Number(s.unrealized_pnl_usd || 0);
       return `<tr>
-        <td class="mono"><b>${s.symbol}</b></td>
-        <td><span class="badge">${(s.chain || '').toUpperCase()}</span></td>
-        <td class="mono">${fmtUsd(s.remaining_cost_usd)}</td>
-        <td class="mono">$${s.entry_px_usd}</td>
-        <td class="mono">$${s.current_px_usd}</td>
-        <td class="mono ${s.gain_pct >= 0 ? 'pos' : 'neg'}">${s.gain_pct}%</td>
-        <td class="mono">${s.peak_gain_pct}%</td>
-        <td class="mono">${s.hold_hours}h</td>
-        <td class="mono">${fmtUsd(s.liquidity_usd)}</td>
-        <td class="mono ${up >= 0 ? 'pos' : 'neg'}"><b>${fmtUsd(up, true)}</b></td>
+        <td class="mono"><b>${escapeHtml(s.symbol)}</b></td>
+        <td><span class="badge">${escapeHtml((s.chain || '').toUpperCase())}</span></td>
+        <td class="mono">${escapeHtml(fmtUsd(s.remaining_cost_usd))}</td>
+        <td class="mono">$${escapeHtml(s.entry_px_usd)}</td>
+        <td class="mono">$${escapeHtml(s.current_px_usd)}</td>
+        <td class="mono ${escapeHtml(s.gain_pct >= 0 ? 'pos' : 'neg')}">${escapeHtml(s.gain_pct)}%</td>
+        <td class="mono">${escapeHtml(s.peak_gain_pct)}%</td>
+        <td class="mono">${escapeHtml(s.hold_hours)}h</td>
+        <td class="mono">${escapeHtml(fmtUsd(s.liquidity_usd))}</td>
+        <td class="mono ${escapeHtml(up >= 0 ? 'pos' : 'neg')}"><b>${escapeHtml(fmtUsd(up, true))}</b></td>
       </tr>`;
     }).join('') : '<tr><td colspan="10" style="color:#a1a1aa;text-align:center;">No open spot positions (Cash swept in Kamino USDC yield)</td></tr>';
 
@@ -1086,67 +1197,29 @@ async function refresh() {
       const expMin = Number(l.expires_in_minutes ?? 45);
       const expPct = Math.max(4, Math.min(100, Math.round((expMin / 45) * 100)));
       return `<tr>
-        <td class="mono"><b>${l.symbol}</b></td>
-        <td><span class="badge">${(l.chain || '').toUpperCase()}</span></td>
-        <td class="mono">$${l.limit_entry_px_usd}</td>
-        <td class="mono">$${l.current_px_usd}</td>
-        <td class="mono">${fmtUsd(l.s6_dynamic_bullet_usd)}</td>
+        <td class="mono"><b>${escapeHtml(l.symbol)}</b></td>
+        <td><span class="badge">${escapeHtml((l.chain || '').toUpperCase())}</span></td>
+        <td class="mono">$${escapeHtml(l.limit_entry_px_usd)}</td>
+        <td class="mono">$${escapeHtml(l.current_px_usd)}</td>
+        <td class="mono">${escapeHtml(fmtUsd(l.s6_dynamic_bullet_usd))}</td>
         <td class="mono">
           <div class="prog-cell">
-            <span>${expMin}m</span>
-            <div class="prog-track"><div class="prog-fill" style="width:${expPct}%;background:var(--blue);"></div></div>
+            <span>${escapeHtml(expMin)}m</span>
+            <div class="prog-track"><div class="prog-fill" style="width:${escapeHtml(expPct)}%;background:var(--blue);"></div></div>
           </div>
         </td>
       </tr>`;
     }).join('') : '<tr><td colspan="6" style="color:#a1a1aa;text-align:center;">No resting spot limits</td></tr>';
 
-    document.getElementById('hft-tbody').innerHTML = hfts.length ? hfts.map(h => {
-      const up = Number(h.unrealized_pnl_usd || 0);
-      const holdSec = Math.round(Number(h.hold_seconds || 0));
-      const maxHold = Number(h.max_hold_seconds || 900);
-      const holdPct = Math.max(2, Math.min(100, Math.round((holdSec / maxHold) * 100)));
-      const barCol = holdPct > 80 ? 'var(--amber)' : 'var(--green)';
-      const imp = Number(h.impulse_score || 85);
-      const impClass = imp >= 80 ? 'badge-green' : 'badge-blue';
-      return `<tr>
-        <td class="mono"><b>${h.symbol}</b></td>
-        <td class="mono">${fmtUsd(h.remaining_cost_usd)}</td>
-        <td class="mono">$${h.entry_px_usd}</td>
-        <td class="mono">$${h.current_px_usd}</td>
-        <td class="mono pos">$${h.target_wave_tp_px_usd}</td>
-        <td class="mono neg">$${h.stop_loss_px_usd}</td>
-        <td class="mono ${h.gain_pct >= 0 ? 'pos' : 'neg'}">${h.gain_pct}%</td>
-        <td class="mono">
-          <div class="prog-cell">
-            <span>${holdSec}s / ${maxHold}s</span>
-            <div class="prog-track"><div class="prog-fill" style="width:${holdPct}%;background:${barCol};"></div></div>
-          </div>
-        </td>
-        <td><span class="badge ${impClass} mono">${imp.toFixed(1)}</span></td>
-        <td class="mono ${up >= 0 ? 'pos' : 'neg'}"><b>${fmtUsd(up, true)}</b></td>
-      </tr>`;
-    }).join('') : '<tr><td colspan="10" style="color:#a1a1aa;text-align:center;">No open scalp right now — scanning live 5m Solana OFI impulses (completed scalps shown below)</td></tr>';
+    const renderHftPositionsHtml = renderHftPositions(hfts);
+    for (const id of ['hft-tbody', 'overview-hft-tbody']) {
+      document.getElementById(id).innerHTML = renderHftPositionsHtml;
+    }
 
-    document.getElementById('hft-history-tbody').innerHTML = hftTrades.length ? hftTrades.map(t => {
-      const isBuy = String(t.action || '').includes('BUY');
-      const actBadge = isBuy ? 'badge-blue' : (Number(t.realized_pnl_usd || 0) >= 0 ? 'badge-green' : 'badge-red');
-      const bulletOrEntry = isBuy
-        ? `${fmtUsd(t.bullet_usd || 140)} @ $${t.entry_px_usd || '-'} (Score ${t.impulse_score || '-'})`
-        : (t.proceeds_usd != null ? `Proceeds: ${fmtUsd(t.proceeds_usd)}` : 'Wave / Runner Exit');
-      const holdStr = t.hold_seconds != null ? `${Number(t.hold_seconds).toFixed(1)}s` : 'Slot-0 Entry';
-      const fp = t.fee_paid_usd != null ? ('-' + fmtUsd(t.fee_paid_usd)) : '-';
-      const rp = t.realized_pnl_usd != null ? fmtUsd(t.realized_pnl_usd, true) : 'Entry';
-      const rpClass = t.realized_pnl_usd == null ? '' : (Number(t.realized_pnl_usd) >= 0 ? 'pos' : 'neg');
-      return `<tr>
-        <td class="mono">${(t.timestamp || '').replace('T', ' ').replace('Z', '')}</td>
-        <td class="mono"><b>${t.symbol || '-'}</b></td>
-        <td><span class="badge ${actBadge} mono">${t.action || ''}</span></td>
-        <td class="mono">${bulletOrEntry}</td>
-        <td class="mono">${holdStr}</td>
-        <td class="mono neg">${fp}</td>
-        <td class="mono ${rpClass}"><b>${rp}</b></td>
-      </tr>`;
-    }).join('') : '<tr><td colspan="7" style="color:#a1a1aa;text-align:center;">No HFT scalps executed yet in this session</td></tr>';
+    const renderHftHistoryHtml = renderHftHistory(hftTrades);
+    for (const id of ['hft-history-tbody', 'overview-hft-history-tbody']) {
+      document.getElementById(id).innerHTML = renderHftHistoryHtml;
+    }
 
     const trades = (d.recent_trades || []).slice().reverse();
     document.getElementById('trades-tbody').innerHTML = trades.length ? trades.map(t => {
@@ -1156,16 +1229,23 @@ async function refresh() {
       const engLabel = String(t.engine || '').includes('PERP') ? 'PERP_ENGINE' : (String(t.engine || '').includes('SPOT') ? 'SPOT_ENGINE' : (t.engine || ''));
       const detailStr = t.reason || t.copied_from || (t.hold_seconds != null ? `Hold: ${t.hold_seconds}s` : (t.impulse_score != null ? `Bullet: ${fmtUsd(t.bullet_usd || 140)} · Score: ${t.impulse_score}` : (t.limit_px != null ? `Limit: $${t.limit_px}` : '')));
       return `<tr>
-        <td class="mono">${(t.timestamp || '').replace('T', ' ').replace('Z', '')}</td>
-        <td><span class="badge">${engLabel}</span></td>
-        <td class="mono">${t.action || ''}</td>
-        <td class="mono"><b>${asset}</b></td>
-        <td class="mono neg">${fp}</td>
-        <td class="mono ${Number(t.realized_pnl_usd || 0) >= 0 ? 'pos' : 'neg'}">${rp}</td>
-        <td>${detailStr}</td>
+        <td class="mono">${escapeHtml((t.timestamp || '').replace('T', ' ').replace('Z', ''))}</td>
+        <td><span class="badge">${escapeHtml(engLabel)}</span></td>
+        <td class="mono">${escapeHtml(t.action || '')}</td>
+        <td class="mono"><b>${escapeHtml(asset)}</b></td>
+        <td class="mono neg">${escapeHtml(fp)}</td>
+        <td class="mono ${escapeHtml(Number(t.realized_pnl_usd || 0) >= 0 ? 'pos' : 'neg')}">${escapeHtml(rp)}</td>
+        <td>${escapeHtml(detailStr)}</td>
       </tr>`;
     }).join('') : '<tr><td colspan="7" style="color:#a1a1aa;text-align:center;">Clean slate — waiting for next trade execution</td></tr>';
-  } catch (e) {}
+    document.getElementById('hft-refresh-status').textContent = `Updated ${new Date().toLocaleTimeString()}`;
+  } catch (e) {
+    document.getElementById('hft-refresh-status').textContent = 'Refresh failed — showing last snapshot';
+    console.warn('Dashboard refresh failed', e);
+  } finally {
+    clearTimeout(timeout);
+    refreshInFlight = false;
+  }
 }
 
 async function logout() {
@@ -1176,7 +1256,7 @@ async function logout() {
 }
 
 refresh();
-setInterval(refresh, 5000);
+setInterval(refresh, 1000);
 </script>
 </body>
 </html>"""

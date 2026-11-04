@@ -9,7 +9,7 @@
 //!      HFT scalps in 4.45ms via Jito Frankfurt when SOL Perp dumps <= -0.8% in 3s).
 
 #[repr(C)]
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct HftSignalDecisionC {
     pub action_code: i32, // 0 = NO_SIGNAL, 1 = FIRE_JITO_SLOT0_BUY, 2 = CROSS_CHAIN_DUMP_VETO
     pub bullet_usd: f64,
@@ -21,7 +21,7 @@ pub struct HftSignalDecisionC {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct HftTickExitC {
     pub action_code: i32, // 0 = HOLD, 1 = HFT_WAVE_TP_60PCT, 2 = HFT_RUNNER_TRAIL_EXIT, 3 = HFT_CROSS_CHAIN_DUMP_EJECT, 4 = HFT_TIME_OR_SL_SCRATCH
     pub fraction_to_sell: f64,
@@ -117,6 +117,13 @@ pub fn evaluate_hft_scalp_tick(
     sol_perp_3s_impulse_pct: f64,
     sol_perp_l2_obi: f64,
 ) -> HftTickExitC {
+    // -9 rejects malformed observations; callers must preserve position state.
+    if [entry_px, cur_px, peak_px, cur_sl_px, remaining_cost_usd, pool_liquidity_usd, hold_seconds, max_hold_seconds, sol_perp_3s_impulse_pct, sol_perp_l2_obi].iter().any(|v| !v.is_finite())
+        || [entry_px, cur_px, peak_px, remaining_cost_usd, pool_liquidity_usd, max_hold_seconds].iter().any(|v| *v <= 0.0)
+        || hold_seconds < 0.0 || cur_sl_px < 0.0 || sol_perp_l2_obi.abs() > 1.0 {
+        return HftTickExitC { action_code: -9, ..Default::default() };
+    }
+
     let safe_entry = entry_px.max(1e-12);
     let new_peak = peak_px.max(cur_px);
     let gain = (cur_px - safe_entry) / safe_entry;

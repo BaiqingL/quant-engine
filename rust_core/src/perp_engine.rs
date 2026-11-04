@@ -22,6 +22,13 @@ pub fn evaluate_perp_entry(
     volume_24h_usd: f64,
     base_margin_usd: f64,
 ) -> PerpEntryDecisionC {
+    // -9 rejects malformed observations; callers must preserve position state.
+    if [mark_px, whale_vwap_px, pf_consensus_ratio, opp_side_loser_usd, funding_annual_pct, atr_14h_pct, open_interest_usd, volume_24h_usd, base_margin_usd].iter().any(|v| !v.is_finite())
+        || [mark_px, whale_vwap_px, atr_14h_pct, open_interest_usd, volume_24h_usd, base_margin_usd].iter().any(|v| *v <= 0.0)
+        || ![-1, 1].contains(&side_sign) || !(0.0..=1.0).contains(&pf_consensus_ratio) || opp_side_loser_usd < 0.0 {
+        return PerpEntryDecisionC { action_code: -9, ..Default::default() };
+    }
+
     let zero = PerpEntryDecisionC {
         action_code: 0,
         leverage: 0.0,
@@ -116,6 +123,13 @@ pub fn evaluate_perp_tick(
     taker_fee_bps: f64,
     latency_drift_bps: f64,
 ) -> PerpTickResultC {
+    // -9 rejects malformed observations; callers must preserve position state.
+    if [entry_px, mark_px, prev_peak_favor_px, cur_stop_loss_px, tp1_px, breakeven_px, tp2_px, margin_usd, leverage, hourly_atr_pct, hold_hours, taker_fee_bps, latency_drift_bps].iter().any(|v| !v.is_finite())
+        || [entry_px, mark_px, prev_peak_favor_px, margin_usd, leverage, hourly_atr_pct].iter().any(|v| *v <= 0.0)
+        || ![-1, 1].contains(&side_sign) || [cur_stop_loss_px, tp1_px, breakeven_px, tp2_px, hold_hours, taker_fee_bps, latency_drift_bps].iter().any(|v| *v < 0.0) {
+        return PerpTickResultC { action_code: -9, ..Default::default() };
+    }
+
     let dir = if side_sign >= 0 { 1.0 } else { -1.0 };
     let safe_entry = entry_px.max(1e-9);
     let price_chg_pct = ((mark_px - safe_entry) / safe_entry) * dir;
@@ -264,6 +278,13 @@ pub fn evaluate_perp_limit(
     leverage: f64,
     maker_fee_bps: f64,
 ) -> LimitTickResultC {
+    // -9 rejects malformed observations; callers must preserve position state.
+    if [limit_px, mark_px, prev_best_favorable_px, tp1_px, age_seconds, ttl_seconds, max_runaway_cancel_pct, max_gap_overshoot_pct, margin_usd, leverage, maker_fee_bps].iter().any(|v| !v.is_finite())
+        || [limit_px, mark_px, prev_best_favorable_px, ttl_seconds, max_runaway_cancel_pct, max_gap_overshoot_pct, margin_usd, leverage].iter().any(|v| *v <= 0.0)
+        || ![-1, 1].contains(&side_sign) || [tp1_px, age_seconds, maker_fee_bps].iter().any(|v| *v < 0.0) {
+        return LimitTickResultC { action_code: -9, ..Default::default() };
+    }
+
     let dir = if side_sign >= 0 { 1.0 } else { -1.0 };
     let best_fav = if side_sign >= 0 {
         prev_best_favorable_px.max(mark_px)

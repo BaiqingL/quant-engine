@@ -247,6 +247,11 @@ class HttpSession:
                 self._close_quietly(conn)
                 raise
 
+        except Exception:
+            # IncompleteRead and other protocol failures must not leak sockets.
+            self._close_quietly(conn)
+            raise
+
         self._record_latency(host, rtt_ms)
         resp_headers = {k.lower(): v for k, v in resp.getheaders()}
         conn_hdr = resp_headers.get("connection", "").lower()

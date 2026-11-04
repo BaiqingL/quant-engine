@@ -1,7 +1,7 @@
 //! C-compatible FFI structs (`#[repr(C)]`) shared between Rust and Python (`ctypes`).
 
 #[repr(C)]
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct PerpEntryDecisionC {
     pub action_code: i32, // 0 = REJECT, 1 = IMMEDIATE_FILL, 2 = QUEUE_RESTING_LIMIT
     pub leverage: f64,
@@ -16,7 +16,7 @@ pub struct PerpEntryDecisionC {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct PerpTickResultC {
     pub action_code: i32, // 0 = HOLD, 1 = STEP1_RATCHET, 2 = TP1_TRIM_50PCT, 3 = CLOSE_SL, 4 = CLOSE_TP2, 5 = CLOSE_STALE_10H
     pub unrealized_pnl_usd: f64,
@@ -35,7 +35,7 @@ pub struct PerpTickResultC {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct LimitTickResultC {
     pub action_code: i32, // 0 = WAIT, 1 = FILL_LIMIT, -1 = CANCEL_RUNAWAY, -2 = CANCEL_TTL, -3 = CANCEL_GAP_KNIFE
     pub best_favorable_px: f64,
@@ -46,7 +46,7 @@ pub struct LimitTickResultC {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct SpotTickResultC {
     pub action_code: i32, // 0 = HOLD, 1 = TRIM_TP0_35PCT, 2 = TRIM_TP1_50PCT, 3 = TRIM_TP2_50PCT, 4 = CLOSE_SL_OR_FLOOR, 5 = CLOSE_TIME_STOP, 6 = CLOSE_LP_DRAIN
     pub fraction_to_sell: f64,
@@ -67,7 +67,7 @@ pub struct SpotTickResultC {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct L2WalkResultC {
     pub fillable: i32,
     pub mid_px: f64,
@@ -86,7 +86,7 @@ pub struct L2WalkResultC {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct AmmFillResultC {
     pub fillable: i32,
     pub quote_reserve_usd: f64,

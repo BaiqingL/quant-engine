@@ -1,5 +1,6 @@
 import asyncio
 import math
+import logging
 import json
 import os
 import socket
@@ -123,6 +124,8 @@ class MultiChainPushStreamer:
         self.sol_perp_l2_obi: float = 0.0
         self.last_l2_hft_ts: float = 0.0
         self.hft_l2_history: Dict[str, List[Any]] = {}
+        self._tick_task = None
+        self._spot_tick_pending = False
 
     def _evaluate_subsecond_l2_obi_hft(self, state: Dict[str, Any]) -> bool:
         """
@@ -151,6 +154,8 @@ class MultiChainPushStreamer:
             if not -2.0 <= age <= 10.0:
                 continue
             lvls = book.get("levels") or [[], []]
+            if len(lvls) != 2:
+                continue
             bids, asks = (lvls[0] or [])[:5], (lvls[1] or [])[:5]
             if not bids or not asks:
                 continue
@@ -336,18 +341,7 @@ class MultiChainPushStreamer:
                 "obi": result.obi, "aligned_obi": result.aligned_obi,
                 "micro_px": result.micro_px, "execution_score": result.execution_score}
 
-    def _refresh_spot_prices_on_push(self, state: Dict[str, Any]) -> bool:
-        """
-        Triggered immediately when Solana `logsSubscribe` or Base `newHeads` pushes an on-chain swap/block event:
-          - Primary (~30ms, 0ms indexer lag): Direct Helius Frankfurt `getMultipleAccounts` (`commitment: "processed"`)
-            vault reserve decoding (`R_SOL / R_TOKEN * P_SOL`) via `SolanaOnChainOracle`.
-          - Fallback: DexScreener REST API for non-standard quote mints or Base L2 tokens.
-        """
-        now = time.time()
-        if now - self.last_spot_dex_push_ts < 1.0:
-            return False
-        self.last_spot_dex_push_ts = now
-
+    def _fetch_spot_prices(self, state):
         spot_positions = state.get("spot_positions") or {}
         hft_positions = state.get("hft_positions") or {}
         spot_limits = state.get("spot_resting_limit_orders") or {}
@@ -358,7 +352,7 @@ class MultiChainPushStreamer:
             + [lim.get("token_address") for lim in spot_limits.values() if lim.get("token_address")]
         )
         if not addrs:
-            return False
+            return {}, {}
 
         sol_items = [
             v for v in list(spot_positions.values()) + list(hft_positions.values()) + list(spot_limits.values())
@@ -390,8 +384,19 @@ class MultiChainPushStreamer:
                         liq_map[b_addr.lower()] = float(liq or 100000.0)
             except Exception:
                 if not px_map:
-                    return False
+                    return {}, {}
 
+        return px_map, liq_map
+
+    def _refresh_spot_prices_on_push(self, state, prices=None):
+        if prices is None:
+            return False
+        px_map, liq_map = prices
+        now = time.time()
+        spot_positions = state.get("spot_positions") or {}
+        hft_positions = state.get("hft_positions") or {}
+        spot_limits = state.get("spot_resting_limit_orders") or {}
+        balances = state.setdefault("balances", {})
         changed = False
         self._update_cross_chain_sol_impulse()
 
@@ -426,6 +431,8 @@ class MultiChainPushStreamer:
                 self.sol_perp_3s_impulse_pct,
                 self.sol_perp_l2_obi,
             )
+            if hft_res.action_code == -9:
+                continue
             h_pos["stop_loss_px_usd"] = hft_res.new_stop_loss_px
 
             if hft_res.action_code != 0 and hft_res.fraction_to_sell > 0.0:
@@ -497,6 +504,8 @@ class MultiChainPushStreamer:
                 int(bool(pos.get("stage_1_5_winner_lock_triggered"))),
                 int(bool(pos.get("stage_2_peak_trail_82pct_triggered"))),
             )
+            if result.action_code == -9:
+                continue
             pos["stop_loss_35pct_px_usd"] = result.new_stop_loss_px_usd
             pos["stage_1_5_winner_lock_triggered"] = bool(result.stage1_5_locked)
             pos["stage_2_peak_trail_82pct_triggered"] = bool(result.stage2_locked)
@@ -526,8 +535,43 @@ class MultiChainPushStreamer:
 
         return changed
 
+    def _schedule_realtime_tick(self, trigger_spot_check=False):
+        # Called only by the event loop. Coalesce bursts; never queue tick workers.
+        self._spot_tick_pending |= trigger_spot_check
+        if self._tick_task is not None and not self._tick_task.done():
+            return
+        spot = self._spot_tick_pending
+        self._spot_tick_pending = False
+        self._tick_task = asyncio.create_task(self._run_tick(spot))
+
+    async def _run_tick(self, spot):
+        worker = asyncio.create_task(asyncio.to_thread(self._process_realtime_tick, spot))
+        try:
+            await asyncio.shield(worker)
+        except asyncio.CancelledError:
+            # Cancelling to_thread cannot stop its thread: keep the guard until it exits.
+            await worker
+            raise
+        except Exception:
+            logging.getLogger(__name__).exception("Realtime tick failed")
+
+    @staticmethod
+    def _read_json(path):
+        try:
+            with open(path, "rb") as handle:
+                return fast_loads(handle.read())
+        except (OSError, ValueError):
+            return {}
+
+    def _process_realtime_tick(self, trigger_spot_check=False):
+        prices = None
+        if trigger_spot_check and time.time() - self.last_spot_dex_push_ts >= 1.0:
+            self.last_spot_dex_push_ts = time.time()
+            prices = self._fetch_spot_prices(self._read_json(self.state_path))
+        self._apply_realtime_tick(prices)
+
     @realtime_transaction
-    def _process_realtime_tick(self, trigger_spot_check: bool = False) -> None:
+    def _apply_realtime_tick(self, prices=None):
         now = time.time()
         if now - self.last_flush_ts < 0.15 or not os.path.exists(self.state_path):
             return
@@ -540,8 +584,8 @@ class MultiChainPushStreamer:
             return
 
         changed = self._evaluate_subsecond_l2_obi_hft(state)
-        if trigger_spot_check:
-            changed = self._refresh_spot_prices_on_push(state) or changed
+        if prices is not None:
+            changed = self._refresh_spot_prices_on_push(state, prices) or changed
 
         perp_positions = state.setdefault("perp_positions", {})
         resting_limits = state.setdefault("perp_resting_limit_orders", {})
@@ -572,6 +616,8 @@ class MultiChainPushStreamer:
                 margin_usd, lev, float(pos.get("hourly_atr_14_pct") or 0.90),
                 int(bool(pos.get("tp1_triggered"))), int(bool(pos.get("step1_1_3_atr_ratchet_triggered"))),
                 max(0.0, now - opened) / 3600.0, 4.5, 0.0)
+            if result.action_code == -9:
+                continue
             pos.update(unrealized_pnl_usd=result.unrealized_pnl_usd, margin_roi_pct=result.margin_roi_pct,
                        peak_favor_px=result.peak_favor_px, peak_favor_atr_mult=result.peak_favor_atr_mult,
                        current_atr_mult=result.current_atr_mult, stop_loss_px=result.new_stop_loss_px)
@@ -627,6 +673,8 @@ class MultiChainPushStreamer:
                 int(direction), limit_px, mark_px, float(lim.get("best_favorable_px_seen") or mark_px),
                 float(lim.get("tp1_50pct_at_2_2_atr_px") or 0.0), now - q_ep, 5400.0, 0.022, 0.005,
                 float(lim["margin_usd"]), float(lim["volatility_scaled_leverage"]), 1.5)
+            if decision.action_code == -9:
+                continue
             lim["expires_in_minutes"] = decision.expires_in_minutes
             lim["best_favorable_px_seen"] = decision.best_favorable_px
             changed = True
@@ -749,24 +797,22 @@ class MultiChainPushStreamer:
                         if now_ws - last_watchlist_sync > 60.0:
                             last_watchlist_sync = now_ws
                             wl_path = os.path.join(os.path.dirname(self.state_path), "watchlist.json")
-                            if os.path.exists(wl_path):
-                                try:
-                                    with open(wl_path, "r", encoding="utf-8") as wf:
-                                        wl = json.load(wf)
-                                    for w in (wl.get("hyperliquid_traders") or {}).get("verified_whales") or []:
-                                        w_addr = str(w.get("address") or "").lower()
-                                        if w_addr and w_addr not in subscribed_users and len(subscribed_users) < 28:
-                                            subscribed_users.add(w_addr)
-                                            await ws.send(json.dumps({"method": "subscribe", "subscription": {"type": "userFills", "user": w_addr}}))
-                                    # Dynamically hot-subscribe l2Book for any newly discovered Perp signal coins
-                                    p6_ens = wl.get("strategy_p6_perp_ensemble") or {}
-                                    for sig_item in (p6_ens.get("immediate_actionable_orders") or []) + (p6_ens.get("resting_pullback_limit_orders") or []):
-                                        c_sym = sig_item.get("coin")
-                                        if c_sym and c_sym not in subscribed_l2_coins and len(subscribed_l2_coins) < 45:
-                                            subscribed_l2_coins.add(c_sym)
-                                            await ws.send(json.dumps({"method": "subscribe", "subscription": {"type": "l2Book", "coin": c_sym}}))
-                                except Exception:
-                                    pass
+                            try:
+                                wl = await asyncio.to_thread(self._read_json, wl_path)
+                                for w in (wl.get("hyperliquid_traders") or {}).get("verified_whales") or []:
+                                    w_addr = str(w.get("address") or "").lower()
+                                    if w_addr and w_addr not in subscribed_users and len(subscribed_users) < 28:
+                                        subscribed_users.add(w_addr)
+                                        await ws.send(json.dumps({"method": "subscribe", "subscription": {"type": "userFills", "user": w_addr}}))
+                                # Dynamically hot-subscribe l2Book for any newly discovered Perp signal coins
+                                p6_ens = wl.get("strategy_p6_perp_ensemble") or {}
+                                for sig_item in (p6_ens.get("immediate_actionable_orders") or []) + (p6_ens.get("resting_pullback_limit_orders") or []):
+                                    c_sym = sig_item.get("coin")
+                                    if c_sym and c_sym not in subscribed_l2_coins and len(subscribed_l2_coins) < 45:
+                                        subscribed_l2_coins.add(c_sym)
+                                        await ws.send(json.dumps({"method": "subscribe", "subscription": {"type": "l2Book", "coin": c_sym}}))
+                            except Exception:
+                                pass
                         msg = json.loads(raw_msg)
                         ch = msg.get("channel")
                         data = msg.get("data") or {}
@@ -775,7 +821,7 @@ class MultiChainPushStreamer:
                                 if not str(k).startswith("@"):
                                     self.live_mids[k] = float(v)
                             self.ticks_received += 1
-                            self._process_realtime_tick(trigger_spot_check=False)
+                            self._schedule_realtime_tick(trigger_spot_check=False)
                         elif ch == "l2Book":
                             c = data.get("coin")
                             if c:
@@ -790,8 +836,8 @@ class MultiChainPushStreamer:
                                         h_arr = self.hft_l2_history.setdefault(c, [])
                                         h_arr.append((now_ws, result.mid, result.obi_5))
                                         if len(h_arr) > 80:
-                                            self.hft_l2_history[c] = [x for x in h_arr if (now_ws - x[0]) <= 10.0]
-                                self._process_realtime_tick(trigger_spot_check=False)
+                                            self.hft_l2_history[c] = [x for x in h_arr if (now_ws - x[0]) <= 10.0][-512:]
+                                self._schedule_realtime_tick(trigger_spot_check=False)
                         elif ch == "userFills":
                             if not data.get("isSnapshot"):
                                 self.whale_fills_received += len(data.get("fills") or [])
@@ -825,7 +871,7 @@ class MultiChainPushStreamer:
                             ctx = ((msg.get("params") or {}).get("result") or {}).get("context") or {}
                             if ctx.get("slot"):
                                 self.latest_solana_slot = int(ctx["slot"])
-                            self._process_realtime_tick(trigger_spot_check=True)
+                            self._schedule_realtime_tick(trigger_spot_check=True)
                         elif method == "slotNotification":
                             self.solana_slot_events += 1
                             res = (msg.get("params") or {}).get("result") or {}
@@ -849,7 +895,7 @@ class MultiChainPushStreamer:
                             num_hex = res.get("number")
                             if num_hex:
                                 self.latest_base_block = int(num_hex, 16)
-                            self._process_realtime_tick(trigger_spot_check=True)
+                            self._schedule_realtime_tick(trigger_spot_check=True)
             except Exception:
                 await asyncio.sleep(3.0)
 

@@ -4,6 +4,7 @@ Owner/discriminator validated PumpSwap, Raydium CPMM and Orca Whirlpool.
 Raydium V4 and ZeroFi fail closed: vault ratios alone do not establish their
 executable reserves. Latency depends on RPC/network; processed slots can fork.
 """
+from core.bounded_cache import BoundedCache
 import base64
 import logging
 import os
@@ -109,12 +110,12 @@ class SolanaOnChainOracle:
             f"https://mainnet.helius-rpc.com/?api-key={key}" if key
             else "https://solana-rpc.publicnode.com")
         self.http = http_session or HttpSession()
-        self.pool_meta_cache = {}
+        self.pool_meta_cache = BoundedCache()
         # Instance-local observations avoid lost cross-process tape updates and
         # comparing reserves from distinct pools or pre-restart observations.
         self.rolling_tape = {}
         self._lock = threading.Lock()
-        self.last_errors = {}
+        self.last_errors = BoundedCache()
 
     def _rpc_snapshot(self, pubkeys, min_slot=0):
         if not 0 < len(pubkeys) <= 100:

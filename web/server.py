@@ -1,5 +1,5 @@
 import json
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Dict, Optional
 from urllib.parse import parse_qs, urlparse
 
@@ -10,6 +10,12 @@ from web.metrics import generate_prometheus_metrics
 from web.ui_template import DASHBOARD_HTML
 
 class DashboardHandler(BaseHTTPRequestHandler):
+    MAX_LOGIN_BYTES = 8192
+
+    def setup(self):
+        super().setup()
+        self.connection.settimeout(10)
+
     def log_message(self, format: str, *args: Any) -> None:
         return
 
@@ -22,21 +28,43 @@ class DashboardHandler(BaseHTTPRequestHandler):
             for k, v in extra_headers.items():
                 self.send_header(k, v)
         self.end_headers()
-        self.wfile.write(body)
+        try:
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError):
+            self.close_connection = True
 
     def _get_summary(self) -> Dict[str, Any]:
-        engine = CopyTradingEngine(state_path="data/portfolio_state.json", config=AppConfig())
-        return engine.get_portfolio_summary()
+        return CopyTradingEngine.read_portfolio_summary(config=AppConfig())
 
     def do_POST(self) -> None:
         path = urlparse(self.path).path.rstrip("/") or "/"
         if path in ("/sleeves/api/login", "/api/login"):
-            length = int(self.headers.get("Content-Length", "0") or 0)
-            raw = self.rfile.read(length).decode("utf-8", errors="replace") if length > 0 else "{}"
+            try:
+                if self.headers.get("Transfer-Encoding"):
+                    raise ValueError("unsupported transfer encoding")
+                length = int(self.headers.get("Content-Length", "0"))
+                if length < 0:
+                    raise ValueError("negative length")
+            except ValueError:
+                self.close_connection = True
+                self._send(400, b'{"error":"Invalid body length"}', "application/json")
+                return
+            if length > self.MAX_LOGIN_BYTES:
+                self.close_connection = True
+                self._send(413, b'{"error":"Body too large"}', "application/json")
+                return
+            raw_bytes = self.rfile.read(length)
+            if len(raw_bytes) != length:
+                self.close_connection = True
+                return
+            raw = raw_bytes.decode("utf-8", errors="replace") if length else "{}"
             try:
                 data = json.loads(raw)
             except Exception:
                 data = {k: v[0] for k, v in parse_qs(raw).items()}
+            if not isinstance(data, dict):
+                self._send(400, b'{"error":"Expected object"}', "application/json")
+                return
             u = str(data.get("username") or "").strip()
             p = str(data.get("password") or "")
             if default_auth_manager.verify_credentials(u, p):
@@ -69,7 +97,11 @@ class DashboardHandler(BaseHTTPRequestHandler):
             return
 
         if path in ("/sleeves/api/status", "/sleeves/api/v5/status", "/api/v5/status", "/api/status"):
-            body = json.dumps(self._get_summary()).encode("utf-8")
+            try:
+                body = json.dumps(self._get_summary(), allow_nan=False).encode("utf-8")
+            except (OSError, ValueError, KeyError, TypeError):
+                self._send(503, b'{"error":"Portfolio snapshot unavailable"}', "application/json")
+                return
             self._send(200, body, "application/json; charset=utf-8")
             return
 
@@ -77,7 +109,7 @@ class DashboardHandler(BaseHTTPRequestHandler):
 
 
 def run_dashboard(host: str = "127.0.0.1", port: int = 8080) -> None:
-    server = HTTPServer((host, port), DashboardHandler)
+    server = ThreadingHTTPServer((host, port), DashboardHandler)
     print(f"[Dashboard] Listening on http://{host}:{port}")
     server.serve_forever()
 

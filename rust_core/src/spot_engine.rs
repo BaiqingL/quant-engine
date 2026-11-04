@@ -24,6 +24,13 @@ pub fn evaluate_spot_tick(
     stage1_5_locked: i32,
     stage2_locked: i32,
 ) -> SpotTickResultC {
+    // -9 rejects malformed observations; callers must preserve position state.
+    if [entry_px, cur_px, prev_peak_px, prev_peak_gain_pct, cur_sl_px, remaining_cost_usd, entry_liquidity_usd, live_liquidity_usd, hold_hours].iter().any(|v| !v.is_finite())
+        || [entry_px, cur_px, prev_peak_px, remaining_cost_usd, entry_liquidity_usd, live_liquidity_usd].iter().any(|v| *v <= 0.0)
+        || hold_hours < 0.0 || cur_sl_px < 0.0 {
+        return SpotTickResultC { action_code: -9, ..Default::default() };
+    }
+
     let safe_entry = entry_px.max(1e-12);
     let implied_prev_peak = safe_entry * (1.0 + prev_peak_gain_pct / 100.0);
     let peak_px = prev_peak_px.max(implied_prev_peak).max(cur_px);

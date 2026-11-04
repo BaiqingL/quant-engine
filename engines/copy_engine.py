@@ -17,6 +17,7 @@ Quantum V6.0 Dual-Engine Upswing/Downswing Duality State Machine (`CopyTradingEn
      - Locks 45% of every +$1,000 portfolio watermark into 50/50 HLP & Cold BTC/Aave
 """
 
+from core.bounded_cache import BoundedCache
 import calendar
 import json
 import os
@@ -55,7 +56,7 @@ class CopyTradingEngine:
         self.security_shield = ContractSecurityShield(self.session)
         self.fill_verifier = OrderbookFillVerifier(self.session)
         self.solana_oracle = SolanaOnChainOracle(self.session)
-        self._known_solana_items: Dict[str, Dict[str, Any]] = {}
+        self._known_solana_items: Dict[str, Dict[str, Any]] = BoundedCache()
         with portfolio_lock(self.state_path):
             self.state = self._load_or_init_state()
 
@@ -249,9 +250,33 @@ class CopyTradingEngine:
     # -------------------------------------------------------------------------
     # ENGINE 1 ($6,000 / 60%): STRATEGY P8 DOWNSWING & MACRO TREND PERP ENGINE
     # -------------------------------------------------------------------------
-    @portfolio_transaction
-    def sync_perp_positions(self, discovery_data: Dict[str, Any]) -> Dict[str, Any]:
+    def _read_prefetch_state(self):
+        # Atomic publication allows a lock-free read. Only the transaction may
+        # initialize state; prefetch must never publish an obsolete snapshot.
+        try:
+            with open(self.state_path, "rb") as handle:
+                return json.load(handle)
+        except FileNotFoundError:
+            return {}
+
+    def sync_perp_positions(self, discovery_data):
+        snapshot = self._read_prefetch_state()
         mids = self.fetch_hl_all_mids()
+        ensemble = discovery_data.get("strategy_p6_perp_ensemble") or {}
+        signals = (ensemble.get("immediate_actionable_orders") or []) + (ensemble.get("resting_pullback_limit_orders") or [])
+        signals += list(snapshot.get("perp_resting_limit_orders", {}).values())
+        for vault in (discovery_data.get("hyperliquid_vaults") or {}).get("shadow_copy_vaults", []):
+            signals += vault.get("top_positions") or []
+        books = {}
+        for coin in {sig.get("coin") for sig in signals} - {None}:
+            try:
+                books[coin] = self.fill_verifier.fetch_hl_l2_book(coin)
+            except Exception:
+                books[coin] = {}
+        return self._sync_perp_positions(discovery_data, mids, books)
+
+    @portfolio_transaction
+    def _sync_perp_positions(self, discovery_data, mids, books):
         perp_cfg = self.config.perp
         now_ep = time.time()
 
@@ -313,6 +338,8 @@ class CopyTradingEngine:
                 perp_cfg.hl_taker_fee_bps,
                 perp_cfg.hl_network_latency_drift_bps,
             )
+            if tick_res.action_code == -9:
+                continue
 
             pos["unrealized_pnl_usd"] = round(tick_res.unrealized_pnl_usd, 2)
             pos["margin_roi_pct"] = round(tick_res.margin_roi_pct, 2)
@@ -407,6 +434,8 @@ class CopyTradingEngine:
                 float(lim["volatility_scaled_leverage"]),
                 perp_cfg.hl_maker_fee_bps,
             )
+            if lim_res.action_code == -9:
+                continue
 
             lim["best_favorable_px_seen"] = round(lim_res.best_favorable_px, 6)
             lim["expires_in_minutes"] = round(lim_res.expires_in_minutes, 1)
@@ -429,7 +458,7 @@ class CopyTradingEngine:
 
             if lim_res.action_code == 1 and self.state["balances"]["perp_cash_usd"] >= lim["margin_usd"]:
                 self.state["perp_resting_limit_orders"].pop(coin, None)
-                self._open_p8_perp_position(lim, limit_px)
+                self._open_p8_perp_position(lim, limit_px, books)
 
         # Step C: Execute Strategy P8 Immediate Actionable Signals + Queue Resting Pullback Limit Orders
         opened_now = []
@@ -468,7 +497,7 @@ class CopyTradingEngine:
             if self.state["balances"]["perp_cash_usd"] - margin_usd < perp_cfg.min_free_cash_buffer_usd:
                 continue
 
-            new_pos = self._open_p8_perp_position(sig, mark_px)
+            new_pos = self._open_p8_perp_position(sig, mark_px, books)
             if new_pos:
                 opened_now.append(new_pos)
                 self.state["perp_resting_limit_orders"].pop(coin, None)
@@ -534,7 +563,7 @@ class CopyTradingEngine:
                         "copied_from": sv["vaultAddress"],
                         "copied_from_label": f"ShadowVault:{sv['name']}",
                     }
-                    new_pos = self._open_p8_perp_position(sig_obj, mark_px)
+                    new_pos = self._open_p8_perp_position(sig_obj, mark_px, books)
                     if new_pos:
                         opened_now.append(new_pos)
                 elif (
@@ -619,7 +648,7 @@ class CopyTradingEngine:
             "resting_limits_queued": queued_limits,
         }
 
-    def _open_p8_perp_position(self, sig: Dict[str, Any], entry_px: float) -> Optional[Dict[str, Any]]:
+    def _open_p8_perp_position(self, sig: Dict[str, Any], entry_px: float, books=None) -> Optional[Dict[str, Any]]:
         perp_cfg = self.config.perp
         coin = sig["coin"]
         side = sig["side"]
@@ -644,6 +673,7 @@ class CopyTradingEngine:
             coin=coin,
             is_buy=(side == "LONG"),
             notional_usd=notional_usd,
+            book=(books or {}).get(coin, {}),
         )
         if not l2_check.get("fillable", False):
             return None
@@ -785,8 +815,33 @@ class CopyTradingEngine:
     # -------------------------------------------------------------------------
     # ENGINE 2 ($4,000 / 40%): STRATEGY S8 UPSWING CABAL SPOT ENGINE
     # -------------------------------------------------------------------------
+    def _prefetch_dex_inputs(self, discovery_data):
+        snapshot = self._read_prefetch_state()
+        dex = discovery_data.get("dex_markets") or {}
+        tokens = (dex.get("solana_breakout_tokens") or []) + (dex.get("base_breakout_tokens") or [])
+        items = {}
+        for group in ("spot_positions", "hft_positions", "spot_resting_limit_orders"):
+            items.update({k: v for k, v in snapshot.get(group, {}).items()
+                          if not k.startswith("L2:") and v.get("scalp_type") != "L2_OFI_SCALP"})
+        items.update({t["token_address"]: t for t in tokens if t.get("token_address")})
+        for addr, item in items.items():
+            if item.get("chain", "solana") == "solana":
+                self._known_solana_items[addr] = item
+        tape = {}
+        addresses = list(items)
+        for start in range(0, len(addresses), 30):
+            tape.update(self.fetch_dexscreener_live_tape(addresses[start:start + 30]))
+        verdicts = {(t.get("chain", "solana"), t["token_address"]):
+                    self.security_shield.verify_token(t.get("chain", "solana"), t["token_address"])
+                    for t in tokens if t.get("token_address")}
+        return tape, verdicts
+
+    def sync_spot_positions(self, discovery_data):
+        tape, verdicts = self._prefetch_dex_inputs(discovery_data)
+        return self._sync_spot_positions(discovery_data, tape, verdicts)
+
     @portfolio_transaction
-    def sync_spot_positions(self, discovery_data: Dict[str, Any]) -> Dict[str, Any]:
+    def _sync_spot_positions(self, discovery_data, tape, verdicts):
         spot_cfg = self.config.spot
         dex_data = discovery_data.get("dex_markets") or {}
         sol_tokens = dex_data.get("solana_breakout_tokens") or []
@@ -801,7 +856,7 @@ class CopyTradingEngine:
             if st.get("token_address"):
                 self._known_solana_items[st["token_address"]] = st
 
-        live_dex_prices = self.fetch_dexscreener_prices(list(self.state["spot_positions"].keys()))
+        live_dex_prices = {k: v["price_usd"] for k, v in tape.items()}
         closed_or_trimmed = []
         now_ts = time.time()
 
@@ -839,6 +894,8 @@ class CopyTradingEngine:
                 1 if pos.get("stage_1_5_winner_lock_triggered") else 0,
                 1 if pos.get("stage_2_peak_trail_82pct_triggered") else 0,
             )
+            if s_res.action_code == -9:
+                continue
 
             pos["peak_px_usd"] = s_res.peak_px_usd
             pos["gain_pct"] = round(s_res.gain_pct, 2)
@@ -870,7 +927,7 @@ class CopyTradingEngine:
 
         # Enforce 45-Minute TTL & Runaway/Crash Cancel Gate on Spot Resting Limits
         spot_lim_addrs = list(self.state.get("spot_resting_limit_orders", {}).keys())
-        spot_lim_prices = self.fetch_dexscreener_prices(spot_lim_addrs) if spot_lim_addrs else {}
+        spot_lim_prices = {k: v["price_usd"] for k, v in tape.items()} if spot_lim_addrs else {}
         spot_ttl_mins = float(spot_cfg.spot_limit_ttl_minutes)
         for l_addr, s_lim in list(self.state.get("spot_resting_limit_orders", {}).items()):
             q_ep = float(s_lim.get("queued_at_epoch") or 0.0)
@@ -950,7 +1007,7 @@ class CopyTradingEngine:
         max_spot_slots = spot_cfg.downswing_max_concurrent_slots if downswing_mode else spot_cfg.upswing_max_concurrent_slots
 
         cand_addrs = [x["token"]["token_address"] for x in candidate_entries]
-        live_cand_tape = self.fetch_dexscreener_live_tape(cand_addrs) if cand_addrs else {}
+        live_cand_tape = tape if cand_addrs else {}
 
         for item in candidate_entries:
             if len(self.state["spot_positions"]) >= max_spot_slots:
@@ -1039,8 +1096,8 @@ class CopyTradingEngine:
             if self.state["balances"]["spot_cash_usd"] < bullet_usd:
                 continue
 
-            sec_check = self.security_shield.verify_token(chain, t_addr)
-            if not sec_check.get("is_safe", True):
+            sec_check = verdicts.get((chain, t_addr), {})
+            if not sec_check.get("is_safe", False):
                 continue
 
             raw_spot_px = float(t_info["price_usd"])
@@ -1199,8 +1256,12 @@ class CopyTradingEngine:
     # -------------------------------------------------------------------------
     # ENGINE 3 ($2,500 / 25%): SOLANA SUB-SLOT (<400ms) JITO FRANKFURT HFT ENGINE
     # -------------------------------------------------------------------------
+    def sync_hft_scalp_positions(self, discovery_data):
+        tape, verdicts = self._prefetch_dex_inputs(discovery_data)
+        return self._sync_hft_scalp_positions(discovery_data, tape, verdicts)
+
     @portfolio_transaction
-    def sync_hft_scalp_positions(self, discovery_data: Dict[str, Any]) -> Dict[str, Any]:
+    def _sync_hft_scalp_positions(self, discovery_data, tape, verdicts):
         hft_cfg = self.config.hft
         b = self.state["balances"]
         hft_positions = self.state.setdefault("hft_positions", {})
@@ -1224,7 +1285,7 @@ class CopyTradingEngine:
                 self._known_solana_items[st["token_address"]] = st
 
         dex_hft_keys = [k for k, v in hft_positions.items() if v.get("scalp_type") != "L2_OFI_SCALP" and not str(k).startswith("L2:")]
-        live_prices = self.fetch_dexscreener_prices(dex_hft_keys) if dex_hft_keys else {}
+        live_prices = {k: v["price_usd"] for k, v in tape.items()} if dex_hft_keys else {}
         now_ts = time.time()
         closed_or_trimmed = []
 
@@ -1259,6 +1320,8 @@ class CopyTradingEngine:
                 0.0,
                 0.0,
             )
+            if hft_res.action_code == -9:
+                continue
             pos["stop_loss_px_usd"] = hft_res.new_stop_loss_px
 
             if hft_res.action_code != 0 and hft_res.fraction_to_sell > 0.0:
@@ -1308,7 +1371,7 @@ class CopyTradingEngine:
                 hft_cooldowns.pop(hk, None)
 
         hft_cand_addrs = [t["token_address"] for t in sol_tokens[:15]]
-        live_hft_tape = self.fetch_dexscreener_live_tape(hft_cand_addrs) if hft_cand_addrs else {}
+        live_hft_tape = tape if hft_cand_addrs else {}
 
         for t_info in sol_tokens:
             if len(hft_positions) >= hft_cfg.max_concurrent_scalps:
@@ -1344,8 +1407,8 @@ class CopyTradingEngine:
                 continue
             bs_ratio = m5_bs
             impulse_10s = m5_chg
-            sec_check = self.security_shield.verify_token("solana", t_addr)
-            if not sec_check.get("is_safe", True):
+            sec_check = verdicts.get(("solana", t_addr), {})
+            if not sec_check.get("is_safe", False):
                 continue
 
             in_res = self.rust_core.lib.rust_evaluate_hft_slot0_entry(
@@ -1568,6 +1631,19 @@ class CopyTradingEngine:
                 json.dump(hist, f)
         except Exception:
             pass
+
+    @classmethod
+    def read_portfolio_summary(cls, state_path="data/portfolio_state.json", config=None):
+        """Read an atomically published snapshot without initializing trading clients.
+
+        Missing/invalid state is an error: monitoring must never initialize a portfolio.
+        """
+        reader = cls.__new__(cls)
+        reader.state_path = state_path
+        reader.config = config or AppConfig()
+        with open(state_path, "rb") as handle:
+            reader.state = json.load(handle)
+        return reader.get_portfolio_summary()
 
     def get_portfolio_summary(self) -> Dict[str, Any]:
         b = self.state["balances"]

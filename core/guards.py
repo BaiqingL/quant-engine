@@ -1,3 +1,4 @@
+from core.bounded_cache import BoundedCache
 import ctypes
 import json
 import os
@@ -31,7 +32,7 @@ class ContractSecurityShield:
 
     def __init__(self, session: Optional[HttpSession] = None) -> None:
         self.session = session or HttpSession()
-        self._cache: Dict[str, Dict[str, Any]] = {}
+        self._cache: Dict[str, Dict[str, Any]] = BoundedCache()
 
     def verify_solana_token(self, mint_address: str) -> Dict[str, Any]:
         if mint_address in self._cache:
@@ -305,15 +306,7 @@ class OrderbookFillVerifier:
                 OrderbookFillVerifier._rust_singleton = Web3QuantRustCore()
             self.rust_core = OrderbookFillVerifier._rust_singleton
 
-    def verify_and_walk_hl_l2_book(
-        self,
-        coin: str,
-        is_buy: bool,
-        notional_usd: float,
-        max_slippage_bps: float = 10.0,
-        min_10bps_depth_usd: float = 15_000.0,
-        fee_bps: float = 3.5,
-    ) -> Dict[str, Any]:
+    def fetch_hl_l2_book(self, coin):
         book = None
         shm_books_path = "/dev/shm/q5_live_l2_books.json"
         if os.path.exists(shm_books_path):
@@ -327,6 +320,20 @@ class OrderbookFillVerifier:
 
         if not book:
             book = self.session.post(HL_INFO_URL, json={"type": "l2Book", "coin": coin}, timeout=8).json() or {}
+        return book
+
+    def verify_and_walk_hl_l2_book(
+        self,
+        coin: str,
+        is_buy: bool,
+        notional_usd: float,
+        max_slippage_bps: float = 10.0,
+        min_10bps_depth_usd: float = 15_000.0,
+        fee_bps: float = 3.5,
+        book=None,
+    ) -> Dict[str, Any]:
+        if book is None:
+            book = self.fetch_hl_l2_book(coin)
         levels = book.get("levels") or [[], []]
         bids = levels[0] or []
         asks = levels[1] or []

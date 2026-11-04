@@ -47,3 +47,67 @@ defi-copy-trader/
     ├── benchmark_and_ablate.py       # Unified 5-family hyperparameter ablation, 2022–2025 Duality & latency audit
     └── provision_grafana_dashboard.py # Grafana multi-dashboard provisioner
 ```
+
+## Readiness review (2026-11-03)
+
+The default Overview now shows live HFT positions and entry/partial-exit/completed-exit
+history for both Solana DEX and Hyperliquid L2 streams. BUY, LONG and SHORT events
+are rendered as entries. Overview and the HFT tab use the same rendering functions.
+Polling is once per second, with one request in flight, an eight-second abort timeout,
+a visible refresh-failure indicator, and chart redraws only when history changes.
+This is snapshot polling; it does not guarantee visibility of every transient open
+position. Completed fills remain visible in the rolling execution history.
+
+This pass also makes dashboard status reads independent of trading-client startup
+and the portfolio writer lock, closes HTTP connections on incomplete/protocol-error
+responses, caps websocket L2 sample history, checks malformed book shapes during
+entry evaluation, and applies the existing 300-event retention policy to websocket
+portfolio publications. The event history is a rolling window, not a durable audit
+ledger; older fills are discarded under that existing policy.
+
+Validation: all 8 Rust unit tests and all 33 Python unit tests passed on
+2026-11-03. The release shared library build succeeded before the Python FFI tests.
+The Python suite includes seven readiness regressions and executed dashboard
+JavaScript coverage for HTML escaping, overlapping polling and failure recovery.
+Commands (with the existing Rust toolchain added to `PATH`):
+
+```sh
+export PATH=/tmp/quant-rustup/toolchains/stable-x86_64-unknown-linux-gnu/bin:$PATH
+cargo test --manifest-path rust_core/Cargo.toml
+cargo build --release --manifest-path rust_core/Cargo.toml
+python3 -m unittest discover -s tests -v
+```
+
+The following four findings are now resolved and covered by the 33-test Python
+suite:
+
+- **Event-loop and writer-lock latency:** network prefetch runs outside portfolio
+  writer transactions. WebSocket ticks run off the event loop with non-blocking,
+  non-overlapping scheduling. Regression tests verify lock availability during
+  prefetch and responsiveness under slow I/O, burst scheduling and cancellation.
+- **Long-running resource growth:** oracle metadata/error maps, security verdicts
+  and known-token maps use bounded FIFO caches. Telegram notifications use one
+  worker with a bounded queue. Tests verify FIFO eviction, queue limits and worker
+  reuse during notification bursts.
+- **Service hardening:** the dashboard uses `ThreadingHTTPServer`, limits login
+  body sizes and rejects malformed lengths and payloads. External values are
+  HTML-escaped across dashboard table renderers. Tests exercise parallel requests
+  while a login body stalls, invalid/oversized login requests, and injected HTML
+  across HFT and non-HFT tables.
+- **Native edge cases:** Rust entry, tick and limit paths, including legacy Solana
+  scalp ticks, reject non-finite inputs and non-positive values where required.
+  FFI regressions exercise NaN, positive/negative infinity, zero and negative
+  inputs, and verify finite outputs for rejected non-finite inputs.
+
+Final sign-off: the four fixes pass local regression verification. Unrestricted
+live-trading readiness is **not approved** on this evidence. The separate
+**execution reconciliation** finding remains open: L2 HFT entry/exit paths update
+local balances from modeled fills. This review did not establish exchange
+acknowledgements, idempotent order submission, or restart reconciliation for those
+fills. Dashboard execution records must not be treated as proof of an
+exchange-confirmed trade.
+
+No exchange orders were placed, services restarted, or deployment performed.
+Browser visual testing, sustained concurrency/soak tests, live provider-outage
+tests, and measured end-to-end execution latency remain unverified. Offline
+slow-I/O scheduling and HTTP concurrency regressions passed as described above.

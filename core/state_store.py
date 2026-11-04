@@ -80,6 +80,9 @@ def publish_portfolio_state(path, state):
     Custom portfolios must not overwrite the single default portfolio mirror.
     Dashboard and FreqUI readers use the authoritative disk snapshot.
     """
+    # Apply the same rolling history limit to supervisor and websocket writers.
+    if len(state.get("trade_log", [])) > 300:
+        state["trade_log"] = state["trade_log"][-300:]
     atomic_write_json(path, state)
     if os.path.realpath(path) == DEFAULT_STATE_PATH and os.path.isdir("/dev/shm"):
         try:
