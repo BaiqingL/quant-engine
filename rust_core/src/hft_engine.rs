@@ -210,7 +210,12 @@ pub fn evaluate_l2_hft_entry(bp: &[f64], bs: &[f64], ap: &[f64], az: &[f64], old
     let micro = (b*ap[0]+a*bp[0])/(b+a);
     r.micro_edge_bps = (micro-r.mid)/r.mid*10000.0;
     if samples >= 2 && old_mid.is_finite() && old_mid > 0.0 { r.vel_8s_bps = (r.mid-old_mid)/old_mid*10000.0; }
-    r.entry_fee = 0.14; // $200 margin * 4x * 1.5bps + $0.02
+    // Research motivation and explicit calibration assumptions: config.py RESEARCH_NOTES.
+    // Quarter Kelly uses p=(1+|OBI|)/2, even odds; depth cap applies to NOTIONAL.
+    let depth_cap = 0.05 * r.depth_usd / 4.0;
+    let quarter_kelly = 5000.0 * 0.25 * r.obi_5.abs();
+    r.bullet_usd = cents(quarter_kelly.min(depth_cap)).min((depth_cap*100.0).floor()/100.0);
+    r.entry_fee = cents(r.bullet_usd * 4.0 * 0.00015 + 0.02);
     let dir = if r.obi_5>0.0 {1.0} else {-1.0};
     r.tp_px = r.mid*(1.0+0.002*dir); r.sl_px=r.mid*(1.0-0.0015*dir);
     if samples >= 3 && r.spread_bps <= 2.5 && r.depth_usd >= 8000.0 && r.obi_5.abs() >= 0.52 && r.obi_5*r.vel_8s_bps > 0.0 && (2.0..=35.0).contains(&r.vel_8s_bps.abs()) && r.obi_5*r.micro_edge_bps > 0.0 {
@@ -253,7 +258,7 @@ mod l2_tests {
     #[test]
     fn entry_and_invalid_books() {
         let r=evaluate_l2_hft_entry(&[99.99;5],&[100.0;5],&[100.01;5],&[10.0;5],99.95,3);
-        assert_eq!(r.action_code,1);assert_eq!(r.entry_fee,0.14);
+        assert_eq!(r.action_code,1);assert!(r.bullet_usd > 0.0);assert!(r.bullet_usd*4.0 <= r.depth_usd*0.05);assert_eq!(r.entry_fee,cents(r.bullet_usd*4.0*0.00015+0.02));
         assert_eq!(evaluate_l2_hft_entry(&[f64::NAN],&[1.0],&[100.0],&[1.0],99.0,3).action_code,0);
         assert_eq!(evaluate_l2_hft_entry(&[101.0],&[1.0],&[100.0],&[1.0],99.0,3).mid,0.0);
     }

@@ -1633,7 +1633,7 @@ class CopyTradingEngine:
             pass
 
     @classmethod
-    def read_portfolio_summary(cls, state_path="data/portfolio_state.json", config=None):
+    def read_portfolio_summary(cls, state_path="data/portfolio_state.json", config=None, live_path=None):
         """Read an atomically published snapshot without initializing trading clients.
 
         Missing/invalid state is an error: monitoring must never initialize a portfolio.
@@ -1643,6 +1643,9 @@ class CopyTradingEngine:
         reader.config = config or AppConfig()
         with open(state_path, "rb") as handle:
             reader.state = json.load(handle)
+        if live_path is not None:
+            from web.live_marks import overlay_live_marks
+            overlay_live_marks(reader.state, live_path)
         return reader.get_portfolio_summary()
 
     def get_portfolio_summary(self) -> Dict[str, Any]:

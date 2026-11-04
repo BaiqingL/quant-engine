@@ -127,7 +127,7 @@ impl Default for SolanaPriceC { fn default() -> Self { Self {status:-1, price:0.
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
-pub struct L2HftEntryC { pub action_code: i32, pub mid: f64, pub spread_bps: f64, pub depth_usd: f64, pub obi_5: f64, pub micro_edge_bps: f64, pub vel_8s_bps: f64, pub score: f64, pub entry_fee: f64, pub tp_px: f64, pub sl_px: f64, }
+pub struct L2HftEntryC { pub action_code: i32, pub mid: f64, pub spread_bps: f64, pub depth_usd: f64, pub obi_5: f64, pub micro_edge_bps: f64, pub vel_8s_bps: f64, pub score: f64, pub entry_fee: f64, pub bullet_usd: f64, pub tp_px: f64, pub sl_px: f64, }
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]

@@ -1,4 +1,10 @@
 import json
+import base64
+import hashlib
+import os
+import select
+import time
+import struct
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Dict, Optional
 from urllib.parse import parse_qs, urlparse
@@ -8,9 +14,16 @@ from engines.copy_engine import CopyTradingEngine
 from web.auth import LOGIN_HTML, default_auth_manager
 from web.metrics import generate_prometheus_metrics
 from web.ui_template import DASHBOARD_HTML
+from web.websocket import GUID, frame, pop_control, ProtocolError
 
 class DashboardHandler(BaseHTTPRequestHandler):
     MAX_LOGIN_BYTES = 8192
+    protocol_version = "HTTP/1.1"
+    rbufsize = 0
+    STATE_PATH = "data/portfolio_state.json"
+    LIVE_PATH = "/dev/shm/q5_live_l2_books.json"
+    POLL_SECONDS = 0.25
+    TICK_SECONDS = 1.0
 
     def setup(self):
         super().setup()
@@ -34,7 +47,80 @@ class DashboardHandler(BaseHTTPRequestHandler):
             self.close_connection = True
 
     def _get_summary(self) -> Dict[str, Any]:
-        return CopyTradingEngine.read_portfolio_summary(config=AppConfig())
+        return CopyTradingEngine.read_portfolio_summary(state_path=self.STATE_PATH, config=AppConfig(), live_path=self.LIVE_PATH)
+
+    def _stream_websocket(self):
+        key = self.headers.get("Sec-WebSocket-Key", "")
+        try:
+            valid_key = len(base64.b64decode(key, validate=True)) == 16
+        except ValueError:
+            valid_key = False
+        if self.headers.get("Sec-WebSocket-Version") != "13":
+            self._send(426, b"WebSocket version 13 required", "text/plain", {"Sec-WebSocket-Version": "13"})
+            return
+        if (not valid_key or self.headers.get("Upgrade", "").lower() != "websocket"
+                or "upgrade" not in [x.strip().lower() for x in self.headers.get("Connection", "").split(",")]):
+            self._send(400, b"Invalid WebSocket handshake", "text/plain")
+            return
+        origin = self.headers.get("Origin")
+        if origin and urlparse(origin).netloc != self.headers.get("Host"):
+            self._send(403, b"Origin mismatch", "text/plain")
+            return
+        accept = base64.b64encode(hashlib.sha1((key + GUID).encode("ascii")).digest()).decode("ascii")
+        self.send_response(101)
+        self.send_header("Upgrade", "websocket")
+        self.send_header("Connection", "Upgrade")
+        self.send_header("Sec-WebSocket-Accept", accept)
+        self.end_headers()
+        self.wfile.flush()
+        self.close_connection = True
+        buffer, previous, signature, last_tick = bytearray(), None, None, 0.0
+        def stamp(path):
+            try:
+                stat = os.stat(path)
+                return stat.st_mtime_ns, stat.st_size, stat.st_ino
+            except OSError:
+                return None
+        try:
+            while True:
+                if not default_auth_manager.is_authenticated(self):
+                    self.connection.sendall(frame(struct.pack("!H", 1008), 8))
+                    return
+                now = time.monotonic()
+                current = (stamp(self.STATE_PATH), stamp(self.LIVE_PATH))
+                if current != signature or now - last_tick >= self.TICK_SECONDS:
+                    signature, last_tick = current, now
+                    try:
+                        payload = json.dumps(self._get_summary(), allow_nan=False, separators=(",", ":")).encode("utf-8")
+                    except (OSError, ValueError, KeyError, TypeError):
+                        payload = b'{"error":"Portfolio snapshot unavailable"}'
+                    if payload != previous:
+                        self.connection.sendall(frame(payload))
+                        previous = payload
+                ready, _, _ = select.select([self.connection], [], [], self.POLL_SECONDS)
+                if not ready:
+                    continue
+                chunk = self.connection.recv(4096)
+                if not chunk:
+                    return
+                buffer.extend(chunk)
+                while True:
+                    control = pop_control(buffer)
+                    if control is None:
+                        break
+                    opcode, payload = control
+                    if opcode == 8:
+                        self.connection.sendall(frame(payload, 8))
+                        return
+                    if opcode == 9:
+                        self.connection.sendall(frame(payload, 10))
+        except ProtocolError:
+            try:
+                self.connection.sendall(frame(struct.pack("!H", 1002), 8))
+            except OSError:
+                pass
+        except (OSError, TimeoutError):
+            return
 
     def do_POST(self) -> None:
         path = urlparse(self.path).path.rstrip("/") or "/"
@@ -85,10 +171,14 @@ class DashboardHandler(BaseHTTPRequestHandler):
             return
 
         if not default_auth_manager.is_authenticated(self):
-            if "api" in path or "metrics" in path:
+            if "api" in path or "metrics" in path or path in ("/ws", "/sleeves/ws"):
                 self._send(401, b'{"error":"unauthorized"}', "application/json")
             else:
                 self._send(200, LOGIN_HTML.encode("utf-8"), "text/html; charset=utf-8")
+            return
+
+        if path in ("/ws", "/sleeves/ws"):
+            self._stream_websocket()
             return
 
         if path in ("/sleeves/api/metrics", "/api/metrics", "/metrics"):

@@ -459,7 +459,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
           </table>
         </div>
       </div>
-      <div class="section-title" style="margin-top:24px;">Live HFT &amp; Execution <span id="hft-refresh-status" role="status" style="font-size:12px;color:var(--muted);">Connecting…</span></div>
+      <div class="section-title" style="margin-top:24px;">Live HFT &amp; Execution <span id="ws-status" role="status" style="font-size:12px;color:var(--muted);">Connecting</span> <span id="hft-refresh-status" role="status" style="font-size:12px;color:var(--muted);">Connecting…</span></div>
       <div class="card" style="margin-bottom:16px;">
         <div class="section-title">Live HFT Trades — Solana &amp; Hyperliquid L2</div>
         <div style="overflow-x:auto;">
@@ -1052,20 +1052,12 @@ function renderHftHistory(hftTrades) {
     }).join('') : '<tr><td colspan="7" style="color:#a1a1aa;text-align:center;">No HFT scalps executed yet in this session</td></tr>';
 }
 
+let dashboardSocket = null;
+let reconnectTimer = null;
 let refreshInFlight = false;
-let lastChartSnapshot = null;
-async function refresh() {
-  if (refreshInFlight) return;
-  refreshInFlight = true;
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 8000);
-  try {
-    const url = window.location.pathname.startsWith('/sleeves') ? '/sleeves/api/status' : '/api/v5/status';
-    const res = await fetch(url, {credentials: 'same-origin', signal: controller.signal});
-    if (res.status === 401) { window.location.reload(); return; }
-    if (!res.ok) throw new Error(`Status HTTP ${res.status}`);
-    const d = await res.json();
 
+function applySnapshot(d) {
+  if (!d || typeof d !== 'object' || d.error) throw new Error('Snapshot unavailable');
     const eq = Number(d.total_equity_usd || 15000);
     const pnl = Number(d.net_pnl_usd || 0);
     const sc = d.live_scorecard || {};
@@ -1239,6 +1231,54 @@ async function refresh() {
       </tr>`;
     }).join('') : '<tr><td colspan="7" style="color:#a1a1aa;text-align:center;">Clean slate — waiting for next trade execution</td></tr>';
     document.getElementById('hft-refresh-status').textContent = `Updated ${new Date().toLocaleTimeString()}`;
+}
+
+function connectDashboard() {
+  if (typeof WebSocket === 'undefined') return;
+  const path = window.location.pathname.startsWith('/sleeves') ? '/sleeves/ws' : '/ws';
+  const scheme = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+  const status = document.getElementById('ws-status');
+  try {
+    dashboardSocket = new WebSocket(`${scheme}//${window.location.host}${path}`);
+  } catch (_) {
+    status.textContent = 'HTTP fallback';
+    reconnectTimer = setTimeout(connectDashboard, 2000);
+    return;
+  }
+  const socket = dashboardSocket;
+  socket.onopen = () => { status.textContent = 'Live WebSocket'; };
+  socket.onmessage = event => {
+    if (socket !== dashboardSocket) return;
+    try { applySnapshot(JSON.parse(event.data)); }
+    catch (_) {
+      document.getElementById('hft-refresh-status').textContent = 'Snapshot unavailable — showing last snapshot';
+      socket.close();
+    }
+  };
+  socket.onerror = () => socket.close();
+  socket.onclose = () => {
+    if (socket !== dashboardSocket) return;
+    status.textContent = 'HTTP fallback · reconnecting';
+    clearTimeout(reconnectTimer);
+    reconnectTimer = setTimeout(connectDashboard, 2000);
+    refresh();
+  };
+}
+let lastChartSnapshot = null;
+async function refresh() {
+  if (refreshInFlight || (dashboardSocket && dashboardSocket.readyState === 1)) return;
+  refreshInFlight = true;
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 8000);
+  try {
+    const url = window.location.pathname.startsWith('/sleeves') ? '/sleeves/api/status' : '/api/v5/status';
+    const res = await fetch(url, {credentials: 'same-origin', signal: controller.signal});
+    if (res.status === 401) { window.location.reload(); return; }
+    if (!res.ok) throw new Error(`Status HTTP ${res.status}`);
+    const d = await res.json();
+
+    if (!dashboardSocket || dashboardSocket.readyState !== 1) applySnapshot(d);
+
   } catch (e) {
     document.getElementById('hft-refresh-status').textContent = 'Refresh failed — showing last snapshot';
     console.warn('Dashboard refresh failed', e);
@@ -1255,6 +1295,7 @@ async function logout() {
   window.location.reload();
 }
 
+connectDashboard();
 refresh();
 setInterval(refresh, 1000);
 </script>

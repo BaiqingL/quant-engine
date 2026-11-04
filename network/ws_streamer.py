@@ -249,7 +249,9 @@ class MultiChainPushStreamer:
                 decision = snap["decision"]
                 side = "LONG" if decision.action_code > 0 else "SHORT"
                 entry_px = decision.mid
-                bullet_u, lev = 200.0, 4.0
+                bullet_u, lev = decision.bullet_usd, 4.0
+                if bullet_u <= 0 or float(balances.get("hft_cash_usd") or 0.0) - bullet_u - decision.entry_fee < 300.0:
+                    continue
                 entry_fee_u, tp_px, sl_px = decision.entry_fee, decision.tp_px, decision.sl_px
 
                 hft_positions[h_key] = {

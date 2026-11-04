@@ -140,7 +140,7 @@ class HftTickExitC(ctypes.Structure):
 
 
 class L2HftEntryC(ctypes.Structure):
-    _fields_ = [("action_code", ctypes.c_int32)] + [(name, ctypes.c_double) for name in ['mid', 'spread_bps', 'depth_usd', 'obi_5', 'micro_edge_bps', 'vel_8s_bps', 'score', 'entry_fee', 'tp_px', 'sl_px']]
+    _fields_ = [("action_code", ctypes.c_int32)] + [(name, ctypes.c_double) for name in ['mid', 'spread_bps', 'depth_usd', 'obi_5', 'micro_edge_bps', 'vel_8s_bps', 'score', 'entry_fee', 'bullet_usd', 'tp_px', 'sl_px']]
 
 class L2HftTickC(ctypes.Structure):
     _fields_ = [("action_code", ctypes.c_int32)] + [(name, ctypes.c_double) for name in ['fraction', 'peak_move', 'peak_px', 'gain_pct', 'peak_gain_pct', 'upnl', 'value', 'stop', 'cost_sold', 'fee', 'pnl', 'proceeds', 'remaining']]

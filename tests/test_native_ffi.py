@@ -85,7 +85,10 @@ class NativeFFITest(unittest.TestCase):
             r = self.core.evaluate_l2_hft_entry(bids, asks, 100 - sign * 0.05, 3)
             self.assertEqual(r.action_code, sign)
             self.assertGreater(r.score, 60)
-            self.assertEqual(r.entry_fee, 0.14)
+            self.assertGreater(r.bullet_usd, 0)
+            self.assertLessEqual(r.bullet_usd * 4, r.depth_usd * 0.05)
+            self.assertAlmostEqual(r.bullet_usd, min(round(1250 * abs(r.obi_5), 2), int(r.depth_usd * 0.05 / 4 * 100) / 100))
+            self.assertEqual(r.entry_fee, round(r.bullet_usd * 4 * 0.00015 + 0.02, 2))
             self.assertEqual(self.core.evaluate_l2_hft_entry(bids, asks, 100, 2).action_code, 0)
 
     def test_tick_abi_and_accounting(self):
