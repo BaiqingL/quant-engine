@@ -1,12 +1,12 @@
 //! Solana & Cross-Chain Sub-Slot HFT Engine (`hft_engine.rs`):
-//! Exploits our Nuremberg server's 4.45ms proximity to Jito Frankfurt Block Engine
+//! Exploits our Nuremberg server's 4.31ms proximity to Jito Frankfurt Block Engine
 //! and 29.8ms Helius `processed`-commitment WebSocket stream:
 //!   1. Slot-N+1 Cabal Lead-Lag Front-Runner: Enters within 1 Solana slot (~350ms) when
 //!      a tracked Cabal wallet + orderflow impulse hits a pre-cached safe pool, and sells
 //!      60% into the 15s–120s retail DexScreener copy-bot wave at +8.5% (`TP_HFT`).
 //!   2. Cross-Chain HL-to-Solana Impulse Guard: Uses 3-second SOL/BTC Perp L2 OBI & price
 //!      impulse from Hyperliquid WS to front-run on-chain Solana AMM repricing (ejecting
-//!      HFT scalps in 4.45ms via Jito Frankfurt when SOL Perp dumps <= -0.8% in 3s).
+//!      HFT scalps in 4.31ms via Jito Frankfurt when SOL Perp dumps <= -0.8% in 3s).
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
@@ -80,7 +80,16 @@ pub fn evaluate_hft_slot0_entry(
     } else {
         1.00
     };
-    let bullet = ((base_hft_bullet_usd * cross_chain_boost).clamp(110.0, 185.0) * 100.0).round() / 100.0;
+    // Local sizing policy, motivated by CFMM impact and execution-cost control.
+    // Symmetric constant-product reserves: y=L/2; marginal impact=(1+q/y)^2-1.
+    // Cap marginal impact at 10% of the observed impulse (at most 30 bps).
+    // This is not a calibrated Almgren-Chriss optimal execution solution.
+    let depth_scale = (pool_liquidity_usd / 180_000.0).sqrt().clamp(0.75, 2.0);
+    let impulse_scale = (price_impulse_10s_pct / 1.5).sqrt().clamp(0.75, 1.5);
+    let impact_budget = (price_impulse_10s_pct / 100.0 * 0.10).min(0.003);
+    let impact_cap = pool_liquidity_usd * 0.5 * ((1.0 + impact_budget).sqrt() - 1.0);
+    let desired = base_hft_bullet_usd * cross_chain_boost * depth_scale * impulse_scale;
+    let bullet = cents(desired.min(impact_cap)).min((impact_cap * 100.0).floor() / 100.0);
     let score = ((buy_sell_ratio_1m * 25.0) + (price_impulse_10s_pct * 6.0) + (sol_perp_l2_obi * 20.0)).clamp(50.0, 99.9);
 
     // Dynamic Pool-Depth & Orderflow-Impulse Scaling for Wave TP and Stop-Loss:
@@ -99,7 +108,7 @@ pub fn evaluate_hft_slot0_entry(
         target_scalp_tp_px: spot_px_usd * (1.0 + dyn_wave_tp_pct),
         hard_scalp_sl_px: spot_px_usd * (1.0 - dyn_sl_pct),
         max_hold_seconds: 900.0,                 // 15-minute (900s = 3x 5m candles) Triple-Barrier vertical horizon
-        recommended_jito_tip_usd: 0.18,          // Priority Frankfurt Jito bundle tip (~4.45ms)
+        recommended_jito_tip_usd: 0.18,          // Priority Frankfurt Jito bundle tip (~4.31ms)
         impulse_score: (score * 10.0).round() / 10.0,
     }
 }
@@ -177,7 +186,7 @@ pub fn evaluate_hft_scalp_tick(
         let gross_proc = cost_sold * (1.0 + gain);
         let liq = pool_liquidity_usd.max(50_000.0);
         let amm_impact = gross_proc / (2.0 * liq);
-        // Because HFT executes in Slot N+1 via 4.45ms Jito Frankfurt (selling INTO incoming retail buyers),
+        // Because HFT executes in Slot N+1 via 4.31ms Jito Frankfurt (selling INTO incoming retail buyers),
         // adverse copy-race latency drift is only 18 bps instead of 65 bps!
         fee_usd = ((gross_proc * (0.0030 + amm_impact + 0.0018) + 0.18) * 100.0).round() / 100.0;
         let net_proc = (gross_proc - fee_usd).max(0.0);

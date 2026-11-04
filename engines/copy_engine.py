@@ -1,20 +1,6 @@
-"""
-Quantum V6.0 Dual-Engine Upswing/Downswing Duality State Machine (`CopyTradingEngine`):
-  1. Engine 1 ($6,000 / 60%): `Strategy P8` — Downswing & Macro Trend Perp Engine
-     - Copies top 24 verified $150k+ Hyperliquid Whales + 6 Shadow Vaults (0% vault fee)
-     - Fades top 25 verified Toxic Losers (PF <= 0.72, 30d ROI <= -28%)
-     - Short-only on weak altcoins; allows Longs on high-consensus market leaders
-     - Enforces 75m Hard TTL + +2.0% Runaway Cancel Gate on resting limits
-     - Stepped ATR Runner Trail (+1.3x -> -0.8x SL; +2.2x TP1 50%; +3.8x -> 0.85x tight trail)
-  2. Engine 2 ($4,000 / 40%): `Strategy S8` — Upswing & Breakout Cabal Spot Engine
-     - 60% Solana ($2,400) / 40% Base ($1,600), horizontal zero-MEV scaling (up to 12 slots)
-     - Cross-Pod Duality Signal: Reads Engine 1's live Whale Short Ratio and automatically
-       engages Downswing Brakes when Perp Short Ratio >= 65%
-     - Enforces 25% Live Pool Liquidity-Drain Front-Runner, TP0 (35% @ +22%), TP1 (@ +55%),
-       -18% Hard SL, 2.5h Stale Eviction, and 5.0h Slow-Grinder Profit Harvester
-  3. Zero-Capital Overlay (`Strategy Y2`):
-     - Sweeps all idle Perp & Spot cash into Kamino USDC (8.45%), JitoSOL (4.86%), and HL Carry
-     - Locks 45% of every +$1,000 portfolio watermark into 50/50 HLP & Cold BTC/Aave
+"""Solana DEX HFT portfolio with Hyperliquid sensor and modeled cash sweep.
+Legacy Perp/Spot positions remain exit-managed; their new-entry allocations are zero.
+PAPER mode models Jito fees and yield, without signed swaps or deposits.
 """
 
 from core.bounded_cache import BoundedCache
@@ -392,6 +378,11 @@ class CopyTradingEngine:
                 self._close_perp_position(coin, mark_px, reason)
                 closed_coins.append(coin)
 
+        if perp_cfg.allocated_capital_usd <= 0:
+            self.state["perp_resting_limit_orders"] = {}
+            self._save_state()
+            return {"opened": [], "closed": closed_coins, "resting_limits_queued": []}
+
         # Step B: Evaluate Resting Limits in Native Rust (75m TTL + +2.0% Runaway Cancel Gate)
         cooldowns = self.state.setdefault("canceled_limit_cooldowns", {})
         for ck, exp_ts in list(cooldowns.items()):
@@ -650,6 +641,8 @@ class CopyTradingEngine:
 
     def _open_p8_perp_position(self, sig: Dict[str, Any], entry_px: float, books=None) -> Optional[Dict[str, Any]]:
         perp_cfg = self.config.perp
+        if perp_cfg.allocated_capital_usd <= 0:
+            return None
         coin = sig["coin"]
         side = sig["side"]
 
@@ -924,6 +917,11 @@ class CopyTradingEngine:
                     reason = "SPOT_STOP_LOSS_OR_PROFIT_FLOOR"
                 self._close_spot_position(token_addr, cur_px, float(s_res.fraction_to_sell), reason)
                 closed_or_trimmed.append(token_addr)
+
+        if spot_cfg.allocated_capital_usd <= 0:
+            self.state["spot_resting_limit_orders"] = {}
+            self._save_state()
+            return {"opened": [], "resting_limits_queued": [], "updated_or_closed": closed_or_trimmed}
 
         # Enforce 45-Minute TTL & Runaway/Crash Cancel Gate on Spot Resting Limits
         spot_lim_addrs = list(self.state.get("spot_resting_limit_orders", {}).keys())
@@ -1263,19 +1261,25 @@ class CopyTradingEngine:
     @portfolio_transaction
     def _sync_hft_scalp_positions(self, discovery_data, tape, verdicts):
         hft_cfg = self.config.hft
+        if self.config.mode != "PAPER":
+            raise RuntimeError("Live signed Solana execution is not implemented")
         b = self.state["balances"]
         hft_positions = self.state.setdefault("hft_positions", {})
 
-        # Migrate $2,500 into hft_cash_usd ($1,000 from Perp cash + $1,500 from Spot cash) if not yet allocated
-        if "hft_cash_usd" not in b:
-            from_perp = min(1000.0, max(0.0, float(b.get("perp_cash_usd") or 0.0) - 1000.0))
-            from_spot = min(1500.0, max(0.0, float(b.get("spot_cash_usd") or 0.0) - 800.0))
-            b["perp_cash_usd"] = round(float(b.get("perp_cash_usd") or 0.0) - from_perp, 2)
-            b["spot_cash_usd"] = round(float(b.get("spot_cash_usd") or 0.0) - from_spot, 2)
-            b["spot_solana_cash_usd"] = round(max(0.0, float(b.get("spot_solana_cash_usd") or 0.0) - from_spot * 0.60), 2)
-            b["spot_base_cash_usd"] = round(max(0.0, float(b.get("spot_base_cash_usd") or 0.0) - from_spot * 0.40), 2)
-            b["hft_cash_usd"] = round(from_perp + from_spot, 2)
-            b["hft_invested_usd"] = 0.0
+        b.setdefault("hft_cash_usd", 0.0)
+        b.setdefault("hft_invested_usd", 0.0)
+        # Move idle legacy allocations without erasing positions or inventing capital.
+        for group in ("perp", "spot"):
+            if getattr(self.config, group).allocated_capital_usd <= 0:
+                cash_key = f"{group}_cash_usd"
+                b["hft_cash_usd"] = round(b["hft_cash_usd"] + b.get(cash_key, 0.0), 2)
+                b[cash_key] = 0.0
+        if self.config.spot.allocated_capital_usd <= 0:
+            b["spot_solana_cash_usd"] = b["spot_base_cash_usd"] = 0.0
+        sensor = self.state.get("cross_chain_sensor") or {}
+        sensor_fresh = -2.0 <= time.time() - float(sensor.get("updated_at_epoch", 0)) <= 15.0
+        sol_impulse = float(sensor.get("sol_perp_3s_impulse_pct", 0)) if sensor_fresh else 0.0
+        sol_obi = float(sensor.get("sol_perp_l2_obi", 0)) if sensor_fresh else 0.0
 
         dex_data = discovery_data.get("dex_markets") or {}
         sol_tokens = dex_data.get("solana_breakout_tokens") or []
@@ -1317,8 +1321,8 @@ class CopyTradingEngine:
                 hold_secs,
                 hft_cfg.max_hold_seconds,
                 1 if pos.get("wave_tp_triggered") else 0,
-                0.0,
-                0.0,
+                sol_impulse,
+                sol_obi,
             )
             if hft_res.action_code == -9:
                 continue
@@ -1374,6 +1378,10 @@ class CopyTradingEngine:
         live_hft_tape = tape if hft_cand_addrs else {}
 
         for t_info in sol_tokens:
+            if not sensor_fresh or hft_cfg.allocated_capital_usd <= 0:
+                break
+            if t_info.get("chain", "solana") != "solana" or not t_info.get("pool_address"):
+                continue
             if len(hft_positions) >= hft_cfg.max_concurrent_scalps:
                 break
             t_addr = t_info["token_address"]
@@ -1386,6 +1394,10 @@ class CopyTradingEngine:
                 continue
             tape_meta = live_hft_tape.get(t_addr) or live_hft_tape.get(t_addr.lower())
             if not tape_meta:
+                continue
+            if (tape_meta.get("source") != "PROCESSED_POOL_OBSERVATION"
+                    or tape_meta.get("pool_address") != t_info["pool_address"]
+                    or not tape_meta.get("execution_liquidity_supported", False)):
                 continue
             liq = float(tape_meta.get("liquidity_usd") or t_info.get("liquidity_usd") or 0.0)
             if liq < hft_cfg.min_pool_liquidity_usd:
@@ -1417,8 +1429,8 @@ class CopyTradingEngine:
                 3,
                 bs_ratio,
                 impulse_10s,
-                0.20,
-                0.30,
+                sol_impulse,
+                sol_obi,
                 1,
                 hft_cfg.base_bullet_usd,
             )
@@ -1437,6 +1449,8 @@ class CopyTradingEngine:
 
             hft_pos = {
                 "sleeve": "HFT_ENGINE",
+                "execution_mode": "PAPER",
+                "execution_endpoint": hft_cfg.jito_bundle_url,
                 "strategy_id": hft_cfg.strategy_id,
                 "chain": "solana",
                 "symbol": t_info["symbol"],
@@ -1491,8 +1505,10 @@ class CopyTradingEngine:
         idle_sol_spot_usd = round(max(0.0, b.get("spot_solana_cash_usd", b["spot_cash_usd"] * 0.60)), 2)
         idle_base_spot_usd = round(max(0.0, b.get("spot_base_cash_usd", b["spot_cash_usd"] * 0.40)), 2)
 
-        kamino_usdc_swept = round(idle_sol_spot_usd * 0.70 + idle_base_spot_usd, 2)
-        jitosol_swept = round(idle_sol_spot_usd * 0.30, 2)
+        idle_hft_usd = round(max(0.0, b.get("hft_cash_usd", 0.0)), 2)
+        solana_idle = idle_sol_spot_usd + idle_hft_usd
+        kamino_usdc_swept = round(solana_idle * 0.70 + idle_base_spot_usd, 2)
+        jitosol_swept = round(solana_idle - round(solana_idle * 0.70, 2), 2)
         hl_carry_swept = round(idle_perp_usd, 2)
         total_idle_swept = round(kamino_usdc_swept + jitosol_swept + hl_carry_swept, 2)
 

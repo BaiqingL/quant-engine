@@ -9,6 +9,7 @@ from freqtrade.strategy import IStrategy
 from freqtrade.persistence import Trade
 
 sys.path.insert(0, "/opt/defi-copy-trader")
+from config import AppConfig
 from core import (
     OrderbookFillVerifier,
     QuantumV5RustBridge,
@@ -127,6 +128,9 @@ class DualityPerpStrategy(IStrategy):
         dataframe["enter_short"] = 0
         dataframe["enter_tag"] = ""
 
+        if AppConfig().perp.allocated_capital_usd <= 0:
+            return dataframe
+
         if len(dataframe) < 15:
             return dataframe
 
@@ -236,6 +240,8 @@ class DualityPerpStrategy(IStrategy):
         Blocks any paper trade unless the live Hyperliquid L2 orderbook has >= $15,000 of
         opposing offers within 10 bps and can absorb our full notional size with <= 10 bps slippage.
         """
+        if AppConfig().perp.allocated_capital_usd <= 0:
+            return False
         coin = self._coin_from_pair(pair)
         sig = self._load_strict_v5_perp_signals().get(coin, {})
         notional_usd = float(sig.get("margin_usd", 250.0)) * float(sig.get("leverage", 4.5))

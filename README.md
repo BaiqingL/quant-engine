@@ -1,14 +1,45 @@
-# Web3 Quant — Dual-Engine Upswing / Downswing Trading System
+# Web3 Quant — Solana DEX Pools + Jito Frankfurt
 
-Institutional low-latency DeFi auto-discovery and copy-trading engine with a modular native Rust (`cdylib`) + Linux `io_uring` core, 3-chain sub-second WebSockets (`Hyperliquid L1`, `Solana Helius`, `Base L2`), `shadcn/ui` Dashboard, Freqtrade/FreqUI execution terminal (`DualityPerpStrategy`), Telegram bot (`@defi_quant_bot`), and Prometheus/Grafana telemetry.
+Default base capital is $15,000, allocated entirely to Solana DEX HFT. Perp and
+Spot Swing allocations are $0. Hyperliquid SOL L2 remains a 3-second lead-lag
+crash sensor for Rust entry vetoes and exits. Stale sensors block new entries.
 
-## Architecture (`$10,000` Base Capital — 2 Active Engines + `$0`-Core Cash Sweep Overlay)
+| Pod | Allocation | Role |
+| --- | ---: | --- |
+| Solana DEX HFT | $15,000 (100%) | Pool observations, depth/impulse sizing, Jito Frankfurt fee model |
+| Hyperliquid | $0 | Sensor only; legacy positions retain exit management |
+| Spot Swing | $0 | No new entries; legacy positions retain exit management |
+| Cash sweep | $0 additional | Idle HFT cash: 70% Kamino USDC / 30% JitoSOL |
 
-| Engine | Strategy ID | Capital Allocation | Role in Upswing / Downswing Duality |
-| :--- | :--- | :---: | :--- |
-| **Perps Engine** | `PERP_DUALITY_ENGINE` | **`$6,000` (`60%`)** | Hyperliquid L1 Perpetuals (`3x–6x` inverse-ATR leverage). Copies top 24 verified `$150k+` Whales + 6 Shadow Vaults (`0%` vault fee) and fades top 25 Toxic Losers (`PF <= 0.72`). Short-only on weak altcoins; allows Longs on high-consensus market leaders. |
-| **Spot Engine** | `SPOT_DUALITY_ENGINE` | **`$4,000` (`40%`)** | Solana (`$2,400` / `60%`) & Base (`$1,600` / `40%`) DEX Cabal Spot Sniper. Horizontal zero-MEV scaling (`12` slots @ `$135–$180`). Automatically engages **Downswing Brakes** when the Perp Whale Short Ratio `>= 65%`. |
-| **Cash Sweep & Reserve** | `CASH_SWEEP_OVERLAY` | **`$0` Core** | Sweeps all uninvested Perp & throttled Spot cash into Kamino USDC (`8.45% APY`), JitoSOL (`4.86% APY`), and HL Carry + locks **45% of every `+$1,000` watermark** into a 50/50 `HLP` & `Cold BTC/Aave` floor. |
+Execution remains **PAPER**. The Frankfurt endpoint is
+`https://frankfurt.mainnet.block-engine.jito.wtf/api/v1/bundles`;
+4.31ms is a supplied reference RTT, not a measured execution guarantee.
+Kamino 8.45% and JitoSOL 4.86% are configured annual yield assumptions.
+No signed swaps, bundle submissions, or actual yield deposits are implemented.
+New HFT positions require supported on-chain pool observations with matching
+pool addresses and usable execution liquidity. Existing decoders support Pump,
+Raydium CPMM, and Orca Whirlpool observations; Whirlpool has no execution depth
+model and is excluded from entries. Other pool layouts need dedicated support.
+
+Existing portfolio cash moves from disabled pods to HFT on its next sync;
+positions, P&L, and capital are preserved (no fictitious top-up to $15,000).
+Synthetic L2 entries are disabled; historical synthetic positions can still exit.
+The sweep is an overlay on idle cash, not additional equity.
+
+Sizing uses symmetric constant-product reserves `y = liquidity / 2` and
+`impact = (1 + size/y)^2 - 1`. The local impact budget is 10% of impulse,
+capped at 30 bps; cent rounding cannot exceed that bound. CFMM and
+Almgren–Chriss motivate impact/cost control, but this is not a fitted optimal
+execution model. The existing five-minute indexed momentum remains a proxy for
+short-window pool flow; it is not a measured ten-second impulse.
+
+Build and verify:
+
+```sh
+cargo build --release --manifest-path rust_core/Cargo.toml
+cargo test --manifest-path rust_core/Cargo.toml
+python3 -m unittest discover -s tests -v
+```
 
 ## Modular Repository Structure
 
@@ -27,7 +58,7 @@ defi-copy-trader/
 ├── engines/
 │   ├── discovery.py               # Live 229-pair Hyperliquid & Solana/Base DEX auto-discovery scanner
 │   ├── pod_registry.py            # Engine registry & explicit fee/PnL attribution
-│   └── copy_engine.py             # Dual-Engine Duality orchestrator (Perp + Spot + Cash Sweep)
+│   └── copy_engine.py             # Solana DEX HFT + cash sweep; legacy exit management
 ├── web/
 │   ├── auth.py                    # HMAC-SHA256 stateless session cookie & Basic Auth manager
 │   ├── metrics.py                 # Prometheus `/metrics` telemetry exporter

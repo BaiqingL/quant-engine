@@ -2,57 +2,51 @@ from typing import Any, Dict, List
 
 
 class StrategyPodRegistry:
-    """
-    Web3 Quant 3-Engine Duality + HFT Architecture (With Full Fee & Latency Accounting):
-      - Engine 1 ($5,000 / 50%): Perps Engine (Downswing & Macro Trend Perpetuals)
-      - Engine 2 ($2,500 / 25%): Spot Swing Engine (Upswing DEX Multi-Hour Breakouts)
-      - Engine 3 ($2,500 / 25%): Solana HFT Engine (Sub-Slot <400ms Jito Frankfurt Wave Scalper)
-      - Overlay  ($0 Core):      Cash Sweep & Reserve (Kamino USDC + JitoSOL + HL Carry + 45% Floor)
-    """
+    """Solana DEX HFT capital and sensor-only legacy pods."""
 
     POD_DEFINITIONS = [
         {
             "pod_id": "PERP_ENGINE",
-            "short_name": "Perps Engine ($5,000)",
+            "short_name": "Hyperliquid Sensor ($0)",
             "sleeve_key": "2_perps",
             "engine_tag": "PERP",
-            "market": "Hyperliquid L1 Perpetuals",
-            "allocated_capital_usd": 5000.0,
-            "target_weight_pct": 33.33,
+            "market": "Cross-Chain SOL L2 Lead-Lag Sensor (3 seconds)",
+            "allocated_capital_usd": 0.0,
+            "target_weight_pct": 0.0,
             "fee_model": "1.5 bps Maker / 4.5 bps Taker + 4.8 bps Latency Drift",
-            "thesis": "Downswing & macro trend perpetuals copying top $150k+ whales and shadow vaults",
+            "thesis": "Sensor-only crash guard; no new Perp entries",
         },
         {
             "pod_id": "SPOT_ENGINE",
-            "short_name": "Spot Swing Engine ($5,000)",
+            "short_name": "Spot Swing Disabled ($0)",
             "sleeve_key": "3_spot",
             "engine_tag": "SPOT",
             "market": "Solana (60%) & Base (40%) Multi-Hour DEX Breakouts",
-            "allocated_capital_usd": 5000.0,
-            "target_weight_pct": 33.33,
+            "allocated_capital_usd": 0.0,
+            "target_weight_pct": 0.0,
             "fee_model": "30 bps LP Fee + AMM Impact + Block Latency Drift + Gas",
             "thesis": "Upswing DEX breakouts (+22% / +55% / +140% TPs) with automatic downswing brakes",
         },
         {
             "pod_id": "HFT_ENGINE",
-            "short_name": "Solana HFT Engine ($5,000)",
+            "short_name": "Solana DEX HFT Engine ($15,000)",
             "sleeve_key": "4_hft",
             "engine_tag": "HFT",
-            "market": "Solana Jito Frankfurt (4.45ms) + Cross-Chain HL Lead-Lag",
-            "allocated_capital_usd": 5000.0,
-            "target_weight_pct": 33.34,
+            "market": "Solana DEX Pools + Jito Frankfurt (4.31ms reference RTT)",
+            "allocated_capital_usd": 15000.0,
+            "target_weight_pct": 100.0,
             "fee_model": "30 bps LP Fee + 18 bps Wave Slippage + $0.18 Jito Frankfurt Bundle Tip",
-            "thesis": "Slot-N+1 Cabal front-runner (<400ms): sells 60% into retail copy-wave at +6%..+12.5% (5m max hold) & front-runs SOL-PERP dumps",
+            "thesis": "Slot-N+1 Cabal front-runner (<400ms): sells 60% into retail copy-wave at +6%..+12.5% (15m horizon) & front-runs SOL-PERP dumps",
         },
         {
             "pod_id": "CASH_SWEEP_OVERLAY",
             "short_name": "Cash Sweep & Reserve",
             "sleeve_key": "5_yield_carry",
             "engine_tag": "SWEEP",
-            "market": "Kamino USDC + JitoSOL + HL Carry",
+            "market": "Kamino USDC 8.45% APY + JitoSOL 4.86% APY",
             "allocated_capital_usd": 0.0,
             "target_weight_pct": 0.0,
-            "fee_model": "0 bps Atomic Lending Sweep",
+            "fee_model": "Modeled yield; no on-chain deposits",
             "thesis": "Sweeps uninvested Perp, Spot & HFT cash into yield and locks 45% of high-water-mark profits",
         },
     ]
@@ -67,7 +61,7 @@ class StrategyPodRegistry:
             pid = pdef["pod_id"]
             pod_stats[pid] = {
                 **pdef,
-                "status": "ACTIVE",
+                "status": "SENSOR_ONLY" if pid == "PERP_ENGINE" else ("DISABLED" if pid == "SPOT_ENGINE" else "ACTIVE"),
                 "gross_pnl_usd": 0.0,
                 "fees_paid_usd": 0.0,
                 "realized_pnl_usd": 0.0,
@@ -119,7 +113,7 @@ class StrategyPodRegistry:
             elif rpnl < 0:
                 ps["losing_positions"] += 1
 
-        # 1. Perps Engine ($5,000)
+        # 1. Hyperliquid Sensor ($0)
         p2 = pod_stats["PERP_ENGINE"]
         perps = list((state.get("perp_positions") or {}).values())
         perp_lims = list((state.get("perp_resting_limit_orders") or {}).values())
@@ -158,10 +152,10 @@ class StrategyPodRegistry:
 
         # 4. Cash Sweep & Reserve ($0 Core)
         p5 = pod_stats["CASH_SWEEP_OVERLAY"]
-        p5["open_positions_count"] = 3
+        p5["open_positions_count"] = 0  # Sweep is a modeled overlay, not confirmed deposits.
         accrued_carry = float(b.get("accrued_funding_and_carry_usd") or 0.0)
         p5["realized_pnl_usd"] = round(accrued_carry - p5["fees_paid_usd"], 4)
-        p5["winning_positions"] = 3
+        p5["winning_positions"] = 0
 
         out_pods: List[Dict[str, Any]] = []
         for pdef in cls.POD_DEFINITIONS:

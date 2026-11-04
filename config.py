@@ -1,19 +1,13 @@
 """
-Centralized Configuration for Quantum V6.0 Dual-Engine Upswing/Downswing Duality.
+Centralized configuration for Solana DEX Pools + Jito Frankfurt HFT.
 Configuration defaults and research provenance. RESEARCH_NOTES distinguishes
 paper equations from engineering proxies; PARAMETER_RESEARCH covers every field.
 Some native thresholds remain compiled into Rust; these are documented below.
 
-Architecture ($10,000 Initial Capital):
-  1. Engine 1 — Downswing & Macro Trend Perp Engine (`Strategy P8`, $6,000 / 60%):
-     - Copies top 24 verified $150k+ Hyperliquid Whales + 6 Shadow Vaults (0% vault fee)
-     - Fades top 25 verified Toxic Losers (PF <= 0.72, 30d ROI <= -28%)
-     - Short-only on weak altcoins; allows Longs only on high-consensus market leaders
-  2. Engine 2 — Upswing & Breakout Cabal Spot Engine (`Strategy S8`, $4,000 / 40%):
-     - 60% Solana ($2,400) / 40% Base ($1,600), horizontal zero-MEV scaling (up to 12 slots)
-     - Reads Engine 1's live Whale Short Ratio: automatically engages Downswing Brakes
-       when Perp Short Ratio >= 65% and sweeps idle Spot cash into Kamino USDC (8.45% APY)
-  3. Zero-Capital Cash Sweep & 45% Dual-Chain Profit Ratchet Overlay (`Strategy Y2`, $0 Core)
+Architecture ($15,000 base capital):
+  100% Solana DEX pool HFT; Hyperliquid L2 is a sensor only.
+  Idle HFT cash: 70% Kamino USDC / 30% JitoSOL (modeled yield in PAPER).
+  Perp and Spot Swing allocations are zero; legacy exits remain managed.
 """
 
 from dataclasses import dataclass, field
@@ -22,11 +16,11 @@ from typing import Any, Dict, List, Tuple
 
 @dataclass
 class PerpRiskConfig:
-    """Engine 1 ($5,000 / 50%): Downswing & Macro Trend Perp Engine."""
+    """Legacy Perp engine: zero allocation; Hyperliquid remains a sensor."""
 
     strategy_id: str = "PERP_DUALITY_ENGINE"
-    allocated_capital_usd: float = 5000.0
-    active_copy_allocation_usd: float = 5000.0
+    allocated_capital_usd: float = 0.0
+    active_copy_allocation_usd: float = 0.0
     fixed_margin_per_trade_usd: float = 250.0
     min_free_cash_buffer_usd: float = 300.0
     max_concurrent_positions: int = 12
@@ -152,12 +146,12 @@ class PerpRiskConfig:
 
 @dataclass
 class SpotRiskConfig:
-    """Engine 2 ($5,000 / 33.3%): Upswing & Breakout Cabal Spot Swing Engine."""
+    """Legacy Spot Swing engine: zero allocation."""
 
     strategy_id: str = "SPOT_DUALITY_ENGINE"
-    allocated_capital_usd: float = 5000.0
-    solana_allocation_usd: float = 3000.0
-    base_allocation_usd: float = 2000.0
+    allocated_capital_usd: float = 0.0
+    solana_allocation_usd: float = 0.0
+    base_allocation_usd: float = 0.0
     min_solana_cash_reserve_usd: float = 500.0
     min_base_cash_reserve_usd: float = 300.0
 
@@ -231,7 +225,7 @@ class SpotRiskConfig:
 
 @dataclass
 class HftScalpConfig:
-    """Engine 3 ($5,000 / 33.3%): Solana Sub-Slot (<400ms) Jito Frankfurt HFT Scalp Engine.
+    """HFT Engine ($15,000 / 100%): Solana Sub-Slot (<400ms) Jito Frankfurt HFT Scalp Engine.
 
     Research motivation and limitations are recorded in RESEARCH_NOTES below.
     Volume ratios are OFI proxies; loss quarantine does not compute VPIN;
@@ -239,7 +233,8 @@ class HftScalpConfig:
     """
 
     strategy_id: str = "SOLANA_JITO_SUBSLOT_HFT_ENGINE"
-    allocated_capital_usd: float = 5000.0
+    allocated_capital_usd: float = 15000.0
+    jito_bundle_url: str = "https://frankfurt.mainnet.block-engine.jito.wtf/api/v1/bundles"
     min_cash_reserve_usd: float = 300.0
     max_concurrent_scalps: int = 3
     base_bullet_usd: float = 140.0
@@ -286,7 +281,7 @@ class YieldSweepConfig:
 @dataclass
 class AppConfig:
     version: str = "1.0"
-    architecture: str = "Dual-Engine Upswing / Downswing + Solana Sub-Slot HFT System ($5k Perps / $5k Spot / $5k HFT)"
+    architecture: str = "Solana DEX Pools + Jito Frankfurt HFT ($15k); HL Sensor + Kamino/JitoSOL Cash Sweep"
     mode: str = "PAPER"
     total_capital_usd: float = 15_000.0
 

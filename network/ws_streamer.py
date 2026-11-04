@@ -25,6 +25,7 @@ try:
 except ImportError:
     uvloop = None  # type: ignore
 
+from config import AppConfig
 from core.state_store import publish_portfolio_state, realtime_transaction
 from core.guards import OrderbookFillVerifier
 from core.rust_ffi import Web3QuantRustCore as QuantumV5RustBridge
@@ -228,100 +229,34 @@ class MultiChainPushStreamer:
                     "hold_seconds": h_pos["hold_seconds"],
                 })
 
-        # 3. Sub-Minute L2 OBI + Micro-Price Entry Evaluation (Stoikov 2018 & Cont-Kukanov-Stoikov 2014)
-        if len(hft_positions) < 3 and float(balances.get("hft_cash_usd") or 0.0) >= 600.0:
-            candidates = []
-            for coin, snap in snap_map.items():
-                h_key = f"L2:{coin}"
-                if (
-                    h_key in hft_positions or h_key in cooldowns or coin in perp_positions
-                ):
-                    continue
-                decision = snap["decision"]
-                if decision.action_code:
-                    candidates.append((decision.score, coin, snap))
-
-            candidates.sort(key=lambda x: x[0], reverse=True)
-            for score, coin, snap in candidates:
-                if len(hft_positions) >= 3 or float(balances.get("hft_cash_usd") or 0.0) < 600.0:
-                    break
-                h_key = f"L2:{coin}"
-                decision = snap["decision"]
-                side = "LONG" if decision.action_code > 0 else "SHORT"
-                entry_px = decision.mid
-                bullet_u, lev = decision.bullet_usd, 4.0
-                if bullet_u <= 0 or float(balances.get("hft_cash_usd") or 0.0) - bullet_u - decision.entry_fee < 300.0:
-                    continue
-                entry_fee_u, tp_px, sl_px = decision.entry_fee, decision.tp_px, decision.sl_px
-
-                hft_positions[h_key] = {
-                    "sleeve": "HFT_ENGINE",
-                    "scalp_type": "L2_OFI_SCALP",
-                    "strategy_id": "SOLANA_L2_SUBSECOND_OFI_HFT",
-                    "chain": "solana_l2",
-                    "coin": coin,
-                    "side": side,
-                    "leverage": lev,
-                    "symbol": f"{coin}-{side}",
-                    "token_address": h_key,
-                    "pool_address": f"CLMM_L2_{coin}",
-                    "entry_px_usd": entry_px,
-                    "current_px_usd": entry_px,
-                    "peak_px_usd": entry_px,
-                    "peak_raw_move": 0.0,
-                    "initial_cost_usd": bullet_u,
-                    "remaining_cost_usd": bullet_u,
-                    "current_value_usd": bullet_u,
-                    "fees_paid_usd": entry_fee_u,
-                    "unrealized_pnl_usd": 0.0,
-                    "gain_pct": 0.0,
-                    "peak_gain_pct": 0.0,
-                    "liquidity_usd": round(snap["depth_usd"], 2),
-                    "target_wave_tp_px_usd": tp_px,
-                    "stop_loss_px_usd": sl_px,
-                    "impulse_score": score,
-                    "max_hold_seconds": 180.0,
-                    "hold_seconds": 0.0,
-                    "wave_tp_triggered": False,
-                    "opened_at_epoch": now,
-                    "opened_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-                }
-                cooldowns[h_key] = now + 120.0
-                balances["hft_cash_usd"] = round(float(balances.get("hft_cash_usd") or 0.0) - bullet_u - entry_fee_u, 2)
-                balances["hft_invested_usd"] = round(float(balances.get("hft_invested_usd") or 0.0) + bullet_u, 2)
-                balances["realized_pnl_usd"] = round(float(balances.get("realized_pnl_usd") or 0.0) - entry_fee_u, 2)
-                state.setdefault("trade_log", []).append({
-                    "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-                    "mode": state.get("mode", "PAPER"),
-                    "engine": "HFT_ENGINE",
-                    "action": f"HFT_L2_OBI_{side}",
-                    "symbol": f"{coin}-{side}",
-                    "bullet_usd": bullet_u,
-                    "fee_paid_usd": entry_fee_u,
-                    "entry_px_usd": entry_px,
-                    "impulse_score": score,
-                })
-                changed = True
-
+        # Hyperliquid is sensor-only. Manage legacy L2 exits above, never open new ones.
         return changed
 
     def _update_cross_chain_sol_impulse(self) -> None:
         now = time.time()
-        sol_px = self.live_mids.get("SOL", 0.0)
-        if sol_px > 0.0:
-            self.sol_px_history.append((now, sol_px))
-            self.sol_px_history = [x for x in self.sol_px_history if (now - x[0]) <= 4.0]
-            if len(self.sol_px_history) >= 2:
-                old_px = self.sol_px_history[0][1]
-                self.sol_perp_3s_impulse_pct = round(((sol_px - old_px) / max(old_px, 1e-9)) * 100.0, 3)
-
-        sol_book = self.live_l2_books.get("SOL")
-        if sol_book:
-            lvls = sol_book.get("levels") or [[], []]
-            bids, asks = lvls[0] or [], lvls[1] or []
-            if bids and asks:
-                result = self.rust_core.evaluate_l2_hft_entry(bids, asks, 0.0, 0)
-                self.sol_perp_l2_obi = result.obi_5
+        self.sol_perp_3s_impulse_pct = 0.0
+        self.sol_perp_l2_obi = 0.0
+        self.sensor_updated_at_epoch = 0.0
+        sol_book = self.live_l2_books.get("SOL") or {}
+        observed = float(sol_book.get("time") or 0.0) / 1000.0
+        if not -2.0 <= now - observed <= 5.0:
+            return
+        levels = sol_book.get("levels") or [[], []]
+        result = self.rust_core.evaluate_l2_hft_entry(levels[0], levels[1], 0.0, 0)
+        if result.mid <= 0:
+            return
+        history = getattr(self, "sol_px_history", [])
+        if not history or observed > history[-1][0]:
+            history.append((observed, result.mid))
+        history = [x for x in history if observed - x[0] <= 8.0]
+        self.sol_px_history = history
+        prior = [x for x in history if x[0] <= observed - 3.0] or (history[:1] if len(history) >= 2 and (observed - history[0][0]) >= 1.5 else [])
+        if not prior:
+            return
+        old_px = prior[-1][1]
+        self.sol_perp_3s_impulse_pct = round((result.mid / old_px - 1) * 100, 3)
+        self.sol_perp_l2_obi = result.obi_5
+        self.sensor_updated_at_epoch = observed
 
     def _check_l2_fillable(self, coin: str, is_buy: bool, notional_usd: float) -> Dict[str, Any]:
         book = self.live_l2_books.get(coin)
@@ -400,7 +335,6 @@ class MultiChainPushStreamer:
         spot_limits = state.get("spot_resting_limit_orders") or {}
         balances = state.setdefault("balances", {})
         changed = False
-        self._update_cross_chain_sol_impulse()
 
         # 0. Update open Solana Sub-Slot HFT Scalps on every 3s Solana WS push (`rust_evaluate_hft_scalp_tick`)
         for h_addr, h_pos in list(hft_positions.items()):
@@ -585,7 +519,14 @@ class MultiChainPushStreamer:
         except Exception:
             return
 
+        self._update_cross_chain_sol_impulse()
+        state["cross_chain_sensor"] = {
+            "updated_at_epoch": self.sensor_updated_at_epoch,
+            "sol_perp_3s_impulse_pct": self.sol_perp_3s_impulse_pct,
+            "sol_perp_l2_obi": self.sol_perp_l2_obi,
+        }
         changed = self._evaluate_subsecond_l2_obi_hft(state)
+        changed = True  # Publish sensor observations even without a position update.
         if prices is not None:
             changed = self._refresh_spot_prices_on_push(state, prices) or changed
 
@@ -650,6 +591,8 @@ class MultiChainPushStreamer:
 
         import calendar
         cooldowns = state.setdefault("canceled_limit_cooldowns", {})
+        if AppConfig().perp.allocated_capital_usd <= 0:
+            resting_limits.clear()
         for coin, lim in list(resting_limits.items()):
             if coin in perp_positions:
                 resting_limits.pop(coin, None)

@@ -6,7 +6,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
 <head>
 <meta charset="utf-8"/>
 <meta name="viewport" content="width=device-width, initial-scale=1"/>
-<title>Duality Trading Dashboard</title>
+<title>Solana DEX + Jito Frankfurt Dashboard</title>
 <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
 <style>
   :root {
@@ -363,7 +363,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
 <body>
   <header class="nav">
     <div class="nav-title">
-      <span>Duality Trading Dashboard</span>
+      <span>Solana DEX + Jito Frankfurt Dashboard</span>
       <span class="badge badge-green" id="mode-badge">PAPER</span>
       <span class="badge" id="duality-regime-badge">Syncing...</span>
     </div>
@@ -388,14 +388,14 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
         <div class="kpi-sub mono" id="kpi-btc">Hold BTC: $15,000.00</div>
       </div>
       <div class="card">
-        <div class="kpi-label">Perps Engine ($5,000 Base)</div>
-        <div class="kpi-val mono" id="kpi-perp-eq">$5,000.00</div>
+        <div class="kpi-label">Solana DEX Pools + Jito Frankfurt HFT</div>
+        <div class="kpi-val mono" id="kpi-perp-eq">$15,000.00</div>
         <div class="kpi-sub mono" id="kpi-perp-sub">0 Open · 0 Limits</div>
       </div>
       <div class="card">
-        <div class="kpi-label">Spot Swing ($5k) + Solana HFT ($5k)</div>
-        <div class="kpi-val mono" id="kpi-spot-eq">$10,000.00</div>
-        <div class="kpi-sub mono" id="kpi-spot-sub">0 Swing · 0 HFT · $0 Swept</div>
+        <div class="kpi-label">Kamino / JitoSOL Cash Sweep</div>
+        <div class="kpi-val mono" id="kpi-spot-eq">$0.00</div>
+        <div class="kpi-sub mono" id="kpi-spot-sub">70% Kamino USDC · 30% JitoSOL</div>
       </div>
     </div>
 
@@ -461,7 +461,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
       </div>
       <div class="section-title" style="margin-top:24px;">Live HFT &amp; Execution <span id="ws-status" role="status" style="font-size:12px;color:var(--muted);">Connecting</span> <span id="hft-refresh-status" role="status" style="font-size:12px;color:var(--muted);">Connecting…</span></div>
       <div class="card" style="margin-bottom:16px;">
-        <div class="section-title">Live HFT Trades — Solana &amp; Hyperliquid L2</div>
+        <div class="section-title">Live HFT Trades — Solana DEX Pools + Jito Frankfurt</div>
         <div style="overflow-x:auto;">
           <table>
             <thead>
@@ -595,7 +595,7 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
     <!-- Tab 4: Solana HFT Engine -->
     <section id="tab-hft" class="tab-panel">
       <div class="card" style="margin-bottom:16px;">
-        <div class="section-title">Live HFT Trades — Solana &amp; Hyperliquid L2</div>
+        <div class="section-title">Live HFT Trades — Solana DEX Pools + Jito Frankfurt</div>
         <div style="overflow-x:auto;">
           <table>
             <thead>
@@ -740,12 +740,12 @@ function expandSparseHistory(hist) {
     const frac = pos - i0;
     const a = hist[i0];
     const b = hist[i1];
-    const eqA = Number(a.total_equity_usd ?? 10000);
-    const eqB = Number(b.total_equity_usd ?? 10000);
-    const btcA = Number(a.btc_benchmark_usd ?? 10000);
-    const btcB = Number(b.btc_benchmark_usd ?? 10000);
-    const pnlA = Number(a.net_pnl_usd ?? (eqA - 10000));
-    const pnlB = Number(b.net_pnl_usd ?? (eqB - 10000));
+    const eqA = Number(a.total_equity_usd ?? 15000);
+    const eqB = Number(b.total_equity_usd ?? 15000);
+    const btcA = Number(a.btc_benchmark_usd ?? 15000);
+    const btcB = Number(b.btc_benchmark_usd ?? 15000);
+    const pnlA = Number(a.net_pnl_usd ?? (eqA - 15000));
+    const pnlB = Number(b.net_pnl_usd ?? (eqB - 15000));
     const epA = Number(a.epoch || 0);
     const epB = Number(b.epoch || epA);
     const ep = epA + (epB - epA) * frac;
@@ -780,8 +780,8 @@ function renderChart(fullHist) {
   const plotH = h - padT - padB;
   const bottomY = padT + plotH;
 
-  const eqs = hist.map(p => Number(p.total_equity_usd || 10000));
-  const btcs = hist.map(p => Number(p.btc_benchmark_usd || 10000));
+  const eqs = hist.map(p => Number(p.total_equity_usd || 15000));
+  const btcs = hist.map(p => Number(p.btc_benchmark_usd || 15000));
 
   document.getElementById('leg-eq').textContent = fmtUsd(eqs[eqs.length - 1]);
   document.getElementById('leg-btc').textContent = fmtUsd(btcs[btcs.length - 1]);
@@ -1026,7 +1026,7 @@ function renderHftPositions(hfts) {
         <td><span class="badge ${impClass} mono">${imp.toFixed(1)}</span></td>
         <td class="mono ${up >= 0 ? 'pos' : 'neg'}"><b>${fmtUsd(up, true)}</b></td>
       </tr>`;
-    }).join('') : '<tr><td colspan="10" style="color:#a1a1aa;text-align:center;">No open HFT trades — monitoring Solana and Hyperliquid L2</td></tr>';
+    }).join('') : '<tr><td colspan="10" style="color:#a1a1aa;text-align:center;">No open HFT trades — monitoring Solana pools · Hyperliquid sensor only</td></tr>';
 }
 
 function renderHftHistory(hftTrades) {
@@ -1088,19 +1088,12 @@ function applySnapshot(d) {
     const shortCnt = perps.filter(p => p.side === 'SHORT').length;
     const shortRatio = perps.length ? (shortCnt / perps.length) : 0;
     const regBadge = document.getElementById('duality-regime-badge');
-    if (shortRatio >= 0.65) {
-      regBadge.textContent = `Downswing Mode (${Math.round(shortRatio*100)}% Perp Short · Spot Throttled)`;
-    } else {
-      regBadge.textContent = `Upswing Mode (Full Perp + Spot + HFT Active)`;
-    }
-
-    document.getElementById('kpi-perp-eq').textContent = fmtUsd(perpPod.current_equity_usd || 5000);
-    document.getElementById('kpi-perp-sub').textContent = `${perps.length} Open (${shortCnt}S/${perps.length-shortCnt}L) · ${perpLims.length} Limits`;
-
+    regBadge.textContent = 'Cross-Chain HL Lead-Lag Sensor · 3s Crash Guard';
+    document.getElementById('kpi-perp-eq').textContent = fmtUsd(Number((d.balances || {}).hft_cash_usd || 0) + Number((d.balances || {}).hft_invested_usd || 0) + Number(hftPod.unrealized_pnl_usd || 0));
+    document.getElementById('kpi-perp-sub').textContent = `${hfts.length} Pools · Jito Frankfurt 4.31ms reference RTT · ${d.mode || 'PAPER'}`;
     const swept = Number((d.balances || {}).idle_cash_swept_total_usd || 0);
-    const combSpotHftEq = Number(spotPod.current_equity_usd || 2500) + Number(hftPod.current_equity_usd || 2500);
-    document.getElementById('kpi-spot-eq').textContent = fmtUsd(combSpotHftEq);
-    document.getElementById('kpi-spot-sub').textContent = `${spots.length} Swing · ${hfts.length} HFT · ${fmtUsd(swept)} Swept`;
+    document.getElementById('kpi-spot-eq').textContent = fmtUsd(swept);
+    document.getElementById('kpi-spot-sub').textContent = '70% Kamino USDC 8.45% APY · 30% JitoSOL 4.86% APY · Modeled';
 
     const allTrades = (d.all_trade_log || d.recent_trades || []).slice().reverse();
     const hftTrades = allTrades.filter(t => t.engine === 'HFT_ENGINE');
