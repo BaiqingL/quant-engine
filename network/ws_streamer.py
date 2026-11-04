@@ -116,6 +116,245 @@ class MultiChainPushStreamer:
         self.sol_px_history: List[Any] = []
         self.sol_perp_3s_impulse_pct: float = 0.0
         self.sol_perp_l2_obi: float = 0.0
+        self.last_l2_hft_ts: float = 0.0
+        self.hft_l2_history: Dict[str, List[Any]] = {}
+
+    def _evaluate_subsecond_l2_obi_hft(self, state: Dict[str, Any]) -> bool:
+        """
+        Sub-Minute L2 Orderbook Imbalance (OFI) & Micro-Price HFT Engine (2.0s tick loop):
+          - Stoikov (2018, Quantitative Finance 18(12), 1959-1966): Micro-Price estimator
+          - Cont, Kukanov & Stoikov (2014, J. Financial Econometrics 12(1), 47-88): 5-Level OBI
+          - Avellaneda & Stoikov (2008, Quantitative Finance 8(3), 217-224): Maker/CLMM 1.5 bps execution
+        """
+        now = time.time()
+        if now - self.last_l2_hft_ts < 2.0 or not self.live_l2_books:
+            return False
+        self.last_l2_hft_ts = now
+
+        hft_positions = state.setdefault("hft_positions", {})
+        perp_positions = state.get("perp_positions") or {}
+        balances = state.setdefault("balances", {})
+        cooldowns = state.setdefault("hft_token_cooldowns", {})
+        for ck, exp_t in list(cooldowns.items()):
+            if now > float(exp_t):
+                cooldowns.pop(ck, None)
+
+        # 1. Sample live L2 microstructure across all watched orderbooks
+        snap_map: Dict[str, Dict[str, float]] = {}
+        for coin, book in list(self.live_l2_books.items()):
+            lvls = book.get("levels") or [[], []]
+            bids, asks = (lvls[0] or [])[:5], (lvls[1] or [])[:5]
+            if not bids or not asks:
+                continue
+            b_px = float(bids[0]["px"])
+            a_px = float(asks[0]["px"])
+            if b_px <= 0.0 or a_px <= 0.0:
+                continue
+            mid = 0.5 * (b_px + a_px)
+            spread_bps = ((a_px - b_px) / mid) * 10000.0
+            b_usd = sum(float(x["px"]) * float(x["sz"]) for x in bids)
+            a_usd = sum(float(x["px"]) * float(x["sz"]) for x in asks)
+            tot_depth = b_usd + a_usd
+            if tot_depth <= 1000.0:
+                continue
+            obi_5 = (b_usd - a_usd) / tot_depth
+            micro_px = (b_usd * a_px + a_usd * b_px) / tot_depth
+            micro_edge_bps = ((micro_px - mid) / mid) * 10000.0
+
+            hist = self.hft_l2_history.setdefault(coin, [])
+            hist.append((now, mid, obi_5))
+            self.hft_l2_history[coin] = [x for x in hist if (now - x[0]) <= 10.0]
+            vel_8s_bps = 0.0
+            if len(self.hft_l2_history[coin]) >= 2:
+                old_mid = self.hft_l2_history[coin][0][1]
+                vel_8s_bps = ((mid - old_mid) / max(old_mid, 1e-9)) * 10000.0
+
+            snap_map[coin] = {
+                "mid": mid,
+                "spread_bps": spread_bps,
+                "depth_usd": tot_depth,
+                "obi_5": obi_5,
+                "micro_edge_bps": micro_edge_bps,
+                "vel_8s_bps": vel_8s_bps,
+                "samples": len(self.hft_l2_history[coin]),
+            }
+
+        changed = False
+
+        # 2. Mark-to-market & sub-minute exit evaluation for open L2_OFI_SCALP positions
+        for h_key, h_pos in list(hft_positions.items()):
+            if h_pos.get("scalp_type") != "L2_OFI_SCALP":
+                continue
+            coin = h_pos.get("coin") or h_key.replace("L2:", "")
+            snap = snap_map.get(coin)
+            cur_px = snap["mid"] if snap else float(self.live_mids.get(coin) or h_pos.get("current_px_usd") or 0.0)
+            if cur_px <= 0.0:
+                continue
+
+            h_pos["current_px_usd"] = round(cur_px, 6)
+            entry_px = max(float(h_pos["entry_px_usd"]), 1e-9)
+            side = h_pos.get("side", "LONG")
+            side_sign = 1.0 if side == "LONG" else -1.0
+            lev = float(h_pos.get("leverage") or 4.0)
+            raw_move = ((cur_px - entry_px) / entry_px) * side_sign
+            margin_gain = raw_move * lev
+
+            prev_peak_move = float(h_pos.get("peak_raw_move") or 0.0)
+            peak_move = max(prev_peak_move, raw_move)
+            h_pos["peak_raw_move"] = peak_move
+            h_pos["peak_px_usd"] = round(entry_px * (1.0 + peak_move * side_sign), 6)
+            h_pos["gain_pct"] = round(margin_gain * 100.0, 2)
+            h_pos["peak_gain_pct"] = round(peak_move * lev * 100.0, 2)
+
+            rem_cost = float(h_pos.get("remaining_cost_usd") or 200.0)
+            upnl = round(rem_cost * margin_gain, 2)
+            h_pos["unrealized_pnl_usd"] = upnl
+            h_pos["current_value_usd"] = round(rem_cost + upnl, 2)
+            hold_secs = max(0.0, now - float(h_pos.get("opened_at_epoch") or now))
+            h_pos["hold_seconds"] = round(hold_secs, 1)
+            changed = True
+
+            # Breakeven + fee ratchet once raw price move >= +10 bps (+0.40% on 4x margin)
+            if peak_move >= 0.0010:
+                lock_px = round(entry_px * (1.0 + 0.00045 * side_sign), 6)
+                cur_sl = float(h_pos.get("stop_loss_px_usd") or 0.0)
+                if (side_sign > 0 and lock_px > cur_sl) or (side_sign < 0 and (cur_sl <= 0.0 or lock_px < cur_sl)):
+                    h_pos["stop_loss_px_usd"] = lock_px
+
+            cur_sl = float(h_pos.get("stop_loss_px_usd") or 0.0)
+            sl_hit = (side_sign > 0 and cur_px <= cur_sl) or (side_sign < 0 and cur_px >= cur_sl)
+            obi_now = snap["obi_5"] if snap else 0.0
+            max_hold = float(h_pos.get("max_hold_seconds") or 180.0)
+
+            frac = 0.0
+            act_label = ""
+            if not h_pos.get("wave_tp_triggered") and raw_move >= 0.0020:
+                frac = 0.60
+                h_pos["wave_tp_triggered"] = True
+                h_pos["stop_loss_px_usd"] = round(entry_px * (1.0 + 0.0008 * side_sign), 6)
+                act_label = "WS_HFT_MICRO_TP_60PCT"
+            elif h_pos.get("wave_tp_triggered") and (peak_move - raw_move) >= 0.0007:
+                frac = 1.0
+                act_label = "WS_HFT_RUNNER_TRAIL_EXIT"
+            elif hold_secs >= 12.0 and raw_move >= 0.0007 and (obi_now * side_sign) <= -0.38:
+                frac = 1.0
+                act_label = "WS_HFT_OBI_FLIP_PROFIT_LOCK"
+            elif sl_hit or raw_move <= -0.0015 or (hold_secs >= max_hold and raw_move < 0.0004):
+                frac = 1.0
+                act_label = "WS_HFT_SCALP_EXIT"
+
+            if frac > 0.0:
+                cost_sold = round(rem_cost * frac, 2)
+                notional_sold = cost_sold * lev
+                fee_u = round(notional_sold * 0.00015 + 0.02, 2)
+                gross_pnl = round(cost_sold * margin_gain, 2)
+                pnl = round(gross_pnl - fee_u, 2)
+                proceeds = round(max(0.0, cost_sold + pnl), 2)
+                h_pos["remaining_cost_usd"] = round(max(0.0, rem_cost - cost_sold), 2)
+                balances["hft_cash_usd"] = round(float(balances.get("hft_cash_usd") or 0.0) + proceeds, 2)
+                balances["hft_invested_usd"] = round(max(0.0, float(balances.get("hft_invested_usd") or 0.0) - cost_sold), 2)
+                balances["realized_pnl_usd"] = round(float(balances.get("realized_pnl_usd") or 0.0) + pnl, 2)
+
+                if frac >= 0.99 or h_pos["remaining_cost_usd"] <= 1.0:
+                    hft_positions.pop(h_key, None)
+                    cooldowns[h_key] = now + (120.0 if pnl >= 0.0 else 900.0)
+
+                state.setdefault("trade_log", []).append({
+                    "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                    "mode": state.get("mode", "PAPER"),
+                    "engine": "HFT_ENGINE",
+                    "action": act_label,
+                    "symbol": h_pos.get("symbol"),
+                    "fee_paid_usd": fee_u,
+                    "realized_pnl_usd": pnl,
+                    "hold_seconds": h_pos["hold_seconds"],
+                })
+
+        # 3. Sub-Minute L2 OBI + Micro-Price Entry Evaluation (Stoikov 2018 & Cont-Kukanov-Stoikov 2014)
+        if len(hft_positions) < 3 and float(balances.get("hft_cash_usd") or 0.0) >= 600.0:
+            candidates = []
+            for coin, snap in snap_map.items():
+                h_key = f"L2:{coin}"
+                if (
+                    snap["samples"] < 3
+                    or h_key in hft_positions
+                    or h_key in cooldowns
+                    or coin in perp_positions
+                    or snap["spread_bps"] > 2.2
+                    or snap["depth_usd"] < 25000.0
+                ):
+                    continue
+                obi = snap["obi_5"]
+                vel = snap["vel_8s_bps"]
+                medge = snap["micro_edge_bps"]
+                if abs(obi) >= 0.55 and (obi * vel) > 0.0 and 2.5 <= abs(vel) <= 35.0 and (obi * medge) > 0.0:
+                    score = min(99.9, round(abs(obi) * 65.0 + abs(vel) * 2.5 + abs(medge) * 15.0, 1))
+                    candidates.append((score, coin, snap))
+
+            candidates.sort(key=lambda x: x[0], reverse=True)
+            for score, coin, snap in candidates:
+                if len(hft_positions) >= 3 or float(balances.get("hft_cash_usd") or 0.0) < 600.0:
+                    break
+                h_key = f"L2:{coin}"
+                side = "LONG" if snap["obi_5"] > 0 else "SHORT"
+                side_sign = 1.0 if side == "LONG" else -1.0
+                entry_px = round(snap["mid"], 6)
+                bullet_u = 200.0
+                lev = 4.0
+                entry_fee_u = round((bullet_u * lev) * 0.00015 + 0.02, 2)
+                tp_px = round(entry_px * (1.0 + 0.0020 * side_sign), 6)
+                sl_px = round(entry_px * (1.0 - 0.0015 * side_sign), 6)
+
+                hft_positions[h_key] = {
+                    "sleeve": "HFT_ENGINE",
+                    "scalp_type": "L2_OFI_SCALP",
+                    "strategy_id": "SOLANA_L2_SUBSECOND_OFI_HFT",
+                    "chain": "solana_l2",
+                    "coin": coin,
+                    "side": side,
+                    "leverage": lev,
+                    "symbol": f"{coin}-{side}",
+                    "token_address": h_key,
+                    "pool_address": f"CLMM_L2_{coin}",
+                    "entry_px_usd": entry_px,
+                    "current_px_usd": entry_px,
+                    "peak_px_usd": entry_px,
+                    "peak_raw_move": 0.0,
+                    "initial_cost_usd": bullet_u,
+                    "remaining_cost_usd": bullet_u,
+                    "current_value_usd": bullet_u,
+                    "fees_paid_usd": entry_fee_u,
+                    "unrealized_pnl_usd": 0.0,
+                    "gain_pct": 0.0,
+                    "peak_gain_pct": 0.0,
+                    "liquidity_usd": round(snap["depth_usd"], 2),
+                    "target_wave_tp_px_usd": tp_px,
+                    "stop_loss_px_usd": sl_px,
+                    "impulse_score": score,
+                    "max_hold_seconds": 180.0,
+                    "hold_seconds": 0.0,
+                    "wave_tp_triggered": False,
+                    "opened_at_epoch": now,
+                    "opened_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                }
+                cooldowns[h_key] = now + 120.0
+                balances["hft_cash_usd"] = round(float(balances.get("hft_cash_usd") or 0.0) - bullet_u - entry_fee_u, 2)
+                balances["hft_invested_usd"] = round(float(balances.get("hft_invested_usd") or 0.0) + bullet_u, 2)
+                balances["realized_pnl_usd"] = round(float(balances.get("realized_pnl_usd") or 0.0) - entry_fee_u, 2)
+                state.setdefault("trade_log", []).append({
+                    "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                    "mode": state.get("mode", "PAPER"),
+                    "engine": "HFT_ENGINE",
+                    "action": f"HFT_L2_OBI_{side}",
+                    "symbol": f"{coin}-{side}",
+                    "bullet_usd": bullet_u,
+                    "fee_paid_usd": entry_fee_u,
+                    "entry_px_usd": entry_px,
+                    "impulse_score": score,
+                })
+                changed = True
+
+        return changed
 
     def _update_cross_chain_sol_impulse(self) -> None:
         now = time.time()
@@ -232,7 +471,7 @@ class MultiChainPushStreamer:
         balances = state.get("balances") or {}
         addrs = (
             list(spot_positions.keys())
-            + list(hft_positions.keys())
+            + [k for k, v in hft_positions.items() if v.get("scalp_type") != "L2_OFI_SCALP" and not str(k).startswith("L2:")]
             + [lim.get("token_address") for lim in spot_limits.values() if lim.get("token_address")]
         )
         if not addrs:
@@ -532,7 +771,7 @@ class MultiChainPushStreamer:
         except Exception:
             return
 
-        changed = False
+        changed = self._evaluate_subsecond_l2_obi_hft(state)
         if trigger_spot_check:
             changed = self._refresh_spot_prices_on_push(state) or changed
 

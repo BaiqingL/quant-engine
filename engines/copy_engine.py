@@ -123,6 +123,36 @@ class CopyTradingEngine:
 
     def _save_state(self, state: Optional[Dict[str, Any]] = None) -> None:
         st = state or self.state
+        if state is None and os.path.exists("/dev/shm/q5_portfolio_state.json"):
+            try:
+                with open("/dev/shm/q5_portfolio_state.json", "rb") as f:
+                    shm_raw = f.read()
+                shm_st = orjson.loads(shm_raw) if orjson is not None else json.loads(shm_raw.decode("utf-8"))
+                if isinstance(shm_st, dict) and "hft_positions" in shm_st:
+                    # Preserve 2-second WebSocket L2_OFI_SCALP updates & balances across 45s sync ticks
+                    shm_hft = shm_st.get("hft_positions") or {}
+                    cur_hft = st.setdefault("hft_positions", {})
+                    for hk in [k for k in list(cur_hft.keys()) if str(k).startswith("L2:")]:
+                        if hk not in shm_hft:
+                            cur_hft.pop(hk, None)
+                    for hk, hv in shm_hft.items():
+                        if str(hk).startswith("L2:"):
+                            cur_hft[hk] = hv
+                    shm_b = shm_st.get("balances") or {}
+                    if "hft_cash_usd" in shm_b:
+                        st["balances"]["hft_cash_usd"] = shm_b["hft_cash_usd"]
+                        st["balances"]["hft_invested_usd"] = shm_b.get("hft_invested_usd", 0.0)
+                    st.setdefault("hft_token_cooldowns", {}).update(shm_st.get("hft_token_cooldowns") or {})
+                    cur_tlog = st.setdefault("trade_log", [])
+                    cur_keys = {(x.get("timestamp"), x.get("action"), x.get("symbol")) for x in cur_tlog}
+                    for tx in (shm_st.get("trade_log") or []):
+                        if tx.get("engine") == "HFT_ENGINE":
+                            tk = (tx.get("timestamp"), tx.get("action"), tx.get("symbol"))
+                            if tk not in cur_keys:
+                                cur_tlog.append(tx)
+                                cur_keys.add(tk)
+            except Exception:
+                pass
         st["version"] = self.config.version
         st["architecture"] = self.config.architecture
         st["updated_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
@@ -1164,6 +1194,21 @@ class CopyTradingEngine:
     # ENGINE 3 ($2,500 / 25%): SOLANA SUB-SLOT (<400ms) JITO FRANKFURT HFT ENGINE
     # -------------------------------------------------------------------------
     def sync_hft_scalp_positions(self, discovery_data: Dict[str, Any]) -> Dict[str, Any]:
+        # Sync latest HFT state from shared memory in case ws_streamer executed a 2s L2 OBI scalp during Perp sync
+        try:
+            latest_shm = self._load_or_init_state()
+            if isinstance(latest_shm, dict) and "hft_positions" in latest_shm:
+                self.state["hft_positions"] = latest_shm.get("hft_positions", {})
+                self.state["hft_token_cooldowns"] = latest_shm.get("hft_token_cooldowns", {})
+                shm_b = latest_shm.get("balances") or {}
+                if "hft_cash_usd" in shm_b:
+                    self.state["balances"]["hft_cash_usd"] = shm_b["hft_cash_usd"]
+                    self.state["balances"]["hft_invested_usd"] = shm_b.get("hft_invested_usd", 0.0)
+                if len(latest_shm.get("trade_log") or []) > len(self.state.get("trade_log") or []):
+                    self.state["trade_log"] = latest_shm["trade_log"]
+        except Exception:
+            pass
+
         hft_cfg = self.config.hft
         b = self.state["balances"]
         hft_positions = self.state.setdefault("hft_positions", {})
@@ -1183,12 +1228,15 @@ class CopyTradingEngine:
         sol_tokens = dex_data.get("solana_breakout_tokens") or []
         token_by_addr = {t["token_address"]: t for t in sol_tokens}
 
-        live_prices = self.fetch_dexscreener_prices(list(hft_positions.keys())) if hft_positions else {}
+        dex_hft_keys = [k for k, v in hft_positions.items() if v.get("scalp_type") != "L2_OFI_SCALP" and not str(k).startswith("L2:")]
+        live_prices = self.fetch_dexscreener_prices(dex_hft_keys) if dex_hft_keys else {}
         now_ts = time.time()
         closed_or_trimmed = []
 
-        # Step A: Evaluate open HFT scalps in Native Rust (`rust_evaluate_hft_scalp_tick`)
+        # Step A: Evaluate open DEX HFT scalps in Native Rust (`rust_evaluate_hft_scalp_tick`)
         for t_addr, pos in list(hft_positions.items()):
+            if pos.get("scalp_type") == "L2_OFI_SCALP" or str(t_addr).startswith("L2:"):
+                continue
             t_meta = token_by_addr.get(t_addr)
             cur_px = live_prices.get(t_addr) or live_prices.get(t_addr.lower()) or (t_meta["price_usd"] if t_meta else pos["current_px_usd"])
             pos["current_px_usd"] = cur_px
