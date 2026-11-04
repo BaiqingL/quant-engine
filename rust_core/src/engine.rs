@@ -1,0 +1,1108 @@
+//! Pure-Rust HFT Execution Engine (`engine.rs`):
+//!   - Manages `PortfolioState` and `Vec<EquityPoint>`, loading/saving `data/portfolio_state.json`
+//!     and `data/equity_history.json` (and mirroring `/dev/shm/q5_portfolio_state.json`).
+//!   - `sync_portfolio_on_tick`: Evaluates BOTH open Solana HFT position exits
+//!     (`crate::hft_engine::evaluate_hft_scalp_tick`) AND new Slot-0 Jito Frankfurt HFT entries
+//!     (`crate::hft_engine::evaluate_hft_slot0_entry`) immediately on every WebSocket push in
+//!     measured in-memory Rust processing time.
+//!   - Records exact in-memory Rust decision time in `GLOBAL_TICK_TELEMETRY.record_tick_processing_ns(ns)`.
+//!   - Accrues modeled 70% Kamino USDC (`8.45% APY`) + 30% JitoSOL (`4.86% APY`) yield on idle
+//!     `hft_cash_usd` and skims `$450` at each `+$1,000` watermark step.
+//!   - Sends non-blocking Telegram notifications via a bounded single-worker channel.
+
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{sync_channel, SyncSender, TrySendError};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+pub const DEFAULT_INITIAL_CAPITAL_USD: f64 = 15_000.0;
+pub const DEFAULT_BASE_BULLET_USD: f64 = 140.0;
+pub const MIN_CASH_RESERVE_USD: f64 = 300.0;
+pub const MAX_CONCURRENT_SCALPS: usize = 3;
+pub const MIN_POOL_LIQUIDITY_USD: f64 = 120_000.0;
+pub const MIN_1M_BUY_SELL_RATIO: f64 = 1.85;
+pub const MIN_5M_BUYS_COUNT: f64 = 15.0;
+pub const MIN_10S_IMPULSE_PCT: f64 = 0.60;
+pub const MAX_10S_IMPULSE_PCT: f64 = 6.50;
+pub const MIN_1H_TREND_CHG_PCT: f64 = 2.00;
+pub const TOKEN_COOLDOWN_SECONDS: f64 = 21_600.0;
+pub const LOSS_QUARANTINE_SECONDS: f64 = 86_400.0;
+pub const MAX_HOLD_SECONDS: f64 = 900.0;
+pub const JITO_FRANKFURT_TIP_USD: f64 = 0.18;
+pub const DEX_LP_FEE_BPS: f64 = 30.0;
+pub const HFT_COPY_WAVE_SLIPPAGE_BPS: f64 = 18.0;
+pub const KAMINO_USDC_APY_PCT: f64 = 8.45;
+pub const JITOSOL_APY_PCT: f64 = 4.86;
+pub const WATERMARK_STEP_USD: f64 = 1_000.0;
+pub const WATERMARK_SKIM_USD: f64 = 450.0;
+pub const JITO_BUNDLE_URL: &str = "https://frankfurt.mainnet.block-engine.jito.wtf/api/v1/bundles";
+pub const ARCHITECTURE_NAME: &str =
+    "Solana DEX Pools + Jito Frankfurt HFT ($15k); HL Sensor + Kamino/JitoSOL Cash Sweep";
+
+pub use crate::schema::{
+    AtomicTickTelemetry as TickTelemetry, Balances, CrossChainSensor, EquityPoint, HftPosition,
+    PodMetrics, PortfolioState, PortfolioSummary, TradeEvent, WsStreamTelemetry,
+    YieldSweepBreakdown, YieldSweepState, GLOBAL_TICK_TELEMETRY,
+};
+
+/// Pre-discovered Solana pool candidate cached by the background 15-second loop.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct DiscoveredTokenCandidate {
+    pub chain: String,
+    pub pool_address: String,
+    pub token_address: String,
+    pub symbol: String,
+    pub price_usd: f64,
+    pub liquidity_usd: f64,
+    pub price_change_5m_pct: f64,
+    pub price_change_1h_pct: f64,
+    pub buys_5m: u32,
+    pub sells_5m: u32,
+}
+
+/// Live processed-commitment pool observation from `SolanaOnChainOracle`.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct PoolTapeObservation {
+    pub token_address: String,
+    pub pool_address: String,
+    pub price_usd: f64,
+    pub liquidity_usd: f64,
+    pub m5_chg_pct: f64,
+    pub h1_chg_pct: f64,
+    pub m5_buys: f64,
+    pub m5_sells: f64,
+    pub m5_bs_ratio: f64,
+    pub h1_bs_ratio: f64,
+    pub slot: u64,
+    pub cabal_slots_delta: i32,
+    pub source: String,
+    pub execution_liquidity_supported: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct TickSyncOutcome {
+    pub opened: Vec<String>,
+    pub closed_or_trimmed: Vec<String>,
+    pub profit_ratchet_skimmed: bool,
+    pub tick_processing_ns: u64,
+    pub flush_ns: u64,
+}
+
+/// Non-blocking single-worker Telegram trade notifier with bounded 512-message queue.
+pub struct TelegramNotifier {
+    sender: SyncSender<String>,
+    pub dropped_notifications: AtomicU64,
+}
+
+impl TelegramNotifier {
+    pub fn disabled() -> Self {
+        let (sender, _) = sync_channel(1);
+        Self { sender, dropped_notifications: AtomicU64::new(0) }
+    }
+
+    pub fn new() -> Self {
+        if cfg!(test) { return Self::disabled(); }
+        let (tx, rx) = sync_channel::<String>(512);
+        std::thread::Builder::new()
+            .name("q5-telegram-worker".to_string())
+            .spawn(move || {
+                while let Ok(msg) = rx.recv() {
+                    let (token, chat_id) = load_telegram_credentials();
+                    if !token.is_empty() && !chat_id.is_empty() {
+                        let _ = send_telegram_http(&token, &chat_id, &msg);
+                    }
+                }
+            })
+            .ok();
+        Self {
+            sender: tx,
+            dropped_notifications: AtomicU64::new(0),
+        }
+    }
+
+    pub fn notify_trade_async(&self, event: &TradeEvent) {
+        if let Some(html) = Self::format_trade_html(event) {
+            if let Err(TrySendError::Full(_)) = self.sender.try_send(html) {
+                self.dropped_notifications.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    pub fn format_trade_html(event: &TradeEvent) -> Option<String> {
+        let sym = event.symbol.as_deref().unwrap_or("SOL");
+        match event.action.as_str() {
+            "HFT_SLOT0_JITO_BUY" => {
+                let bullet = event.bullet_usd.unwrap_or(DEFAULT_BASE_BULLET_USD);
+                let px = event.entry_px_usd.unwrap_or(0.0);
+                let score = event.impulse_score.unwrap_or(0.0);
+                Some(format!(
+                    "🚀 <b>[SOLANA JITO SLOT-0 BUY] {sym} — ${bullet:.2}</b>\n\
+                     <b>Engine:</b> Solana DEX HFT Engine\n\
+                     <b>Entry Price:</b> <code>${px:.6}</code>\n\
+                     <b>Impulse Score:</b> <code>{score:.1}</code>\n\
+                     <i>{} · {}</i>",
+                    event.timestamp, event.mode
+                ))
+            }
+            act if act.contains("WAVE_TP") || act.contains("EXIT") || act.contains("EJECT") => {
+                let pnl = event.realized_pnl_usd.unwrap_or(0.0);
+                let fee = event.fee_paid_usd.unwrap_or(0.0);
+                let emoji = if pnl >= 0.0 { "🟢" } else { "🔴" };
+                let sign = if pnl >= 0.0 { "+" } else { "-" };
+                Some(format!(
+                    "{emoji} <b>[SOLANA HFT EXIT] {sym} — {sign}${:.2} Net PnL</b>\n\
+                     <b>Action:</b> <code>{act}</code>\n\
+                     <b>Fee Paid:</b> <code>-${fee:.2}</code>\n\
+                     <i>{} · {}</i>",
+                    pnl.abs(),
+                    event.timestamp,
+                    event.mode
+                ))
+            }
+            "PAPER_PROFIT_RESERVE" => {
+                let skim = event.skim_amount_usd.unwrap_or(WATERMARK_SKIM_USD);
+                Some(format!(
+                    "🏦 <b>[PROFIT RATCHET SKIM] +${skim:.2} Locked</b>\n\
+                     <i>{} · {}</i>",
+                    event.timestamp, event.mode
+                ))
+            }
+            _ => None,
+        }
+    }
+}
+
+impl Default for TelegramNotifier {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+pub struct HftExecutionEngine {
+    publication_lock: Mutex<()>,
+    pub state_path: PathBuf,
+    pub equity_history_path: PathBuf,
+    pub shm_state_path: PathBuf,
+    pub state: RwLock<PortfolioState>,
+    pub equity_history: RwLock<Vec<EquityPoint>>,
+    pub candidates: RwLock<Vec<DiscoveredTokenCandidate>>,
+    pub security_cache: RwLock<HashMap<String, bool>>,
+    pub live_tape: RwLock<HashMap<String, PoolTapeObservation>>,
+    pub telegram: Arc<TelegramNotifier>,
+}
+
+impl HftExecutionEngine {
+    pub fn new(state_path: impl Into<PathBuf>) -> Self {
+        Self::new_with_mirror(state_path, "/dev/shm/q5_portfolio_state.json")
+    }
+
+    pub fn new_with_mirror(state_path: impl Into<PathBuf>, mirror_path: impl Into<PathBuf>) -> Self {
+        let state_path = state_path.into();
+        let parent = state_path
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("data"));
+        let equity_history_path = parent.join("equity_history.json");
+        let shm_state_path = mirror_path.into();
+        let state = Self::load_or_init_state(&state_path);
+        let equity_history = Self::load_equity_history(&equity_history_path);
+
+        let engine = Self {
+            publication_lock: Mutex::new(()),
+            state_path,
+            equity_history_path,
+            shm_state_path,
+            state: RwLock::new(state),
+            equity_history: RwLock::new(equity_history),
+            candidates: RwLock::new(Vec::new()),
+            security_cache: RwLock::new(HashMap::new()),
+            live_tape: RwLock::new(HashMap::new()),
+            telegram: Arc::new(TelegramNotifier::new()),
+        };
+        engine.save_state().expect("initial portfolio publication failed");
+        engine
+    }
+
+    pub fn load_or_init_state(state_path: &Path) -> PortfolioState {
+        if let Ok(raw) = std::fs::read_to_string(state_path) {
+            let mut value: serde_json::Value = serde_json::from_str(&raw).expect("invalid portfolio JSON; refusing to reset capital");
+            crate::schema::normalize_portfolio_value(&mut value).expect("portfolio migration rejected");
+            if let Ok(mut parsed) = serde_json::from_value::<PortfolioState>(value) {
+                if parsed.version.is_empty() {
+                    parsed.version = "1.0".to_string();
+                }
+                if parsed.architecture.is_empty() {
+                    parsed.architecture = ARCHITECTURE_NAME.to_string();
+                }
+                if parsed.mode.is_empty() {
+                    parsed.mode = "PAPER".to_string();
+                }
+                if parsed.balances.last_ratchet_watermark_usd <= 0.0 {
+                    parsed.balances.last_ratchet_watermark_usd = DEFAULT_INITIAL_CAPITAL_USD;
+                }
+                parsed.refresh_position_marks(now_epoch_seconds());
+                return parsed;
+            }
+            panic!("invalid portfolio schema; refusing to reset capital");
+        }
+        assert!(!state_path.exists(), "portfolio unreadable; refusing to reset capital");
+        PortfolioState::default()
+    }
+
+    pub fn load_equity_history(history_path: &Path) -> Vec<EquityPoint> {
+        if let Ok(raw) = std::fs::read_to_string(history_path) {
+            if let Ok(mut points) = serde_json::from_str::<Vec<EquityPoint>>(&raw) {
+                if points.len() > 1440 {
+                    let drop_n = points.len() - 1440;
+                    points.drain(0..drop_n);
+                }
+                return points;
+            }
+        }
+        Vec::new()
+    }
+
+    pub fn update_cross_chain_sensor(&self, impulse_3s_pct: f64, l2_obi: f64, sol_mid_usd: f64, observed_epoch: f64) {
+        if let Ok(mut st) = self.state.write() {
+            st.cross_chain_sensor = CrossChainSensor {
+                updated_at_epoch: observed_epoch,
+                sol_perp_3s_impulse_pct: impulse_3s_pct,
+                sol_perp_l2_obi: l2_obi,
+                sol_mid_px_usd: if sol_mid_usd > 0.0 { Some(sol_mid_usd) } else { None },
+                veto_active: Some(impulse_3s_pct <= -0.60 || l2_obi < -0.45),
+            };
+        }
+    }
+
+    pub fn update_discovery_and_security(
+        &self,
+        candidates: Vec<DiscoveredTokenCandidate>,
+        security_verdicts: HashMap<String, bool>,
+    ) {
+        if let Ok(mut c) = self.candidates.write() {
+            *c = candidates;
+        }
+        if let Ok(mut sc) = self.security_cache.write() {
+            for (k, v) in security_verdicts {
+                sc.insert(k, v);
+            }
+        }
+    }
+
+    pub fn update_live_tape(&self, observations: HashMap<String, PoolTapeObservation>) {
+        if let Ok(mut tape) = self.live_tape.write() {
+            for (k, v) in observations {
+                tape.insert(k, v);
+            }
+        }
+    }
+
+    /// Evaluates BOTH open Solana HFT position exits (`evaluate_hft_scalp_tick`) AND
+    /// new Slot-0 Jito Frankfurt HFT entries (`evaluate_hft_slot0_entry`) plus modeled
+    /// Kamino/JitoSOL yield sweep & profit ratchet. Timing excludes lock acquisition,
+    /// timestamps, notifications, serialization, network and persistence.
+    pub fn sync_portfolio_on_tick(&self, now_epoch: f64) -> TickSyncOutcome {
+        let mut state = self.state.write().expect("state lock poisoned");
+        let tape = self.live_tape.read().expect("tape lock poisoned");
+        let candidates = self.candidates.read().expect("candidates lock poisoned");
+        let sec_cache = self.security_cache.read().expect("security lock poisoned");
+
+        // Begin hot-path in-memory in-memory decision timer
+        let decision_start = Instant::now();
+
+        let sensor_age = now_epoch - state.cross_chain_sensor.updated_at_epoch;
+        let sensor_fresh = (-2.0..=15.0).contains(&sensor_age);
+        let sol_impulse = if sensor_fresh {
+            state.cross_chain_sensor.sol_perp_3s_impulse_pct
+        } else {
+            0.0
+        };
+        let sol_obi = if sensor_fresh {
+            state.cross_chain_sensor.sol_perp_l2_obi
+        } else {
+            0.0
+        };
+
+        let mut opened = Vec::new();
+        let mut closed_or_trimmed = Vec::new();
+        let mut pending_events: Vec<TradeEvent> = Vec::new();
+
+        // ---------------------------------------------------------------------
+        // STEP A: Evaluate open Solana HFT positions (`evaluate_hft_scalp_tick`)
+        // ---------------------------------------------------------------------
+        let open_addrs: Vec<String> = state.hft_positions.keys().cloned().collect();
+        for t_addr in open_addrs {
+            let (action_code, frac, new_sl, fee_u, pnl, symbol, hold_secs, should_remove, cost_sold, proceeds) = {
+                let pos = match state.hft_positions.get_mut(&t_addr) {
+                    Some(p) => p,
+                    None => continue,
+                };
+                if let Some(obs) = tape.get(&t_addr) {
+                    if obs.price_usd > 0.0 && obs.price_usd.is_finite() {
+                        pos.current_px_usd = obs.price_usd;
+                    }
+                    if obs.liquidity_usd > 0.0 && obs.liquidity_usd.is_finite() {
+                        pos.liquidity_usd = obs.liquidity_usd;
+                    }
+                }
+                let cur_px = pos.current_px_usd;
+                let entry_px = pos.entry_px_usd.max(1e-12);
+                let peak_px = pos.peak_px_usd.max(entry_px).max(cur_px);
+                pos.peak_px_usd = peak_px;
+                let gain = (cur_px - entry_px) / entry_px;
+                pos.gain_pct = round2(gain * 100.0);
+                pos.peak_gain_pct = round2(((peak_px - entry_px) / entry_px) * 100.0);
+                pos.current_value_usd = round2(pos.remaining_cost_usd * (1.0 + gain));
+                pos.unrealized_pnl_usd = round2(pos.current_value_usd - pos.remaining_cost_usd);
+                let hold_secs = (now_epoch - pos.opened_at_epoch).max(0.0);
+                pos.hold_seconds = round1(hold_secs);
+
+                let sl_in = if pos.stop_loss_px_usd > 0.0 {
+                    pos.stop_loss_px_usd
+                } else {
+                    entry_px * 0.962
+                };
+                let liq_in = if pos.liquidity_usd > 0.0 {
+                    pos.liquidity_usd
+                } else {
+                    150_000.0
+                };
+                let max_hold_in = if pos.max_hold_seconds > 0.0 {
+                    pos.max_hold_seconds
+                } else {
+                    MAX_HOLD_SECONDS
+                };
+
+                let res = crate::hft_engine::evaluate_hft_scalp_tick(
+                    entry_px,
+                    cur_px,
+                    peak_px,
+                    sl_in,
+                    pos.remaining_cost_usd,
+                    liq_in,
+                    hold_secs,
+                    max_hold_in,
+                    if pos.wave_tp_triggered { 1 } else { 0 },
+                    sol_impulse,
+                    sol_obi,
+                );
+                if res.action_code == -9 {
+                    continue;
+                }
+                pos.stop_loss_px_usd = res.new_stop_loss_px;
+
+                if res.action_code != 0 && res.fraction_to_sell > 0.0 {
+                    let frac = res.fraction_to_sell;
+                    let cost_sold = round2(pos.remaining_cost_usd * frac);
+                    let fee_u = round2(res.fee_and_jito_usd);
+                    let pnl = round2(res.net_realized_pnl_usd);
+                    let proceeds = round2((cost_sold + pnl).max(0.0));
+                    pos.remaining_cost_usd = round2((pos.remaining_cost_usd - cost_sold).max(0.0));
+                    if res.action_code == 1 {
+                        pos.wave_tp_triggered = true;
+                    }
+                    let should_remove = res.action_code != 1 || frac >= 0.99 || pos.remaining_cost_usd <= 1.0;
+                    (
+                        res.action_code,
+                        frac,
+                        res.new_stop_loss_px,
+                        fee_u,
+                        pnl,
+                        pos.symbol.clone(),
+                        pos.hold_seconds,
+                        should_remove,
+                        cost_sold,
+                        proceeds,
+                    )
+                } else {
+                    (0, 0.0, res.new_stop_loss_px, 0.0, 0.0, String::new(), pos.hold_seconds, false, 0.0, 0.0)
+                }
+            };
+            let _ = (frac, new_sl);
+
+            if action_code != 0 {
+                state.balances.hft_cash_usd = round2(state.balances.hft_cash_usd + proceeds);
+                state.balances.hft_invested_usd = round2((state.balances.hft_invested_usd - cost_sold).max(0.0));
+                state.balances.realized_pnl_usd = round2(state.balances.realized_pnl_usd + pnl);
+
+                let act_str = match action_code {
+                    1 => "HFT_WAVE_TP_60PCT_AT_8_5PCT",
+                    3 => "WS_HFT_CROSS_CHAIN_SOL_DUMP_EJECT",
+                    _ => "HFT_SCALP_EXIT",
+                };
+                if should_remove {
+                    state.hft_positions.remove(&t_addr);
+                }
+
+                // VPIN 1-Strike 24h Quarantine (permanent on 2 strikes)
+                if pnl <= 0.0 {
+                    state
+                        .hft_token_cooldowns
+                        .insert(t_addr.clone(), now_epoch + LOSS_QUARANTINE_SECONDS);
+                    let strikes = state.hft_token_strikes.entry(t_addr.clone()).or_insert(0);
+                    *strikes += 1;
+                    if *strikes >= 2 && !state.tokens_bought_once.contains(&t_addr) {
+                        state.tokens_bought_once.push(t_addr.clone());
+                    }
+                }
+
+                pending_events.push(TradeEvent {
+                    timestamp: String::new(),
+                    mode: state.mode.clone(),
+                    engine: "HFT_ENGINE".to_string(),
+                    action: act_str.to_string(),
+                    chain: Some("solana".to_string()),
+                    symbol: Some(symbol),
+                    proceeds_usd: Some(proceeds),
+                    fee_paid_usd: Some(fee_u),
+                    realized_pnl_usd: Some(pnl),
+                    hold_seconds: Some(hold_secs),
+                    ..Default::default()
+                });
+                closed_or_trimmed.push(t_addr);
+            }
+        }
+
+        // Prune expired token cooldowns
+        state.hft_token_cooldowns.retain(|_, exp| now_epoch <= *exp);
+
+        // ---------------------------------------------------------------------
+        // STEP B: Evaluate New Slot-0 Jito Frankfurt HFT Entries (`evaluate_hft_slot0_entry`)
+        // ---------------------------------------------------------------------
+        if sensor_fresh && state.hft_positions.len() < MAX_CONCURRENT_SCALPS {
+            for cand in candidates.iter() {
+                if state.hft_positions.len() >= MAX_CONCURRENT_SCALPS {
+                    break;
+                }
+                if cand.chain != "solana" || cand.pool_address.is_empty() || cand.token_address.is_empty() {
+                    continue;
+                }
+                let t_addr = &cand.token_address;
+                if state.hft_positions.contains_key(t_addr)
+                    || state.hft_token_cooldowns.contains_key(t_addr)
+                    || state.tokens_bought_once.contains(t_addr)
+                {
+                    continue;
+                }
+                let obs = match tape.get(t_addr) {
+                    Some(o) => o,
+                    None => continue,
+                };
+                if obs.source != "PROCESSED_POOL_OBSERVATION"
+                    || obs.pool_address != cand.pool_address
+                    || !obs.execution_liquidity_supported
+                {
+                    continue;
+                }
+                let liq = if obs.liquidity_usd > 0.0 {
+                    obs.liquidity_usd
+                } else {
+                    cand.liquidity_usd
+                };
+                if liq < MIN_POOL_LIQUIDITY_USD {
+                    continue;
+                }
+                if obs.m5_buys < MIN_5M_BUYS_COUNT
+                    || obs.m5_bs_ratio < MIN_1M_BUY_SELL_RATIO
+                    || !(MIN_10S_IMPULSE_PCT..=MAX_10S_IMPULSE_PCT).contains(&obs.m5_chg_pct)
+                    || obs.h1_chg_pct < MIN_1H_TREND_CHG_PCT
+                {
+                    continue;
+                }
+                let is_safe = sec_cache.get(t_addr).copied().unwrap_or(false);
+                if !is_safe {
+                    continue;
+                }
+
+                let decision = crate::hft_engine::evaluate_hft_slot0_entry(
+                    obs.price_usd,
+                    liq,
+                    obs.cabal_slots_delta,
+                    obs.m5_bs_ratio,
+                    obs.m5_chg_pct,
+                    sol_impulse,
+                    sol_obi,
+                    1,
+                    DEFAULT_BASE_BULLET_USD,
+                );
+                if decision.action_code != 1 {
+                    continue;
+                }
+
+                let bullet_u = round2(decision.bullet_usd);
+                let entry_fee_u = round2(bullet_u * (DEX_LP_FEE_BPS / 10_000.0) + JITO_FRANKFURT_TIP_USD);
+                if state.balances.hft_cash_usd - bullet_u - entry_fee_u < MIN_CASH_RESERVE_USD {
+                    continue;
+                }
+
+                let eff_entry_px = obs.price_usd * (1.0 + (HFT_COPY_WAVE_SLIPPAGE_BPS / 10_000.0));
+                state
+                    .hft_token_cooldowns
+                    .insert(t_addr.clone(), now_epoch + TOKEN_COOLDOWN_SECONDS);
+
+                let pos = HftPosition {
+                    execution_mode: "PAPER".to_string(),
+                    execution_endpoint: JITO_BUNDLE_URL.to_string(),
+                    strategy_id: "SOLANA_JITO_SUBSLOT_HFT_ENGINE".to_string(),
+                    chain: "solana".to_string(),
+                    symbol: cand.symbol.clone(),
+                    token_address: t_addr.clone(),
+                    pool_address: cand.pool_address.clone(),
+                    entry_px_usd: eff_entry_px,
+                    current_px_usd: obs.price_usd,
+                    peak_px_usd: obs.price_usd,
+                    initial_cost_usd: bullet_u,
+                    remaining_cost_usd: bullet_u,
+                    current_value_usd: bullet_u,
+                    fees_paid_usd: entry_fee_u,
+                    unrealized_pnl_usd: 0.0,
+                    gain_pct: 0.0,
+                    peak_gain_pct: 0.0,
+                    liquidity_usd: liq,
+                    target_wave_tp_px_usd: decision.target_scalp_tp_px,
+                    stop_loss_px_usd: decision.hard_scalp_sl_px,
+                    impulse_score: round1(decision.impulse_score),
+                    max_hold_seconds: MAX_HOLD_SECONDS,
+                    hold_seconds: 0.0,
+                    wave_tp_triggered: false,
+                    opened_at_epoch: now_epoch,
+                    opened_at: String::new(),
+                };
+                state.hft_positions.insert(t_addr.clone(), pos);
+                state.balances.hft_cash_usd = round2(state.balances.hft_cash_usd - bullet_u - entry_fee_u);
+                state.balances.hft_invested_usd = round2(state.balances.hft_invested_usd + bullet_u);
+                state.balances.realized_pnl_usd = round2(state.balances.realized_pnl_usd - entry_fee_u);
+                opened.push(t_addr.clone());
+
+                pending_events.push(TradeEvent {
+                    timestamp: String::new(),
+                    mode: state.mode.clone(),
+                    engine: "HFT_ENGINE".to_string(),
+                    action: "HFT_SLOT0_JITO_BUY".to_string(),
+                    chain: Some("solana".to_string()),
+                    symbol: Some(cand.symbol.clone()),
+                    bullet_usd: Some(bullet_u),
+                    entry_px_usd: Some(eff_entry_px),
+                    impulse_score: Some(round1(decision.impulse_score)),
+                    fee_paid_usd: Some(entry_fee_u),
+                    ..Default::default()
+                });
+            }
+        }
+
+        // ---------------------------------------------------------------------
+        // STEP C: Accrue modeled 70% Kamino USDC (8.45% APY) + 30% JitoSOL (4.86% APY)
+        // yield on idle hft_cash_usd and skim $450 at each +$1,000 watermark step.
+        // ---------------------------------------------------------------------
+        let idle_before = state.balances.hft_cash_usd.max(0.0);
+        let kamino_before = round2(idle_before * 0.70);
+        let jitosol_before = round2(idle_before - kamino_before);
+        let annual_before =
+            kamino_before * (KAMINO_USDC_APY_PCT / 100.0) + jitosol_before * (JITOSOL_APY_PCT / 100.0);
+        let last_epoch = state.balances.last_yield_accrual_epoch.unwrap_or(now_epoch);
+        let dt = (now_epoch - last_epoch).clamp(0.0, 7200.0);
+        let accrued = round4(annual_before * dt / (365.0 * 86400.0));
+        state.balances.last_yield_accrual_epoch = Some(now_epoch);
+        state.balances.accrued_yield_usd = round4(state.balances.accrued_yield_usd + accrued);
+        state.balances.sweep_cash_usd = round4(state.balances.sweep_cash_usd + accrued);
+
+        let upnl: f64 = round2(
+            state
+                .hft_positions
+                .values()
+                .map(|p| p.unrealized_pnl_usd)
+                .sum::<f64>(),
+        );
+        let total_equity = round2(
+            state.balances.hft_cash_usd
+                + state.balances.hft_invested_usd
+                + upnl
+                + state.balances.sweep_cash_usd
+                + state.balances.profit_reserve_usd,
+        );
+        let watermark = if state.balances.last_ratchet_watermark_usd > 0.0 {
+            state.balances.last_ratchet_watermark_usd
+        } else {
+            DEFAULT_INITIAL_CAPITAL_USD
+        };
+
+        let mut skimmed = false;
+        if total_equity >= watermark + WATERMARK_STEP_USD && idle_before >= WATERMARK_SKIM_USD {
+            state.balances.hft_cash_usd = round2(idle_before - WATERMARK_SKIM_USD);
+            state.balances.profit_reserve_usd =
+                round2(state.balances.profit_reserve_usd + WATERMARK_SKIM_USD);
+            state.balances.last_ratchet_watermark_usd = watermark + WATERMARK_STEP_USD;
+            skimmed = true;
+            pending_events.push(TradeEvent {
+                timestamp: String::new(),
+                mode: state.mode.clone(),
+                engine: "CASH_SWEEP_OVERLAY".to_string(),
+                action: "PAPER_PROFIT_RESERVE".to_string(),
+                skim_amount_usd: Some(WATERMARK_SKIM_USD),
+                ..Default::default()
+            });
+        }
+
+        let idle_after = state.balances.hft_cash_usd.max(0.0);
+        let kamino_after = round2(idle_after * 0.70);
+        let jitosol_after = round2(idle_after - kamino_after);
+        let annual_after =
+            kamino_after * (KAMINO_USDC_APY_PCT / 100.0) + jitosol_after * (JITOSOL_APY_PCT / 100.0);
+        state.yield_sweep_state = YieldSweepState {
+            mode: "MODELED_ONLY".to_string(),
+            idle_cash_swept_breakdown: YieldSweepBreakdown {
+                kamino_usdc: kamino_after,
+                jitosol: jitosol_after,
+            },
+            total_idle_cash_swept_usd: idle_after,
+            est_annual_idle_sweep_yield_usd: round2(annual_after),
+        };
+
+        // End of in-memory in-memory Rust decision path
+        let tick_processing_ns = decision_start.elapsed().as_nanos().max(1) as u64;
+        GLOBAL_TICK_TELEMETRY.record_tick_processing_ns(tick_processing_ns);
+        state.ws_stream_telemetry.last_tick_processing_ns = Some(tick_processing_ns);
+
+        // Stamp ISO timestamps and log events outside the in-memory math timer
+        let now_iso = format_utc_iso(now_epoch);
+        state.updated_at = Some(now_iso.clone());
+        for pos in state.hft_positions.values_mut() {
+            if pos.opened_at.is_empty() {
+                pos.opened_at = now_iso.clone();
+            }
+        }
+        for mut ev in pending_events {
+            ev.timestamp = now_iso.clone();
+            self.telegram.notify_trade_async(&ev);
+            state.trade_log.push(ev);
+        }
+        if state.trade_log.len() > 300 {
+            let drain_n = state.trade_log.len() - 300;
+            state.trade_log.drain(0..drain_n);
+        }
+
+        drop(sec_cache);
+        drop(candidates);
+        drop(tape);
+        drop(state);
+
+        self.maybe_record_equity_point(now_epoch);
+        let flush_ns = self.save_state().unwrap_or_else(|err| {
+            eprintln!("portfolio publication failed: {err}");
+            0
+        });
+
+        TickSyncOutcome {
+            opened,
+            closed_or_trimmed,
+            profit_ratchet_skimmed: skimmed,
+            tick_processing_ns,
+            flush_ns,
+        }
+    }
+
+    pub fn maybe_record_equity_point(&self, now_epoch: f64) {
+        let (equity, net_pnl) = {
+            let st = self.state.read().expect("state lock poisoned");
+            let upnl: f64 = round2(st.hft_positions.values().map(|p| p.unrealized_pnl_usd).sum());
+            let eq = round2(
+                st.balances.hft_cash_usd
+                    + st.balances.hft_invested_usd
+                    + upnl
+                    + st.balances.sweep_cash_usd
+                    + st.balances.profit_reserve_usd,
+            );
+            (eq, round2(eq - DEFAULT_INITIAL_CAPITAL_USD))
+        };
+
+        let mut hist = self.equity_history.write().expect("equity history lock poisoned");
+        if let Some(last) = hist.last() {
+            if now_epoch - last.epoch < 40.0 {
+                return;
+            }
+        }
+        hist.push(EquityPoint {
+            epoch: now_epoch,
+            total_equity_usd: equity,
+            net_pnl_usd: net_pnl,
+        });
+        if hist.len() > 1440 {
+            let drop_n = hist.len() - 1440;
+            hist.drain(0..drop_n);
+        }
+        if let Ok(raw) = serde_json::to_vec(&*hist) {
+            if let Some(parent) = self.equity_history_path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let p_str = self.equity_history_path.to_string_lossy();
+            let _ = crate::io_uring_writer::write_state_atomic(
+                p_str.as_ptr(),
+                p_str.len(),
+                raw.as_ptr(),
+                raw.len(),
+            );
+        }
+    }
+
+    pub fn save_state(&self) -> Result<u64, String> {
+        let _publication = self.publication_lock.lock().expect("publication lock poisoned");
+        let raw = {
+            let mut st = self.state.write().expect("state lock poisoned");
+            st.ws_stream_telemetry.last_tick_processing_ns =
+                Some(GLOBAL_TICK_TELEMETRY.last_tick_processing_ns());
+            st.ws_stream_telemetry.ema_tick_processing_ns =
+                Some(GLOBAL_TICK_TELEMETRY.ema_tick_processing_ns());
+            st.ws_stream_telemetry.io_uring_flush_ns =
+                Some(GLOBAL_TICK_TELEMETRY.last_io_uring_flush_ns());
+            serde_json::to_vec(&*st).map_err(|e| e.to_string())?
+        };
+        if let Some(parent) = self.state_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let flush_ns = crate::io_uring_writer::write_state_pair_atomic(
+            &self.state_path, &self.shm_state_path, &raw,
+        )?;
+        self.state.write().expect("state lock poisoned").ws_stream_telemetry.io_uring_flush_ns = Some(flush_ns);
+        Ok(flush_ns)
+    }
+
+    pub fn get_portfolio_summary(&self) -> PortfolioSummary {
+        let mut st = self.state.read().expect("state lock poisoned").clone();
+        let hist = self.equity_history.read().expect("equity history lock poisoned").clone();
+        st.refresh_position_marks(now_epoch_seconds());
+        build_portfolio_summary(&st, hist)
+    }
+
+    pub fn read_portfolio_summary_from_disk(
+        state_path: &Path,
+        equity_history_path: &Path,
+    ) -> Result<PortfolioSummary, String> {
+        let raw = std::fs::read_to_string(state_path).map_err(|e| e.to_string())?;
+        let mut st: PortfolioState = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+        st.refresh_position_marks(now_epoch_seconds());
+        let hist = Self::load_equity_history(equity_history_path);
+        Ok(build_portfolio_summary(&st, hist))
+    }
+}
+
+pub fn build_portfolio_summary(state: &PortfolioState, equity_history: Vec<EquityPoint>) -> PortfolioSummary {
+    let positions: Vec<HftPosition> = state.hft_positions.values().cloned().collect();
+    let upnl = round2(positions.iter().map(|p| p.unrealized_pnl_usd).sum());
+    let b = &state.balances;
+    let total_equity = round2(
+        b.hft_cash_usd + b.hft_invested_usd + upnl + b.sweep_cash_usd + b.profit_reserve_usd,
+    );
+    let pods = compute_all_pod_metrics(state, &positions, upnl);
+    let total_fees = round2(pods.iter().map(|p| p.fees_paid_usd).sum());
+    let net_pnl = round2(total_equity - DEFAULT_INITIAL_CAPITAL_USD);
+
+    let mut telemetry = state.ws_stream_telemetry.clone();
+    if telemetry.last_tick_processing_ns.is_none() {
+        telemetry.last_tick_processing_ns = Some(GLOBAL_TICK_TELEMETRY.last_tick_processing_ns());
+    }
+    if telemetry.ema_tick_processing_ns.is_none() {
+        telemetry.ema_tick_processing_ns = Some(GLOBAL_TICK_TELEMETRY.ema_tick_processing_ns());
+    }
+    if telemetry.io_uring_flush_ns.is_none() {
+        telemetry.io_uring_flush_ns = Some(GLOBAL_TICK_TELEMETRY.last_io_uring_flush_ns());
+    }
+
+    PortfolioSummary {
+        version: state.version.clone(),
+        architecture: state.architecture.clone(),
+        mode: state.mode.clone(),
+        total_equity_usd: total_equity,
+        net_pnl_usd: net_pnl,
+        total_fees_paid_usd: total_fees,
+        gross_pnl_before_fees_usd: round2(net_pnl + total_fees),
+        initial_capital_usd: DEFAULT_INITIAL_CAPITAL_USD,
+        strategy_pods: pods,
+        balances: b.clone(),
+        equity_history,
+        open_hft_positions_count: positions.len(),
+        hft_positions: positions,
+        unrealized_hft_pnl_usd: upnl,
+        yield_sweep_state: state.yield_sweep_state.clone(),
+        cross_chain_sensor: state.cross_chain_sensor.clone(),
+        ws_stream_telemetry: telemetry,
+        trade_log: state.trade_log.clone(),
+    }
+}
+
+pub fn compute_all_pod_metrics(
+    state: &PortfolioState,
+    positions: &[HftPosition],
+    hft_upnl: f64,
+) -> Vec<PodMetrics> {
+    let b = &state.balances;
+    let mut pods = Vec::with_capacity(2);
+
+    // Pod 1: HFT_ENGINE
+    let hft_trades: Vec<&TradeEvent> = state
+        .trade_log
+        .iter()
+        .filter(|t| t.engine == "HFT_ENGINE")
+        .collect();
+    let hft_fees: f64 = round2(hft_trades.iter().filter_map(|t| t.fee_paid_usd).sum());
+    let hft_realized = round2(b.realized_pnl_usd);
+    let hft_net = round2(hft_realized + hft_upnl);
+    let hft_gross = round2(hft_net + hft_fees);
+    let hft_eq = round2(b.hft_cash_usd + b.hft_invested_usd + hft_upnl);
+    let hft_wins = hft_trades
+        .iter()
+        .filter(|t| t.realized_pnl_usd.unwrap_or(0.0) > 0.0)
+        .count();
+    let hft_losses = hft_trades
+        .iter()
+        .filter(|t| t.realized_pnl_usd.unwrap_or(0.0) < 0.0)
+        .count();
+    let hft_win_rate = if hft_wins + hft_losses > 0 {
+        round1(100.0 * (hft_wins as f64) / ((hft_wins + hft_losses) as f64))
+    } else {
+        0.0
+    };
+    pods.push(PodMetrics {
+        pod_id: "HFT_ENGINE".to_string(),
+        short_name: "Solana DEX HFT Engine".to_string(),
+        engine_tag: "HFT".to_string(),
+        market: "Solana DEX Pools + Jito Frankfurt".to_string(),
+        allocated_capital_usd: DEFAULT_INITIAL_CAPITAL_USD,
+        target_weight_pct: 100.0,
+        status: "ACTIVE".to_string(),
+        fees_paid_usd: hft_fees,
+        realized_pnl_usd: hft_realized,
+        unrealized_pnl_usd: hft_upnl,
+        net_pnl_usd: hft_net,
+        gross_pnl_usd: hft_gross,
+        current_equity_usd: hft_eq,
+        open_positions_count: positions.len(),
+        trades_executed: hft_trades.len(),
+        winning_positions: hft_wins,
+        losing_positions: hft_losses,
+        win_rate_pct: hft_win_rate,
+        roi_pct: round2(100.0 * hft_net / DEFAULT_INITIAL_CAPITAL_USD),
+    });
+
+    // Pod 2: CASH_SWEEP_OVERLAY
+    let sweep_trades: Vec<&TradeEvent> = state
+        .trade_log
+        .iter()
+        .filter(|t| t.engine == "CASH_SWEEP_OVERLAY")
+        .collect();
+    let sweep_realized = round4(b.accrued_yield_usd);
+    let sweep_eq = round2(b.sweep_cash_usd + b.profit_reserve_usd);
+    pods.push(PodMetrics {
+        pod_id: "CASH_SWEEP_OVERLAY".to_string(),
+        short_name: "Cash Sweep & Reserve".to_string(),
+        engine_tag: "SWEEP".to_string(),
+        market: "Modeled Kamino USDC / JitoSOL".to_string(),
+        allocated_capital_usd: 0.0,
+        target_weight_pct: 0.0,
+        status: "MODELED_ONLY".to_string(),
+        fees_paid_usd: 0.0,
+        realized_pnl_usd: sweep_realized,
+        unrealized_pnl_usd: 0.0,
+        net_pnl_usd: round2(sweep_realized),
+        gross_pnl_usd: round2(sweep_realized),
+        current_equity_usd: sweep_eq,
+        open_positions_count: 0,
+        trades_executed: sweep_trades.len(),
+        winning_positions: 0,
+        losing_positions: 0,
+        win_rate_pct: 0.0,
+        roi_pct: 0.0,
+    });
+
+    pods
+}
+
+#[inline]
+pub fn now_epoch_seconds() -> f64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0)
+}
+
+pub fn format_utc_iso(epoch_secs: f64) -> String {
+    let secs = (epoch_secs.max(0.0) as u64) as i64;
+    let days = secs.div_euclid(86_400);
+    let rem = secs.rem_euclid(86_400);
+    let hour = rem / 3600;
+    let min = (rem % 3600) / 60;
+    let sec = rem % 60;
+
+    // Howard Hinnant civil_from_days algorithm
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    format!("{year:04}-{m:02}-{d:02}T{hour:02}:{min:02}:{sec:02}Z")
+}
+
+pub fn load_dotenv_map() -> HashMap<String, String> {
+    let mut out = HashMap::new();
+    for path in ["/opt/defi-copy-trader/.env", "/home/seed/defi-copy-trader/.env", ".env"] {
+        if let Ok(content) = std::fs::read_to_string(path) {
+            for raw_line in content.lines() {
+                let line = raw_line.trim();
+                if line.is_empty() || line.starts_with('#') {
+                    continue;
+                }
+                if let Some((k, v)) = line.split_once('=') {
+                    let clean_v = v.trim().trim_matches('"').trim_matches('\'').to_string();
+                    out.insert(k.trim().to_string(), clean_v);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn load_telegram_credentials() -> (String, String) {
+    let env_map = load_dotenv_map();
+    let token = std::env::var("TELEGRAM_BOT_TOKEN")
+        .or_else(|_| std::env::var("TELEGRAM_BOT_KEY"))
+        .ok()
+        .or_else(|| env_map.get("TELEGRAM_BOT_TOKEN").cloned())
+        .or_else(|| env_map.get("TELEGRAM_BOT_KEY").cloned())
+        .unwrap_or_default();
+    let chat_id = std::env::var("TELEGRAM_CHAT_ID")
+        .ok()
+        .or_else(|| env_map.get("TELEGRAM_CHAT_ID").cloned())
+        .unwrap_or_default();
+    (token, chat_id)
+}
+
+fn send_telegram_http(token: &str, chat_id: &str, html_text: &str) -> Result<(), String> {
+    let url = format!("https://api.telegram.org/bot{token}/sendMessage");
+    let body = serde_json::json!({
+        "chat_id": chat_id,
+        "text": html_text,
+        "parse_mode": "HTML",
+        "disable_web_page_preview": true,
+    });
+    let agent = ureq::AgentBuilder::new()
+        .timeout(std::time::Duration::from_secs(5))
+        .build();
+    agent
+        .post(&url)
+        .set("Content-Type", "application/json")
+        .send_string(&body.to_string())
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
+#[inline]
+fn round1(x: f64) -> f64 {
+    (x * 10.0).round() / 10.0
+}
+
+#[inline]
+fn round2(x: f64) -> f64 {
+    (x * 100.0).round() / 100.0
+}
+
+#[inline]
+fn round4(x: f64) -> f64 {
+    (x * 10_000.0).round() / 10_000.0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tick_entry_exit_and_yield_ratchet() {
+        let tmp_dir = std::env::temp_dir().join(format!("q5_engine_test_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let state_path = tmp_dir.join("portfolio_state.json");
+
+        let engine = HftExecutionEngine::new_with_mirror(&state_path, tmp_dir.join("mirror.json"));
+        let now = 1_760_000_000.0;
+        engine.update_cross_chain_sensor(0.45, 0.35, 185.0, now);
+
+        let cand = DiscoveredTokenCandidate {
+            chain: "solana".to_string(),
+            pool_address: "Pool111111111111111111111111111111111111111".to_string(),
+            token_address: "Mint111111111111111111111111111111111111111".to_string(),
+            symbol: "BONK2".to_string(),
+            price_usd: 1.0,
+            liquidity_usd: 220_000.0,
+            price_change_5m_pct: 2.4,
+            price_change_1h_pct: 5.0,
+            buys_5m: 40,
+            sells_5m: 12,
+        };
+        let mut sec = HashMap::new();
+        sec.insert(cand.token_address.clone(), true);
+        engine.update_discovery_and_security(vec![cand.clone()], sec);
+
+        let mut tape = HashMap::new();
+        tape.insert(
+            cand.token_address.clone(),
+            PoolTapeObservation {
+                token_address: cand.token_address.clone(),
+                pool_address: cand.pool_address.clone(),
+                price_usd: 1.0,
+                liquidity_usd: 220_000.0,
+                m5_chg_pct: 2.4,
+                h1_chg_pct: 5.0,
+                m5_buys: 40.0,
+                m5_sells: 12.0,
+                m5_bs_ratio: 3.15,
+                h1_bs_ratio: 2.2,
+                slot: 300_000_001,
+                cabal_slots_delta: 2,
+                source: "PROCESSED_POOL_OBSERVATION".to_string(),
+                execution_liquidity_supported: true,
+            },
+        );
+        engine.update_live_tape(tape);
+
+        // 1. Trigger Slot-0 Entry on tick
+        let out_entry = engine.sync_portfolio_on_tick(now + 1.0);
+        assert_eq!(out_entry.opened, vec![cand.token_address.clone()]);
+        assert!(out_entry.tick_processing_ns > 0);
+        assert_eq!(engine.get_portfolio_summary().open_hft_positions_count, 1);
+
+        // 2. Trigger +10% Wave TP 60% partial exit on next tick
+        let mut tape2 = HashMap::new();
+        tape2.insert(
+            cand.token_address.clone(),
+            PoolTapeObservation {
+                token_address: cand.token_address.clone(),
+                pool_address: cand.pool_address.clone(),
+                price_usd: 1.10,
+                liquidity_usd: 220_000.0,
+                m5_chg_pct: 2.4,
+                h1_chg_pct: 5.0,
+                m5_buys: 40.0,
+                m5_sells: 12.0,
+                m5_bs_ratio: 3.15,
+                h1_bs_ratio: 2.2,
+                slot: 300_000_005,
+                cabal_slots_delta: 2,
+                source: "PROCESSED_POOL_OBSERVATION".to_string(),
+                execution_liquidity_supported: true,
+            },
+        );
+        engine.update_live_tape(tape2);
+        let out_tp = engine.sync_portfolio_on_tick(now + 15.0);
+        assert_eq!(out_tp.closed_or_trimmed, vec![cand.token_address.clone()]);
+        let summary = engine.get_portfolio_summary();
+        assert_eq!(summary.open_hft_positions_count, 1);
+        assert!(summary.hft_positions[0].wave_tp_triggered);
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+}

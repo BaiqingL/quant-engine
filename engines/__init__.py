@@ -1,3 +1,0 @@
-from engines.copy_engine import CopyTradingEngine
-from engines.discovery import AutoDiscoveryEngine
-from engines.pod_registry import StrategyPodRegistry

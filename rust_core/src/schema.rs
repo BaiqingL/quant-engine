@@ -1,0 +1,751 @@
+//! Canonical Solana HFT portfolio schema, legacy snapshot migration, and
+//! LMAX-Disruptor 64-byte cache-line-aligned (`#[repr(C, align(64))]`) atomic tick telemetry (`schema.rs`).
+
+use crate::config::{DEFAULT_ARCHITECTURE, DEFAULT_JITO_BUNDLE_URL, DEFAULT_TOTAL_CAPITAL_USD};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+pub const STATE_FIELDS: &[&str] = &[
+    "version",
+    "architecture",
+    "mode",
+    "created_at",
+    "updated_at",
+    "balances",
+    "hft_positions",
+    "yield_sweep_state",
+    "tokens_bought_once",
+    "trade_log",
+    "hft_token_cooldowns",
+    "hft_token_strikes",
+    "cross_chain_sensor",
+    "ws_stream_telemetry",
+];
+
+pub const BALANCE_FIELDS: &[&str] = &[
+    "hft_cash_usd",
+    "hft_invested_usd",
+    "sweep_cash_usd",
+    "realized_pnl_usd",
+    "accrued_yield_usd",
+    "profit_reserve_usd",
+    "last_ratchet_watermark_usd",
+    "last_yield_accrual_epoch",
+];
+
+pub const RETIRED_STATE_KEYS: &[&str] = &[
+    "perp_positions",
+    "spot_positions",
+    "polymarket_positions",
+    "vault_allocations",
+    "perp_resting_limit_orders",
+    "spot_resting_limit_orders",
+    "sleeve5_funding_arb_positions",
+    "sleeve5_spot_perp_carry_positions",
+];
+
+pub const RETIRED_INVESTED_BALANCE_KEYS: &[&str] = &[
+    "perp_margin_used_usd",
+    "spot_invested_usd",
+    "polymarket_invested_usd",
+    "vault_allocated_usd",
+    "sleeve5_core_allocated_usd",
+];
+
+pub const ALLOWED_WS_TELEMETRY_KEYS: &[&str] = &[
+    "status",
+    "endpoints",
+    "solana_failover_endpoints",
+    "tcp_nodelay_enabled",
+    "http_keepalive_latency_ms",
+    "mids_ticks_received",
+    "l2_book_updates_received",
+    "solana_slot_events_pushed",
+    "latest_solana_slot",
+    "events_per_second",
+    "last_tick_utc",
+    "last_tick_processing_ns",
+    "ema_tick_processing_ns",
+    "io_uring_flush_ns",
+    "network_rtt_ms",
+];
+
+/// One atomic per cache line, following the Disruptor false-sharing avoidance pattern.
+#[repr(C, align(64))]
+pub struct CacheAlignedAtomicU64(AtomicU64);
+
+impl CacheAlignedAtomicU64 {
+    pub const fn new(value: u64) -> Self { Self(AtomicU64::new(value)) }
+}
+impl std::ops::Deref for CacheAlignedAtomicU64 {
+    type Target = AtomicU64;
+    fn deref(&self) -> &AtomicU64 { &self.0 }
+}
+
+#[repr(C, align(64))]
+pub struct AtomicTickTelemetry {
+    pub last_tick_processing_ns: CacheAlignedAtomicU64,
+    pub ema_tick_processing_ns: CacheAlignedAtomicU64,
+    pub io_uring_flush_ns: CacheAlignedAtomicU64,
+    pub min_tick_processing_ns: CacheAlignedAtomicU64,
+    pub max_tick_processing_ns: CacheAlignedAtomicU64,
+    pub total_ticks_processed: CacheAlignedAtomicU64,
+}
+
+impl AtomicTickTelemetry {
+    pub const fn new() -> Self {
+        Self {
+            last_tick_processing_ns: CacheAlignedAtomicU64::new(0),
+            ema_tick_processing_ns: CacheAlignedAtomicU64::new(0),
+            io_uring_flush_ns: CacheAlignedAtomicU64::new(0),
+            min_tick_processing_ns: CacheAlignedAtomicU64::new(u64::MAX),
+            max_tick_processing_ns: CacheAlignedAtomicU64::new(0),
+            total_ticks_processed: CacheAlignedAtomicU64::new(0),
+        }
+    }
+
+    #[inline]
+    pub fn record_tick_processing_ns(&self, ns: u64) {
+        let clamped = ns.max(1);
+        self.last_tick_processing_ns.store(clamped, Ordering::Relaxed);
+        let prev_ticks = self.total_ticks_processed.fetch_add(1, Ordering::Relaxed);
+        let prev_ema = self.ema_tick_processing_ns.load(Ordering::Relaxed);
+        let next_ema = if prev_ticks == 0 || prev_ema == 0 {
+            clamped
+        } else {
+            ((prev_ema as u128 * 7 + clamped as u128 * 3) / 10).max(1) as u64
+        };
+        self.ema_tick_processing_ns.store(next_ema, Ordering::Relaxed);
+
+        let mut cur_min = self.min_tick_processing_ns.load(Ordering::Relaxed);
+        while clamped < cur_min {
+            match self.min_tick_processing_ns.compare_exchange_weak(
+                cur_min,
+                clamped,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(actual) => cur_min = actual,
+            }
+        }
+        let mut cur_max = self.max_tick_processing_ns.load(Ordering::Relaxed);
+        while clamped > cur_max {
+            match self.max_tick_processing_ns.compare_exchange_weak(
+                cur_max,
+                clamped,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(actual) => cur_max = actual,
+            }
+        }
+    }
+
+    #[inline]
+    pub fn record_io_uring_flush_ns(&self, ns: u64) {
+        self.io_uring_flush_ns.store(ns.max(1), Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn last_tick_processing_ns(&self) -> u64 {
+        self.last_tick_processing_ns.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub fn ema_tick_processing_ns(&self) -> u64 {
+        self.ema_tick_processing_ns.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub fn io_uring_flush_ns(&self) -> u64 {
+        self.io_uring_flush_ns.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub fn last_io_uring_flush_ns(&self) -> u64 {
+        self.io_uring_flush_ns.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub fn total_ticks_processed(&self) -> u64 {
+        self.total_ticks_processed.load(Ordering::Relaxed)
+    }
+}
+
+impl Default for AtomicTickTelemetry {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+pub static GLOBAL_TICK_TELEMETRY: AtomicTickTelemetry = AtomicTickTelemetry::new();
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Balances {
+    pub hft_cash_usd: f64,
+    pub hft_invested_usd: f64,
+    pub sweep_cash_usd: f64,
+    pub realized_pnl_usd: f64,
+    pub accrued_yield_usd: f64,
+    pub profit_reserve_usd: f64,
+    pub last_ratchet_watermark_usd: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_yield_accrual_epoch: Option<f64>,
+}
+
+impl Default for Balances {
+    fn default() -> Self {
+        Self {
+            hft_cash_usd: DEFAULT_TOTAL_CAPITAL_USD,
+            hft_invested_usd: 0.0,
+            sweep_cash_usd: 0.0,
+            realized_pnl_usd: 0.0,
+            accrued_yield_usd: 0.0,
+            profit_reserve_usd: 0.0,
+            last_ratchet_watermark_usd: DEFAULT_TOTAL_CAPITAL_USD,
+            last_yield_accrual_epoch: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct HftPosition {
+    pub execution_mode: String,
+    pub execution_endpoint: String,
+    pub strategy_id: String,
+    pub chain: String,
+    pub symbol: String,
+    pub token_address: String,
+    pub pool_address: String,
+    pub entry_px_usd: f64,
+    pub current_px_usd: f64,
+    pub peak_px_usd: f64,
+    pub initial_cost_usd: f64,
+    pub remaining_cost_usd: f64,
+    pub current_value_usd: f64,
+    pub fees_paid_usd: f64,
+    pub unrealized_pnl_usd: f64,
+    pub gain_pct: f64,
+    pub peak_gain_pct: f64,
+    pub liquidity_usd: f64,
+    pub target_wave_tp_px_usd: f64,
+    pub stop_loss_px_usd: f64,
+    pub impulse_score: f64,
+    pub max_hold_seconds: f64,
+    pub hold_seconds: f64,
+    pub wave_tp_triggered: bool,
+    pub opened_at_epoch: f64,
+    pub opened_at: String,
+}
+
+impl Default for HftPosition {
+    fn default() -> Self {
+        Self {
+            execution_mode: "PAPER".to_string(),
+            execution_endpoint: DEFAULT_JITO_BUNDLE_URL.to_string(),
+            strategy_id: "SOLANA_JITO_SUBSLOT_HFT_ENGINE".to_string(),
+            chain: "solana".to_string(),
+            symbol: String::new(),
+            token_address: String::new(),
+            pool_address: String::new(),
+            entry_px_usd: 0.0,
+            current_px_usd: 0.0,
+            peak_px_usd: 0.0,
+            initial_cost_usd: 0.0,
+            remaining_cost_usd: 0.0,
+            current_value_usd: 0.0,
+            fees_paid_usd: 0.0,
+            unrealized_pnl_usd: 0.0,
+            gain_pct: 0.0,
+            peak_gain_pct: 0.0,
+            liquidity_usd: 0.0,
+            target_wave_tp_px_usd: 0.0,
+            stop_loss_px_usd: 0.0,
+            impulse_score: 0.0,
+            max_hold_seconds: 900.0,
+            hold_seconds: 0.0,
+            wave_tp_triggered: false,
+            opened_at_epoch: 0.0,
+            opened_at: String::new(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default)]
+pub struct TradeEvent {
+    pub timestamp: String,
+    pub mode: String,
+    pub engine: String,
+    pub action: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub chain: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub symbol: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bullet_usd: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub entry_px_usd: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub impulse_score: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub proceeds_usd: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fee_paid_usd: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub realized_pnl_usd: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hold_seconds: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub skim_amount_usd: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default)]
+pub struct YieldSweepBreakdown {
+    pub kamino_usdc: f64,
+    pub jitosol: f64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct YieldSweepState {
+    pub mode: String,
+    pub idle_cash_swept_breakdown: YieldSweepBreakdown,
+    pub total_idle_cash_swept_usd: f64,
+    pub est_annual_idle_sweep_yield_usd: f64,
+}
+
+impl Default for YieldSweepState {
+    fn default() -> Self {
+        Self {
+            mode: "MODELED_ONLY".to_string(),
+            idle_cash_swept_breakdown: YieldSweepBreakdown {
+                kamino_usdc: 10_500.0,
+                jitosol: 4_500.0,
+            },
+            total_idle_cash_swept_usd: DEFAULT_TOTAL_CAPITAL_USD,
+            est_annual_idle_sweep_yield_usd: 1_105.95,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default)]
+pub struct CrossChainSensor {
+    pub updated_at_epoch: f64,
+    pub sol_perp_3s_impulse_pct: f64,
+    pub sol_perp_l2_obi: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sol_mid_px_usd: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub veto_active: Option<bool>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default)]
+pub struct WsStreamTelemetry {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub endpoints: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub solana_failover_endpoints: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tcp_nodelay_enabled: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub http_keepalive_latency_ms: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mids_ticks_received: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub l2_book_updates_received: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub solana_slot_events_pushed: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub latest_solana_slot: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub events_per_second: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_tick_utc: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_tick_processing_ns: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ema_tick_processing_ns: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub io_uring_flush_ns: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub network_rtt_ms: Option<f64>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct PortfolioState {
+    pub version: String,
+    pub architecture: String,
+    pub mode: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<String>,
+    pub balances: Balances,
+    pub hft_positions: BTreeMap<String, HftPosition>,
+    pub yield_sweep_state: YieldSweepState,
+    pub tokens_bought_once: Vec<String>,
+    pub trade_log: Vec<TradeEvent>,
+    #[serde(default)]
+    pub hft_token_cooldowns: BTreeMap<String, f64>,
+    #[serde(default)]
+    pub hft_token_strikes: BTreeMap<String, u32>,
+    #[serde(default)]
+    pub cross_chain_sensor: CrossChainSensor,
+    #[serde(default)]
+    pub ws_stream_telemetry: WsStreamTelemetry,
+}
+
+impl Default for PortfolioState {
+    fn default() -> Self {
+        let now_str = crate::engine::format_utc_iso(crate::engine::now_epoch_seconds());
+        Self {
+            version: "1.0".to_string(),
+            architecture: DEFAULT_ARCHITECTURE.to_string(),
+            mode: "PAPER".to_string(),
+            created_at: Some(now_str.clone()),
+            updated_at: Some(now_str),
+            balances: Balances::default(),
+            hft_positions: BTreeMap::new(),
+            yield_sweep_state: YieldSweepState::default(),
+            tokens_bought_once: Vec::new(),
+            trade_log: Vec::new(),
+            hft_token_cooldowns: BTreeMap::new(),
+            hft_token_strikes: BTreeMap::new(),
+            cross_chain_sensor: CrossChainSensor::default(),
+            ws_stream_telemetry: WsStreamTelemetry::default(),
+        }
+    }
+}
+
+impl PortfolioState {
+    pub fn refresh_position_marks(&mut self, now_epoch: f64) {
+        for pos in self.hft_positions.values_mut() {
+            let cost = pos.remaining_cost_usd;
+            let entry = pos.entry_px_usd;
+            let current = pos.current_px_usd;
+            if entry > 0.0 && current > 0.0 {
+                let gain = current / entry - 1.0;
+                pos.gain_pct = round2(gain * 100.0);
+                pos.unrealized_pnl_usd = round2(cost * gain);
+                pos.current_value_usd = round2(cost + pos.unrealized_pnl_usd);
+            }
+            if pos.opened_at_epoch > 0.0 && now_epoch >= pos.opened_at_epoch {
+                pos.hold_seconds = round1(now_epoch - pos.opened_at_epoch);
+            }
+        }
+        if self.trade_log.len() > 300 {
+            let drain_count = self.trade_log.len() - 300;
+            self.trade_log.drain(0..drain_count);
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct EquityPoint {
+    pub epoch: f64,
+    pub total_equity_usd: f64,
+    pub net_pnl_usd: f64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct PodMetrics {
+    pub pod_id: String,
+    pub short_name: String,
+    pub engine_tag: String,
+    pub market: String,
+    pub allocated_capital_usd: f64,
+    pub target_weight_pct: f64,
+    pub status: String,
+    pub fees_paid_usd: f64,
+    pub realized_pnl_usd: f64,
+    pub unrealized_pnl_usd: f64,
+    pub net_pnl_usd: f64,
+    pub gross_pnl_usd: f64,
+    pub current_equity_usd: f64,
+    pub open_positions_count: usize,
+    pub trades_executed: usize,
+    pub winning_positions: usize,
+    pub losing_positions: usize,
+    pub win_rate_pct: f64,
+    pub roi_pct: f64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct PortfolioSummary {
+    pub version: String,
+    pub architecture: String,
+    pub mode: String,
+    pub total_equity_usd: f64,
+    pub net_pnl_usd: f64,
+    pub total_fees_paid_usd: f64,
+    pub gross_pnl_before_fees_usd: f64,
+    pub initial_capital_usd: f64,
+    pub strategy_pods: Vec<PodMetrics>,
+    pub balances: Balances,
+    pub equity_history: Vec<EquityPoint>,
+    pub open_hft_positions_count: usize,
+    pub hft_positions: Vec<HftPosition>,
+    pub unrealized_hft_pnl_usd: f64,
+    pub yield_sweep_state: YieldSweepState,
+    pub cross_chain_sensor: CrossChainSensor,
+    pub ws_stream_telemetry: WsStreamTelemetry,
+    pub trade_log: Vec<TradeEvent>,
+}
+
+fn is_nonempty_json_value(v: &Value) -> bool {
+    match v {
+        Value::Null => false,
+        Value::Bool(b) => *b,
+        Value::Number(n) => n.as_f64().map(|x| x != 0.0).unwrap_or(false),
+        Value::String(s) => !s.is_empty(),
+        Value::Array(a) => !a.is_empty(),
+        Value::Object(o) => !o.is_empty(),
+    }
+}
+
+fn value_as_f64(v: Option<&Value>) -> f64 {
+    match v {
+        Some(Value::Number(n)) => n.as_f64().unwrap_or(0.0),
+        Some(Value::String(s)) => s.parse::<f64>().unwrap_or(0.0),
+        _ => 0.0,
+    }
+}
+
+/// Normalizes a raw JSON portfolio snapshot in place, migrating legacy cash fields while
+/// failing closed on retired strategy positions or retired invested capital.
+pub fn normalize_portfolio_value(state: &mut Value) -> Result<(), String> {
+    let Some(obj) = state.as_object() else {
+        return Err("Portfolio state must be a JSON object".to_string());
+    };
+
+    // 1. Validate retired strategy exposure before any mutation
+    for &key in RETIRED_STATE_KEYS {
+        if let Some(val) = obj.get(key) {
+            if is_nonempty_json_value(val) {
+                return Err(
+                    "Portfolio contains retired strategy exposure; reconcile it before running Solana HFT"
+                        .to_string(),
+                );
+            }
+        }
+    }
+    if let Some(hft_pos) = obj.get("hft_positions").and_then(Value::as_object) {
+        for (k, p) in hft_pos {
+            let chain = p
+                .get("chain")
+                .and_then(Value::as_str)
+                .unwrap_or("solana");
+            if chain != "solana" || k.starts_with("L2:") {
+                return Err(
+                    "Portfolio contains retired strategy exposure; reconcile it before running Solana HFT"
+                        .to_string(),
+                );
+            }
+        }
+    }
+
+    // 2. Validate retired invested capital in balances before any mutation
+    if let Some(b_obj) = obj.get("balances").and_then(Value::as_object) {
+        for &k in RETIRED_INVESTED_BALANCE_KEYS {
+            if value_as_f64(b_obj.get(k)) != 0.0 {
+                return Err(
+                    "Portfolio contains retired invested capital; reconcile it before running Solana HFT"
+                        .to_string(),
+                );
+            }
+        }
+    }
+
+    let obj = state.as_object_mut().expect("verified object");
+    if !obj.contains_key("balances") || !obj["balances"].is_object() {
+        obj.insert("balances".to_string(), json!({}));
+    }
+
+    if let Some(b) = obj.get_mut("balances").and_then(Value::as_object_mut) {
+        for legacy_cash in [
+            "perp_cash_usd",
+            "spot_cash_usd",
+            "polymarket_cash_usd",
+            "vault_cash_usd",
+        ] {
+            let added = b.remove(legacy_cash).map(|v| value_as_f64(Some(&v))).unwrap_or(0.0);
+            let cur = value_as_f64(b.get("hft_cash_usd"));
+            b.insert("hft_cash_usd".to_string(), json!(round2(cur + added)));
+        }
+
+        for (old_k, new_k) in [
+            ("sleeve5_core_cash_usd", "sweep_cash_usd"),
+            ("accrued_funding_and_carry_usd", "accrued_yield_usd"),
+            ("skimmed_profit_vault_usd", "profit_reserve_usd"),
+            ("skimmed_profit_hlp_vault_usd", "profit_reserve_usd"),
+        ] {
+            if let Some(old_val) = b.remove(old_k) {
+                b.entry(new_k.to_string()).or_insert(old_val);
+            }
+        }
+
+        b.retain(|k, _| BALANCE_FIELDS.contains(&k.as_str()));
+    }
+
+    obj.retain(|k, _| STATE_FIELDS.contains(&k.as_str()));
+
+    if let Some(hft_pos) = obj.get_mut("hft_positions").and_then(Value::as_object_mut) {
+        for pos in hft_pos.values_mut() {
+            if let Some(p_obj) = pos.as_object_mut() {
+                p_obj.remove("sleeve");
+            }
+        }
+    }
+
+    if let Some(sweep_val) = obj.get("yield_sweep_state").cloned() {
+        if let Some(sweep_obj) = sweep_val.as_object() {
+            if !sweep_obj.is_empty() {
+                let brk = sweep_obj
+                    .get("idle_cash_swept_breakdown")
+                    .and_then(Value::as_object);
+                let kamino = brk
+                    .and_then(|b| b.get("kamino_usdc").or_else(|| b.get("kamino_usdc_8_45_apy_usd")))
+                    .cloned()
+                    .unwrap_or_else(|| json!(0));
+                let jitosol = brk
+                    .and_then(|b| b.get("jitosol").or_else(|| b.get("jitosol_4_86_apy_usd")))
+                    .cloned()
+                    .unwrap_or_else(|| json!(0));
+                let total_swept = sweep_obj
+                    .get("total_idle_cash_swept_usd")
+                    .cloned()
+                    .unwrap_or_else(|| json!(0));
+                let est_annual = sweep_obj
+                    .get("est_annual_idle_sweep_yield_usd")
+                    .cloned()
+                    .unwrap_or_else(|| json!(0));
+                obj.insert(
+                    "yield_sweep_state".to_string(),
+                    json!({
+                        "mode": "MODELED_ONLY",
+                        "idle_cash_swept_breakdown": {
+                            "kamino_usdc": kamino,
+                            "jitosol": jitosol,
+                        },
+                        "total_idle_cash_swept_usd": total_swept,
+                        "est_annual_idle_sweep_yield_usd": est_annual,
+                    }),
+                );
+            } else {
+                obj.insert("yield_sweep_state".to_string(), json!({}));
+            }
+        }
+    }
+
+    if let Some(tel) = obj
+        .get_mut("ws_stream_telemetry")
+        .and_then(Value::as_object_mut)
+    {
+        tel.retain(|k, _| ALLOWED_WS_TELEMETRY_KEYS.contains(&k.as_str()));
+    }
+
+    Ok(())
+}
+
+/// Retains at most the latest 1,440 equity history points (`epoch`, `total_equity_usd`, `net_pnl_usd`).
+pub fn equity_history_points(history: &[EquityPoint]) -> Vec<EquityPoint> {
+    let start = history.len().saturating_sub(1440);
+    history[start..].to_vec()
+}
+
+#[inline]
+fn round1(x: f64) -> f64 {
+    (x * 10.0).round() / 10.0
+}
+
+#[inline]
+fn round2(x: f64) -> f64 {
+    (x * 100.0).round() / 100.0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn atomic_tick_telemetry_is_64_byte_cache_line_aligned() {
+        assert_eq!(std::mem::align_of::<AtomicTickTelemetry>(), 64);
+        assert_eq!(std::mem::size_of::<AtomicTickTelemetry>(), 6 * 64);
+        assert_eq!(std::mem::align_of::<CacheAlignedAtomicU64>(), 64);
+        assert_eq!(std::mem::size_of::<CacheAlignedAtomicU64>(), 64);
+        let tel = AtomicTickTelemetry::new();
+        tel.record_tick_processing_ns(500);
+        tel.record_tick_processing_ns(300);
+        tel.record_io_uring_flush_ns(950);
+        assert_eq!(tel.last_tick_processing_ns(), 300);
+        assert_eq!(tel.ema_tick_processing_ns(), 440);
+        assert_eq!(tel.io_uring_flush_ns(), 950);
+        assert_eq!(tel.total_ticks_processed(), 2);
+    }
+
+    #[test]
+    fn cash_migration_and_retired_exposure_rejection() {
+        let mut state = json!({
+            "balances": {
+                "hft_cash_usd": 10.0,
+                "spot_cash_usd": 20.0,
+                "spot_solana_cash_usd": 20.0,
+                "sleeve5_core_cash_usd": 3.0,
+                "accrued_funding_and_carry_usd": 3.0,
+                "skimmed_profit_hlp_vault_usd": 5.0
+            },
+            "wallet_strikes": {},
+            "blacklisted_wallets": ["old"],
+            "yield_sweep_state": {"combined_sleeve5_annual_yield_usd": 5.0},
+            "ws_stream_telemetry": {"base_block_events_pushed": 10, "latest_solana_slot": 3}
+        });
+        normalize_portfolio_value(&mut state).unwrap();
+        let first = state.clone();
+        normalize_portfolio_value(&mut state).unwrap();
+        assert_eq!(state, first);
+        assert_eq!(state["balances"]["hft_cash_usd"], json!(30.0));
+        assert_eq!(state["balances"]["sweep_cash_usd"], json!(3.0));
+        assert_eq!(state["balances"]["accrued_yield_usd"], json!(3.0));
+        assert_eq!(state["balances"]["profit_reserve_usd"], json!(5.0));
+        assert!(state.get("wallet_strikes").is_none());
+        assert_eq!(state["ws_stream_telemetry"], json!({"latest_solana_slot": 3}));
+
+        let mut bad = json!({
+            "balances": {},
+            "spot_positions": {"token": {}}
+        });
+        let before = bad.clone();
+        assert!(normalize_portfolio_value(&mut bad).is_err());
+        assert_eq!(bad, before);
+    }
+
+    #[test]
+    fn equity_history_retention_bound() {
+        let pts: Vec<EquityPoint> = (0..1500)
+            .map(|i| EquityPoint {
+                epoch: 1700000000.0 + (i as f64) * 60.0,
+                total_equity_usd: 15000.0 + (i as f64),
+                net_pnl_usd: i as f64,
+            })
+            .collect();
+        let trimmed = equity_history_points(&pts);
+        assert_eq!(trimmed.len(), 1440);
+        assert_eq!(trimmed[0].net_pnl_usd, 60.0);
+        assert_eq!(trimmed[1439].net_pnl_usd, 1499.0);
+    }
+}

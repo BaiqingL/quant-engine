@@ -128,3 +128,32 @@ mod tests {
         r.extend([1,0,0,0]);assert_eq!(token(&r,2,false).status,-2);
     }
 }
+
+#[cfg(test)]
+mod framing_regressions {
+    use super::*;
+    #[test]
+    fn token_2022_account_types_padding_lengths_and_legacy_owners() {
+        for vault in [false, true] {
+            let base = if vault { 165 } else { 82 };
+            let mut raw = vec![0; base];
+            raw[if vault { 108 } else { 45 }] = 1;
+            assert_eq!(token(&raw, 1, vault).status, 0);
+            assert_eq!(token(&raw, 2, vault).status, 0);
+            assert_ne!(token(&raw, 0, vault).status, 0);
+            for n in 0..base { assert_ne!(token(&raw[..n], 2, vault).status, 0); }
+            raw.resize(166, 0);
+            raw[165] = if vault { 2 } else { 1 };
+            raw.extend([18, 0, 2, 0, 4, 5]);
+            assert_eq!(token(&raw, 2, vault).status, 0);
+            assert_ne!(token(&raw, 1, vault).status, 0);
+            let mut bad = raw.clone(); bad[168] = 255;
+            assert_ne!(token(&bad, 2, vault).status, 0);
+            bad = raw.clone(); bad[165] = 3;
+            assert_ne!(token(&bad, 2, vault).status, 0);
+            bad = raw.clone(); bad.resize(355, 0);
+            assert_ne!(token(&bad, 2, vault).status, 0);
+            if !vault { raw[100] = 1; assert_ne!(token(&raw, 2, vault).status, 0); }
+        }
+    }
+}

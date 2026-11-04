@@ -1,0 +1,631 @@
+//! Bounded, concurrent Solana DEX pool discovery & SPL/Token-2022 + RugCheck contract security shield (`discovery.rs`).
+//!
+//! - `AutoDiscoveryEngine`: Concurrently polls GeckoTerminal's 5m/1h/6h (pages 1 & 2) + `h6_tx_count_desc`
+//!   Solana pools across scoped worker threads.
+//! - `ContractSecurityShield`: Concurrently verifies SPL/Token-2022 `mintAuthority == None`,
+//!   `freezeAuthority == None`, and RugCheck summary with a bounded 512-entry FIFO cache.
+
+use crate::config::AppConfig;
+use crate::engine::{
+    format_utc_iso, load_dotenv_map, now_epoch_seconds, DiscoveredTokenCandidate,
+};
+use crate::oracle::{
+    b58encode, BoundedFifoCache, DEFAULT_SOLANA_PUBLICNODE_RPC_URL, SPL_TOKEN_PROGRAM,
+    TOKEN_2022_PROGRAM,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::HashSet;
+use std::sync::RwLock;
+use std::time::Duration;
+
+pub const GECKOTERMINAL_BASE: &str = "https://api.geckoterminal.com/api/v2";
+pub const RUGCHECK_SUMMARY_URL_TEMPLATE: &str =
+    "https://api.rugcheck.xyz/v1/tokens/{mint}/report/summary";
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct DexMarketsDiscovery {
+    pub solana_breakout_tokens: Vec<DiscoveredTokenCandidate>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct FullDiscoveryReport {
+    pub generated_at: String,
+    pub architecture: String,
+    pub dex_markets: DexMarketsDiscovery,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct TokenSecurityVerdict {
+    pub chain: String,
+    pub token_address: String,
+    pub is_safe: bool,
+    pub mint_authority: Option<String>,
+    pub freeze_authority: Option<String>,
+    pub rugcheck_normalised_score: i64,
+    pub lp_locked_pct: f64,
+    pub verdict: String,
+}
+
+/// Concurrent Solana DEX pool discovery engine (`AutoDiscoveryEngine`).
+pub struct AutoDiscoveryEngine {
+    pub config: AppConfig,
+    pub agent: ureq::Agent,
+    pub base_url: String,
+}
+
+impl AutoDiscoveryEngine {
+    pub fn new(config: Option<AppConfig>) -> Self {
+        let agent = ureq::AgentBuilder::new()
+            .timeout(Duration::from_secs(6))
+            .build();
+        Self {
+            config: config.unwrap_or_default(),
+            agent,
+            base_url: GECKOTERMINAL_BASE.to_string(),
+        }
+    }
+
+    pub fn build_solana_pool_urls(&self) -> Vec<String> {
+        let root = format!("{}/networks/solana", self.base_url.trim_end_matches('/'));
+        let mut urls = Vec::with_capacity(7);
+        for window in ["5m", "1h", "6h"] {
+            for page in [1, 2] {
+                urls.push(format!(
+                    "{root}/trending_pools?include=base_token&duration={window}&page={page}"
+                ));
+            }
+        }
+        urls.push(format!("{root}/pools?include=base_token&sort=h6_tx_count_desc"));
+        urls
+    }
+
+    fn fetch_page(&self, url: &str) -> Vec<Value> {
+        let Ok(resp) = self
+            .agent
+            .get(url)
+            .set("Accept", "application/json")
+            .set("User-Agent", "DeFiCopyTrader/2.0")
+            .call()
+        else {
+            return Vec::new();
+        };
+        let Ok(body) = resp.into_json::<Value>() else {
+            return Vec::new();
+        };
+        body.get("data")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Parses and filters GeckoTerminal pool JSON pages into sorted `DiscoveredTokenCandidate` items.
+    pub fn parse_pool_pages(&self, pages: &[Vec<Value>]) -> Vec<DiscoveredTokenCandidate> {
+        let mut seen = HashSet::new();
+        let mut pools = Vec::new();
+        let min_liq = self.config.hft.min_pool_liquidity_usd;
+
+        for page in pages {
+            for pool in page {
+                let Some(attr) = pool.get("attributes") else {
+                    continue;
+                };
+                let Some(rel) = pool
+                    .get("relationships")
+                    .and_then(|r| r.get("base_token"))
+                    .and_then(|b| b.get("data"))
+                    .and_then(|d| d.get("id"))
+                    .and_then(Value::as_str)
+                else {
+                    continue;
+                };
+                let Some(token_address) = rel.strip_prefix("solana_") else {
+                    continue;
+                };
+                let address = attr
+                    .get("address")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .trim();
+                let price = parse_f64(attr.get("base_token_price_usd"));
+                let liquidity = parse_f64(attr.get("reserve_in_usd"));
+                if address.is_empty()
+                    || seen.contains(address)
+                    || !price.is_finite()
+                    || !liquidity.is_finite()
+                    || price <= 0.0
+                    || liquidity < min_liq
+                {
+                    continue;
+                }
+                seen.insert(address.to_string());
+                let name = attr.get("name").and_then(Value::as_str).unwrap_or("");
+                let symbol = name.split(" / ").next().unwrap_or(name).to_string();
+                let changes = attr.get("price_change_percentage");
+                let tx_m5 = attr.get("transactions").and_then(|t| t.get("m5"));
+                let buys_5m = tx_m5
+                    .and_then(|m| m.get("buys"))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0) as u32;
+                let sells_5m = tx_m5
+                    .and_then(|m| m.get("sells"))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0) as u32;
+
+                pools.push(DiscoveredTokenCandidate {
+                    chain: "solana".to_string(),
+                    pool_address: address.to_string(),
+                    token_address: token_address.to_string(),
+                    symbol,
+                    price_usd: price,
+                    liquidity_usd: liquidity,
+                    price_change_5m_pct: parse_f64(changes.and_then(|c| c.get("m5"))),
+                    price_change_1h_pct: parse_f64(changes.and_then(|c| c.get("h1"))),
+                    buys_5m,
+                    sells_5m,
+                });
+            }
+        }
+
+        pools.sort_by(|a, b| {
+            b.buys_5m.cmp(&a.buys_5m).then_with(|| {
+                b.liquidity_usd
+                    .partial_cmp(&a.liquidity_usd)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+        });
+        pools
+    }
+
+    pub fn discover_dex_tokens_and_wallets(&self) -> DexMarketsDiscovery {
+        let urls = self.build_solana_pool_urls();
+        let mut pages = vec![Vec::new(); urls.len()];
+
+        // Poll GeckoTerminal's 5m/1h/6h (pages 1 & 2) + h6_tx_count_desc concurrently (max 4 worker batches)
+        for chunk_start in (0..urls.len()).step_by(4) {
+            let end = (chunk_start + 4).min(urls.len());
+            let slice_urls = &urls[chunk_start..end];
+            let slice_pages = &mut pages[chunk_start..end];
+            std::thread::scope(|s| {
+                let mut handles = Vec::with_capacity(slice_urls.len());
+                for url in slice_urls {
+                    handles.push(s.spawn(move || self.fetch_page(url)));
+                }
+                for (dst, h) in slice_pages.iter_mut().zip(handles) {
+                    if let Ok(page) = h.join() {
+                        *dst = page;
+                    }
+                }
+            });
+        }
+
+        DexMarketsDiscovery {
+            solana_breakout_tokens: self.parse_pool_pages(&pages),
+        }
+    }
+
+    pub fn run_full_discovery(&self) -> FullDiscoveryReport {
+        FullDiscoveryReport {
+            generated_at: format_utc_iso(now_epoch_seconds()),
+            architecture: self.config.architecture.clone(),
+            dex_markets: self.discover_dex_tokens_and_wallets(),
+        }
+    }
+}
+
+impl Default for AutoDiscoveryEngine {
+    fn default() -> Self {
+        Self::new(None)
+    }
+}
+
+/// Solana contract security shield verifying SPL/Token-2022 `mintAuthority == None`,
+/// `freezeAuthority == None`, and RugCheck summary with a bounded 512-entry FIFO cache.
+pub struct ContractSecurityShield {
+    pub rpc_url: String,
+    pub rugcheck_url_template: String,
+    pub agent: ureq::Agent,
+    pub cache: RwLock<BoundedFifoCache<String, TokenSecurityVerdict>>,
+}
+
+impl ContractSecurityShield {
+    pub fn new(rpc_url: Option<String>) -> Self {
+        let env_map = load_dotenv_map();
+        let helius_key = std::env::var("HELIUS_API_KEY")
+            .ok()
+            .or_else(|| env_map.get("HELIUS_API_KEY").cloned())
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        let resolved_rpc = rpc_url
+            .or_else(|| std::env::var("SOLANA_RPC_URL").ok())
+            .or_else(|| env_map.get("SOLANA_RPC_URL").cloned())
+            .unwrap_or_else(|| {
+                if !helius_key.is_empty() {
+                    format!("https://mainnet.helius-rpc.com/?api-key={helius_key}")
+                } else {
+                    DEFAULT_SOLANA_PUBLICNODE_RPC_URL.to_string()
+                }
+            });
+        let agent = ureq::AgentBuilder::new()
+            .timeout(Duration::from_secs(6))
+            .build();
+        Self {
+            rpc_url: resolved_rpc,
+            rugcheck_url_template: RUGCHECK_SUMMARY_URL_TEMPLATE.to_string(),
+            agent,
+            cache: RwLock::new(BoundedFifoCache::new(512)),
+        }
+    }
+
+    /// Decodes binary SPL Token (`Tokenkeg...`) or Token-2022 (`TokenzQd...`) mint layout (82+ bytes)
+    /// to extract `mintAuthority` (`COption<Pubkey>` at `0..36`), `freezeAuthority` (`COption<Pubkey>` at `46..82`),
+    /// and verify Token-2022 TLV extensions (rejecting `TransferFeeConfig`).
+    pub fn decode_binary_mint_authorities(
+        owner: &str,
+        raw: &[u8],
+    ) -> Result<(Option<String>, Option<String>), String> {
+        let owner_code = match owner {
+            SPL_TOKEN_PROGRAM => 1,
+            TOKEN_2022_PROGRAM => 2,
+            _ => return Err("unsupported token program owner".to_string()),
+        };
+        let tok = crate::solana_oracle::token(raw, owner_code, false);
+        if tok.status == -2 {
+            return Err("RUGCHECK_DANGER (TransferFeeConfig)".to_string());
+        }
+        if tok.status != 0 || raw.len() < 82 {
+            return Err("invalid SPL/Token-2022 mint layout".to_string());
+        }
+        let mint_opt = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
+        let mint_auth = if mint_opt == 0 {
+            None
+        } else if mint_opt == 1 {
+            Some(b58encode(&raw[4..36]))
+        } else {
+            return Err("invalid mintAuthority COption tag".to_string());
+        };
+
+        let freeze_opt = u32::from_le_bytes([raw[46], raw[47], raw[48], raw[49]]);
+        let freeze_auth = if freeze_opt == 0 {
+            None
+        } else if freeze_opt == 1 {
+            Some(b58encode(&raw[50..82]))
+        } else {
+            return Err("invalid freezeAuthority COption tag".to_string());
+        };
+        Ok((mint_auth, freeze_auth))
+    }
+
+    fn rpc_check_mint(
+        &self,
+        mint_address: &str,
+    ) -> (Option<String>, Option<String>, Option<String>) {
+        let payload = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "getAccountInfo",
+            "params": [mint_address, { "encoding": "jsonParsed" }]
+        });
+        let resp = match self
+            .agent
+            .post(&self.rpc_url)
+            .set("Content-Type", "application/json")
+            .send_string(&payload.to_string())
+        {
+            Ok(r) => r,
+            Err(e) => {
+                let msg = e.to_string();
+                let short: String = msg.chars().take(40).collect();
+                return (None, None, Some(format!("RPC_VERIFY_WARNING ({short})")));
+            }
+        };
+        let Ok(val) = resp.into_json::<Value>() else {
+            return (
+                None,
+                None,
+                Some("RPC_VERIFY_WARNING (invalid json)".to_string()),
+            );
+        };
+        let info = val
+            .get("result")
+            .and_then(|r| r.get("value"))
+            .and_then(|v| v.get("data"))
+            .and_then(|d| d.get("parsed"))
+            .and_then(|p| p.get("info"));
+        let mint_auth = info
+            .and_then(|i| i.get("mintAuthority"))
+            .and_then(Value::as_str)
+            .map(ToString::to_string);
+        let freeze_auth = info
+            .and_then(|i| i.get("freezeAuthority"))
+            .and_then(Value::as_str)
+            .map(ToString::to_string);
+        (mint_auth, freeze_auth, None)
+    }
+
+    fn rugcheck_summary(&self, mint_address: &str) -> (i64, f64, Vec<String>) {
+        let mut danger_risks = Vec::new();
+        let url = self.rugcheck_url_template.replace("{mint}", mint_address);
+        let Ok(resp) = self
+            .agent
+            .get(&url)
+            .set("Accept", "application/json")
+            .call()
+        else {
+            return (1, 0.0, danger_risks);
+        };
+        let Ok(rc) = resp.into_json::<Value>() else {
+            return (1, 0.0, danger_risks);
+        };
+        Self::parse_rugcheck_json(&rc, &mut danger_risks)
+    }
+
+    pub fn parse_rugcheck_json(
+        rc: &Value,
+        danger_risks: &mut Vec<String>,
+    ) -> (i64, f64, Vec<String>) {
+        let score = rc
+            .get("score_normalised")
+            .or_else(|| rc.get("score"))
+            .and_then(Value::as_i64)
+            .unwrap_or(1)
+            .max(1);
+        let lp_locked = parse_f64(rc.get("lpLockedPct"));
+        if let Some(risks) = rc.get("risks").and_then(Value::as_array) {
+            for r in risks {
+                let lvl = r
+                    .get("level")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_ascii_lowercase();
+                let name = r
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                let name_lower = name.to_ascii_lowercase();
+                if lvl == "danger"
+                    && ["freeze", "mint", "honeypot", "rugged"]
+                        .iter()
+                        .any(|k| name_lower.contains(k))
+                {
+                    danger_risks.push(name);
+                }
+            }
+        }
+        (score, lp_locked, danger_risks.clone())
+    }
+
+    pub fn build_verdict(
+        mint_address: &str,
+        mint_auth: Option<String>,
+        freeze_auth: Option<String>,
+        rpc_err: Option<String>,
+        rugcheck_score: i64,
+        lp_locked_pct: f64,
+        danger_risks: &[String],
+    ) -> TokenSecurityVerdict {
+        let mut reasons = Vec::new();
+        if let Some(ref m) = mint_auth {
+            let short: String = m.chars().take(8).collect();
+            reasons.push(format!("ACTIVE_MINT_AUTHORITY ({short}...)"));
+        }
+        if let Some(ref f) = freeze_auth {
+            let short: String = f.chars().take(8).collect();
+            reasons.push(format!("ACTIVE_FREEZE_AUTHORITY ({short}...)"));
+        }
+        if let Some(err) = rpc_err {
+            reasons.push(err);
+        }
+        if !danger_risks.is_empty() {
+            reasons.push(format!("RUGCHECK_DANGER ({})", danger_risks.join(", ")));
+        }
+
+        let hard_fail = reasons.iter().any(|r| {
+            r.starts_with("ACTIVE_MINT_AUTHORITY")
+                || r.starts_with("ACTIVE_FREEZE_AUTHORITY")
+                || r.starts_with("RUGCHECK_DANGER")
+        });
+
+        TokenSecurityVerdict {
+            chain: "solana".to_string(),
+            token_address: mint_address.to_string(),
+            is_safe: !hard_fail,
+            mint_authority: mint_auth,
+            freeze_authority: freeze_auth,
+            rugcheck_normalised_score: rugcheck_score,
+            lp_locked_pct: (lp_locked_pct * 100.0).round() / 100.0,
+            verdict: if !hard_fail {
+                "PASSED_SOLANA_CONTRACT_SHIELD".to_string()
+            } else {
+                reasons.join("; ")
+            },
+        }
+    }
+
+    pub fn verify_solana_token(&self, mint_address: &str) -> TokenSecurityVerdict {
+        if let Ok(cache) = self.cache.read() {
+            if let Some(existing) = cache.get(&mint_address.to_string()) {
+                return existing.clone();
+            }
+        }
+
+        // Run Solana RPC getAccountInfo and RugCheck API concurrently in parallel threads
+        let (rpc_res, rc_res) = std::thread::scope(|s| {
+            let h_rpc = s.spawn(|| self.rpc_check_mint(mint_address));
+            let h_rc = s.spawn(|| self.rugcheck_summary(mint_address));
+            let rpc_out = h_rpc.join().unwrap_or((None, None, None));
+            let rc_out = h_rc.join().unwrap_or((1, 0.0, Vec::new()));
+            (rpc_out, rc_out)
+        });
+
+        let (mint_auth, freeze_auth, rpc_err) = rpc_res;
+        let (rugcheck_score, lp_locked_pct, danger_risks) = rc_res;
+        let verdict = Self::build_verdict(
+            mint_address,
+            mint_auth,
+            freeze_auth,
+            rpc_err,
+            rugcheck_score,
+            lp_locked_pct,
+            &danger_risks,
+        );
+
+        if let Ok(mut cache) = self.cache.write() {
+            cache.insert(mint_address.to_string(), verdict.clone());
+        }
+        verdict
+    }
+
+    pub fn verify_token(&self, chain: &str, token_address: &str) -> TokenSecurityVerdict {
+        if chain.eq_ignore_ascii_case("solana") {
+            self.verify_solana_token(token_address)
+        } else {
+            TokenSecurityVerdict {
+                chain: chain.to_string(),
+                token_address: token_address.to_string(),
+                is_safe: false,
+                mint_authority: None,
+                freeze_authority: None,
+                rugcheck_normalised_score: 999,
+                lp_locked_pct: 0.0,
+                verdict: "Only Solana is supported".to_string(),
+            }
+        }
+    }
+}
+
+impl Default for ContractSecurityShield {
+    fn default() -> Self {
+        Self::new(None)
+    }
+}
+
+fn parse_f64(v: Option<&Value>) -> f64 {
+    match v {
+        Some(Value::Number(n)) => n.as_f64().unwrap_or(0.0),
+        Some(Value::String(s)) => s.parse::<f64>().unwrap_or(0.0),
+        _ => 0.0,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn discovery_urls_and_pool_filtering() {
+        let engine = AutoDiscoveryEngine::new(None);
+        let urls = engine.build_solana_pool_urls();
+        assert_eq!(urls.len(), 7);
+        assert!(urls.iter().any(|u| u.contains("duration=5m&page=1")));
+        assert!(urls.iter().any(|u| u.contains("duration=5m&page=2")));
+        assert!(urls.iter().any(|u| u.contains("duration=1h&page=1")));
+        assert!(urls.iter().any(|u| u.contains("duration=1h&page=2")));
+        assert!(urls.iter().any(|u| u.contains("duration=6h&page=1")));
+        assert!(urls.iter().any(|u| u.contains("duration=6h&page=2")));
+        assert!(urls.iter().any(|u| u.contains("sort=h6_tx_count_desc")));
+
+        let page1 = vec![
+            json!({
+                "attributes": {
+                    "address": "PoolDeep1",
+                    "name": "ALPHA / SOL",
+                    "base_token_price_usd": "0.15",
+                    "reserve_in_usd": "240000.0",
+                    "price_change_percentage": {"m5": "3.2", "h1": "8.5", "h6": "14.0"},
+                    "transactions": {"m5": {"buys": 42, "sells": 11}}
+                },
+                "relationships": {
+                    "base_token": {"data": {"id": "solana_MintAlpha111"}}
+                }
+            }),
+            json!({
+                "attributes": {
+                    "address": "PoolShallowIgnored",
+                    "name": "SHALLOW / SOL",
+                    "base_token_price_usd": "0.01",
+                    "reserve_in_usd": "50000.0"
+                },
+                "relationships": {
+                    "base_token": {"data": {"id": "solana_MintShallow"}}
+                }
+            }),
+        ];
+        let parsed = engine.parse_pool_pages(&[page1.clone(), page1]);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].symbol, "ALPHA");
+        assert_eq!(parsed[0].token_address, "MintAlpha111");
+        assert_eq!(parsed[0].buys_5m, 42);
+    }
+
+    #[test]
+    fn contract_security_shield_verdicts_and_binary_mint_checks() {
+        // 1. Safe SPL/Token-2022 mint (mintAuthority == None, freezeAuthority == None)
+        let mut raw_mint = vec![0u8; 82];
+        raw_mint[44] = 6;
+        raw_mint[45] = 1;
+        let (m_auth, f_auth) =
+            ContractSecurityShield::decode_binary_mint_authorities(SPL_TOKEN_PROGRAM, &raw_mint)
+                .unwrap();
+        assert!(m_auth.is_none());
+        assert!(f_auth.is_none());
+
+        let safe_verdict = ContractSecurityShield::build_verdict(
+            "MintSafe111",
+            m_auth,
+            f_auth,
+            None,
+            1,
+            99.5,
+            &[],
+        );
+        assert!(safe_verdict.is_safe);
+        assert_eq!(safe_verdict.verdict, "PASSED_SOLANA_CONTRACT_SHIELD");
+
+        // 2. Active freezeAuthority -> rejected
+        raw_mint[46..50].copy_from_slice(&1u32.to_le_bytes());
+        raw_mint[50..82].fill(9);
+        let (_, f_active) =
+            ContractSecurityShield::decode_binary_mint_authorities(TOKEN_2022_PROGRAM, &raw_mint)
+                .unwrap();
+        assert!(f_active.is_some());
+        let bad_verdict = ContractSecurityShield::build_verdict(
+            "MintFreeze111",
+            None,
+            f_active,
+            None,
+            1,
+            99.5,
+            &[],
+        );
+        assert!(!bad_verdict.is_safe);
+        assert!(bad_verdict.verdict.contains("ACTIVE_FREEZE_AUTHORITY"));
+
+        // 3. RugCheck danger flag -> rejected
+        let rc_json = json!({
+            "score_normalised": 850,
+            "lpLockedPct": 100.0,
+            "risks": [
+                {"level": "danger", "name": "Freeze Authority still enabled"}
+            ]
+        });
+        let mut dangers = Vec::new();
+        let (score, lp, _) = ContractSecurityShield::parse_rugcheck_json(&rc_json, &mut dangers);
+        assert_eq!(score, 850);
+        assert_eq!(lp, 100.0);
+        assert_eq!(dangers.len(), 1);
+        let rc_verdict = ContractSecurityShield::build_verdict(
+            "MintRug111",
+            None,
+            None,
+            None,
+            score,
+            lp,
+            &dangers,
+        );
+        assert!(!rc_verdict.is_safe);
+        assert!(rc_verdict.verdict.contains("RUGCHECK_DANGER"));
+    }
+}

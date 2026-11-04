@@ -9,3 +9,4 @@ data/portfolio_state_v1_backup.json
 data/watchlist.json
 data/*.lock
 reports/latest_discovery_report.md
+frontend/node_modules/

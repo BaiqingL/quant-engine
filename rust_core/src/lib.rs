@@ -1,7 +1,14 @@
 
+pub mod config;
+pub mod discovery;
+pub mod engine;
 pub mod hft_engine;
 pub mod io_uring_writer;
+pub mod oracle;
 pub mod orderbook;
+pub mod schema;
+pub mod server;
+pub mod streamer;
 pub mod types;
 
 use hft_engine::{HftSignalDecisionC, HftTickExitC};

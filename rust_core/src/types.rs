@@ -1,4 +1,4 @@
-//! C-compatible FFI structs (`#[repr(C)]`) shared between Rust and Python (`ctypes`).
+//! C-compatible FFI structs (`#[repr(C)]`) for optional native C ABI consumers.
 
 
 

@@ -1,0 +1,91 @@
+//! Pure-Rust Daemon Entrypoint (`main.rs`):
+//!   - Initializes `HftExecutionEngine` (`data/portfolio_state.json`, `/dev/shm/q5_portfolio_state.json`,
+//!     `data/equity_history.json`).
+//!   - Starts `MultiChainPushStreamer` (Hyperliquid `SOL` `l2Book` WS + Helius Frankfurt Solana WS +
+//!     background 15-second pool discovery & security pre-caching).
+//!   - Runs multi-threaded HTTP/1.1 + RFC 6455 WebSocket push server (`127.0.0.1:8080`).
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+use web3_quant_core::engine::{format_utc_iso, now_epoch_seconds, HftExecutionEngine, GLOBAL_TICK_TELEMETRY};
+use web3_quant_core::server::DashboardServer;
+use web3_quant_core::streamer::MultiChainPushStreamer;
+
+fn write_live_status_markdown(engine: &HftExecutionEngine, report_path: &std::path::Path) {
+    let summary = engine.get_portfolio_summary();
+    let mut lines = vec![
+        format!("# Quantum V{} — {}", summary.version, summary.architecture),
+        format!(
+            "- **Total Equity:** `${:.2}` (`${:+.2}` Net PnL | `-${:.2}` Fees)",
+            summary.total_equity_usd, summary.net_pnl_usd, summary.total_fees_paid_usd
+        ),
+        String::new(),
+        "## Active Strategy Pods".to_string(),
+    ];
+    for p in &summary.strategy_pods {
+        lines.push(format!(
+            "- **{}**: Equity `${:.2}` (Net `${:+.2}` | Fees `-${:.2}` | Open `{}`)",
+            p.short_name,
+            p.current_equity_usd,
+            p.net_pnl_usd,
+            p.fees_paid_usd,
+            p.open_positions_count
+        ));
+    }
+    if let Some(parent) = report_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::write(report_path, lines.join("\n") + "\n");
+}
+
+fn main() {
+    let state_path = std::env::var("STATE_PATH")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("data/portfolio_state.json"));
+    let frontend_dir = std::env::var("FRONTEND_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("frontend"));
+    let host = std::env::var("DASHBOARD_HOST").unwrap_or_else(|_| "127.0.0.1".to_string());
+    let port = std::env::var("DASHBOARD_PORT").unwrap_or_else(|_| "8080".to_string());
+    let bind_addr = format!("{host}:{port}");
+
+    let engine = Arc::new(HftExecutionEngine::new(&state_path));
+    let streamer = Arc::new(MultiChainPushStreamer::new(Arc::clone(&engine)));
+    let _stream_handles = streamer.start_background_threads();
+
+    // Background 15-second live status report and yield accrual heartbeat
+    let engine_hb = Arc::clone(&engine);
+    std::thread::Builder::new()
+        .name("q5-supervisor-heartbeat".to_string())
+        .spawn(move || {
+            let report_path = PathBuf::from("reports/latest_discovery_report.md");
+            loop {
+                let now = now_epoch_seconds();
+                let outcome = engine_hb.sync_portfolio_on_tick(now);
+                write_live_status_markdown(&engine_hb, &report_path);
+                let summary = engine_hb.get_portfolio_summary();
+                println!(
+                    "[{}] Equity=${:.2} (Net=${:+.2} | uPnL=${:+.2} | rPnL=${:+.2} | Fees=-${:.2}) | HftPos={} | RustTick={}ns | Flush={}ns",
+                    format_utc_iso(now),
+                    summary.total_equity_usd,
+                    summary.net_pnl_usd,
+                    summary.unrealized_hft_pnl_usd,
+                    summary.balances.realized_pnl_usd,
+                    summary.total_fees_paid_usd,
+                    summary.open_hft_positions_count,
+                    outcome.tick_processing_ns.max(GLOBAL_TICK_TELEMETRY.last_tick_processing_ns()),
+                    outcome.flush_ns.max(GLOBAL_TICK_TELEMETRY.last_io_uring_flush_ns()),
+                );
+                std::thread::sleep(Duration::from_secs(15));
+            }
+        })
+        .expect("spawn q5-supervisor-heartbeat");
+
+    let server = Arc::new(DashboardServer::new(Arc::clone(&engine), frontend_dir));
+    println!("[RustHftDaemon] Listening on http://{bind_addr}");
+    if let Err(err) = server.bind_and_serve(&bind_addr) {
+        eprintln!("[RustHftDaemon] Server exited: {err}");
+        std::process::exit(1);
+    }
+}

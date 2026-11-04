@@ -1,0 +1,196 @@
+/**
+ * Strict TypeScript interfaces for the Solana DEX + Jito Frankfurt HFT Dashboard.
+ */
+
+export type ChartRange = '15M' | '1H' | '6H' | 'ALL';
+export type TabName = 'overview' | 'hft' | 'trades';
+
+export interface Balances {
+  hft_cash_usd: number;
+  hft_invested_usd: number;
+  sweep_cash_usd: number;
+  realized_pnl_usd: number;
+  accrued_yield_usd: number;
+  profit_reserve_usd: number;
+  last_ratchet_watermark_usd?: number;
+  last_yield_accrual_epoch?: number;
+  idle_cash_swept_total_usd?: number;
+  accrued_funding_and_carry_usd?: number;
+}
+
+export interface HftPosition {
+  execution_mode?: 'PAPER' | 'LIVE' | string;
+  execution_endpoint?: string;
+  strategy_id?: string;
+  chain?: string;
+  symbol: string;
+  coin?: string;
+  token_address?: string;
+  pool_address?: string;
+  entry_px_usd: number;
+  current_px_usd: number;
+  peak_px_usd?: number;
+  initial_cost_usd?: number;
+  remaining_cost_usd: number;
+  current_value_usd?: number;
+  fees_paid_usd?: number;
+  unrealized_pnl_usd: number;
+  gain_pct: number;
+  peak_gain_pct?: number;
+  liquidity_usd?: number;
+  target_wave_tp_px_usd: number;
+  stop_loss_px_usd: number;
+  impulse_score: number;
+  max_hold_seconds: number;
+  hold_seconds: number;
+  wave_tp_triggered?: boolean;
+  opened_at_epoch?: number;
+  opened_at?: string;
+}
+
+export interface TradeEvent {
+  timestamp: string;
+  mode?: string;
+  engine: string;
+  action: string;
+  chain?: string;
+  symbol?: string;
+  coin?: string;
+  bullet_usd?: number;
+  entry_px_usd?: number;
+  impulse_score?: number;
+  proceeds_usd?: number;
+  fee_paid_usd?: number;
+  realized_pnl_usd?: number;
+  hold_seconds?: number;
+  skim_amount_usd?: number;
+  reason?: string;
+}
+
+export interface PodMetrics {
+  pod_id: 'HFT_ENGINE' | 'CASH_SWEEP_OVERLAY' | string;
+  short_name: string;
+  engine_tag: string;
+  market: string;
+  allocated_capital_usd: number;
+  target_weight_pct: number;
+  status: 'ACTIVE' | 'MODELED_ONLY' | string;
+  fees_paid_usd: number;
+  realized_pnl_usd: number;
+  unrealized_pnl_usd: number;
+  net_pnl_usd: number;
+  gross_pnl_usd: number;
+  current_equity_usd: number;
+  open_positions_count: number;
+  trades_executed: number;
+  winning_positions: number;
+  losing_positions: number;
+  win_rate_pct: number;
+  roi_pct: number;
+}
+
+export interface EquityPoint {
+  epoch: number;
+  timestamp?: string;
+  total_equity_usd: number;
+  net_pnl_usd: number;
+  btc_benchmark_usd?: number;
+  unrealized_pnl_usd?: number;
+  realized_pnl_usd?: number;
+}
+
+export interface CrossChainSensor {
+  updated_at_epoch?: number;
+  sol_perp_3s_impulse_pct?: number;
+  sol_perp_l2_obi?: number;
+  sol_mid_px_usd?: number;
+  veto_active?: boolean;
+}
+
+export interface WsStreamTelemetry {
+  status?: string;
+  endpoints?: string[];
+  solana_failover_endpoints?: string[];
+  tcp_nodelay_enabled?: boolean;
+  http_keepalive_latency_ms?: number;
+  mids_ticks_received?: number;
+  l2_book_updates_received?: number;
+  solana_slot_events_pushed?: number;
+  latest_solana_slot?: number;
+  events_per_second?: number;
+  last_tick_utc?: string;
+  last_tick_processing_ns?: number;
+  ema_tick_processing_ns?: number;
+  io_uring_flush_ns?: number;
+  network_rtt_ms?: number;
+}
+
+export interface YieldSweepBreakdown {
+  kamino_usdc: number;
+  jitosol: number;
+}
+
+export interface YieldSweepState {
+  mode?: 'MODELED_ONLY' | string;
+  idle_cash_swept_breakdown?: YieldSweepBreakdown;
+  total_idle_cash_swept_usd: number;
+  est_annual_idle_sweep_yield_usd: number;
+}
+
+export interface PortfolioSummary {
+  version: string;
+  architecture: string;
+  mode: 'PAPER' | 'LIVE' | string;
+  total_equity_usd: number;
+  net_pnl_usd: number;
+  total_fees_paid_usd: number;
+  gross_pnl_before_fees_usd: number;
+  initial_capital_usd: number;
+  strategy_pods: PodMetrics[];
+  balances: Balances;
+  equity_history: EquityPoint[];
+  open_hft_positions_count: number;
+  hft_positions: HftPosition[];
+  unrealized_hft_pnl_usd: number;
+  yield_sweep_state: YieldSweepState;
+  cross_chain_sensor: CrossChainSensor;
+  ws_stream_telemetry: WsStreamTelemetry;
+  trade_log: TradeEvent[];
+  error?: string;
+}
+
+export interface ChartPoint {
+  x: number;
+  y: number;
+  v: number;
+}
+
+export interface ChartGeometry {
+  w: number;
+  h: number;
+  padL: number;
+  padR: number;
+  padT: number;
+  padB: number;
+  plotW: number;
+  plotH: number;
+  bottomY: number;
+  hist: EquityPoint[];
+  ptsEq: ChartPoint[];
+  ptsBenchmark: ChartPoint[];
+}
+
+declare global {
+  interface Window {
+    showTab: (name: TabName, btn?: HTMLElement | null) => void;
+    setChartRange: (range: ChartRange, btn?: HTMLElement | null) => void;
+    renderChart: (fullHist: EquityPoint[]) => void;
+    handleChartPointer: (clientX: number) => void;
+    hideChartPointer: () => void;
+    applySnapshot: (d: PortfolioSummary) => void;
+    connectDashboard: () => void;
+    refresh: () => Promise<void>;
+    logout: () => Promise<void>;
+    doLogin: (e: Event) => Promise<void>;
+  }
+}

@@ -223,3 +223,43 @@ pub fn evaluate_sol_l2_sensor(bp: &[f64], bs: &[f64], ap: &[f64], az: &[f64], ol
 }
 
 fn cents(x: f64) -> f64 { (x * 100.0).round() / 100.0 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn entry_guards_and_impact_budget() {
+        for liquidity in [120_000.0, 220_000.0, 600_000.0] {
+            let d = evaluate_hft_slot0_entry(1.0, liquidity, 2, 3.0, 2.4, 0.4, 0.3, 1, 140.0);
+            assert_eq!(d.action_code, 1);
+            let impact = (1.0 + d.bullet_usd / (liquidity / 2.0)).powi(2) - 1.0;
+            assert!(impact <= 0.0024);
+            assert!(d.hard_scalp_sl_px < 1.0 && d.target_scalp_tp_px > 1.0);
+        }
+        for (price, slots, safe, impulse, expected) in [
+            (f64::NAN, 2, 1, 0.4, 0), (1.0, -1, 1, 0.4, 0),
+            (1.0, 9, 1, 0.4, 0), (1.0, 2, 0, 0.4, 0), (1.0, 2, 1, -0.6, 2),
+        ] {
+            assert_eq!(evaluate_hft_slot0_entry(price, 220_000.0, slots, 3.0, 2.4, impulse, 0.3, safe, 140.0).action_code, expected);
+        }
+    }
+
+    #[test]
+    fn exit_hold_partial_trail_dump_stop_time_and_invalid() {
+        for (price, peak, wave, impulse, obi, age, expected, fraction) in [
+            (1.01, 1.01, 0, 0.0, 0.0, 10.0, 0, 0.0),
+            (1.10, 1.10, 0, 0.0, 0.0, 10.0, 1, 0.6),
+            (1.05, 1.10, 1, 0.0, 0.0, 10.0, 2, 1.0),
+            (1.01, 1.01, 0, -0.8, -0.6, 10.0, 3, 1.0),
+            (0.95, 1.0, 0, 0.0, 0.0, 10.0, 4, 1.0),
+            (1.0, 1.0, 0, 0.0, 0.0, 901.0, 4, 1.0),
+            (f64::NAN, 1.0, 0, 0.0, 0.0, 10.0, -9, 0.0),
+        ] {
+            let d = evaluate_hft_scalp_tick(1.0, price, peak, 0.962, 100.0, 220_000.0, age, 900.0, wave, impulse, obi);
+            assert_eq!(d.action_code, expected);
+            assert_eq!(d.fraction_to_sell, fraction);
+            if fraction > 0.0 { assert!(d.fee_and_jito_usd > 0.0); }
+        }
+    }
+}

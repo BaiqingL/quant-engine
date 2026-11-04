@@ -1,0 +1,1439 @@
+//! Multi-Threaded HTTP/1.1 + RFC 6455 WebSocket Push Server (`server.rs`):
+//!   - `AuthManager`: HMAC-SHA256 `q5_session` cookie + HTTP Basic Auth reading
+//!     `/opt/defi-copy-trader/.dashboard_credentials` or env `DASHBOARD_USERNAME`/`DASHBOARD_PASSWORD`.
+//!   - Serves `/`, `/sleeves` (`frontend/index.html`), `/dist/*` and `/sleeves/dist/*`
+//!     (`frontend/dist/*.js` with `application/javascript`), `/login` & `/sleeves/login`
+//!     (`frontend/login.html`), `/api/login` & `/sleeves/api/login`, `/api/logout` &
+//!     `/sleeves/api/logout`, `/api/v5/status` & `/sleeves/api/status`, `/ws` & `/sleeves/ws`
+//!     (RFC 6455 WebSocket pushing JSON frames every 250ms on state change or 1.0s tick),
+//!     and `/metrics` & `/sleeves/api/metrics` (Prometheus metrics including
+//!     `q5_rust_tick_processing_ns` and `q5_io_uring_flush_ns`).
+
+use crate::engine::{
+    load_dotenv_map, now_epoch_seconds, HftExecutionEngine, PortfolioSummary, GLOBAL_TICK_TELEMETRY,
+};
+use hmac::{Hmac, Mac};
+use serde_json::Value;
+use sha1::Sha1;
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+type HmacSha256 = Hmac<Sha256>;
+
+pub const COOKIE_NAME: &str = "q5_session";
+pub const DEFAULT_CREDENTIALS_PATH: &str = "/opt/defi-copy-trader/.dashboard_credentials";
+pub const DEFAULT_SESSION_TTL_SECONDS: u64 = 86_400 * 7;
+pub const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+pub const MAX_LOGIN_BYTES: usize = 8192;
+
+const FALLBACK_INDEX_HTML: &str = include_str!("../../frontend/index.html");
+const FALLBACK_LOGIN_HTML: &str = include_str!("../../frontend/login.html");
+
+#[derive(Clone, Debug)]
+pub struct AuthManager {
+    pub credentials_path: PathBuf,
+    pub session_ttl_seconds: u64,
+}
+
+impl AuthManager {
+    pub fn new(credentials_path: impl Into<PathBuf>) -> Self {
+        Self {
+            credentials_path: credentials_path.into(),
+            session_ttl_seconds: DEFAULT_SESSION_TTL_SECONDS,
+        }
+    }
+
+    pub fn load_credentials(&self) -> (String, String) {
+        let env_map = load_dotenv_map();
+        let mut username = std::env::var("DASHBOARD_USERNAME")
+            .ok()
+            .or_else(|| env_map.get("DASHBOARD_USERNAME").cloned())
+            .unwrap_or_else(|| "admin".to_string());
+        let mut password = std::env::var("DASHBOARD_PASSWORD")
+            .ok()
+            .or_else(|| env_map.get("DASHBOARD_PASSWORD").cloned())
+            .unwrap_or_default();
+
+        for path in [
+            self.credentials_path.as_path(),
+            Path::new(DEFAULT_CREDENTIALS_PATH),
+            Path::new("/home/seed/defi-copy-trader/.dashboard_credentials"),
+        ] {
+            if let Ok(content) = std::fs::read_to_string(path) {
+                let mut parsed = HashMap::new();
+                for raw_line in content.lines() {
+                    let line = raw_line.trim();
+                    if line.is_empty() || line.starts_with('#') {
+                        continue;
+                    }
+                    if let Some((k, v)) = line.split_once('=') {
+                        parsed.insert(
+                            k.trim().to_uppercase(),
+                            v.trim().trim_matches('\'').trim_matches('"').to_string(),
+                        );
+                    }
+                }
+                if let Some(u) = parsed
+                    .get("USERNAME")
+                    .or_else(|| parsed.get("DASHBOARD_USERNAME"))
+                {
+                    if !u.is_empty() {
+                        username = u.clone();
+                    }
+                }
+                if let Some(p) = parsed
+                    .get("PASSWORD")
+                    .or_else(|| parsed.get("DASHBOARD_PASSWORD"))
+                {
+                    password = p.clone();
+                }
+                break;
+            }
+        }
+        (username, password)
+    }
+
+    fn secret_key_bytes(&self) -> [u8; 32] {
+        let (u, p) = self.load_credentials();
+        let material = format!("duality-hmac-secret:{u}:{p}");
+        let mut hasher = Sha256::new();
+        hasher.update(material.as_bytes());
+        hasher.finalize().into()
+    }
+
+    pub fn verify_credentials(&self, username: &str, password: &str) -> bool {
+        let (expected_u, expected_p) = self.load_credentials();
+        !expected_p.is_empty() && constant_time_eq(username.as_bytes(), expected_u.as_bytes())
+            && constant_time_eq(password.as_bytes(), expected_p.as_bytes())
+    }
+
+    pub fn create_session_token(&self, username: &str) -> String {
+        let iat = now_epoch_seconds() as u64;
+        let exp = iat + self.session_ttl_seconds;
+        let payload = serde_json::json!({
+            "sub": username,
+            "iat": iat,
+            "exp": exp,
+        });
+        let payload_b64 = base64url_encode_nopad(payload.to_string().as_bytes());
+        let sig_hex = self.sign_hex(payload_b64.as_bytes());
+        format!("{payload_b64}.{sig_hex}")
+    }
+
+    pub fn verify_session_token(&self, token: &str) -> bool {
+        if self.load_credentials().1.is_empty() { return false; }
+        let Some((payload_b64, sig_hex)) = token.trim().split_once('.') else {
+            return false;
+        };
+        let expected_sig = self.sign_hex(payload_b64.as_bytes());
+        if !constant_time_eq(
+            sig_hex.to_ascii_lowercase().as_bytes(),
+            expected_sig.to_ascii_lowercase().as_bytes(),
+        ) {
+            return false;
+        }
+        let Ok(raw_json) = base64url_decode(payload_b64) else {
+            return false;
+        };
+        let Ok(val) = serde_json::from_slice::<Value>(&raw_json) else {
+            return false;
+        };
+        let exp = val.get("exp").and_then(Value::as_u64).unwrap_or(0);
+        let now = now_epoch_seconds() as u64;
+        exp > now
+    }
+
+    fn sign_hex(&self, data: &[u8]) -> String {
+        let key = self.secret_key_bytes();
+        let mut mac = HmacSha256::new_from_slice(&key).expect("HMAC key length");
+        mac.update(data);
+        hex_encode(&mac.finalize().into_bytes())
+    }
+
+    pub fn is_authenticated(&self, headers: &HashMap<String, String>) -> bool {
+        if let Some(cookie_hdr) = headers.get("cookie") {
+            for part in cookie_hdr.split(';') {
+                if let Some((k, v)) = part.trim().split_once('=') {
+                    if k.trim() == COOKIE_NAME && self.verify_session_token(v.trim()) {
+                        return true;
+                    }
+                }
+            }
+        }
+        if let Some(auth_hdr) = headers.get("authorization") {
+            let trimmed = auth_hdr.trim();
+            if trimmed.get(..6).is_some_and(|prefix| prefix.eq_ignore_ascii_case("basic ")) {
+                if let Ok(decoded) = base64_std_decode(trimmed[6..].trim()) {
+                    if let Ok(creds) = String::from_utf8(decoded) {
+                        if let Some((u, p)) = creds.split_once(':') {
+                            if self.verify_credentials(u, p) {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    pub fn build_session_cookie(&self, token: &str) -> String {
+        format!(
+            "{COOKIE_NAME}={token}; Path=/; Max-Age={}; HttpOnly; SameSite=Lax",
+            self.session_ttl_seconds
+        )
+    }
+
+    pub fn build_clear_cookie(&self) -> String {
+        format!("{COOKIE_NAME}=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax")
+    }
+}
+
+impl Default for AuthManager {
+    fn default() -> Self {
+        Self::new(DEFAULT_CREDENTIALS_PATH)
+    }
+}
+
+/// Builds RFC 6455 server-to-client unmasked WebSocket frame.
+pub fn ws_frame(payload: &[u8], opcode: u8) -> Vec<u8> {
+    let size = payload.len();
+    let mut out = Vec::with_capacity(size + 10);
+    out.push(0x80 | (opcode & 0x0F));
+    if size < 126 {
+        out.push(size as u8);
+    } else if size <= 65_535 {
+        out.push(126);
+        out.extend_from_slice(&(size as u16).to_be_bytes());
+    } else {
+        out.push(127);
+        out.extend_from_slice(&(size as u64).to_be_bytes());
+    }
+    out.extend_from_slice(payload);
+    out
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProtocolError(pub &'static str);
+
+/// Incremental masked client control frame parser (RFC 6455 Ping/Pong/Close).
+pub fn pop_control(buffer: &mut Vec<u8>) -> Result<Option<(u8, Vec<u8>)>, ProtocolError> {
+    if buffer.len() < 2 {
+        return Ok(None);
+    }
+    let first = buffer[0];
+    let second = buffer[1];
+    let opcode = first & 0x0F;
+    let size = (second & 0x7F) as usize;
+    if (first & 0x70) != 0
+        || (first & 0x80) == 0
+        || (second & 0x80) == 0
+        || !matches!(opcode, 8 | 9 | 10)
+        || size > 125
+    {
+        return Err(ProtocolError("invalid or unsupported client frame"));
+    }
+    if buffer.len() < 6 + size {
+        return Ok(None);
+    }
+    let mask = [buffer[2], buffer[3], buffer[4], buffer[5]];
+    let mut payload = Vec::with_capacity(size);
+    for (i, &b) in buffer[6..6 + size].iter().enumerate() {
+        payload.push(b ^ mask[i % 4]);
+    }
+    buffer.drain(0..6 + size);
+
+    if opcode == 8 {
+        if payload.len() == 1 {
+            return Err(ProtocolError("invalid close payload"));
+        }
+        if payload.len() >= 2 {
+            let code = u16::from_be_bytes([payload[0], payload[1]]);
+            let valid_code = matches!(
+                code,
+                1000 | 1001 | 1002 | 1003 | 1007 | 1008 | 1009 | 1010 | 1011 | 1012 | 1013 | 1014
+            ) || (3000..=4999).contains(&code);
+            if !valid_code {
+                return Err(ProtocolError("invalid close code"));
+            }
+            if std::str::from_utf8(&payload[2..]).is_err() {
+                return Err(ProtocolError("invalid close reason"));
+            }
+        }
+    }
+    Ok(Some((opcode, payload)))
+}
+
+/// Generates Prometheus metrics text including `q5_rust_tick_processing_ns` and `q5_io_uring_flush_ns`.
+pub fn generate_prometheus_metrics(summary: &PortfolioSummary) -> String {
+    let mut lines: Vec<String> = Vec::with_capacity(96);
+    let mut add_metric = |name: &str, help: &str, mtype: &str, samples: Vec<String>| {
+        if samples.is_empty() {
+            return;
+        }
+        lines.push(format!("# HELP {name} {help}"));
+        lines.push(format!("# TYPE {name} {mtype}"));
+        lines.extend(samples);
+    };
+
+    let b = &summary.balances;
+    let ys = &summary.yield_sweep_state;
+    let ws = &summary.ws_stream_telemetry;
+
+    add_metric(
+        "q5_portfolio_total_equity_usd",
+        "Total Portfolio Equity in USD",
+        "gauge",
+        vec![format!("q5_portfolio_total_equity_usd {:.2}", summary.total_equity_usd)],
+    );
+    add_metric(
+        "q5_portfolio_net_pnl_usd",
+        "Total Portfolio Net PnL in USD",
+        "gauge",
+        vec![format!("q5_portfolio_net_pnl_usd {:.2}", summary.net_pnl_usd)],
+    );
+    add_metric(
+        "q5_portfolio_gross_pnl_usd",
+        "Total Portfolio Gross PnL before Fees in USD",
+        "gauge",
+        vec![format!(
+            "q5_portfolio_gross_pnl_usd {:.2}",
+            summary.gross_pnl_before_fees_usd
+        )],
+    );
+    add_metric(
+        "q5_portfolio_total_fees_paid_usd",
+        "Fees Paid in Retained Events in USD",
+        "gauge",
+        vec![format!(
+            "q5_portfolio_total_fees_paid_usd {:.2}",
+            summary.total_fees_paid_usd
+        )],
+    );
+    add_metric(
+        "q5_realized_trading_pnl_usd",
+        "Cumulative Realized Trading PnL in USD",
+        "gauge",
+        vec![format!("q5_realized_trading_pnl_usd {:.2}", b.realized_pnl_usd)],
+    );
+    add_metric(
+        "q5_combined_unrealized_pnl_usd",
+        "Combined Open Unrealized PnL in USD",
+        "gauge",
+        vec![format!(
+            "q5_combined_unrealized_pnl_usd {:.2}",
+            summary.unrealized_hft_pnl_usd
+        )],
+    );
+    add_metric(
+        "q5_accrued_yield_usd",
+        "Accrued Modeled Sweep Yield in USD",
+        "counter",
+        vec![format!("q5_accrued_yield_usd {:.4}", b.accrued_yield_usd)],
+    );
+    add_metric(
+        "q5_annual_sweep_yield_usd",
+        "Annualized Run-Rate Yield from Cash Sweep in USD/yr",
+        "gauge",
+        vec![format!(
+            "q5_annual_sweep_yield_usd {:.2}",
+            ys.est_annual_idle_sweep_yield_usd
+        )],
+    );
+
+    if !summary.strategy_pods.is_empty() {
+        add_metric(
+            "q5_strategy_pod_allocated_usd",
+            "Allocated Capital per Engine in USD",
+            "gauge",
+            summary
+                .strategy_pods
+                .iter()
+                .map(|p| {
+                    format!(
+                        "q5_strategy_pod_allocated_usd{{pod_id=\"{}\",strategy=\"{}\"}} {:.2}",
+                        clean_label(&p.pod_id),
+                        clean_label(&p.short_name),
+                        p.allocated_capital_usd
+                    )
+                })
+                .collect(),
+        );
+        add_metric(
+            "q5_strategy_pod_equity_usd",
+            "Engine Total Equity in USD",
+            "gauge",
+            summary
+                .strategy_pods
+                .iter()
+                .map(|p| {
+                    format!(
+                        "q5_strategy_pod_equity_usd{{pod_id=\"{}\",strategy=\"{}\"}} {:.2}",
+                        clean_label(&p.pod_id),
+                        clean_label(&p.short_name),
+                        p.current_equity_usd
+                    )
+                })
+                .collect(),
+        );
+        add_metric(
+            "q5_strategy_pod_net_pnl_usd",
+            "Engine Net PnL in USD",
+            "gauge",
+            summary
+                .strategy_pods
+                .iter()
+                .map(|p| {
+                    format!(
+                        "q5_strategy_pod_net_pnl_usd{{pod_id=\"{}\",strategy=\"{}\"}} {:.2}",
+                        clean_label(&p.pod_id),
+                        clean_label(&p.short_name),
+                        p.net_pnl_usd
+                    )
+                })
+                .collect(),
+        );
+        add_metric(
+            "q5_strategy_pod_fees_paid_usd",
+            "Engine Fees Paid in Retained Events in USD",
+            "gauge",
+            summary
+                .strategy_pods
+                .iter()
+                .map(|p| {
+                    format!(
+                        "q5_strategy_pod_fees_paid_usd{{pod_id=\"{}\",strategy=\"{}\"}} {:.2}",
+                        clean_label(&p.pod_id),
+                        clean_label(&p.short_name),
+                        p.fees_paid_usd
+                    )
+                })
+                .collect(),
+        );
+        add_metric(
+            "q5_strategy_pod_open_positions",
+            "Active Open Positions in Engine",
+            "gauge",
+            summary
+                .strategy_pods
+                .iter()
+                .map(|p| {
+                    format!(
+                        "q5_strategy_pod_open_positions{{pod_id=\"{}\",strategy=\"{}\"}} {}",
+                        clean_label(&p.pod_id),
+                        clean_label(&p.short_name),
+                        p.open_positions_count
+                    )
+                })
+                .collect(),
+        );
+    }
+
+    add_metric(
+        "q5_idle_cash_swept_usd",
+        "Idle Cash Swept by Protocol in USD",
+        "gauge",
+        vec![
+            format!(
+                "q5_idle_cash_swept_usd{{protocol=\"kamino_usdc\"}} {:.2}",
+                ys.idle_cash_swept_breakdown.kamino_usdc
+            ),
+            format!(
+                "q5_idle_cash_swept_usd{{protocol=\"jitosol\"}} {:.2}",
+                ys.idle_cash_swept_breakdown.jitosol
+            ),
+        ],
+    );
+
+    let tick_ns = ws
+        .last_tick_processing_ns
+        .unwrap_or_else(|| GLOBAL_TICK_TELEMETRY.last_tick_processing_ns());
+    let flush_ns = ws
+        .io_uring_flush_ns
+        .unwrap_or_else(|| GLOBAL_TICK_TELEMETRY.last_io_uring_flush_ns());
+    add_metric(
+        "q5_rust_tick_processing_ns",
+        "Server-side Rust HFT tick decision processing latency in nanoseconds",
+        "gauge",
+        vec![format!("q5_rust_tick_processing_ns {tick_ns}")],
+    );
+    add_metric(
+        "q5_io_uring_flush_ns",
+        "Atomic state flush latency in nanoseconds",
+        "gauge",
+        vec![format!("q5_io_uring_flush_ns {flush_ns}")],
+    );
+    add_metric(
+        "q5_ws_events_per_second",
+        "WebSocket Events Per Second",
+        "gauge",
+        vec![format!(
+            "q5_ws_events_per_second {:.1}",
+            ws.events_per_second.unwrap_or(0.0)
+        )],
+    );
+    add_metric(
+        "q5_ws_events_received_total",
+        "Cumulative WebSocket Events by Channel",
+        "counter",
+        vec![
+            format!(
+                "q5_ws_events_received_total{{channel=\"hl_l2Book\"}} {}",
+                ws.l2_book_updates_received.unwrap_or(0)
+            ),
+            format!(
+                "q5_ws_events_received_total{{channel=\"solana_helius\"}} {}",
+                ws.solana_slot_events_pushed.unwrap_or(0)
+            ),
+        ],
+    );
+
+    let load1 = read_loadavg_1m();
+    add_metric(
+        "q5_server_cpu_load1",
+        "Server 1-Minute CPU Load Average",
+        "gauge",
+        vec![format!("q5_server_cpu_load1 {load1:.3}")],
+    );
+
+    lines.join("\n") + "\n"
+}
+
+pub struct DashboardServer {
+    pub engine: Arc<HftExecutionEngine>,
+    pub auth: Arc<AuthManager>,
+    pub frontend_dir: PathBuf,
+    pub poll_duration: Duration,
+    pub tick_duration: Duration,
+    pub stop_flag: Arc<AtomicBool>,
+}
+
+impl DashboardServer {
+    pub fn new(engine: Arc<HftExecutionEngine>, frontend_dir: impl Into<PathBuf>) -> Self {
+        Self {
+            engine,
+            auth: Arc::new(AuthManager::default()),
+            frontend_dir: frontend_dir.into(),
+            poll_duration: Duration::from_millis(250),
+            tick_duration: Duration::from_millis(1000),
+            stop_flag: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    pub fn bind_and_serve(self: &Arc<Self>, addr: &str) -> std::io::Result<()> {
+        let listener = TcpListener::bind(addr)?;
+        self.serve_listener(listener)
+    }
+
+    pub fn serve_listener(self: &Arc<Self>, listener: TcpListener) -> std::io::Result<()> {
+        for incoming in listener.incoming() {
+            if self.stop_flag.load(Ordering::Relaxed) {
+                break;
+            }
+            if let Ok(stream) = incoming {
+                let srv = Arc::clone(self);
+                std::thread::spawn(move || {
+                    let _ = srv.handle_connection(stream);
+                });
+            }
+        }
+        Ok(())
+    }
+
+    pub fn handle_connection(&self, mut stream: TcpStream) -> std::io::Result<()> {
+        let _ = stream.set_nodelay(true);
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+
+        let mut reader = BufReader::new(stream.try_clone()?);
+        let mut request_line = String::new();
+        if reader.read_line(&mut request_line)? == 0 {
+            return Ok(());
+        }
+        let parts: Vec<&str> = request_line.trim().split_whitespace().collect();
+        if parts.len() < 2 {
+            return Ok(());
+        }
+        let method = parts[0].to_uppercase();
+        let raw_target = parts[1];
+        let raw_path = raw_target.split('?').next().unwrap_or("/");
+        let path = if raw_path.len() > 1 {
+            raw_path.trim_end_matches('/')
+        } else {
+            "/"
+        };
+
+        let mut headers = HashMap::new();
+        loop {
+            let mut line = String::new();
+            if reader.read_line(&mut line)? == 0 {
+                break;
+            }
+            let trimmed = line.trim_end_matches(['\r', '\n']);
+            if trimmed.is_empty() {
+                break;
+            }
+            if let Some((k, v)) = trimmed.split_once(':') {
+                headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+            }
+        }
+
+        if method == "POST" {
+            return self.handle_post(&mut stream, &mut reader, path, &headers);
+        }
+        if method == "GET" {
+            return self.handle_get(stream, path, &headers);
+        }
+        write_http_response(
+            &mut stream,
+            405,
+            "Method Not Allowed",
+            "application/json",
+            b"{\"error\":\"method not allowed\"}",
+            &[],
+        )
+    }
+
+    fn handle_post(
+        &self,
+        stream: &mut TcpStream,
+        reader: &mut BufReader<TcpStream>,
+        path: &str,
+        headers: &HashMap<String, String>,
+    ) -> std::io::Result<()> {
+        if matches!(path, "/api/login" | "/sleeves/api/login") {
+            if headers.contains_key("transfer-encoding") {
+                return write_http_response(
+                    stream,
+                    400,
+                    "Bad Request",
+                    "application/json",
+                    b"{\"error\":\"Invalid body length\"}",
+                    &[],
+                );
+            }
+            let content_len = match headers.get("content-length") {
+                Some(v) => match v.parse::<isize>() {
+                    Ok(n) if n >= 0 => n as usize,
+                    _ => {
+                        return write_http_response(
+                            stream,
+                            400,
+                            "Bad Request",
+                            "application/json",
+                            b"{\"error\":\"Invalid body length\"}",
+                            &[],
+                        );
+                    }
+                },
+                None => 0,
+            };
+            if content_len > MAX_LOGIN_BYTES {
+                return write_http_response(
+                    stream,
+                    413,
+                    "Payload Too Large",
+                    "application/json",
+                    b"{\"error\":\"Body too large\"}",
+                    &[],
+                );
+            }
+            let mut body_buf = vec![0u8; content_len];
+            if content_len > 0 && reader.read_exact(&mut body_buf).is_err() {
+                return Ok(());
+            }
+            let raw_body = if content_len > 0 {
+                String::from_utf8_lossy(&body_buf).to_string()
+            } else {
+                "{}".to_string()
+            };
+
+            let (username, password) = match parse_login_body(&raw_body) {
+                Some(pair) => pair,
+                None => {
+                    return write_http_response(
+                        stream,
+                        400,
+                        "Bad Request",
+                        "application/json",
+                        b"{\"error\":\"Expected object\"}",
+                        &[],
+                    );
+                }
+            };
+            if self.auth.verify_credentials(username.trim(), &password) {
+                let token = self.auth.create_session_token(username.trim());
+                let cookie = self.auth.build_session_cookie(&token);
+                return write_http_response(
+                    stream,
+                    200,
+                    "OK",
+                    "application/json",
+                    b"{\"ok\":true}",
+                    &[("Set-Cookie", &cookie)],
+                );
+            } else {
+                return write_http_response(
+                    stream,
+                    401,
+                    "Unauthorized",
+                    "application/json",
+                    b"{\"ok\":false}",
+                    &[],
+                );
+            }
+        }
+
+        if matches!(path, "/api/logout" | "/sleeves/api/logout") {
+            let clear = self.auth.build_clear_cookie();
+            return write_http_response(
+                stream,
+                200,
+                "OK",
+                "application/json",
+                b"{\"ok\":true}",
+                &[("Set-Cookie", &clear)],
+            );
+        }
+
+        write_http_response(
+            stream,
+            404,
+            "Not Found",
+            "application/json",
+            b"{\"error\":\"not found\"}",
+            &[],
+        )
+    }
+
+    fn handle_get(
+        &self,
+        mut stream: TcpStream,
+        path: &str,
+        headers: &HashMap<String, String>,
+    ) -> std::io::Result<()> {
+        // Static compiled TypeScript modules in `/dist/*` and `/sleeves/dist/*`
+        if let Some(rel) = path
+            .strip_prefix("/sleeves/dist/")
+            .or_else(|| path.strip_prefix("/dist/"))
+        {
+            return self.serve_dist_asset(&mut stream, rel);
+        }
+
+        if matches!(path, "/login" | "/sleeves/login") {
+            let html = self.read_frontend_file("login.html", FALLBACK_LOGIN_HTML);
+            return write_http_response(
+                &mut stream,
+                200,
+                "OK",
+                "text/html; charset=utf-8",
+                html.as_bytes(),
+                &[],
+            );
+        }
+
+        if !self.auth.is_authenticated(headers) {
+            if path.contains("api")
+                || path.contains("metrics")
+                || matches!(path, "/ws" | "/sleeves/ws")
+            {
+                return write_http_response(
+                    &mut stream,
+                    401,
+                    "Unauthorized",
+                    "application/json",
+                    b"{\"error\":\"unauthorized\"}",
+                    &[],
+                );
+            }
+            let html = self.read_frontend_file("login.html", FALLBACK_LOGIN_HTML);
+            return write_http_response(
+                &mut stream,
+                200,
+                "OK",
+                "text/html; charset=utf-8",
+                html.as_bytes(),
+                &[],
+            );
+        }
+
+        if matches!(path, "/ws" | "/sleeves/ws") {
+            return self.stream_websocket(stream, headers);
+        }
+
+        if matches!(path, "/metrics" | "/api/metrics" | "/sleeves/api/metrics") {
+            let summary = self.get_current_summary();
+            let body = generate_prometheus_metrics(&summary);
+            return write_http_response(
+                &mut stream,
+                200,
+                "OK",
+                "text/plain; version=0.0.4; charset=utf-8",
+                body.as_bytes(),
+                &[],
+            );
+        }
+
+        if matches!(
+            path,
+            "/api/v5/status" | "/api/status" | "/sleeves/api/status" | "/sleeves/api/v5/status"
+        ) {
+            let summary = self.get_current_summary();
+            match serde_json::to_vec(&summary) {
+                Ok(body) => {
+                    return write_http_response(
+                        &mut stream,
+                        200,
+                        "OK",
+                        "application/json; charset=utf-8",
+                        &body,
+                        &[],
+                    )
+                }
+                Err(_) => {
+                    return write_http_response(
+                        &mut stream,
+                        503,
+                        "Service Unavailable",
+                        "application/json",
+                        b"{\"error\":\"Portfolio snapshot unavailable\"}",
+                        &[],
+                    )
+                }
+            }
+        }
+
+        let html = self.read_frontend_file("index.html", FALLBACK_INDEX_HTML);
+        write_http_response(
+            &mut stream,
+            200,
+            "OK",
+            "text/html; charset=utf-8",
+            html.as_bytes(),
+            &[],
+        )
+    }
+
+    fn serve_dist_asset(&self, stream: &mut TcpStream, rel: &str) -> std::io::Result<()> {
+        if rel.is_empty() || rel.contains("..") || rel.contains('/') || rel.contains('\\') {
+            return write_http_response(
+                stream,
+                404,
+                "Not Found",
+                "text/plain; charset=utf-8",
+                b"Not found",
+                &[],
+            );
+        }
+        let asset_path = self.frontend_dir.join("dist").join(rel);
+        let Ok(bytes) = std::fs::read(&asset_path) else {
+            return write_http_response(
+                stream,
+                404,
+                "Not Found",
+                "text/plain; charset=utf-8",
+                b"Not found",
+                &[],
+            );
+        };
+        let content_type = if rel.ends_with(".js") {
+            "application/javascript; charset=utf-8"
+        } else if rel.ends_with(".map") || rel.ends_with(".json") {
+            "application/json; charset=utf-8"
+        } else {
+            "text/plain; charset=utf-8"
+        };
+        write_http_response(stream, 200, "OK", content_type, &bytes, &[])
+    }
+
+    fn read_frontend_file(&self, filename: &str, fallback: &str) -> String {
+        let path = self.frontend_dir.join(filename);
+        std::fs::read_to_string(path).unwrap_or_else(|_| fallback.to_string())
+    }
+
+    fn get_current_summary(&self) -> PortfolioSummary {
+        HftExecutionEngine::read_portfolio_summary_from_disk(
+            &self.engine.state_path,
+            &self.engine.equity_history_path,
+        )
+        .unwrap_or_else(|_| self.engine.get_portfolio_summary())
+    }
+
+    fn stream_websocket(
+        &self,
+        mut stream: TcpStream,
+        headers: &HashMap<String, String>,
+    ) -> std::io::Result<()> {
+        if headers.get("sec-websocket-version").map(String::as_str) != Some("13") {
+            return write_http_response(
+                &mut stream,
+                426,
+                "Upgrade Required",
+                "text/plain",
+                b"WebSocket version 13 required",
+                &[("Sec-WebSocket-Version", "13")],
+            );
+        }
+
+        let key = headers
+            .get("sec-websocket-key")
+            .cloned()
+            .unwrap_or_default();
+        let valid_key = base64_std_decode(key.trim())
+            .map(|b| b.len() == 16)
+            .unwrap_or(false);
+        let upgrade_ok = headers
+            .get("upgrade")
+            .map(|u| u.eq_ignore_ascii_case("websocket"))
+            .unwrap_or(false);
+        let conn_ok = headers
+            .get("connection")
+            .map(|c| {
+                c.split(',')
+                    .any(|tok| tok.trim().eq_ignore_ascii_case("upgrade"))
+            })
+            .unwrap_or(false);
+        if !valid_key || !upgrade_ok || !conn_ok {
+            return write_http_response(
+                &mut stream,
+                400,
+                "Bad Request",
+                "text/plain",
+                b"Invalid WebSocket handshake",
+                &[],
+            );
+        }
+
+        if let Some(origin) = headers.get("origin") {
+            let origin_host = extract_url_host(origin);
+            let req_host = headers.get("host").map(String::as_str).unwrap_or_default();
+            if !origin_host.is_empty() && origin_host != req_host {
+                return write_http_response(
+                    &mut stream,
+                    403,
+                    "Forbidden",
+                    "text/plain",
+                    b"Origin mismatch",
+                    &[],
+                );
+            }
+        }
+
+        let mut sha1 = Sha1::new();
+        sha1.update(key.trim().as_bytes());
+        sha1.update(WS_GUID.as_bytes());
+        let accept = base64_std_encode(&sha1.finalize());
+
+        let handshake = format!(
+            "HTTP/1.1 101 Switching Protocols\r\n\
+             Upgrade: websocket\r\n\
+             Connection: Upgrade\r\n\
+             Sec-WebSocket-Accept: {accept}\r\n\r\n"
+        );
+        stream.write_all(handshake.as_bytes())?;
+        stream.flush()?;
+
+        let _ = stream.set_read_timeout(Some(self.poll_duration));
+        let mut buffer: Vec<u8> = Vec::with_capacity(4096);
+        let mut previous_payload: Option<Vec<u8>> = None;
+        let mut last_signature: Option<(u128, u64)> = None;
+        let mut last_tick: Option<Instant> = None;
+
+        while !self.stop_flag.load(Ordering::Relaxed) {
+            if !self.auth.is_authenticated(headers) {
+                let _ = stream.write_all(&ws_frame(&1008u16.to_be_bytes(), 8));
+                return Ok(());
+            }
+
+            let cur_sig = file_stamp(&self.engine.state_path);
+            let tick_due = last_tick
+                .map(|t| t.elapsed() >= self.tick_duration)
+                .unwrap_or(true);
+            if cur_sig != last_signature || tick_due {
+                last_signature = cur_sig;
+                last_tick = Some(Instant::now());
+                let payload = serde_json::to_vec(&self.get_current_summary())
+                    .unwrap_or_else(|_| b"{\"error\":\"Portfolio snapshot unavailable\"}".to_vec());
+                if previous_payload.as_ref() != Some(&payload) {
+                    if stream.write_all(&ws_frame(&payload, 1)).is_err() {
+                        return Ok(());
+                    }
+                    let _ = stream.flush();
+                    previous_payload = Some(payload);
+                }
+            }
+
+            let mut chunk = [0u8; 4096];
+            match stream.read(&mut chunk) {
+                Ok(0) => return Ok(()),
+                Ok(n) => {
+                    buffer.extend_from_slice(&chunk[..n]);
+                    loop {
+                        match pop_control(&mut buffer) {
+                            Ok(Some((8, close_payload))) => {
+                                let _ = stream.write_all(&ws_frame(&close_payload, 8));
+                                let _ = stream.flush();
+                                return Ok(());
+                            }
+                            Ok(Some((9, ping_payload))) => {
+                                if stream.write_all(&ws_frame(&ping_payload, 10)).is_err() {
+                                    return Ok(());
+                                }
+                                let _ = stream.flush();
+                            }
+                            Ok(Some(_)) => {}
+                            Ok(None) => break,
+                            Err(_) => {
+                                let _ = stream.write_all(&ws_frame(&1002u16.to_be_bytes(), 8));
+                                let _ = stream.flush();
+                                return Ok(());
+                            }
+                        }
+                    }
+                }
+                Err(ref e)
+                    if e.kind() == std::io::ErrorKind::WouldBlock
+                        || e.kind() == std::io::ErrorKind::TimedOut =>
+                {
+                    continue;
+                }
+                Err(_) => return Ok(()),
+            }
+        }
+        Ok(())
+    }
+}
+
+fn write_http_response(
+    stream: &mut TcpStream,
+    status: u16,
+    reason: &str,
+    content_type: &str,
+    body: &[u8],
+    extra_headers: &[(&str, &str)],
+) -> std::io::Result<()> {
+    let mut header = format!(
+        "HTTP/1.1 {status} {reason}\r\n\
+         Content-Type: {content_type}\r\n\
+         Content-Length: {}\r\n\
+         Cache-Control: no-store\r\n\
+         Connection: close\r\n",
+        body.len()
+    );
+    for (k, v) in extra_headers {
+        header.push_str(&format!("{k}: {v}\r\n"));
+    }
+    header.push_str("\r\n");
+    stream.write_all(header.as_bytes())?;
+    stream.write_all(body)?;
+    stream.flush()
+}
+
+fn parse_login_body(raw: &str) -> Option<(String, String)> {
+    if let Ok(val) = serde_json::from_str::<Value>(raw) {
+        let obj = val.as_object()?;
+        let u = obj
+            .get("username")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let p = obj
+            .get("password")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        return Some((u, p));
+    }
+    if raw.trim().starts_with('[') {
+        return None;
+    }
+    let mut u = String::new();
+    let mut p = String::new();
+    for pair in raw.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            match k.trim() {
+                "username" => u = url_decode(v),
+                "password" => p = url_decode(v),
+                _ => {}
+            }
+        }
+    }
+    if u.is_empty() && p.is_empty() {
+        None
+    } else {
+        Some((u, p))
+    }
+}
+
+fn url_decode(s: &str) -> String {
+    let mut out = Vec::with_capacity(s.len());
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'+' {
+            out.push(b' ');
+            i += 1;
+        } else if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Ok(v) = u8::from_str_radix(hex, 16) {
+                    out.push(v);
+                    i += 3;
+                    continue;
+                }
+            }
+            out.push(bytes[i]);
+            i += 1;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).to_string()
+}
+
+fn extract_url_host(url: &str) -> &str {
+    let after_scheme = url
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .unwrap_or(url);
+    after_scheme.split('/').next().unwrap_or_default()
+}
+
+fn file_stamp(path: &Path) -> Option<(u128, u64)> {
+    let meta = std::fs::metadata(path).ok()?;
+    let mtime_ns = meta
+        .modified()
+        .ok()?
+        .duration_since( std::time::UNIX_EPOCH )
+        .ok()?
+        .as_nanos();
+    Some((mtime_ns, meta.len()))
+}
+
+fn clean_label(s: &str) -> String {
+    s.replace('\\', "").replace('"', "").replace('\n', " ").trim().to_string()
+}
+
+fn read_loadavg_1m() -> f64 {
+    std::fs::read_to_string("/proc/loadavg")
+        .ok()
+        .and_then(|s| s.split_whitespace().next()?.parse::<f64>().ok())
+        .unwrap_or(0.25)
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0F) as usize] as char);
+    }
+    out
+}
+
+fn base64_std_encode(data: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity((data.len() + 2) / 3 * 4);
+    for chunk in data.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3F) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((triple >> 6) & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(triple & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+fn base64url_encode_nopad(data: &[u8]) -> String {
+    base64_std_encode(data)
+        .replace('+', "-")
+        .replace('/', "_")
+        .trim_end_matches('=')
+        .to_string()
+}
+
+fn base64_std_decode(input: &str) -> Result<Vec<u8>, ()> {
+    let bytes = input.trim().as_bytes();
+    if bytes.is_empty() || bytes.len() % 4 != 0 {
+        return Err(());
+    }
+    let mut out = Vec::with_capacity(bytes.len() * 3 / 4);
+    for chunk in bytes.chunks(4) {
+        let mut vals = [0u8; 4];
+        let mut pad = 0usize;
+        for (i, &b) in chunk.iter().enumerate() {
+            if b == b'=' {
+                if i < 2 || (i == 2 && chunk[3] != b'=') {
+                    return Err(());
+                }
+                pad += 1;
+                vals[i] = 0;
+            } else {
+                vals[i] = match b {
+                    b'A'..=b'Z' => b - b'A',
+                    b'a'..=b'z' => b - b'a' + 26,
+                    b'0'..=b'9' => b - b'0' + 52,
+                    b'+' => 62,
+                    b'/' => 63,
+                    _ => return Err(()),
+                };
+            }
+        }
+        let triple = ((vals[0] as u32) << 18)
+            | ((vals[1] as u32) << 12)
+            | ((vals[2] as u32) << 6)
+            | (vals[3] as u32);
+        out.push(((triple >> 16) & 0xFF) as u8);
+        if pad < 2 {
+            out.push(((triple >> 8) & 0xFF) as u8);
+        }
+        if pad < 1 {
+            out.push((triple & 0xFF) as u8);
+        }
+    }
+    Ok(out)
+}
+
+fn base64url_decode(input: &str) -> Result<Vec<u8>, ()> {
+    let mut std_b64 = input.trim().replace('-', "+").replace('_', "/");
+    while std_b64.len() % 4 != 0 {
+        std_b64.push('=');
+    }
+    base64_std_decode(&std_b64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rfc6455_framing_and_control_parser() {
+        for size in [0usize, 125, 126, 65535, 65536] {
+            let payload = vec![b'x'; size];
+            let framed = ws_frame(&payload, 1);
+            assert_eq!(framed[0], 0x81);
+            let offset = if size < 126 {
+                assert_eq!(framed[1] as usize, size);
+                2
+            } else if size <= 65535 {
+                assert_eq!(framed[1], 126);
+                assert_eq!(u16::from_be_bytes([framed[2], framed[3]]) as usize, size);
+                4
+            } else {
+                assert_eq!(framed[1], 127);
+                assert_eq!(
+                    u64::from_be_bytes(framed[2..10].try_into().unwrap()) as usize,
+                    size
+                );
+                10
+            };
+            assert_eq!(&framed[offset..], payload.as_slice());
+        }
+
+        let mut buf = vec![0x89, 0x82, b'a', b'b', b'c', b'd'];
+        assert_eq!(pop_control(&mut buf), Ok(None));
+        buf.push(b'h' ^ b'a');
+        buf.push(b'i' ^ b'b');
+        assert_eq!(pop_control(&mut buf), Ok(Some((9, b"hi".to_vec()))));
+    }
+
+    #[test]
+    fn hmac_cookie_and_prometheus_metrics() {
+        let credential_path = std::env::temp_dir().join(format!("auth-unit-{}", std::process::id()));
+        std::fs::write(&credential_path, "USERNAME=admin\nPASSWORD=unit-test\n").unwrap();
+        let auth = AuthManager::new(&credential_path);
+        let tok = auth.create_session_token("admin");
+        assert!(auth.verify_session_token(&tok));
+        assert!(!auth.verify_session_token("tampered.token"));
+
+        let mut headers = HashMap::new();
+        headers.insert("cookie".to_string(), format!("q5_session={tok}"));
+        assert!(auth.is_authenticated(&headers));
+
+        let tmp_dir = std::env::temp_dir().join(format!("q5_srv_test_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let engine = HftExecutionEngine::new_with_mirror(tmp_dir.join("portfolio_state.json"), tmp_dir.join("mirror.json"));
+        std::fs::remove_file(&credential_path).unwrap();
+        let metrics = generate_prometheus_metrics(&engine.get_portfolio_summary());
+        assert!(metrics.contains("q5_rust_tick_processing_ns"));
+        assert!(metrics.contains("q5_io_uring_flush_ns"));
+        assert!(metrics.contains("q5_portfolio_total_equity_usd"));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn http_and_websocket_endpoints_end_to_end() {
+        let tmp_dir = std::env::temp_dir().join(format!("q5_http_ws_e2e_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(tmp_dir.join("dist"));
+        std::fs::write(tmp_dir.join("index.html"), "<html>INDEX</html>").unwrap();
+        std::fs::write(tmp_dir.join("login.html"), "<html>LOGIN</html>").unwrap();
+        std::fs::write(tmp_dir.join("dist/app.js"), "console.log('ok');").unwrap();
+
+        let engine = Arc::new(HftExecutionEngine::new_with_mirror(tmp_dir.join("portfolio_state.json"), tmp_dir.join("mirror.json")));
+        let mut server = DashboardServer::new(Arc::clone(&engine), &tmp_dir);
+        std::fs::write(tmp_dir.join("credentials"), "USERNAME=admin\nPASSWORD=unit-test\n").unwrap();
+        server.auth = Arc::new(AuthManager::new(tmp_dir.join("credentials")));
+        server.poll_duration = Duration::from_millis(20);
+        server.tick_duration = Duration::from_millis(50);
+        let server = Arc::new(server);
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv_thread = {
+            let srv = Arc::clone(&server);
+            std::thread::spawn(move || {
+                let _ = srv.serve_listener(listener);
+            })
+        };
+
+        let tok = server.auth.create_session_token("admin");
+        let cookie = format!("q5_session={tok}");
+
+        // 1. /dist/app.js & /sleeves/dist/app.js served with application/javascript
+        for dist_path in ["/dist/app.js", "/sleeves/dist/app.js"] {
+            let mut s = TcpStream::connect(addr).unwrap();
+            write!(s, "GET {dist_path} HTTP/1.1\r\nHost: localhost\r\n\r\n").unwrap();
+            let mut resp = String::new();
+            s.read_to_string(&mut resp).unwrap();
+            assert!(resp.contains("200 OK"));
+            assert!(resp.contains("application/javascript"));
+            assert!(resp.contains("console.log('ok');"));
+        }
+
+        // 2. Authenticated status and metrics endpoints
+        for status_path in ["/api/v5/status", "/sleeves/api/status"] {
+            let mut s = TcpStream::connect(addr).unwrap();
+            write!(
+                s,
+                "GET {status_path} HTTP/1.1\r\nHost: localhost\r\nCookie: {cookie}\r\n\r\n"
+            )
+            .unwrap();
+            let mut resp = String::new();
+            s.read_to_string(&mut resp).unwrap();
+            assert!(resp.contains("200 OK"));
+            assert!(resp.contains("\"total_equity_usd\""));
+        }
+
+        for metrics_path in ["/metrics", "/sleeves/api/metrics"] {
+            let mut s = TcpStream::connect(addr).unwrap();
+            write!(
+                s,
+                "GET {metrics_path} HTTP/1.1\r\nHost: localhost\r\nCookie: {cookie}\r\n\r\n"
+            )
+            .unwrap();
+            let mut resp = String::new();
+            s.read_to_string(&mut resp).unwrap();
+            assert!(resp.contains("200 OK"));
+            assert!(resp.contains("q5_rust_tick_processing_ns"));
+            assert!(resp.contains("q5_io_uring_flush_ns"));
+        }
+
+        // 3. RFC 6455 WebSocket push + masked Ping/Pong + Close on /ws and /sleeves/ws
+        for ws_path in ["/ws", "/sleeves/ws"] {
+            let mut s = TcpStream::connect(addr).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            write!(
+                s,
+                "GET {ws_path} HTTP/1.1\r\n\
+                 Host: localhost\r\n\
+                 Upgrade: websocket\r\n\
+                 Connection: Upgrade\r\n\
+                 Sec-WebSocket-Version: 13\r\n\
+                 Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+                 Cookie: {cookie}\r\n\r\n"
+            )
+            .unwrap();
+            let mut hdr = Vec::new();
+            let mut b = [0u8; 1];
+            while !hdr.ends_with(b"\r\n\r\n") {
+                s.read_exact(&mut b).unwrap();
+                hdr.push(b[0]);
+            }
+            let hdr_str = String::from_utf8_lossy(&hdr);
+            assert!(hdr_str.contains("101 Switching Protocols"));
+            assert!(hdr_str.contains("s3pPLMBiTxaQ9kYGzzhZRbK+xOo="));
+
+            // Read initial JSON push frame
+            let mut fh = [0u8; 2];
+            s.read_exact(&mut fh).unwrap();
+            assert_eq!(fh[0] & 0x0F, 1);
+            let len = match fh[1] {
+                126 => {
+                    let mut ext = [0u8; 2];
+                    s.read_exact(&mut ext).unwrap();
+                    u16::from_be_bytes(ext) as usize
+                }
+                127 => {
+                    let mut ext = [0u8; 8];
+                    s.read_exact(&mut ext).unwrap();
+                    u64::from_be_bytes(ext) as usize
+                }
+                n => n as usize,
+            };
+            let mut payload = vec![0u8; len];
+            s.read_exact(&mut payload).unwrap();
+            let txt = String::from_utf8(payload).unwrap();
+            assert!(txt.contains("\"total_equity_usd\""));
+
+            // Send masked Ping frame -> expect Pong
+            let mask = [1u8, 2, 3, 4];
+            let ping = [0x89, 0x82, mask[0], mask[1], mask[2], mask[3], b'o' ^ mask[0], b'k' ^ mask[1]];
+            s.write_all(&ping).unwrap();
+            s.read_exact(&mut fh).unwrap();
+            assert_eq!(fh[0] & 0x0F, 10);
+            assert_eq!(fh[1], 2);
+            let mut pong_body = [0u8; 2];
+            s.read_exact(&mut pong_body).unwrap();
+            assert_eq!(&pong_body, b"ok");
+
+            // Send masked Close(1000) -> expect Close(1000)
+            let c_bytes = 1000u16.to_be_bytes();
+            let close_frame = [
+                0x88,
+                0x82,
+                mask[0],
+                mask[1],
+                mask[2],
+                mask[3],
+                c_bytes[0] ^ mask[0],
+                c_bytes[1] ^ mask[1],
+            ];
+            s.write_all(&close_frame).unwrap();
+            s.read_exact(&mut fh).unwrap();
+            assert_eq!(fh[0] & 0x0F, 8);
+        }
+
+        server.stop_flag.store(true, Ordering::Relaxed);
+        let _ = TcpStream::connect(addr);
+        let _ = srv_thread.join();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+}
