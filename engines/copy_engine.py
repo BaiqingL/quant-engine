@@ -936,8 +936,14 @@ class CopyTradingEngine:
                 })
 
         open_perps_list = list(self.state.get("perp_positions", {}).values())
-        short_perps_cnt = sum(1 for p in open_perps_list if p.get("side") == "SHORT")
-        perp_short_ratio = (short_perps_cnt / len(open_perps_list)) if open_perps_list else 0.50
+        p8_ens = discovery_data.get("strategy_p6_perp_ensemble") or {}
+        ens_sigs = (p8_ens.get("immediate_actionable_orders") or []) + (p8_ens.get("resting_pullback_limit_orders") or [])
+        if open_perps_list:
+            perp_short_ratio = sum(1 for p in open_perps_list if p.get("side") == "SHORT") / len(open_perps_list)
+        elif ens_sigs:
+            perp_short_ratio = sum(1 for s in ens_sigs if s.get("side") == "SHORT") / len(ens_sigs)
+        else:
+            perp_short_ratio = 0.50
         downswing_mode = perp_short_ratio >= spot_cfg.downswing_whale_short_ratio_trigger
         eff_min_liq = spot_cfg.downswing_min_liquidity_usd if downswing_mode else spot_cfg.min_liquidity_usd
         eff_min_bs = spot_cfg.downswing_min_buy_sell_ratio if downswing_mode else spot_cfg.min_buy_sell_ratio
