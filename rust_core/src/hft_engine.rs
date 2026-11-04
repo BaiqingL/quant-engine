@@ -51,7 +51,10 @@ pub fn evaluate_hft_slot0_entry(
         impulse_score: 0.0,
     };
 
-    if is_pre_cached_safe == 0 || spot_px_usd <= 0.0 || pool_liquidity_usd < 120_000.0 {
+    if ![spot_px_usd, pool_liquidity_usd, buy_sell_ratio_1m, price_impulse_10s_pct,
+        sol_perp_3s_impulse_pct, sol_perp_l2_obi, base_hft_bullet_usd].iter().all(|v| v.is_finite())
+        || cabal_slots_delta < 0 || base_hft_bullet_usd <= 0.0
+        || is_pre_cached_safe == 0 || spot_px_usd <= 0.0 || pool_liquidity_usd < 120_000.0 {
         return zero;
     }
 

@@ -67,7 +67,11 @@ pub fn walk_l2_book(
         execution_score: 0.0,
         levels_consumed: 0,
     };
-    if bids_len == 0 || asks_len == 0 || bid_prices.is_null() || ask_prices.is_null() {
+    if bids_len == 0 || asks_len == 0 || bids_len > 10000 || asks_len > 10000
+        || bid_prices.is_null() || ask_prices.is_null() || bid_sizes.is_null() || ask_sizes.is_null()
+        || !notional_usd.is_finite() || notional_usd <= 0.0
+        || ![max_slippage_bps, min_10bps_depth_usd, latency_drift_bps].iter().all(|v| v.is_finite() && *v >= 0.0)
+        || latency_drift_bps >= 10000.0 {
         return empty;
     }
 
@@ -76,6 +80,12 @@ pub fn walk_l2_book(
     let a_px = unsafe { std::slice::from_raw_parts(ask_prices, asks_len) };
     let a_sz = unsafe { std::slice::from_raw_parts(ask_sizes, asks_len) };
 
+    if !b_px.iter().chain(a_px).all(|v| v.is_finite() && *v > 0.0)
+        || !b_sz.iter().chain(a_sz).all(|v| v.is_finite() && *v >= 0.0)
+        || b_px.windows(2).any(|w| w[0] < w[1])
+        || a_px.windows(2).any(|w| w[0] > w[1]) || b_px[0] >= a_px[0] {
+        return empty;
+    }
     let best_bid = b_px[0];
     let best_ask = a_px[0];
     let best_bid_sz = b_sz[0];
@@ -119,7 +129,7 @@ pub fn walk_l2_book(
         }
     }
 
-    if rem > 1.0 || coins <= 0.0 {
+    if rem > notional_usd * 1e-12 || coins <= 0.0 {
         return empty;
     }
 
@@ -180,6 +190,12 @@ pub fn verify_amm_fill(
     is_solana: i32,
     lp_fee_bps: f64,
 ) -> AmmFillResultC {
+    if ![spot_px_usd, total_liquidity_usd, bullet_usd].iter().all(|v| v.is_finite() && *v > 0.0)
+        || !lp_fee_bps.is_finite() || lp_fee_bps < 0.0 {
+        return AmmFillResultC { fillable: 0, quote_reserve_usd: 0.0,
+            effective_fill_px_usd: 0.0, one_way_friction_bps: 0.0,
+            amm_impact_bps: 0.0, buy_fee_usd: 0.0 };
+    }
     let quote_res = (total_liquidity_usd * 0.50).max(1.0);
     let amm_impact_bps = (2.0 * (bullet_usd / quote_res)) * 10000.0;
     let latency_bps = if is_solana != 0 { 65.0 } else { 45.0 };

@@ -1,9 +1,7 @@
 import ctypes
-import json
 import os
 import time
-from concurrent.futures import ThreadPoolExecutor, as_completed
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict
 
 
 
@@ -233,7 +231,10 @@ class Web3QuantRustCore:
 
     def io_uring_write_state(self, path: str, raw_bytes: bytes) -> int:
         p_bytes = path.encode("utf-8")
-        return int(self.lib.rust_io_uring_write_state(p_bytes, len(p_bytes), raw_bytes, len(raw_bytes)))
+        result = int(self.lib.rust_io_uring_write_state(p_bytes, len(p_bytes), raw_bytes, len(raw_bytes)))
+        if result < 0:
+            raise OSError(f"Atomic state write failed: {result}")
+        return result
 
     def evaluate_l2_microstructure(
         self,

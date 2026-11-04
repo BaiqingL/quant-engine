@@ -22,7 +22,7 @@ pub fn compute_duality_sweep(
     let downswing = if short_ratio >= downswing_trigger_ratio { 1 } else { 0 };
     let eff_liq = if downswing != 0 { 180_000.0 } else { 110_000.0 };
     let eff_bs = if downswing != 0 { 1.65 } else { 1.30 };
-    let max_slots = if downswing != 0 { 3 } else { 12 };
+    let max_slots = if downswing != 0 { 0 } else { 12 };
 
     let kamino = ((idle_sol_spot_usd.max(0.0) * 0.70 + idle_base_spot_usd.max(0.0)) * 100.0).round() / 100.0;
     let jito = ((idle_sol_spot_usd.max(0.0) * 0.30) * 100.0).round() / 100.0;

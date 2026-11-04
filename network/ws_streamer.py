@@ -1,4 +1,5 @@
 import asyncio
+import math
 import json
 import os
 import socket
@@ -11,20 +12,23 @@ except ImportError:
 
 try:
     import orjson
-    def fast_loads(raw: Any) -> Any:
-        return orjson.loads(raw)
 except ImportError:
-    def fast_loads(raw: Any) -> Any:
-        return json.loads(raw)
+    orjson = None
+
+
+def fast_loads(raw: Any) -> Any:
+    return orjson.loads(raw) if orjson is not None else json.loads(raw)
 
 try:
     import uvloop
 except ImportError:
     uvloop = None  # type: ignore
 
+from core.state_store import publish_portfolio_state, realtime_transaction
 from core.guards import OrderbookFillVerifier
 from core.rust_ffi import Web3QuantRustCore as QuantumV5RustBridge
 from network.http_client import HttpSession
+from network.solana_onchain_oracle import SolanaOnChainOracle
 from network.telegram_notifier import default_telegram_notifier, load_env_vars
 
 _ENV_VARS = load_env_vars()
@@ -100,6 +104,7 @@ class MultiChainPushStreamer:
         self.state_path = state_path
         self.rust_core = QuantumV5RustBridge()
         self.http = HttpSession()
+        self.solana_oracle = SolanaOnChainOracle(self.http)
         self.live_mids: Dict[str, float] = {}
         self.live_l2_books: Dict[str, Dict[str, Any]] = {}
         self.ticks_received: int = 0
@@ -142,13 +147,16 @@ class MultiChainPushStreamer:
         # 1. Sample live L2 microstructure across all watched orderbooks
         snap_map: Dict[str, Dict[str, float]] = {}
         for coin, book in list(self.live_l2_books.items()):
+            age = now - float(book.get("time") or 0.0) / 1000.0
+            if not 0 <= age <= 2.0:
+                continue
             lvls = book.get("levels") or [[], []]
             bids, asks = (lvls[0] or [])[:5], (lvls[1] or [])[:5]
             if not bids or not asks:
                 continue
             b_px = float(bids[0]["px"])
             a_px = float(asks[0]["px"])
-            if b_px <= 0.0 or a_px <= 0.0:
+            if not math.isfinite(b_px + a_px) or b_px <= 0.0 or a_px <= b_px:
                 continue
             mid = 0.5 * (b_px + a_px)
             spread_bps = ((a_px - b_px) / mid) * 10000.0
@@ -158,11 +166,14 @@ class MultiChainPushStreamer:
             if tot_depth <= 1000.0:
                 continue
             obi_5 = (b_usd - a_usd) / tot_depth
-            micro_px = (b_usd * a_px + a_usd * b_px) / tot_depth
+            bid_sz, ask_sz = float(bids[0]["sz"]), float(asks[0]["sz"])
+            if not math.isfinite(tot_depth + bid_sz + ask_sz) or min(bid_sz, ask_sz) <= 0:
+                continue
+            micro_px = (bid_sz * a_px + ask_sz * b_px) / (bid_sz + ask_sz)
             micro_edge_bps = ((micro_px - mid) / mid) * 10000.0
 
             hist = self.hft_l2_history.setdefault(coin, [])
-            hist.append((now, mid, obi_5))
+            # History is populated only by actual l2Book updates.
             self.hft_l2_history[coin] = [x for x in hist if (now - x[0]) <= 10.0]
             vel_8s_bps = 0.0
             if len(self.hft_l2_history[coin]) >= 2:
@@ -187,7 +198,9 @@ class MultiChainPushStreamer:
                 continue
             coin = h_pos.get("coin") or h_key.replace("L2:", "")
             snap = snap_map.get(coin)
-            cur_px = snap["mid"] if snap else float(self.live_mids.get(coin) or h_pos.get("current_px_usd") or 0.0)
+            if snap is None:
+                continue
+            cur_px = snap["mid"]
             if cur_px <= 0.0:
                 continue
 
@@ -354,17 +367,6 @@ class MultiChainPushStreamer:
                 })
                 changed = True
 
-        if changed:
-            hft_inv = round(sum(float(p.get("remaining_cost_usd") or 0.0) for p in hft_positions.values()), 2)
-            hft_rpnl = sum(
-                float(x.get("realized_pnl_usd") or 0.0)
-                - (float(x.get("fee_paid_usd") or 0.0) if x.get("realized_pnl_usd") is None else 0.0)
-                for x in (state.get("trade_log") or [])
-                if x.get("engine") == "HFT_ENGINE"
-            )
-            balances["hft_invested_usd"] = hft_inv
-            balances["hft_cash_usd"] = round(5000.0 + hft_rpnl - hft_inv, 2)
-
         return changed
 
     def _update_cross_chain_sol_impulse(self) -> None:
@@ -466,168 +468,11 @@ class MultiChainPushStreamer:
             "priority_boost": micro_eval["priority_boost"],
         }
 
-    def _b58encode(self, b: bytes) -> str:
-        alphabet = b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
-        n = int.from_bytes(b, "big")
-        res = bytearray()
-        while n > 0:
-            n, r = divmod(n, 58)
-            res.append(alphabet[r])
-        for byte in b:
-            if byte == 0:
-                res.append(alphabet[0])
-            else:
-                break
-        return res[::-1].decode("ascii")
-
-    def _fetch_onchain_solana_pool_reserves(self, items: List[Dict[str, Any]]) -> Any:
-        """
-        Zero-Indexer-Lag (~30ms) On-Chain Solana Pool Reserve Decoder via Helius Frankfurt
-        `getMultipleAccounts` at `processed` commitment. Decodes raw SPL & Token-2022 vault
-        balances for PumpSwap (301B), Raydium CPMM (637B), and Raydium V4 (752B) pools.
-        """
-        import base64
-        import struct
-
-        px_map: Dict[str, float] = {}
-        liq_map: Dict[str, float] = {}
-        if not _HELIUS_KEY or not items:
-            return px_map, liq_map
-
-        rpc_url = f"https://mainnet.helius-rpc.com/?api-key={_HELIUS_KEY}"
-        cache = getattr(self, "_solana_pool_vault_cache", None)
-        if cache is None:
-            cache = {}
-            self._solana_pool_vault_cache = cache
-
-        uncached = [x for x in items if x.get("pool_address") and x.get("pool_address") not in cache]
-        if uncached:
-            try:
-                p_addrs = [x["pool_address"] for x in uncached[:20]]
-                r_pools = (
-                    self.http.post(
-                        rpc_url,
-                        json={
-                            "jsonrpc": "2.0",
-                            "id": 1,
-                            "method": "getMultipleAccounts",
-                            "params": [p_addrs, {"encoding": "base64", "commitment": "processed"}],
-                        },
-                        timeout=4,
-                    ).json().get("result", {}).get("value")
-                    or []
-                )
-                decoded_meta = []
-                mint_addrs = []
-                for x, acc in zip(uncached[:20], r_pools):
-                    if not acc:
-                        continue
-                    raw = base64.b64decode(acc["data"][0])
-                    if len(raw) == 301:  # PumpSwap AMM
-                        m0, m1 = self._b58encode(raw[43:75]), self._b58encode(raw[75:107])
-                        v0, v1 = self._b58encode(raw[139:171]), self._b58encode(raw[171:203])
-                    elif len(raw) == 637:  # Raydium CPMM
-                        v0, v1 = self._b58encode(raw[72:104]), self._b58encode(raw[104:136])
-                        m0, m1 = self._b58encode(raw[168:200]), self._b58encode(raw[200:232])
-                    elif len(raw) == 752:  # Raydium Liquidity Pool V4
-                        v0, v1 = self._b58encode(raw[336:368]), self._b58encode(raw[368:400])
-                        m0, m1 = self._b58encode(raw[400:432]), self._b58encode(raw[432:464])
-                    else:
-                        continue
-                    decoded_meta.append((x, m0, m1, v0, v1))
-                    mint_addrs.extend([m0, m1])
-
-                if mint_addrs:
-                    r_mints = (
-                        self.http.post(
-                            rpc_url,
-                            json={
-                                "jsonrpc": "2.0",
-                                "id": 2,
-                                "method": "getMultipleAccounts",
-                                "params": [mint_addrs, {"encoding": "base64", "commitment": "processed"}],
-                            },
-                            timeout=4,
-                        ).json().get("result", {}).get("value")
-                        or []
-                    )
-                    for idx, (x, m0, m1, v0, v1) in enumerate(decoded_meta):
-                        am0, am1 = r_mints[2 * idx], r_mints[2 * idx + 1]
-                        if not am0 or not am1:
-                            continue
-                        d0 = base64.b64decode(am0["data"][0])[44]
-                        d1 = base64.b64decode(am1["data"][0])[44]
-                        t_addr = x["token_address"]
-                        if m0 == t_addr:
-                            tok_v, q_v, tok_d, q_d, q_m = v0, v1, d0, d1, m1
-                        else:
-                            tok_v, q_v, tok_d, q_d, q_m = v1, v0, d1, d0, m0
-                        if q_m.startswith("So111111"):
-                            q_type = "SOL"
-                        elif q_m.startswith(("EPjFWdd5", "Es9vMFrz", "USD1ttGY")):
-                            q_type = "USD"
-                        else:
-                            continue
-                        cache[x["pool_address"]] = {
-                            "token_address": t_addr,
-                            "tok_vault": tok_v,
-                            "quote_vault": q_v,
-                            "tok_dec": tok_d,
-                            "quote_dec": q_d,
-                            "quote_type": q_type,
-                        }
-            except Exception:
-                pass
-
-        cached_items = [cache[x["pool_address"]] for x in items if x.get("pool_address") in cache]
-        if not cached_items:
-            return px_map, liq_map
-
-        try:
-            vault_list = []
-            for ci in cached_items:
-                vault_list.extend([ci["tok_vault"], ci["quote_vault"]])
-            r_v = (
-                self.http.post(
-                    rpc_url,
-                    json={
-                        "jsonrpc": "2.0",
-                        "id": 3,
-                        "method": "getMultipleAccounts",
-                        "params": [vault_list, {"encoding": "base64", "commitment": "processed"}],
-                    },
-                    timeout=3,
-                ).json().get("result", {}).get("value")
-                or []
-            )
-            sol_px = float(self.live_mids.get("SOL") or 92.0)
-            for idx, ci in enumerate(cached_items):
-                av0, av1 = r_v[2 * idx], r_v[2 * idx + 1]
-                if not av0 or not av1:
-                    continue
-                tok_raw = struct.unpack_from("<Q", base64.b64decode(av0["data"][0]), 64)[0]
-                q_raw = struct.unpack_from("<Q", base64.b64decode(av1["data"][0]), 64)[0]
-                tok_ui = tok_raw / (10 ** ci["tok_dec"])
-                q_ui = q_raw / (10 ** ci["quote_dec"])
-                if tok_ui <= 0 or q_ui <= 0:
-                    continue
-                q_px = sol_px if ci["quote_type"] == "SOL" else 1.0
-                px_usd = (q_ui * q_px) / tok_ui
-                liq_usd = 2.0 * q_ui * q_px
-                t_addr = ci["token_address"]
-                px_map[t_addr] = px_usd
-                px_map[t_addr.lower()] = px_usd
-                liq_map[t_addr] = liq_usd
-                liq_map[t_addr.lower()] = liq_usd
-        except Exception:
-            pass
-        return px_map, liq_map
-
     def _refresh_spot_prices_on_push(self, state: Dict[str, Any]) -> bool:
         """
         Triggered immediately when Solana `logsSubscribe` or Base `newHeads` pushes an on-chain swap/block event:
           - Primary (~30ms, 0ms indexer lag): Direct Helius Frankfurt `getMultipleAccounts` (`commitment: "processed"`)
-            vault reserve decoding (`R_SOL / R_TOKEN * P_SOL`).
+            vault reserve decoding (`R_SOL / R_TOKEN * P_SOL`) via `SolanaOnChainOracle`.
           - Fallback: DexScreener REST API for non-standard quote mints or Base L2 tokens.
         """
         now = time.time()
@@ -651,7 +496,9 @@ class MultiChainPushStreamer:
             v for v in list(spot_positions.values()) + list(hft_positions.values()) + list(spot_limits.values())
             if v.get("chain") == "solana" and v.get("pool_address") and v.get("token_address")
         ]
-        px_map, liq_map = self._fetch_onchain_solana_pool_reserves(sol_items)
+        sol_book_age = now - float((self.live_l2_books.get("SOL") or {}).get("time") or 0.0) / 1000
+        sol_px = float(self.live_mids.get("SOL") or 0.0) if 0 <= sol_book_age <= 2 else 0.0
+        px_map, liq_map, _ = self.solana_oracle.fetch_live_onchain_tape(sol_items, sol_price_usd=sol_px)
 
         missing_addrs = [a for a in addrs if a not in px_map and a.lower() not in px_map]
         if missing_addrs:
@@ -766,168 +613,46 @@ class MultiChainPushStreamer:
             pos["unrealized_pnl_usd"] = round(pos["current_value_usd"] - float(pos["remaining_cost_usd"]), 2)
             pos["hold_hours"] = round((now - float(pos.get("opened_at_epoch") or now)) / 3600.0, 2)
 
-            # V5.2 Upgrade C: Spot Stage-1.5 Winner Profit Lock (+18% Peak Gain -> +3.5% Guaranteed Floor; +35% -> 0.84x Peak Trail)
-            cur_sl_px = float(pos.get("stop_loss_35pct_px_usd") or (entry_px * 0.82))
-            if pos["peak_gain_pct"] >= 18.0:
-                lock_floor_px = round(entry_px * 1.035, 10)
-                if lock_floor_px > cur_sl_px:
-                    cur_sl_px = lock_floor_px
-                pos["stage_1_5_winner_lock_triggered"] = True
-                pos["winner_lock_floor_px_usd"] = lock_floor_px
-            if pos["peak_gain_pct"] >= 35.0:
-                trail_84_px = round(peak_px * 0.84, 10)
-                if trail_84_px > cur_sl_px:
-                    cur_sl_px = trail_84_px
-                pos["stage_2_peak_trail_82pct_triggered"] = True
-            pos["stop_loss_35pct_px_usd"] = cur_sl_px
-            changed = True
-
-            # HFT Sub-Slot & Cross-Chain Lead-Lag Check in Native Rust (`rust_evaluate_hft_scalp_tick`)
-            self._update_cross_chain_sol_impulse()
-            hold_secs = max(0.0, now - float(pos.get("opened_at_epoch") or now))
-            hft_res = self.rust_core.lib.rust_evaluate_hft_scalp_tick(
-                entry_px,
-                cur_px,
-                peak_px,
-                cur_sl_px,
-                float(pos["remaining_cost_usd"]),
-                liq_map.get(t_addr, float(pos.get("liquidity_usd") or 120000.0)),
-                hold_secs,
-                300.0,
-                1 if pos.get("hft_wave_tp_triggered") else 0,
-                self.sol_perp_3s_impulse_pct,
-                self.sol_perp_l2_obi,
+            result = self.rust_core.lib.rust_evaluate_spot_tick(
+                int(pos.get("chain", "solana") == "solana"), entry_px, cur_px,
+                peak_px, pos["peak_gain_pct"], float(pos.get("stop_loss_35pct_px_usd") or 0),
+                float(pos["remaining_cost_usd"]), float(pos.get("entry_liquidity_usd") or 0),
+                float(liq_map.get(t_addr, 0)), pos["hold_hours"],
+                int(bool(pos.get("tp0_triggered"))), int(bool(pos.get("tp1_triggered"))),
+                int(bool(pos.get("tp2_triggered"))),
+                int(bool(pos.get("stage_1_5_winner_lock_triggered"))),
+                int(bool(pos.get("stage_2_peak_trail_82pct_triggered"))),
             )
-            if hft_res.action_code in (1, 3) and float(pos["remaining_cost_usd"]) >= 25.0:
-                frac_hft = float(hft_res.fraction_to_sell)
-                cost_sold = round(float(pos["remaining_cost_usd"]) * frac_hft, 2)
-                fee_u = round(hft_res.fee_and_jito_usd, 2)
-                pnl = round(hft_res.net_realized_pnl_usd, 2)
-                proceeds = round(cost_sold + pnl, 2)
-                if hft_res.action_code == 1:
-                    pos["hft_wave_tp_triggered"] = True
-                    pos["remaining_cost_usd"] = round(float(pos["remaining_cost_usd"]) - cost_sold, 2)
-                    act_label = "HFT_SLOT0_WAVE_TP_60PCT_AT_8_5PCT"
-                else:
+            pos["stop_loss_35pct_px_usd"] = result.new_stop_loss_px_usd
+            pos["stage_1_5_winner_lock_triggered"] = bool(result.stage1_5_locked)
+            pos["stage_2_peak_trail_82pct_triggered"] = bool(result.stage2_locked)
+            changed = True
+            if result.action_code and result.fraction_to_sell > 0:
+                cost_sold = round(result.cost_sold_usd, 2)
+                proceeds = round(result.net_proceeds_usd, 2)
+                pnl = round(proceeds - cost_sold, 2)
+                pos["remaining_cost_usd"] = round(float(pos["remaining_cost_usd"]) - cost_sold, 2)
+                chain_key = "spot_solana_cash_usd" if pos.get("chain", "solana") == "solana" else "spot_base_cash_usd"
+                balances[chain_key] = round(float(balances.get(chain_key) or 0) + proceeds, 2)
+                balances["spot_cash_usd"] = round(float(balances.get("spot_cash_usd") or 0) + proceeds, 2)
+                balances["spot_invested_usd"] = round(float(balances.get("spot_invested_usd") or 0) - cost_sold, 2)
+                balances["realized_pnl_usd"] = round(float(balances.get("realized_pnl_usd") or 0) + pnl, 2)
+                if result.action_code in (1, 2, 3):
+                    pos[f"tp{result.action_code - 1}_triggered"] = True
+                if result.fraction_to_sell >= 1:
                     spot_positions.pop(t_addr, None)
-                    act_label = "HFT_CROSS_CHAIN_SOL_DUMP_FRONT_RUN_EJECT"
-                balances["spot_cash_usd"] = round(balances.get("spot_cash_usd", 0.0) + proceeds, 2)
-                balances["spot_invested_usd"] = round(max(0.0, balances.get("spot_invested_usd", 0.0) - cost_sold), 2)
-                balances["realized_pnl_usd"] = round(balances.get("realized_pnl_usd", 0.0) + pnl, 2)
                 state.setdefault("trade_log", []).append({
                     "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-                    "mode": state.get("mode", "PAPER"),
-                    "engine": "SPOT_ENGINE_HFT_JITO_FRA",
-                    "action": act_label,
-                    "symbol": pos.get("symbol"),
-                    "fee_paid_usd": fee_u,
-                    "realized_pnl_usd": pnl,
-                    "sol_perp_3s_impulse_pct": self.sol_perp_3s_impulse_pct,
-                    "sol_perp_l2_obi": self.sol_perp_l2_obi,
-                })
-                if hft_res.action_code == 3:
-                    continue
-
-            # Check TP0 (+22% -> lock 40% into strength) and TP1 (+55% -> lock 50% of remaining) on real-time push
-            if gain >= 0.22 and not pos.get("tp0_triggered"):
-                pos["tp0_triggered"] = True
-                cost_sold = round(float(pos["remaining_cost_usd"]) * 0.40, 2)
-                gross_proc = round(cost_sold * (1.0 + gain), 2)
-                fee_u = round(gross_proc * 0.0055 + 0.12, 2)
-                proceeds = round(gross_proc - fee_u, 2)
-                pnl = round(proceeds - cost_sold, 2)
-                pos["remaining_cost_usd"] = round(float(pos["remaining_cost_usd"]) - cost_sold, 2)
-                balances["spot_cash_usd"] = round(balances.get("spot_cash_usd", 0.0) + proceeds, 2)
-                balances["spot_invested_usd"] = round(max(0.0, balances.get("spot_invested_usd", 0.0) - cost_sold), 2)
-                balances["realized_pnl_usd"] = round(balances.get("realized_pnl_usd", 0.0) + pnl, 2)
-                state.setdefault("trade_log", []).append({
-                    "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-                    "mode": state.get("mode", "PAPER"),
-                    "engine": "WS_SOL_BASE_PUSH_S7",
-                    "action": "WS_SPOT_TP0_22PCT_LOCK",
-                    "symbol": pos.get("symbol"),
-                    "fee_paid_usd": fee_u,
-                    "realized_pnl_usd": pnl,
+                    "mode": state.get("mode", "PAPER"), "engine": "SPOT_ENGINE",
+                    "action": f"WS_SPOT_EXIT_{result.action_code}", "symbol": pos.get("symbol"),
+                    "fee_paid_usd": round(result.sell_fee_usd, 2), "realized_pnl_usd": pnl,
                 })
 
-            if gain >= 0.55 and not pos.get("tp1_triggered"):
-                pos["tp1_triggered"] = True
-                cost_sold = round(float(pos["remaining_cost_usd"]) * 0.50, 2)
-                gross_proc = round(cost_sold * (1.0 + gain), 2)
-                fee_u = round(gross_proc * 0.0055 + 0.12, 2)
-                proceeds = round(gross_proc - fee_u, 2)
-                pnl = round(proceeds - cost_sold, 2)
-                pos["remaining_cost_usd"] = round(float(pos["remaining_cost_usd"]) - cost_sold, 2)
-                balances["spot_cash_usd"] = round(balances.get("spot_cash_usd", 0.0) + proceeds, 2)
-                balances["spot_invested_usd"] = round(max(0.0, balances.get("spot_invested_usd", 0.0) - cost_sold), 2)
-                balances["realized_pnl_usd"] = round(balances.get("realized_pnl_usd", 0.0) + pnl, 2)
-                state.setdefault("trade_log", []).append({
-                    "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-                    "mode": state.get("mode", "PAPER"),
-                    "engine": "WS_SOL_BASE_PUSH_S7",
-                    "action": "WS_SPOT_TP1_55PCT_LOCK",
-                    "symbol": pos.get("symbol"),
-                    "fee_paid_usd": fee_u,
-                    "realized_pnl_usd": pnl,
-                })
-
-        # 2. Check Anti-Exhaustion Resting -12% Spot Pullback Limits on real-time push
-        for t_addr, lim in list(spot_limits.items()):
-            if t_addr in spot_positions or t_addr not in px_map:
-                continue
-            cur_px = px_map[t_addr]
-            lim["current_px_usd"] = cur_px
-            limit_px = float(lim.get("limit_entry_px_usd") or 0.0)
-            bullet_u = float(lim.get("s6_dynamic_bullet_usd") or 125.0)
-            if cur_px <= limit_px and balances.get("spot_cash_usd", 0.0) >= bullet_u + 300.0:
-                amm_res = OrderbookFillVerifier.verify_amm_pool_fill(
-                    spot_px_usd=cur_px,
-                    total_liquidity_usd=liq_map.get(t_addr, 100000.0),
-                    bullet_usd=bullet_u,
-                    is_buy=True,
-                    chain=lim.get("chain", "solana"),
-                )
-                if amm_res.get("fillable"):
-                    eff_px = float(amm_res["effective_amm_fill_px_usd"])
-                    spot_positions[t_addr] = {
-                        "sleeve": "SLEEVE_3_SPOT_S6_CABAL",
-                        "strategy_id": "S7_WS_PUSH_DIP_LIMIT_FILL",
-                        "chain": lim.get("chain", "solana"),
-                        "symbol": lim.get("symbol"),
-                        "pair_name": lim.get("pair_name"),
-                        "token_address": t_addr,
-                        "pool_address": lim.get("pool_address"),
-                        "entry_mode": "WS_ANTI_EXHAUSTION_12PCT_DIP_FILL",
-                        "entry_px_usd": eff_px,
-                        "current_px_usd": cur_px,
-                        "peak_px_usd": cur_px,
-                        "initial_cost_usd": bullet_u,
-                        "remaining_cost_usd": bullet_u,
-                        "current_value_usd": bullet_u,
-                        "unrealized_pnl_usd": 0.0,
-                        "gain_pct": 0.0,
-                        "peak_gain_pct": 0.0,
-                        "entry_liquidity_usd": liq_map.get(t_addr, 100000.0),
-                        "cluster_id": lim.get("cluster_id"),
-                        "cluster_score": lim.get("cluster_score", 85.0),
-                        "tp1_80pct_px_usd": round(eff_px * 1.80, 10),
-                        "tp2_200pct_px_usd": round(eff_px * 3.00, 10),
-                        "stop_loss_35pct_px_usd": round(eff_px * 0.65, 10),
-                        "time_stop_hours": 3.5,
-                        "hold_hours": 0.0,
-                        "tp1_triggered": False,
-                        "tp2_triggered": False,
-                        "copied_wallet": lim.get("copied_wallet"),
-                        "opened_at_epoch": now,
-                        "opened_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-                    }
-                    spot_limits.pop(t_addr, None)
-                    balances["spot_cash_usd"] = round(balances.get("spot_cash_usd", 0.0) - bullet_u, 2)
-                    balances["spot_invested_usd"] = round(balances.get("spot_invested_usd", 0.0) + bullet_u, 2)
-                    changed = True
+        # Resting spot entries are owned by CopyTradingEngine (security and budget gates).
 
         return changed
 
+    @realtime_transaction
     def _process_realtime_tick(self, trigger_spot_check: bool = False) -> None:
         now = time.time()
         if now - self.last_flush_ts < 0.15 or not os.path.exists(self.state_path):
@@ -935,16 +660,8 @@ class MultiChainPushStreamer:
         self.last_flush_ts = now
 
         try:
-            shm_state_p = "/dev/shm/q5_portfolio_state.json"
-            target_p = shm_state_p if os.path.exists(shm_state_p) else self.state_path
-            mtime_ns = os.stat(target_p).st_mtime_ns
-            if getattr(self, "_cached_state_mtime_ns", 0) == mtime_ns and getattr(self, "_cached_state", None) is not None:
-                state = self._cached_state
-            else:
-                with open(target_p, "rb") as f:
-                    state = fast_loads(f.read())
-                self._cached_state = state
-                self._cached_state_mtime_ns = mtime_ns
+            with open(self.state_path, "rb") as f:
+                state = fast_loads(f.read())
         except Exception:
             return
 
@@ -1139,6 +856,7 @@ class MultiChainPushStreamer:
                 changed = True
 
         if changed:
+            state["updated_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
             elapsed = max(time.time() - self.started_at, 1.0)
             total_ev = self.ticks_received + self.l2_updates_received + self.solana_slot_events + self.base_block_events
             merged_http_lat = dict((state.get("ws_stream_telemetry") or {}).get("http_keepalive_latency_ms") or {})
@@ -1170,20 +888,14 @@ class MultiChainPushStreamer:
                 }
                 if orjson is not None:
                     raw_books = orjson.dumps(shm_books_payload)
-                    raw_out = orjson.dumps(state, option=orjson.OPT_INDENT_2)
                 else:
                     raw_books = json.dumps(shm_books_payload).encode("utf-8")
-                    raw_out = json.dumps(state, indent=2).encode("utf-8")
                 with open("/dev/shm/q5_live_l2_books.json.tmp", "wb") as bf:
                     bf.write(raw_books)
                 os.replace("/dev/shm/q5_live_l2_books.json.tmp", "/dev/shm/q5_live_l2_books.json")
-                uring_ns = self.rust_core.io_uring_write_state(self.state_path, raw_out)
-                state["ws_stream_telemetry"]["io_uring_flush_ns"] = uring_ns
             except Exception:
-                tmp_path = self.state_path + ".ws.tmp"
-                with open(tmp_path, "w", encoding="utf-8") as f:
-                    json.dump(state, f, indent=2)
-                os.replace(tmp_path, self.state_path)
+                pass  # Book telemetry is optional; portfolio persistence is not.
+            publish_portfolio_state(self.state_path, state)
 
     async def stream_hyperliquid(self) -> None:
         while True:

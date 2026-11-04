@@ -28,6 +28,7 @@ try:
 except ImportError:
     orjson = None  # type: ignore
 
+from core.state_store import publish_portfolio_state, portfolio_lock, portfolio_transaction
 from config import AppConfig
 from network.http_client import HttpSession
 from core.rust_ffi import Web3QuantRustCore as QuantumV5RustBridge
@@ -38,6 +39,7 @@ from core.guards import (
 )
 from network.telegram_notifier import default_telegram_notifier
 from engines.pod_registry import StrategyPodRegistry
+from network.solana_onchain_oracle import SolanaOnChainOracle
 
 
 
@@ -52,14 +54,13 @@ class CopyTradingEngine:
         self.rust_core = QuantumV5RustBridge()
         self.security_shield = ContractSecurityShield(self.session)
         self.fill_verifier = OrderbookFillVerifier(self.session)
-        self.state = self._load_or_init_state()
+        self.solana_oracle = SolanaOnChainOracle(self.session)
+        self._known_solana_items: Dict[str, Dict[str, Any]] = {}
+        with portfolio_lock(self.state_path):
+            self.state = self._load_or_init_state()
 
     def _load_or_init_state(self) -> Dict[str, Any]:
-        shm_path = "/dev/shm/q5_portfolio_state.json"
         read_target = self.state_path
-        if os.path.exists(shm_path) and os.path.exists(self.state_path):
-            if os.path.getmtime(shm_path) >= os.path.getmtime(self.state_path):
-                read_target = shm_path
 
         if os.path.exists(read_target):
             try:
@@ -122,58 +123,11 @@ class CopyTradingEngine:
         return initial_state
 
     def _save_state(self, state: Optional[Dict[str, Any]] = None) -> None:
-        st = state or self.state
-        if state is None and os.path.exists("/dev/shm/q5_portfolio_state.json"):
-            try:
-                with open("/dev/shm/q5_portfolio_state.json", "rb") as f:
-                    shm_raw = f.read()
-                shm_st = orjson.loads(shm_raw) if orjson is not None else json.loads(shm_raw.decode("utf-8"))
-                if isinstance(shm_st, dict) and "hft_positions" in shm_st:
-                    # Preserve 2-second WebSocket L2_OFI_SCALP updates & balances across 45s sync ticks
-                    shm_hft = shm_st.get("hft_positions") or {}
-                    cur_hft = st.setdefault("hft_positions", {})
-                    for hk in [k for k in list(cur_hft.keys()) if str(k).startswith("L2:")]:
-                        if hk not in shm_hft:
-                            cur_hft.pop(hk, None)
-                    for hk, hv in shm_hft.items():
-                        if str(hk).startswith("L2:"):
-                            cur_hft[hk] = hv
-                    st.setdefault("hft_token_cooldowns", {}).update(shm_st.get("hft_token_cooldowns") or {})
-                    cur_tlog = st.setdefault("trade_log", [])
-                    cur_keys = {(x.get("timestamp"), x.get("action"), x.get("symbol")) for x in cur_tlog}
-                    for tx in (shm_st.get("trade_log") or []):
-                        if tx.get("engine") == "HFT_ENGINE":
-                            tk = (tx.get("timestamp"), tx.get("action"), tx.get("symbol"))
-                            if tk not in cur_keys:
-                                cur_tlog.append(tx)
-                                cur_keys.add(tk)
-                    # Enforce exact HFT capital conservation: cash + invested == $5,000 + net HFT realized PnL
-                    hft_inv = round(sum(float(p.get("remaining_cost_usd") or 0.0) for p in cur_hft.values()), 2)
-                    hft_rpnl = sum(
-                        float(x.get("realized_pnl_usd") or 0.0)
-                        - (float(x.get("fee_paid_usd") or 0.0) if x.get("realized_pnl_usd") is None else 0.0)
-                        for x in cur_tlog
-                        if x.get("engine") == "HFT_ENGINE"
-                    )
-                    st["balances"]["hft_invested_usd"] = hft_inv
-                    st["balances"]["hft_cash_usd"] = round(self.config.hft.allocated_capital_usd + hft_rpnl - hft_inv, 2)
-            except Exception:
-                pass
+        st = state if state is not None else self.state
         st["version"] = self.config.version
         st["architecture"] = self.config.architecture
         st["updated_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-        try:
-            raw_out = (
-                orjson.dumps(st, option=orjson.OPT_INDENT_2)
-                if orjson is not None
-                else json.dumps(st, indent=2).encode("utf-8")
-            )
-            uring_ns = self.rust_core.io_uring_write_state(self.state_path, raw_out)
-            if isinstance(st.get("ws_stream_telemetry"), dict) and uring_ns > 0:
-                st["ws_stream_telemetry"]["io_uring_flush_ns"] = uring_ns
-        except Exception:
-            with open(self.state_path, "w", encoding="utf-8") as f:
-                json.dump(st, f, indent=2)
+        publish_portfolio_state(self.state_path, st)
 
     def _log_event(self, engine: str, action: str, details: Dict[str, Any]) -> None:
         entry = {
@@ -219,18 +173,45 @@ class CopyTradingEngine:
         tape = self.fetch_dexscreener_live_tape(token_addresses)
         return {k: v["price_usd"] for k, v in tape.items()}
 
-    def fetch_dexscreener_live_tape(self, token_addresses: List[str]) -> Dict[str, Dict[str, float]]:
+    def fetch_dexscreener_live_tape(self, token_addresses: List[str]) -> Dict[str, Dict[str, Any]]:
         if not token_addresses:
             return {}
+        tape: Dict[str, Dict[str, Any]] = {}
+        onchain_tape: Dict[str, Dict[str, Any]] = {}
+
+        # Processed pool observations supply price/liquidity; indexed trades supply activity.
+        sol_lookup_items: List[Dict[str, Any]] = []
+        for addr in token_addresses[:30]:
+            item = (
+                self._known_solana_items.get(addr)
+                or (self.state.get("spot_positions") or {}).get(addr)
+                or (self.state.get("hft_positions") or {}).get(addr)
+                or (self.state.get("spot_resting_limit_orders") or {}).get(addr)
+            )
+            if item and item.get("pool_address") and item.get("chain", "solana") == "solana":
+                sol_lookup_items.append(item)
+
+        if sol_lookup_items:
+            try:
+                _, _, onchain_tape = self.solana_oracle.fetch_live_onchain_tape(
+                    sol_lookup_items, sol_price_usd=float(self.fetch_hl_all_mids().get("SOL") or 0.0))
+                tape.update(onchain_tape)
+            except Exception:
+                pass
+
+        # Oracle observations are not five-minute trade counts.
         joined = ",".join(token_addresses[:30])
         url = f"https://api.dexscreener.com/latest/dex/tokens/{joined}"
         try:
             data = self.session.get(url, timeout=10).json() or {}
-            tape: Dict[str, Dict[str, float]] = {}
+            indexed_tokens = set()
             for pair in data.get("pairs") or []:
                 base_addr = (pair.get("baseToken") or {}).get("address")
                 px = pair.get("priceUsd")
-                if base_addr and px and base_addr not in tape:
+                if base_addr and px and base_addr not in indexed_tokens:
+                    live = onchain_tape.get(base_addr)
+                    if live and pair.get("pairAddress") != live.get("pool_address"):
+                        continue
                     tx_m5 = (pair.get("txns") or {}).get("m5") or {}
                     tx_h1 = (pair.get("txns") or {}).get("h1") or {}
                     m5_b = int(tx_m5.get("buys") or 0)
@@ -251,15 +232,24 @@ class CopyTradingEngine:
                         "h1_bs_ratio": round((h1_b + 1.0) / (h1_s + 1.0), 2),
                         "liquidity_usd": liq_u,
                     }
+                    if live:
+                        # Never replace indexed windows/counts with reserve observations.
+                        entry_meta.update({k: v for k, v in live.items() if k not in {
+                            "m5_chg_pct", "h1_chg_pct", "m5_buys", "m5_sells",
+                            "m5_bs_ratio", "h1_bs_ratio",
+                        }})
+                    indexed_tokens.add(base_addr)
                     tape[base_addr] = entry_meta
-                    tape[base_addr.lower()] = entry_meta
+                    if pair.get("chainId") != "solana":
+                        tape[base_addr.lower()] = entry_meta
             return tape
         except Exception:
-            return {}
+            return tape
 
     # -------------------------------------------------------------------------
     # ENGINE 1 ($6,000 / 60%): STRATEGY P8 DOWNSWING & MACRO TREND PERP ENGINE
     # -------------------------------------------------------------------------
+    @portfolio_transaction
     def sync_perp_positions(self, discovery_data: Dict[str, Any]) -> Dict[str, Any]:
         mids = self.fetch_hl_all_mids()
         perp_cfg = self.config.perp
@@ -795,6 +785,7 @@ class CopyTradingEngine:
     # -------------------------------------------------------------------------
     # ENGINE 2 ($4,000 / 40%): STRATEGY S8 UPSWING CABAL SPOT ENGINE
     # -------------------------------------------------------------------------
+    @portfolio_transaction
     def sync_spot_positions(self, discovery_data: Dict[str, Any]) -> Dict[str, Any]:
         spot_cfg = self.config.spot
         dex_data = discovery_data.get("dex_markets") or {}
@@ -806,6 +797,9 @@ class CopyTradingEngine:
 
         token_by_symbol = {t["symbol"].upper(): t for t in all_tokens}
         token_by_addr = {t["token_address"]: t for t in all_tokens}
+        for st in sol_tokens:
+            if st.get("token_address"):
+                self._known_solana_items[st["token_address"]] = st
 
         live_dex_prices = self.fetch_dexscreener_prices(list(self.state["spot_positions"].keys()))
         closed_or_trimmed = []
@@ -1199,28 +1193,14 @@ class CopyTradingEngine:
     # -------------------------------------------------------------------------
     # ENGINE 3 ($2,500 / 25%): SOLANA SUB-SLOT (<400ms) JITO FRANKFURT HFT ENGINE
     # -------------------------------------------------------------------------
+    @portfolio_transaction
     def sync_hft_scalp_positions(self, discovery_data: Dict[str, Any]) -> Dict[str, Any]:
-        # Sync latest HFT state from shared memory in case ws_streamer executed a 2s L2 OBI scalp during Perp sync
-        try:
-            latest_shm = self._load_or_init_state()
-            if isinstance(latest_shm, dict) and "hft_positions" in latest_shm:
-                self.state["hft_positions"] = latest_shm.get("hft_positions", {})
-                self.state["hft_token_cooldowns"] = latest_shm.get("hft_token_cooldowns", {})
-                shm_b = latest_shm.get("balances") or {}
-                if "hft_cash_usd" in shm_b:
-                    self.state["balances"]["hft_cash_usd"] = shm_b["hft_cash_usd"]
-                    self.state["balances"]["hft_invested_usd"] = shm_b.get("hft_invested_usd", 0.0)
-                if len(latest_shm.get("trade_log") or []) > len(self.state.get("trade_log") or []):
-                    self.state["trade_log"] = latest_shm["trade_log"]
-        except Exception:
-            pass
-
         hft_cfg = self.config.hft
         b = self.state["balances"]
         hft_positions = self.state.setdefault("hft_positions", {})
 
         # Migrate $2,500 into hft_cash_usd ($1,000 from Perp cash + $1,500 from Spot cash) if not yet allocated
-        if "hft_cash_usd" not in b or (float(b.get("hft_cash_usd") or 0.0) == 0.0 and float(b.get("hft_invested_usd") or 0.0) == 0.0):
+        if "hft_cash_usd" not in b:
             from_perp = min(1000.0, max(0.0, float(b.get("perp_cash_usd") or 0.0) - 1000.0))
             from_spot = min(1500.0, max(0.0, float(b.get("spot_cash_usd") or 0.0) - 800.0))
             b["perp_cash_usd"] = round(float(b.get("perp_cash_usd") or 0.0) - from_perp, 2)
@@ -1233,6 +1213,9 @@ class CopyTradingEngine:
         dex_data = discovery_data.get("dex_markets") or {}
         sol_tokens = dex_data.get("solana_breakout_tokens") or []
         token_by_addr = {t["token_address"]: t for t in sol_tokens}
+        for st in sol_tokens:
+            if st.get("token_address"):
+                self._known_solana_items[st["token_address"]] = st
 
         dex_hft_keys = [k for k, v in hft_positions.items() if v.get("scalp_type") != "L2_OFI_SCALP" and not str(k).startswith("L2:")]
         live_prices = self.fetch_dexscreener_prices(dex_hft_keys) if dex_hft_keys else {}
@@ -1378,6 +1361,8 @@ class CopyTradingEngine:
                 continue
 
             entry_fee_u = round(bullet_u * (hft_cfg.dex_lp_fee_bps / 10_000.0) + hft_cfg.jito_frankfurt_tip_usd, 2)
+            if float(b.get("hft_cash_usd") or 0.0) - bullet_u - entry_fee_u < hft_cfg.min_cash_reserve_usd:
+                continue
             eff_entry_px = raw_px * (1.0 + (hft_cfg.hft_copy_wave_slippage_bps / 10_000.0))
             hft_cooldowns[t_addr] = now_ts + hft_cfg.token_cooldown_seconds
 
@@ -1428,6 +1413,7 @@ class CopyTradingEngine:
     # -------------------------------------------------------------------------
     # OVERLAY ($0 CORE): STRATEGY Y2 IDLE-CASH SWEEP & 45% PROFIT RATCHET
     # -------------------------------------------------------------------------
+    @portfolio_transaction
     def sync_yield_sweep_and_ratchet(self) -> Dict[str, Any]:
         ys_cfg = self.config.yield_sweep
         b = self.state["balances"]
@@ -1488,6 +1474,9 @@ class CopyTradingEngine:
         if total_eq >= watermark + ys_cfg.profit_ratchet_watermark_step_usd:
             skim_amt = ys_cfg.profit_ratchet_skim_usd
             if b["spot_cash_usd"] >= skim_amt:
+                sol_debit = min(skim_amt, float(b.get("spot_solana_cash_usd") or 0))
+                b["spot_solana_cash_usd"] = round(float(b.get("spot_solana_cash_usd") or 0) - sol_debit, 2)
+                b["spot_base_cash_usd"] = round(float(b.get("spot_base_cash_usd") or 0) - (skim_amt - sol_debit), 2)
                 b["spot_cash_usd"] = round(b["spot_cash_usd"] - skim_amt, 2)
                 b["skimmed_profit_hlp_vault_usd"] = round(b.get("skimmed_profit_hlp_vault_usd", 0.0) + skim_amt, 2)
                 b["skimmed_profit_vault_usd"] = b["skimmed_profit_hlp_vault_usd"]
