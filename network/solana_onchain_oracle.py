@@ -5,15 +5,14 @@ Raydium V4 and ZeroFi fail closed: vault ratios alone do not establish their
 executable reserves. Latency depends on RPC/network; processed slots can fork.
 """
 import base64
-import hashlib
 import logging
-import math
 import os
-import struct
 import threading
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
+from functools import lru_cache
+from core.rust_ffi import Web3QuantRustCore
 from network.http_client import HttpSession
 from network.telegram_notifier import load_env_vars
 
@@ -58,62 +57,48 @@ def account_bytes(account):
     return base64.b64decode(data[0], validate=True)
 
 
+@lru_cache(maxsize=1)
+def _native():
+    return Web3QuantRustCore()
+
+
+def _checked(result):
+    if result.status == -2:
+        raise ValueError("unsupported TransferFeeConfig")
+    if result.status != 0:
+        raise ValueError("invalid native Solana account or price")
+    return result
+
+
 def decode_pool(account):
     layout = LAYOUTS.get(account.get("owner")) if isinstance(account, dict) else None
     if layout is None:
         raise ValueError("unsupported pool owner (including V4/ZeroFi)")
-    kind, length, name, offsets = layout
+    kind = layout[0]
     raw = account_bytes(account)
-    if len(raw) < length or raw[:8] != hashlib.sha256(f"account:{name}".encode()).digest()[:8]:
-        raise ValueError("invalid pool length/discriminator")
-    keys = tuple(b58encode(raw[i:i + 32]) for i in offsets)
-    if len(set(keys)) != 4 or "11111111111111111111111111111111" in keys:
-        raise ValueError("invalid pool keys")
-    return kind, keys, raw
+    result = _checked(_native().lib.rust_decode_solana_pool(raw, len(raw), _KINDS[kind]))
+    return kind, tuple(b58encode(bytes(key)) for key in result.keys), raw
 
 
-def validate_extensions(account, raw, base_length, account_type):
-    """Validate Token-2022 TLV framing; only transfer fees are excluded.
+_KINDS = {"PUMP": 1, "CPMM": 2, "WHIRLPOOL": 3}
 
-    Extended mints are padded to 165 bytes; the type byte precedes TLVs.
-    Base decimals and reserve amounts retain their original offsets.
-    """
-    if len(raw) == base_length:
-        return
-    if (account.get("owner") != "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb"
-            or len(raw) < 166 or len(raw) == 355
-            or raw[165] != account_type or any(raw[base_length:165])):
-        raise ValueError("invalid token extension layout")
-    offset = 166
-    while offset + 2 <= len(raw):
-        extension_type = struct.unpack_from("<H", raw, offset)[0]
-        if extension_type == 0:
-            break  # Uninitialized trailing allocation.
-        if offset + 4 > len(raw):
-            raise ValueError("truncated token extension header")
-        length = struct.unpack_from("<H", raw, offset + 2)[0]
-        offset += 4 + length
-        if offset > len(raw):
-            raise ValueError("truncated token extension value")
-        if extension_type == 1:  # ExtensionType::TransferFeeConfig
-            raise ValueError("unsupported TransferFeeConfig")
+
+def _token(account, vault):
+    raw = account_bytes(account)
+    owner = {"TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA": 1,
+             "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb": 2}.get(account.get("owner"), 0)
+    return _checked(_native().lib.rust_decode_solana_token(raw, len(raw), owner, vault))
 
 
 def mint_decimals(account):
-    raw = account_bytes(account)
-    if account.get("owner") not in TOKEN_PROGRAMS or len(raw) < 82 or raw[45] != 1:
-        raise ValueError("invalid mint")
-    validate_extensions(account, raw, 82, 1)
-    return raw[44]
+    return _token(account, 0).decimals
 
 
 def vault_amount(account, mint):
-    raw = account_bytes(account)
-    if (account.get("owner") not in TOKEN_PROGRAMS or len(raw) < 165
-            or raw[108] != 1 or b58encode(raw[:32]) != mint):
-        raise ValueError("invalid vault owner, mint, length or state")
-    validate_extensions(account, raw, 165, 2)
-    return struct.unpack_from("<Q", raw, 64)[0]
+    result = _token(account, 1)
+    if b58encode(bytes(result.mint)) != mint:
+        raise ValueError("invalid vault mint")
+    return result.amount
 
 
 class SolanaOnChainOracle:
@@ -225,35 +210,13 @@ class SolanaOnChainOracle:
                     if token not in (m0, m1):
                         raise ValueError("requested token is not a pool mint")
                     reserves = [vault_amount(accounts[i*3+1], m0), vault_amount(accounts[i*3+2], m1)]
-                    if kind == "CPMM":
-                        if raw[329] & 4 or struct.unpack_from('<Q', raw, 373)[0] > now:
-                            raise ValueError("pool swaps disabled or not open")
-                        # protocol + fund + creator fees are not tradable reserves.
-                        for j in range(2):
-                            reserves[j] -= sum(struct.unpack_from('<Q', raw, o + j*8)[0] for o in (341, 357, 397))
-                    if min(reserves) <= 0:
-                        raise ValueError("empty or invalid reserves")
                     token_index = 0 if token == m0 else 1
-                    qi = 1 - token_index
-                    quote = (m0, m1)[qi]
+                    quote = (m0, m1)[1 - token_index]
                     q_px = float(sol_price_usd) if quote == WSOL else (1.0 if quote == USDC else 0.0)
-                    if not math.isfinite(q_px) or q_px <= 0:
-                        raise ValueError("missing trusted quote USD price")
-                    amounts = [reserves[j] / 10**decimals[j] for j in range(2)]
-                    tok_ui, q_ui = amounts[token_index], amounts[qi]
-                    if kind == "WHIRLPOOL":
-                        sqrt = int.from_bytes(raw[65:81], 'little') / (1 << 64)
-                        ratio = sqrt**2 * 10**(decimals[0] - decimals[1])
-                        if ratio <= 0:
-                            raise ValueError("invalid sqrt price")
-                        px = (ratio if token_index == 0 else 1/ratio) * q_px
-                        # TVL is not executable CLMM depth; do not publish it as
-                        # constant-product liquidity to downstream fill guards.
-                        liq = 0.0
-                    else:
-                        px, liq = q_ui * q_px / tok_ui, 2 * q_ui * q_px
-                    if not math.isfinite(px) or px <= 0 or not math.isfinite(liq):
-                        raise ValueError("invalid price")
+                    result = _checked(_native().lib.rust_solana_pool_price(
+                        raw, len(raw), _KINDS[kind], *reserves, *decimals, token_index, q_px, now))
+                    px, liq = result.price, result.liquidity
+                    tok_ui, q_ui = result.token_amount, result.quote_amount
                     rec = self.rolling_tape.get(key)
                     if rec is None:
                         rec = {"samples": [], "events": [], "q": q_ui, "t": tok_ui}
@@ -278,6 +241,6 @@ class SolanaOnChainOracle:
                     if token not in prices or liq > liquidity[token]:
                         prices[token], liquidity[token], tape[token] = px, liq, entry
                     self.last_errors.pop(pool, None)
-                except (ValueError, TypeError, KeyError, IndexError, OverflowError, struct.error) as exc:
+                except (ValueError, TypeError, KeyError, IndexError, OverflowError) as exc:
                     self.last_errors[pool] = str(exc)
         return prices, liquidity, tape

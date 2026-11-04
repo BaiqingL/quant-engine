@@ -137,7 +137,7 @@ class MultiChainPushStreamer:
         self.last_l2_hft_ts = now
 
         hft_positions = state.setdefault("hft_positions", {})
-        perp_positions = state.get("perp_positions") or {}
+        perp_positions = state.setdefault("perp_positions", {})
         balances = state.setdefault("balances", {})
         cooldowns = state.setdefault("hft_token_cooldowns", {})
         for ck, exp_t in list(cooldowns.items()):
@@ -154,41 +154,15 @@ class MultiChainPushStreamer:
             bids, asks = (lvls[0] or [])[:5], (lvls[1] or [])[:5]
             if not bids or not asks:
                 continue
-            b_px = float(bids[0]["px"])
-            a_px = float(asks[0]["px"])
-            if not math.isfinite(b_px + a_px) or b_px <= 0.0 or a_px <= b_px:
-                continue
-            mid = 0.5 * (b_px + a_px)
-            spread_bps = ((a_px - b_px) / mid) * 10000.0
-            b_usd = sum(float(x["px"]) * float(x["sz"]) for x in bids)
-            a_usd = sum(float(x["px"]) * float(x["sz"]) for x in asks)
-            tot_depth = b_usd + a_usd
-            if tot_depth <= 1000.0:
-                continue
-            obi_5 = (b_usd - a_usd) / tot_depth
-            bid_sz, ask_sz = float(bids[0]["sz"]), float(asks[0]["sz"])
-            if not math.isfinite(tot_depth + bid_sz + ask_sz) or min(bid_sz, ask_sz) <= 0:
-                continue
-            micro_px = (bid_sz * a_px + ask_sz * b_px) / (bid_sz + ask_sz)
-            micro_edge_bps = ((micro_px - mid) / mid) * 10000.0
-
             hist = self.hft_l2_history.setdefault(coin, [])
-            # History is populated only by actual l2Book updates.
             self.hft_l2_history[coin] = [x for x in hist if (now - x[0]) <= 10.0]
-            vel_8s_bps = 0.0
-            if len(self.hft_l2_history[coin]) >= 2:
-                old_mid = self.hft_l2_history[coin][0][1]
-                vel_8s_bps = ((mid - old_mid) / max(old_mid, 1e-9)) * 10000.0
-
-            snap_map[coin] = {
-                "mid": mid,
-                "spread_bps": spread_bps,
-                "depth_usd": tot_depth,
-                "obi_5": obi_5,
-                "micro_edge_bps": micro_edge_bps,
-                "vel_8s_bps": vel_8s_bps,
-                "samples": len(self.hft_l2_history[coin]),
-            }
+            hist = self.hft_l2_history[coin]
+            result = self.rust_core.evaluate_l2_hft_entry(bids, asks, hist[0][1] if hist else 0.0, len(hist))
+            if result.mid <= 0:
+                continue
+            snap_map[coin] = {name: getattr(result, name) for name in
+                              ("mid", "spread_bps", "depth_usd", "obi_5", "micro_edge_bps", "vel_8s_bps")}
+            snap_map[coin].update(samples=len(hist), decision=result)
 
         changed = False
 
@@ -209,61 +183,27 @@ class MultiChainPushStreamer:
             side = h_pos.get("side", "LONG")
             side_sign = 1.0 if side == "LONG" else -1.0
             lev = float(h_pos.get("leverage") or 4.0)
-            raw_move = ((cur_px - entry_px) / entry_px) * side_sign
-            margin_gain = raw_move * lev
-
-            prev_peak_move = float(h_pos.get("peak_raw_move") or 0.0)
-            peak_move = max(prev_peak_move, raw_move)
-            h_pos["peak_raw_move"] = peak_move
-            h_pos["peak_px_usd"] = round(entry_px * (1.0 + peak_move * side_sign), 6)
-            h_pos["gain_pct"] = round(margin_gain * 100.0, 2)
-            h_pos["peak_gain_pct"] = round(peak_move * lev * 100.0, 2)
-
             rem_cost = float(h_pos.get("remaining_cost_usd") or 200.0)
-            upnl = round(rem_cost * margin_gain, 2)
-            h_pos["unrealized_pnl_usd"] = upnl
-            h_pos["current_value_usd"] = round(rem_cost + upnl, 2)
             hold_secs = max(0.0, now - float(h_pos.get("opened_at_epoch") or now))
-            h_pos["hold_seconds"] = round(hold_secs, 1)
+            result = self.rust_core.lib.rust_evaluate_l2_hft_tick(
+                int(side_sign), entry_px, cur_px, float(h_pos.get("peak_raw_move") or 0.0),
+                float(h_pos.get("stop_loss_px_usd") or 0.0), rem_cost, lev, hold_secs,
+                float(h_pos.get("max_hold_seconds") or 180.0), int(bool(h_pos.get("wave_tp_triggered"))), snap["obi_5"])
+            if result.action_code < 0:
+                continue
+            h_pos.update(peak_raw_move=result.peak_move, peak_px_usd=round(result.peak_px, 6),
+                         gain_pct=result.gain_pct, peak_gain_pct=result.peak_gain_pct,
+                         unrealized_pnl_usd=result.upnl, current_value_usd=result.value,
+                         hold_seconds=round(hold_secs, 1), stop_loss_px_usd=result.stop)
             changed = True
-
-            # Breakeven + fee ratchet once raw price move >= +10 bps (+0.40% on 4x margin)
-            if peak_move >= 0.0010:
-                lock_px = round(entry_px * (1.0 + 0.00045 * side_sign), 6)
-                cur_sl = float(h_pos.get("stop_loss_px_usd") or 0.0)
-                if (side_sign > 0 and lock_px > cur_sl) or (side_sign < 0 and (cur_sl <= 0.0 or lock_px < cur_sl)):
-                    h_pos["stop_loss_px_usd"] = lock_px
-
-            cur_sl = float(h_pos.get("stop_loss_px_usd") or 0.0)
-            sl_hit = (side_sign > 0 and cur_px <= cur_sl) or (side_sign < 0 and cur_px >= cur_sl)
-            obi_now = snap["obi_5"] if snap else 0.0
-            max_hold = float(h_pos.get("max_hold_seconds") or 180.0)
-
-            frac = 0.0
-            act_label = ""
-            if not h_pos.get("wave_tp_triggered") and raw_move >= 0.0020:
-                frac = 0.60
-                h_pos["wave_tp_triggered"] = True
-                h_pos["stop_loss_px_usd"] = round(entry_px * (1.0 + 0.0008 * side_sign), 6)
-                act_label = "WS_HFT_MICRO_TP_60PCT"
-            elif h_pos.get("wave_tp_triggered") and (peak_move - raw_move) >= 0.0007:
-                frac = 1.0
-                act_label = "WS_HFT_RUNNER_TRAIL_EXIT"
-            elif hold_secs >= 12.0 and raw_move >= 0.0007 and (obi_now * side_sign) <= -0.38:
-                frac = 1.0
-                act_label = "WS_HFT_OBI_FLIP_PROFIT_LOCK"
-            elif sl_hit or raw_move <= -0.0015 or (hold_secs >= max_hold and raw_move < 0.0004):
-                frac = 1.0
-                act_label = "WS_HFT_SCALP_EXIT"
-
+            frac = result.fraction
             if frac > 0.0:
-                cost_sold = round(rem_cost * frac, 2)
-                notional_sold = cost_sold * lev
-                fee_u = round(notional_sold * 0.00015 + 0.02, 2)
-                gross_pnl = round(cost_sold * margin_gain, 2)
-                pnl = round(gross_pnl - fee_u, 2)
-                proceeds = round(max(0.0, cost_sold + pnl), 2)
-                h_pos["remaining_cost_usd"] = round(max(0.0, rem_cost - cost_sold), 2)
+                act_label = {1: "WS_HFT_MICRO_TP_60PCT", 2: "WS_HFT_RUNNER_TRAIL_EXIT",
+                             3: "WS_HFT_OBI_FLIP_PROFIT_LOCK", 4: "WS_HFT_SCALP_EXIT"}[result.action_code]
+                if result.action_code == 1:
+                    h_pos["wave_tp_triggered"] = True
+                cost_sold, fee_u, pnl, proceeds = result.cost_sold, result.fee, result.pnl, result.proceeds
+                h_pos["remaining_cost_usd"] = result.remaining
                 balances["hft_cash_usd"] = round(float(balances.get("hft_cash_usd") or 0.0) + proceeds, 2)
                 balances["hft_invested_usd"] = round(max(0.0, float(balances.get("hft_invested_usd") or 0.0) - cost_sold), 2)
                 balances["realized_pnl_usd"] = round(float(balances.get("realized_pnl_usd") or 0.0) + pnl, 2)
@@ -289,34 +229,23 @@ class MultiChainPushStreamer:
             for coin, snap in snap_map.items():
                 h_key = f"L2:{coin}"
                 if (
-                    snap["samples"] < 3
-                    or h_key in hft_positions
-                    or h_key in cooldowns
-                    or coin in perp_positions
-                    or snap["spread_bps"] > 2.2
-                    or snap["depth_usd"] < 25000.0
+                    h_key in hft_positions or h_key in cooldowns or coin in perp_positions
                 ):
                     continue
-                obi = snap["obi_5"]
-                vel = snap["vel_8s_bps"]
-                medge = snap["micro_edge_bps"]
-                if abs(obi) >= 0.55 and (obi * vel) > 0.0 and 2.5 <= abs(vel) <= 35.0 and (obi * medge) > 0.0:
-                    score = min(99.9, round(abs(obi) * 65.0 + abs(vel) * 2.5 + abs(medge) * 15.0, 1))
-                    candidates.append((score, coin, snap))
+                decision = snap["decision"]
+                if decision.action_code:
+                    candidates.append((decision.score, coin, snap))
 
             candidates.sort(key=lambda x: x[0], reverse=True)
             for score, coin, snap in candidates:
                 if len(hft_positions) >= 3 or float(balances.get("hft_cash_usd") or 0.0) < 600.0:
                     break
                 h_key = f"L2:{coin}"
-                side = "LONG" if snap["obi_5"] > 0 else "SHORT"
-                side_sign = 1.0 if side == "LONG" else -1.0
-                entry_px = round(snap["mid"], 6)
-                bullet_u = 200.0
-                lev = 4.0
-                entry_fee_u = round((bullet_u * lev) * 0.00015 + 0.02, 2)
-                tp_px = round(entry_px * (1.0 + 0.0020 * side_sign), 6)
-                sl_px = round(entry_px * (1.0 - 0.0015 * side_sign), 6)
+                decision = snap["decision"]
+                side = "LONG" if decision.action_code > 0 else "SHORT"
+                entry_px = decision.mid
+                bullet_u, lev = 200.0, 4.0
+                entry_fee_u, tp_px, sl_px = decision.entry_fee, decision.tp_px, decision.sl_px
 
                 hft_positions[h_key] = {
                     "sleeve": "HFT_ENGINE",
@@ -384,89 +313,28 @@ class MultiChainPushStreamer:
             lvls = sol_book.get("levels") or [[], []]
             bids, asks = lvls[0] or [], lvls[1] or []
             if bids and asks:
-                b_d = sum(float(x["px"]) * float(x["sz"]) for x in bids[:5])
-                a_d = sum(float(x["px"]) * float(x["sz"]) for x in asks[:5])
-                self.sol_perp_l2_obi = round((b_d - a_d) / max(b_d + a_d, 1e-9), 4)
+                result = self.rust_core.evaluate_l2_hft_entry(bids, asks, 0.0, 0)
+                self.sol_perp_l2_obi = result.obi_5
 
     def _check_l2_fillable(self, coin: str, is_buy: bool, notional_usd: float) -> Dict[str, Any]:
         book = self.live_l2_books.get(coin)
         if not book:
-            return {"fillable": True, "vwap_px": self.live_mids.get(coin, 0.0), "depth_10bps": 50000.0}
+            return {"fillable": False, "vwap_px": 0.0, "depth_10bps": 0.0}
         levels = book.get("levels") or [[], []]
         bids, asks = levels[0] or [], levels[1] or []
         if not bids or not asks:
             return {"fillable": False, "vwap_px": 0.0, "depth_10bps": 0.0}
 
-        best_bid = float(bids[0]["px"])
-        best_ask = float(asks[0]["px"])
-        best_bid_sz = float(bids[0]["sz"])
-        best_ask_sz = float(asks[0]["sz"])
-        mid = (best_bid + best_ask) / 2.0
-        side_lvls = asks if is_buy else bids
-
-        bid_depth_10bps = 0.0
-        for lvl in bids:
-            px, sz = float(lvl["px"]), float(lvl["sz"])
-            if ((mid - px) / mid) * 10000.0 <= 10.0:
-                bid_depth_10bps += px * sz
-
-        ask_depth_10bps = 0.0
-        for lvl in asks:
-            px, sz = float(lvl["px"]), float(lvl["sz"])
-            if ((px - mid) / mid) * 10000.0 <= 10.0:
-                ask_depth_10bps += px * sz
-
-        depth_10bps = ask_depth_10bps if is_buy else bid_depth_10bps
-        side_sign = 1 if is_buy else -1
-        micro_eval = self.rust_core.evaluate_l2_microstructure(
-            bid_depth_10bps=bid_depth_10bps,
-            ask_depth_10bps=ask_depth_10bps,
-            best_bid=best_bid,
-            best_ask=best_ask,
-            best_bid_sz=best_bid_sz,
-            best_ask_sz=best_ask_sz,
-            side_sign=side_sign,
-        )
-        if not micro_eval["allow_resting_limit_fill"]:
-            return {
-                "fillable": False,
-                "vwap_px": 0.0,
-                "depth_10bps": round(depth_10bps, 2),
-                "obi": micro_eval["obi"],
-                "aligned_obi": micro_eval["aligned_obi"],
-                "micro_px": micro_eval["micro_px"],
-                "execution_score": micro_eval["execution_score"],
-                "reason": "BLOCKED_TOXIC_OPPOSING_OBI",
-            }
-
-        rem = notional_usd
-        cost = 0.0
-        coins = 0.0
-        for lvl in side_lvls:
-            px, sz = float(lvl["px"]), float(lvl["sz"])
-            take = min(rem, px * sz)
-            cost += take
-            coins += take / px
-            rem -= take
-            if rem <= 1e-4:
-                break
-
-        if rem > 1.0 or coins <= 0:
-            return {"fillable": False, "vwap_px": 0.0, "depth_10bps": depth_10bps}
-
-        vwap = cost / coins
-        slip_bps = (abs(vwap - mid) / mid) * 10000.0
-        return {
-            "fillable": depth_10bps >= 15000.0 and slip_bps <= 10.0 and micro_eval["allow_resting_limit_fill"],
-            "vwap_px": round(vwap, 6),
-            "depth_10bps": round(depth_10bps, 2),
-            "slip_bps": round(slip_bps, 2),
-            "obi": micro_eval["obi"],
-            "aligned_obi": micro_eval["aligned_obi"],
-            "micro_px": micro_eval["micro_px"],
-            "execution_score": micro_eval["execution_score"],
-            "priority_boost": micro_eval["priority_boost"],
-        }
+        import ctypes
+        def array(levels, key):
+            return (ctypes.c_double * len(levels))(*(float(x[key]) for x in levels))
+        result = self.rust_core.lib.rust_walk_l2_book(
+            int(is_buy), notional_usd, array(bids, "px"), array(bids, "sz"), len(bids),
+            array(asks, "px"), array(asks, "sz"), len(asks), 10.0, 15000.0, 0.0, 0.0)
+        return {"fillable": bool(result.fillable), "vwap_px": result.raw_vwap_px,
+                "depth_10bps": result.opposing_depth_10bps_usd, "slip_bps": result.slippage_bps,
+                "obi": result.obi, "aligned_obi": result.aligned_obi,
+                "micro_px": result.micro_px, "execution_score": result.execution_score}
 
     def _refresh_spot_prices_on_push(self, state: Dict[str, Any]) -> bool:
         """
@@ -483,7 +351,7 @@ class MultiChainPushStreamer:
         spot_positions = state.get("spot_positions") or {}
         hft_positions = state.get("hft_positions") or {}
         spot_limits = state.get("spot_resting_limit_orders") or {}
-        balances = state.get("balances") or {}
+        balances = state.setdefault("balances", {})
         addrs = (
             list(spot_positions.keys())
             + [k for k, v in hft_positions.items() if v.get("scalp_type") != "L2_OFI_SCALP" and not str(k).startswith("L2:")]
@@ -669,9 +537,9 @@ class MultiChainPushStreamer:
         if trigger_spot_check:
             changed = self._refresh_spot_prices_on_push(state) or changed
 
-        perp_positions = state.get("perp_positions") or {}
-        resting_limits = state.get("perp_resting_limit_orders") or {}
-        balances = state.get("balances") or {}
+        perp_positions = state.setdefault("perp_positions", {})
+        resting_limits = state.setdefault("perp_resting_limit_orders", {})
+        balances = state.setdefault("balances", {})
 
         for coin, pos in list(perp_positions.items()):
             if coin not in self.live_mids:
@@ -684,78 +552,47 @@ class MultiChainPushStreamer:
             entry_px = float(pos["entry_px"])
             lev = float(pos["leverage"])
             margin_usd = float(pos["margin_usd"])
-            price_chg_pct = ((mark_px - entry_px) / max(entry_px, 1e-9)) * direction
-            margin_roi = price_chg_pct * lev
-            pos["unrealized_pnl_usd"] = round(margin_usd * margin_roi, 2)
-            pos["margin_roi_pct"] = round(margin_roi * 100.0, 2)
+            opened = float(pos.get("opened_at_epoch") or now)
+            if "opened_at_epoch" not in pos and pos.get("opened_at"):
+                import calendar
+                try:
+                    opened = calendar.timegm(time.strptime(pos["opened_at"], "%Y-%m-%dT%H:%M:%SZ"))
+                except (ValueError, TypeError):
+                    pass
+            result = self.rust_core.lib.rust_evaluate_perp_tick(
+                int(direction), entry_px, mark_px, float(pos.get("peak_favor_px") or entry_px),
+                float(pos.get("stop_loss_px") or 0.0), float(pos.get("tp1_50pct_at_2_2_atr_px") or 0.0),
+                float(pos.get("breakeven_ratchet_at_0_3_atr_px") or 0.0), float(pos.get("take_profit_px") or 0.0),
+                margin_usd, lev, float(pos.get("hourly_atr_14_pct") or 0.90),
+                int(bool(pos.get("tp1_triggered"))), int(bool(pos.get("step1_1_3_atr_ratchet_triggered"))),
+                max(0.0, now - opened) / 3600.0, 4.5, 0.0)
+            pos.update(unrealized_pnl_usd=result.unrealized_pnl_usd, margin_roi_pct=result.margin_roi_pct,
+                       peak_favor_px=result.peak_favor_px, peak_favor_atr_mult=result.peak_favor_atr_mult,
+                       current_atr_mult=result.current_atr_mult, stop_loss_px=result.new_stop_loss_px)
             changed = True
-
-            tp1_px = pos.get("tp1_50pct_at_2_2_atr_px")
-            atr_abs = (
-                abs(float(tp1_px) - entry_px) / 2.2
-                if tp1_px
-                else entry_px * (float(pos.get("hourly_atr_14_pct") or 0.90) / 100.0)
-            )
-            atr_abs = max(atr_abs, entry_px * 0.002)
-
-            prev_peak_favor = float(pos.get("peak_favor_px") or entry_px)
-            peak_favor_px = max(prev_peak_favor, mark_px) if pos["side"] == "LONG" else min(prev_peak_favor, mark_px)
-            pos["peak_favor_px"] = round(peak_favor_px, 6)
-            peak_atr_mult = ((peak_favor_px - entry_px) * direction) / atr_abs
-            current_atr_mult = ((mark_px - entry_px) * direction) / atr_abs
-            pos["peak_favor_atr_mult"] = round(peak_atr_mult, 2)
-            pos["current_atr_mult"] = round(current_atr_mult, 2)
-
-            # V5.2 Upgrade B (Part 1): Pre-TP1 +1.3x ATR Step Ratchet (-2.8x ATR -> -0.8x ATR, cutting tail risk by 71%)
-            if peak_atr_mult >= 1.3 and not pos.get("tp1_triggered"):
-                step1_sl_px = round(entry_px - direction * (0.8 * atr_abs), 6)
-                cur_sl = float(pos.get("stop_loss_px") or step1_sl_px)
-                pos["stop_loss_px"] = round(max(cur_sl, step1_sl_px) if pos["side"] == "LONG" else min(cur_sl, step1_sl_px), 6)
+            if result.action_code == 1:
                 pos["step1_1_3_atr_ratchet_triggered"] = True
-                pos["step1_sl_0_8_atr_px"] = step1_sl_px
-
-            if tp1_px and not pos.get("tp1_triggered"):
-                hit_tp1 = (mark_px >= float(tp1_px)) if pos["side"] == "LONG" else (mark_px <= float(tp1_px))
-                if hit_tp1:
+                pos["step1_sl_0_8_atr_px"] = result.new_stop_loss_px
+            if result.action_code >= 2:
+                if result.action_code == 2:
                     pos["tp1_triggered"] = True
-                    trim_margin = round(margin_usd * 0.50, 2)
-                    trim_notional = round(float(pos.get("notional_usd") or (margin_usd * lev)) * 0.50, 2)
-                    tp1_fee_usd = round(trim_notional * 0.00045, 2)  # 4.5 bps HL Perp Taker Fee
-                    gross_trim_pnl = round(pos["unrealized_pnl_usd"] * 0.50, 2)
-                    trim_pnl = round(gross_trim_pnl - tp1_fee_usd, 2)
-                    pos["fees_paid_usd"] = round(float(pos.get("fees_paid_usd") or 0.0) + tp1_fee_usd, 2)
-                    pos["margin_usd"] = round(margin_usd - trim_margin, 2)
-                    pos["notional_usd"] = round(pos["margin_usd"] * lev, 2)
-                    pos["size_coins"] = round(pos["notional_usd"] / mark_px, 6)
-                    pos["unrealized_pnl_usd"] = round(pos["unrealized_pnl_usd"] - gross_trim_pnl, 2)
-                    if pos.get("breakeven_ratchet_at_0_3_atr_px"):
-                        pos["stop_loss_px"] = pos["breakeven_ratchet_at_0_3_atr_px"]
-                    balances["perp_cash_usd"] = round(balances.get("perp_cash_usd", 0.0) + trim_margin + trim_pnl, 2)
-                    balances["perp_margin_used_usd"] = round(max(0.0, balances.get("perp_margin_used_usd", 0.0) - trim_margin), 2)
-                    balances["realized_pnl_usd"] = round(balances.get("realized_pnl_usd", 0.0) + trim_pnl, 2)
-                    state.setdefault("trade_log", []).append({
-                        "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-                        "mode": state.get("mode", "PAPER"),
-                        "engine": "WS_SUBSECOND_STREAM_P7",
-                        "action": "WS_TP1_50PCT_RATCHET_LOCK",
-                        "coin": coin,
-                        "mark_px": mark_px,
-                        "gross_pnl_usd": gross_trim_pnl,
-                        "fee_paid_usd": tp1_fee_usd,
-                        "realized_pnl_usd": trim_pnl,
-                    })
-
-            # V5.2 Upgrade B (Part 2): Post-TP1 Continuous Stepped Runner Trail (0.85x ATR at >=3.8x ATR, else 1.4x ATR)
-            if pos.get("tp1_triggered"):
-                trail_mult = 0.85 if peak_atr_mult >= 3.8 else 1.4
-                trail_sl_px = round(peak_favor_px - direction * (trail_mult * atr_abs), 6)
-                be_px = float(pos.get("breakeven_ratchet_at_0_3_atr_px") or (entry_px + direction * 0.3 * atr_abs))
-                cur_sl = float(pos.get("stop_loss_px") or be_px)
-                if pos["side"] == "LONG":
-                    pos["stop_loss_px"] = round(max(cur_sl, be_px, trail_sl_px), 6)
+                    pos.update(margin_usd=result.new_margin_usd, notional_usd=result.new_notional_usd,
+                               size_coins=result.new_size_coins)
+                    released_margin = margin_usd - result.new_margin_usd
                 else:
-                    pos["stop_loss_px"] = round(min(cur_sl, be_px, trail_sl_px), 6)
-                pos["runner_trail_sl_px"] = trail_sl_px
+                    released_margin = margin_usd
+                    perp_positions.pop(coin, None)
+                pos["fees_paid_usd"] = round(float(pos.get("fees_paid_usd") or 0.0) + result.fee_paid_usd, 2)
+                balances["perp_cash_usd"] = round(balances.get("perp_cash_usd", 0.0) + result.cash_returned_usd, 2)
+                balances["perp_margin_used_usd"] = round(max(0.0, balances.get("perp_margin_used_usd", 0.0) - released_margin), 2)
+                balances["realized_pnl_usd"] = round(balances.get("realized_pnl_usd", 0.0) + result.net_realized_pnl_usd, 2)
+                state.setdefault("trade_log", []).append({
+                    "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                    "mode": state.get("mode", "PAPER"), "engine": "WS_SUBSECOND_STREAM_P7",
+                    "action": {2: "WS_TP1_50PCT_RATCHET_LOCK", 3: "WS_CLOSE_SL", 4: "WS_CLOSE_TP2", 5: "WS_CLOSE_STALE"}[result.action_code],
+                    "coin": coin, "mark_px": mark_px, "gross_pnl_usd": result.gross_realized_pnl_usd,
+                    "fee_paid_usd": result.fee_paid_usd, "realized_pnl_usd": result.net_realized_pnl_usd,
+                })
 
         import calendar
         cooldowns = state.setdefault("canceled_limit_cooldowns", {})
@@ -780,37 +617,25 @@ class MultiChainPushStreamer:
                     q_ep = now - 7200.0
                 lim["queued_at_epoch"] = q_ep
             lim["age_minutes"] = round((now - q_ep) / 60.0, 1)
-            lim["expires_in_minutes"] = round(max(0.0, (5400.0 - (now - q_ep)) / 60.0), 1)
-            if (now - q_ep) >= 5400.0:  # 90-minute TTL expired
+            decision = self.rust_core.lib.rust_evaluate_perp_limit(
+                int(direction), limit_px, mark_px, float(lim.get("best_favorable_px_seen") or mark_px),
+                float(lim.get("tp1_50pct_at_2_2_atr_px") or 0.0), now - q_ep, 5400.0, 0.022, 0.005,
+                float(lim["margin_usd"]), float(lim["volatility_scaled_leverage"]), 1.5)
+            lim["expires_in_minutes"] = decision.expires_in_minutes
+            lim["best_favorable_px_seen"] = decision.best_favorable_px
+            changed = True
+            if decision.action_code < 0:
                 resting_limits.pop(coin, None)
                 cooldowns[f"{coin}:{side}"] = now + 21600.0
-                changed = True
                 continue
-
-            prev_best = float(lim.get("best_favorable_px_seen") or mark_px)
-            best_fav = max(prev_best, mark_px) if side == "LONG" else min(prev_best, mark_px)
-            lim["best_favorable_px_seen"] = best_fav
-            runaway_pct = ((best_fav - limit_px) / max(limit_px, 1e-9)) * direction
-            tp1_px = float(lim.get("tp1_50pct_at_2_2_atr_px") or 0.0)
-            hit_tp1_without_fill = (
-                (best_fav >= tp1_px) if (tp1_px > 0 and side == "LONG")
-                else ((best_fav <= tp1_px) if (tp1_px > 0 and side == "SHORT") else False)
-            )
-            if runaway_pct >= 0.022 or hit_tp1_without_fill:
-                resting_limits.pop(coin, None)
-                cooldowns[f"{coin}:{side}"] = now + 21600.0
-                changed = True
-                continue
-
-            crossed = (mark_px <= limit_px) if side == "LONG" else (mark_px >= limit_px)
-            if crossed and balances.get("perp_cash_usd", 0.0) - float(lim["margin_usd"]) >= 300.0:
+            if decision.action_code == 1 and balances.get("perp_cash_usd", 0.0) - float(lim["margin_usd"]) >= 300.0:
                 notional = float(lim["margin_usd"]) * float(lim["volatility_scaled_leverage"])
                 l2_res = self._check_l2_fillable(coin, is_buy=(side == "LONG"), notional_usd=notional)
-                if l2_res["fillable"]:
-                    fill_px = l2_res["vwap_px"] or limit_px
+                if l2_res["fillable"] and ((l2_res["vwap_px"] or limit_px) - limit_px) * direction <= 0:
+                    fill_px = limit_px
                     margin_u = float(lim["margin_usd"])
                     lev = float(lim["volatility_scaled_leverage"])
-                    maker_fee_usd = round((margin_u * lev) * 0.00015, 2)  # 1.5 bps HL Maker Limit Fee
+                    maker_fee_usd = decision.maker_fee_usd
                     perp_positions[coin] = {
                         "sleeve": "SLEEVE_2_PERP_P6_ENSEMBLE",
                         "strategy_id": "P7_WS_SUBSECOND_LIMIT_FILL",
@@ -819,7 +644,7 @@ class MultiChainPushStreamer:
                         "execution_mode": "WS_L2_VERIFIED_PULLBACK_LIMIT_FILL",
                         "entry_px": fill_px,
                         "mark_px": mark_px,
-                        "size_coins": round((margin_u * lev) / fill_px, 6),
+                        "size_coins": decision.size_coins,
                         "margin_usd": margin_u,
                         "leverage": lev,
                         "notional_usd": round(margin_u * lev, 2),
@@ -953,18 +778,13 @@ class MultiChainPushStreamer:
                                 lvls = data.get("levels") or [[], []]
                                 bids, asks = (lvls[0] or [])[:5], (lvls[1] or [])[:5]
                                 if bids and asks:
-                                    b_px, a_px = float(bids[0]["px"]), float(asks[0]["px"])
-                                    if b_px > 0.0 and a_px > 0.0:
-                                        mid_c = 0.5 * (b_px + a_px)
-                                        self.live_mids[c] = mid_c
-                                        b_u = sum(float(x["px"]) * float(x["sz"]) for x in bids)
-                                        a_u = sum(float(x["px"]) * float(x["sz"]) for x in asks)
-                                        if (b_u + a_u) > 0.0:
-                                            obi_c = (b_u - a_u) / (b_u + a_u)
-                                            h_arr = self.hft_l2_history.setdefault(c, [])
-                                            h_arr.append((now_ws, mid_c, obi_c))
-                                            if len(h_arr) > 80:
-                                                self.hft_l2_history[c] = [x for x in h_arr if (now_ws - x[0]) <= 10.0]
+                                    result = self.rust_core.evaluate_l2_hft_entry(bids, asks, 0.0, 0)
+                                    if result.mid > 0.0:
+                                        self.live_mids[c] = result.mid
+                                        h_arr = self.hft_l2_history.setdefault(c, [])
+                                        h_arr.append((now_ws, result.mid, result.obi_5))
+                                        if len(h_arr) > 80:
+                                            self.hft_l2_history[c] = [x for x in h_arr if (now_ws - x[0]) <= 10.0]
                                 self._process_realtime_tick(trigger_spot_check=False)
                         elif ch == "userFills":
                             if not data.get("isSnapshot"):

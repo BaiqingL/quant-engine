@@ -154,3 +154,32 @@ pub extern "C" fn rust_io_uring_write_state(
 ) -> i64 {
     io_uring_writer::write_state_atomic(path_ptr, path_len, data_ptr, data_len)
 }
+
+pub mod solana_oracle;
+// Pointer contracts: callers supply readable buffers for len bytes for the duration
+// of each call. Null and excessive lengths fail closed before slice construction.
+unsafe fn account_slice<'a>(ptr: *const u8, len: usize) -> Option<&'a [u8]> {
+    if ptr.is_null() || len > 10_485_760 { None } else { Some(std::slice::from_raw_parts(ptr,len)) }
+}
+#[no_mangle]
+pub unsafe extern "C" fn rust_decode_solana_pool(ptr: *const u8, len: usize, kind: i32) -> types::SolanaPoolC {
+    account_slice(ptr,len).map(|r| solana_oracle::decode_pool(r,kind)).unwrap_or_default()
+}
+#[no_mangle]
+pub unsafe extern "C" fn rust_decode_solana_token(ptr: *const u8, len: usize, owner: i32, vault: i32) -> types::SolanaTokenC {
+    account_slice(ptr,len).map(|r| solana_oracle::token(r,owner,vault != 0)).unwrap_or_default()
+}
+#[no_mangle]
+pub unsafe extern "C" fn rust_solana_pool_price(ptr: *const u8, len: usize, kind: i32, r0:u64, r1:u64, d0:i32, d1:i32, ti:i32, quote:f64, now:f64) -> types::SolanaPriceC {
+    account_slice(ptr,len).map(|r| solana_oracle::price(r,kind,[r0,r1],[d0,d1],ti,quote,now)).unwrap_or_default()
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn rust_evaluate_l2_hft_entry(bp:*const f64, bs:*const f64, nb:usize, ap:*const f64, az:*const f64, na:usize, old_mid:f64, samples:i32) -> types::L2HftEntryC {
+    if bp.is_null() || bs.is_null() || ap.is_null() || az.is_null() || nb==0 || na==0 || nb>5 || na>5 {return types::L2HftEntryC::default();}
+    hft_engine::evaluate_l2_hft_entry(std::slice::from_raw_parts(bp,nb),std::slice::from_raw_parts(bs,nb),std::slice::from_raw_parts(ap,na),std::slice::from_raw_parts(az,na),old_mid,samples)
+}
+#[no_mangle]
+pub extern "C" fn rust_evaluate_l2_hft_tick(side:i32,entry:f64,price:f64,peak:f64,stop:f64,margin:f64,lev:f64,hold:f64,max_hold:f64,wave:i32,obi:f64) -> types::L2HftTickC {
+    hft_engine::evaluate_l2_hft_tick(side,entry,price,peak,stop,margin,lev,hold,max_hold,wave,obi)
+}

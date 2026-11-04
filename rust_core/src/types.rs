@@ -111,3 +111,24 @@ pub struct DualitySweepResultC {
     pub annual_sweep_yield_usd: f64,
     pub accrued_tick_yield_usd: f64,
 }
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct SolanaPoolC { pub status: i32, pub keys: [[u8;32];4] }
+impl Default for SolanaPoolC { fn default() -> Self { Self {status: -1, keys: [[0;32];4]} } }
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct SolanaTokenC { pub status: i32, pub decimals: i32, pub amount: u64, pub mint: [u8;32] }
+impl Default for SolanaTokenC { fn default() -> Self { Self {status:-1, decimals:0, amount:0, mint:[0;32]} } }
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct SolanaPriceC { pub status: i32, pub price: f64, pub liquidity: f64, pub token_amount: f64, pub quote_amount: f64 }
+impl Default for SolanaPriceC { fn default() -> Self { Self {status:-1, price:0.0, liquidity:0.0, token_amount:0.0, quote_amount:0.0} } }
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct L2HftEntryC { pub action_code: i32, pub mid: f64, pub spread_bps: f64, pub depth_usd: f64, pub obi_5: f64, pub micro_edge_bps: f64, pub vel_8s_bps: f64, pub score: f64, pub entry_fee: f64, pub tp_px: f64, pub sl_px: f64, }
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct L2HftTickC { pub action_code: i32, pub fraction: f64, pub peak_move: f64, pub peak_px: f64, pub gain_pct: f64, pub peak_gain_pct: f64, pub upnl: f64, pub value: f64, pub stop: f64, pub cost_sold: f64, pub fee: f64, pub pnl: f64, pub proceeds: f64, pub remaining: f64, }

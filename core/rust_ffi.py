@@ -139,6 +139,19 @@ class HftTickExitC(ctypes.Structure):
     ]
 
 
+class L2HftEntryC(ctypes.Structure):
+    _fields_ = [("action_code", ctypes.c_int32)] + [(name, ctypes.c_double) for name in ['mid', 'spread_bps', 'depth_usd', 'obi_5', 'micro_edge_bps', 'vel_8s_bps', 'score', 'entry_fee', 'tp_px', 'sl_px']]
+
+class L2HftTickC(ctypes.Structure):
+    _fields_ = [("action_code", ctypes.c_int32)] + [(name, ctypes.c_double) for name in ['fraction', 'peak_move', 'peak_px', 'gain_pct', 'peak_gain_pct', 'upnl', 'value', 'stop', 'cost_sold', 'fee', 'pnl', 'proceeds', 'remaining']]
+
+class SolanaPoolC(ctypes.Structure):
+    _fields_ = [("status", ctypes.c_int32), ("keys", (ctypes.c_ubyte * 32) * 4)]
+class SolanaTokenC(ctypes.Structure):
+    _fields_ = [("status", ctypes.c_int32), ("decimals", ctypes.c_int32), ("amount", ctypes.c_uint64), ("mint", ctypes.c_ubyte * 32)]
+class SolanaPriceC(ctypes.Structure):
+    _fields_ = [("status", ctypes.c_int32)] + [(name, ctypes.c_double) for name in ["price", "liquidity", "token_amount", "quote_amount"]]
+
 class Web3QuantRustCore:
     """Native Rust Execution & Decision Core Bridge (`libweb3_quant_core.so`)."""
 
@@ -228,6 +241,25 @@ class Web3QuantRustCore:
             ctypes.c_char_p, ctypes.c_size_t, ctypes.c_char_p, ctypes.c_size_t,
         ]
         self.lib.rust_io_uring_write_state.restype = ctypes.c_int64
+
+        byte_args = [ctypes.c_char_p, ctypes.c_size_t, ctypes.c_int32]
+        self.lib.rust_decode_solana_pool.argtypes = byte_args
+        self.lib.rust_decode_solana_pool.restype = SolanaPoolC
+        self.lib.rust_decode_solana_token.argtypes = byte_args + [ctypes.c_int32]
+        self.lib.rust_decode_solana_token.restype = SolanaTokenC
+        self.lib.rust_solana_pool_price.argtypes = byte_args + [ctypes.c_uint64]*2 + [ctypes.c_int32]*3 + [ctypes.c_double]*2
+        self.lib.rust_solana_pool_price.restype = SolanaPriceC
+        ptr = ctypes.POINTER(ctypes.c_double)
+        self.lib.rust_evaluate_l2_hft_entry.argtypes = [ptr, ptr, ctypes.c_size_t, ptr, ptr, ctypes.c_size_t, ctypes.c_double, ctypes.c_int32]
+        self.lib.rust_evaluate_l2_hft_entry.restype = L2HftEntryC
+        self.lib.rust_evaluate_l2_hft_tick.argtypes = [ctypes.c_int32] + [ctypes.c_double]*8 + [ctypes.c_int32, ctypes.c_double]
+        self.lib.rust_evaluate_l2_hft_tick.restype = L2HftTickC
+
+    def evaluate_l2_hft_entry(self, bids, asks, old_mid, samples):
+        def array(levels, key):
+            return (ctypes.c_double * len(levels))(*(float(x[key]) for x in levels))
+        bids, asks = bids[:5], asks[:5]
+        return self.lib.rust_evaluate_l2_hft_entry(array(bids, "px"), array(bids, "sz"), len(bids), array(asks, "px"), array(asks, "sz"), len(asks), old_mid, samples)
 
     def io_uring_write_state(self, path: str, raw_bytes: bytes) -> int:
         p_bytes = path.encode("utf-8")
