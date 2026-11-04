@@ -205,8 +205,8 @@ pub fn evaluate_hft_scalp_tick(
 // Five-level notional imbalance with a top-of-book weighted-mid proxy.
 // This preserves the existing strategy; it is not a calibrated Stoikov estimator
 // or the event-based OFI regression from Cont/Kukanov/Stoikov.
-pub fn evaluate_l2_hft_entry(bp: &[f64], bs: &[f64], ap: &[f64], az: &[f64], old_mid: f64, samples: i32) -> crate::types::L2HftEntryC {
-    let mut r = crate::types::L2HftEntryC::default();
+pub fn evaluate_sol_l2_sensor(bp: &[f64], bs: &[f64], ap: &[f64], az: &[f64], old_mid: f64, samples: i32) -> crate::types::SolL2SensorC {
+    let mut r = crate::types::SolL2SensorC::default();
     if bp.is_empty() || ap.is_empty() || bp.len()!=bs.len() || ap.len()!=az.len() { return r; }
     if bp.iter().chain(bs).chain(ap).chain(az).any(|x| !x.is_finite() || *x <= 0.0) || ap[0] <= bp[0] || bp.windows(2).any(|x|x[1]>x[0]) || ap.windows(2).any(|x|x[1]<x[0]) { return r; }
     r.mid = (bp[0]+ap[0])*0.5;
@@ -214,76 +214,12 @@ pub fn evaluate_l2_hft_entry(bp: &[f64], bs: &[f64], ap: &[f64], az: &[f64], old
     let b: f64 = bp.iter().zip(bs).take(5).map(|(p,s)|p*s).sum();
     let a: f64 = ap.iter().zip(az).take(5).map(|(p,s)|p*s).sum();
     r.depth_usd = b+a;
-    if !r.depth_usd.is_finite() || r.depth_usd <= 1000.0 { return crate::types::L2HftEntryC::default(); }
+    if !r.depth_usd.is_finite() || r.depth_usd <= 1000.0 { return crate::types::SolL2SensorC::default(); }
     r.obi_5 = (b-a)/(b+a);
     let micro = (b*ap[0]+a*bp[0])/(b+a);
     r.micro_edge_bps = (micro-r.mid)/r.mid*10000.0;
     if samples >= 2 && old_mid.is_finite() && old_mid > 0.0 { r.vel_8s_bps = (r.mid-old_mid)/old_mid*10000.0; }
-    // Research motivation and explicit calibration assumptions: config.py RESEARCH_NOTES.
-    // Quarter Kelly uses p=(1+|OBI|)/2, even odds; depth cap applies to NOTIONAL.
-    let depth_cap = 0.05 * r.depth_usd / 4.0;
-    let quarter_kelly = 5000.0 * 0.25 * r.obi_5.abs();
-    r.bullet_usd = cents(quarter_kelly.min(depth_cap)).min((depth_cap*100.0).floor()/100.0);
-    r.entry_fee = cents(r.bullet_usd * 4.0 * 0.00015 + 0.02);
-    let dir = if r.obi_5>0.0 {1.0} else {-1.0};
-    r.tp_px = r.mid*(1.0+0.002*dir); r.sl_px=r.mid*(1.0-0.0015*dir);
-    if samples >= 3 && r.spread_bps <= 2.5 && r.depth_usd >= 8000.0 && r.obi_5.abs() >= 0.52 && r.obi_5*r.vel_8s_bps > 0.0 && (2.0..=35.0).contains(&r.vel_8s_bps.abs()) && r.obi_5*r.micro_edge_bps > 0.0 {
-        r.action_code = if dir > 0.0 {1} else {-1};
-        r.score = ((r.obi_5.abs()*65.0+r.vel_8s_bps.abs()*2.5+r.micro_edge_bps.abs()*15.0)*10.0).round()/10.0;
-        r.score=r.score.min(99.9);
-    }
-    r
-}
-fn cents(x:f64)->f64 { (x*100.0).round()/100.0 }
-pub fn evaluate_l2_hft_tick(side:i32, entry:f64, price:f64, prev_peak:f64, stop:f64, margin:f64, lev:f64, hold:f64, max_hold:f64, wave:i32, obi:f64) -> crate::types::L2HftTickC {
-    let mut r=crate::types::L2HftTickC::default();
-    r.action_code=-1;
-    if [entry,price,prev_peak,stop,margin,lev,hold,max_hold,obi].iter().any(|x|!x.is_finite()) || entry<=0.0 || price<=0.0 || margin<=0.0 || lev<=0.0 || hold<0.0 || max_hold<=0.0 || ![-1,1].contains(&side) { return r; }
-    r.action_code=0;
-    let dir=side as f64;
-    let movement=(price-entry)/entry*dir;
-    r.peak_move=prev_peak.max(movement); r.peak_px=entry*(1.0+r.peak_move*dir);
-    r.gain_pct=cents(movement*lev*100.0); r.peak_gain_pct=cents(r.peak_move*lev*100.0);
-    r.upnl=cents(margin*movement*lev); r.value=cents(margin+r.upnl);
-    r.stop=if stop>0.0 {stop} else {entry*(1.0-0.0015*dir)};
-    let tighten=|old:f64, new:f64| if side>0 {old.max(new)} else {old.min(new)};
-    if r.peak_move>=0.001 { r.stop=tighten(r.stop,entry*(1.0+0.00045*dir)); }
-    if wave==0 && movement>=0.002 {r.action_code=1; r.fraction=0.6; r.stop=tighten(r.stop,entry*(1.0+0.0008*dir));}
-    else if wave!=0 && r.peak_move-movement>=0.0007 {r.action_code=2; r.fraction=1.0;}
-    else if hold>=12.0 && movement>=0.0007 && obi*dir<=-0.38 {r.action_code=3;r.fraction=1.0;}
-    else if (price-r.stop)*dir<=0.0 || movement<=-0.0015 || (hold>=max_hold && movement<0.0004) {r.action_code=4;r.fraction=1.0;}
-    r.remaining=margin;
-    if r.fraction>0.0 {
-        r.cost_sold=cents(margin*r.fraction); r.fee=cents(r.cost_sold*lev*0.00015+0.02);
-        r.pnl=cents(cents(r.cost_sold*movement*lev)-r.fee); r.proceeds=cents((r.cost_sold+r.pnl).max(0.0)); r.remaining=cents((margin-r.cost_sold).max(0.0));
-        r.upnl=cents(r.remaining*movement*lev); r.value=cents(r.remaining+r.upnl);
-    }
     r
 }
 
-#[cfg(test)]
-mod l2_tests {
-    use super::*;
-    #[test]
-    fn entry_and_invalid_books() {
-        let r=evaluate_l2_hft_entry(&[99.99;5],&[100.0;5],&[100.01;5],&[10.0;5],99.95,3);
-        assert_eq!(r.action_code,1);assert!(r.bullet_usd > 0.0);assert!(r.bullet_usd*4.0 <= r.depth_usd*0.05);assert_eq!(r.entry_fee,cents(r.bullet_usd*4.0*0.00015+0.02));
-        assert_eq!(evaluate_l2_hft_entry(&[f64::NAN],&[1.0],&[100.0],&[1.0],99.0,3).action_code,0);
-        assert_eq!(evaluate_l2_hft_entry(&[101.0],&[1.0],&[100.0],&[1.0],99.0,3).mid,0.0);
-    }
-    #[test]
-    fn symmetric_exits_and_fees() {
-        for side in [-1,1] {
-            let d=side as f64;
-            let tick=|movement,peak,hold,wave,obi|evaluate_l2_hft_tick(side,100.0,100.0*(1.0+movement*d),peak,0.0,200.0,4.0,hold,180.0,wave,obi);
-            let tp=tick(0.0021,0.0,1.0,0,0.0);
-            assert_eq!(tp.action_code,1);assert_eq!(tp.cost_sold,120.0);assert_eq!(tp.remaining,80.0);assert_eq!(tp.fee,0.09);
-            assert_eq!(tick(0.001,0.0021,2.0,1,0.0).action_code,2);
-            assert_eq!(tick(0.0008,0.0,12.0,0,-0.5*d).action_code,3);
-            assert_eq!(tick(-0.0016,0.0,1.0,0,0.0).action_code,4);
-            assert_eq!(tick(0.0,0.0,180.0,0,0.0).action_code,4);
-            let lock=tick(0.0011,0.0,1.0,0,0.0);
-            assert!((lock.stop-100.0*(1.0+0.00045*d)).abs()<1e-10);
-        }
-    }
-}
+fn cents(x: f64) -> f64 { (x * 100.0).round() / 100.0 }

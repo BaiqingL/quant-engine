@@ -1,81 +1,15 @@
-//! Native Rust Core (`libweb3_quant_core.so`) — Modular FFI Entrypoint.
-//! Organizes trading logic into domain modules:
-//!   - `types`: C-compatible `#[repr(C)]` FFI structs
-//!   - `perp_engine`: Perpetuals entry, tick ratchet, TP1, super-runner trail & resting limit guards
-//!   - `spot_engine`: DEX Spot tick, 25% LP-drain front-runner, multi-tranche TPs & time-stops
-//!   - `orderbook`: 5-level L2 book VWAP walker, OBI micro-price & AMM pool reserve verifier
-//!   - `duality_sweep`: Cross-Pod Upswing/Downswing mode switch & idle cash yield sweep
-//!   - `io_uring_writer`: Persistent thread-local Linux `io_uring` ring & atomic `/dev/shm` rename
 
-pub mod duality_sweep;
 pub mod hft_engine;
 pub mod io_uring_writer;
 pub mod orderbook;
-pub mod perp_engine;
-pub mod spot_engine;
 pub mod types;
 
 use hft_engine::{HftSignalDecisionC, HftTickExitC};
-use types::{
-    AmmFillResultC, DualitySweepResultC, L2WalkResultC, LimitTickResultC, PerpEntryDecisionC,
-    PerpTickResultC, SpotTickResultC,
-};
+use types::{AmmFillResultC, L2WalkResultC};
 
-#[no_mangle]
-pub extern "C" fn rust_evaluate_perp_entry(
-    side_sign: i32, is_tier1_major: i32, mark_px: f64, whale_vwap_px: f64,
-    pf_consensus_ratio: f64, aligned_elites_count: i32, shadow_vaults_aligned: i32,
-    same_side_losers: i32, opp_side_loser_usd: f64, funding_annual_pct: f64,
-    atr_14h_pct: f64, open_interest_usd: f64, volume_24h_usd: f64, base_margin_usd: f64,
-) -> PerpEntryDecisionC {
-    perp_engine::evaluate_perp_entry(
-        side_sign, is_tier1_major, mark_px, whale_vwap_px, pf_consensus_ratio,
-        aligned_elites_count, shadow_vaults_aligned, same_side_losers, opp_side_loser_usd,
-        funding_annual_pct, atr_14h_pct, open_interest_usd, volume_24h_usd, base_margin_usd,
-    )
-}
 
-#[no_mangle]
-pub extern "C" fn rust_evaluate_perp_tick(
-    side_sign: i32, entry_px: f64, mark_px: f64, prev_peak_favor_px: f64,
-    cur_stop_loss_px: f64, tp1_px: f64, breakeven_px: f64, tp2_px: f64,
-    margin_usd: f64, leverage: f64, hourly_atr_pct: f64, tp1_triggered: i32,
-    step1_triggered: i32, hold_hours: f64, taker_fee_bps: f64, latency_drift_bps: f64,
-) -> PerpTickResultC {
-    perp_engine::evaluate_perp_tick(
-        side_sign, entry_px, mark_px, prev_peak_favor_px, cur_stop_loss_px, tp1_px,
-        breakeven_px, tp2_px, margin_usd, leverage, hourly_atr_pct, tp1_triggered,
-        step1_triggered, hold_hours, taker_fee_bps, latency_drift_bps,
-    )
-}
 
-#[no_mangle]
-pub extern "C" fn rust_evaluate_perp_limit(
-    side_sign: i32, limit_px: f64, mark_px: f64, prev_best_favorable_px: f64,
-    tp1_px: f64, age_seconds: f64, ttl_seconds: f64, max_runaway_cancel_pct: f64,
-    max_gap_overshoot_pct: f64, margin_usd: f64, leverage: f64, maker_fee_bps: f64,
-) -> LimitTickResultC {
-    perp_engine::evaluate_perp_limit(
-        side_sign, limit_px, mark_px, prev_best_favorable_px, tp1_px, age_seconds,
-        ttl_seconds, max_runaway_cancel_pct, max_gap_overshoot_pct, margin_usd,
-        leverage, maker_fee_bps,
-    )
-}
 
-#[no_mangle]
-pub extern "C" fn rust_evaluate_spot_tick(
-    is_solana: i32, entry_px: f64, cur_px: f64, prev_peak_px: f64,
-    prev_peak_gain_pct: f64, cur_sl_px: f64, remaining_cost_usd: f64,
-    entry_liquidity_usd: f64, live_liquidity_usd: f64, hold_hours: f64,
-    tp0_triggered: i32, tp1_triggered: i32, tp2_triggered: i32,
-    stage1_5_locked: i32, stage2_locked: i32,
-) -> SpotTickResultC {
-    spot_engine::evaluate_spot_tick(
-        is_solana, entry_px, cur_px, prev_peak_px, prev_peak_gain_pct, cur_sl_px,
-        remaining_cost_usd, entry_liquidity_usd, live_liquidity_usd, hold_hours,
-        tp0_triggered, tp1_triggered, tp2_triggered, stage1_5_locked, stage2_locked,
-    )
-}
 
 #[no_mangle]
 pub extern "C" fn rust_walk_l2_book(
@@ -109,17 +43,6 @@ pub extern "C" fn rust_evaluate_l2_microstructure(
     )
 }
 
-#[no_mangle]
-pub extern "C" fn rust_compute_duality_sweep(
-    short_perps_count: i32, total_perps_count: i32, downswing_trigger_ratio: f64,
-    idle_perp_usd: f64, idle_sol_spot_usd: f64, idle_base_spot_usd: f64,
-    short_perp_notional_usd: f64, dt_hours: f64,
-) -> DualitySweepResultC {
-    duality_sweep::compute_duality_sweep(
-        short_perps_count, total_perps_count, downswing_trigger_ratio, idle_perp_usd,
-        idle_sol_spot_usd, idle_base_spot_usd, short_perp_notional_usd, dt_hours,
-    )
-}
 
 #[no_mangle]
 pub extern "C" fn rust_evaluate_hft_slot0_entry(
@@ -175,11 +98,7 @@ pub unsafe extern "C" fn rust_solana_pool_price(ptr: *const u8, len: usize, kind
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn rust_evaluate_l2_hft_entry(bp:*const f64, bs:*const f64, nb:usize, ap:*const f64, az:*const f64, na:usize, old_mid:f64, samples:i32) -> types::L2HftEntryC {
-    if bp.is_null() || bs.is_null() || ap.is_null() || az.is_null() || nb==0 || na==0 || nb>5 || na>5 {return types::L2HftEntryC::default();}
-    hft_engine::evaluate_l2_hft_entry(std::slice::from_raw_parts(bp,nb),std::slice::from_raw_parts(bs,nb),std::slice::from_raw_parts(ap,na),std::slice::from_raw_parts(az,na),old_mid,samples)
-}
-#[no_mangle]
-pub extern "C" fn rust_evaluate_l2_hft_tick(side:i32,entry:f64,price:f64,peak:f64,stop:f64,margin:f64,lev:f64,hold:f64,max_hold:f64,wave:i32,obi:f64) -> types::L2HftTickC {
-    hft_engine::evaluate_l2_hft_tick(side,entry,price,peak,stop,margin,lev,hold,max_hold,wave,obi)
+pub unsafe extern "C" fn rust_evaluate_sol_l2_sensor(bp:*const f64, bs:*const f64, nb:usize, ap:*const f64, az:*const f64, na:usize, old_mid:f64, samples:i32) -> types::SolL2SensorC {
+    if bp.is_null() || bs.is_null() || ap.is_null() || az.is_null() || nb==0 || na==0 || nb>5 || na>5 {return types::SolL2SensorC::default();}
+    hft_engine::evaluate_sol_l2_sensor(std::slice::from_raw_parts(bp,nb),std::slice::from_raw_parts(bs,nb),std::slice::from_raw_parts(ap,na),std::slice::from_raw_parts(az,na),old_mid,samples)
 }

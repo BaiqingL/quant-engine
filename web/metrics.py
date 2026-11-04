@@ -25,9 +25,6 @@ def generate_prometheus_metrics(summary: Dict[str, Any]) -> str:
 
     total_eq = float(summary.get("total_equity_usd") or 10000.0)
     net_pnl = float(summary.get("net_pnl_usd") or 0.0)
-    btc_eq = float(sc.get("btc_benchmark_equity_usd") or 10000.0)
-    btc_pnl = float(sc.get("btc_benchmark_pnl_usd") or 0.0)
-    alpha_usd = float(sc.get("net_alpha_vs_btc_usd") or (total_eq - btc_eq))
     realized_pnl = float(sc.get("realized_trading_pnl_usd") or b.get("realized_pnl_usd") or 0.0)
     accrued_carry = float(sc.get("accrued_funding_and_carry_usd") or b.get("accrued_funding_and_carry_usd") or 0.0)
     combined_upnl = float(sc.get("combined_unrealized_pnl_usd") or 0.0)
@@ -38,9 +35,6 @@ def generate_prometheus_metrics(summary: Dict[str, Any]) -> str:
     add_metric("q5_portfolio_net_pnl_usd", "Total Portfolio Net PnL in USD", "gauge", [f"q5_portfolio_net_pnl_usd {net_pnl}"])
     add_metric("q5_portfolio_gross_pnl_usd", "Total Portfolio Gross PnL before Fees in USD", "gauge", [f"q5_portfolio_gross_pnl_usd {gross_pnl}"])
     add_metric("q5_portfolio_total_fees_paid_usd", "Cumulative Fees Paid in USD", "counter", [f"q5_portfolio_total_fees_paid_usd {total_fees_paid}"])
-    add_metric("q5_benchmark_btc_hold_equity_usd", "Benchmark $10k BTC Hold Equity in USD", "gauge", [f"q5_benchmark_btc_hold_equity_usd {btc_eq}"])
-    add_metric("q5_benchmark_btc_hold_pnl_usd", "Benchmark $10k BTC Hold PnL in USD", "gauge", [f"q5_benchmark_btc_hold_pnl_usd {btc_pnl}"])
-    add_metric("q5_portfolio_net_alpha_vs_btc_usd", "Net Alpha vs Holding $10k BTC in USD", "gauge", [f"q5_portfolio_net_alpha_vs_btc_usd {alpha_usd}"])
     add_metric("q5_realized_trading_pnl_usd", "Cumulative Realized Trading PnL in USD", "gauge", [f"q5_realized_trading_pnl_usd {realized_pnl}"])
     add_metric("q5_combined_unrealized_pnl_usd", "Combined Open Unrealized PnL in USD", "gauge", [f"q5_combined_unrealized_pnl_usd {combined_upnl}"])
     add_metric("q5_accrued_funding_and_carry_usd", "Cumulative Accrued Carry Yield in USD", "counter", [f"q5_accrued_funding_and_carry_usd {accrued_carry}"])
@@ -95,45 +89,6 @@ def generate_prometheus_metrics(summary: Dict[str, Any]) -> str:
             for p in pods
         ])
 
-    perps = summary.get("perp_positions") or []
-    add_metric("q5_perp_position_upnl_usd", "Open Perp Position Unrealized PnL in USD", "gauge", [
-        f'q5_perp_position_upnl_usd{{coin="{_clean_label(p.get("coin"))}",side="{_clean_label(p.get("side"))}"}} {float(p.get("unrealized_pnl_usd") or 0.0)}'
-        for p in perps
-    ])
-    add_metric("q5_perp_position_roi_pct", "Open Perp Position Margin ROI Percentage", "gauge", [
-        f'q5_perp_position_roi_pct{{coin="{_clean_label(p.get("coin"))}",side="{_clean_label(p.get("side"))}"}} {float(p.get("margin_roi_pct") or 0.0)}'
-        for p in perps
-    ])
-    add_metric("q5_perp_position_notional_usd", "Open Perp Position Notional Size in USD", "gauge", [
-        f'q5_perp_position_notional_usd{{coin="{_clean_label(p.get("coin"))}",side="{_clean_label(p.get("side"))}"}} {float(p.get("notional_usd") or 0.0)}'
-        for p in perps
-    ])
-
-    perp_lims = summary.get("perp_resting_limit_orders") or []
-    add_metric("q5_perp_resting_limit_dist_pct", "Distance (%) from Mark Price to Resting Pullback Limit", "gauge", [
-        f'q5_perp_resting_limit_dist_pct{{coin="{_clean_label(l.get("coin"))}",side="{_clean_label(l.get("side"))}"}} '
-        f'{round(abs(float(l.get("limit_px") or 0.0) - float(l.get("current_mark_px") or 1.0)) / max(float(l.get("current_mark_px") or 1.0), 1e-9) * 100.0, 3)}'
-        for l in perp_lims
-    ])
-
-    spots = summary.get("spot_positions") or []
-    add_metric("q5_spot_position_gain_pct", "Open Spot Position Gain Percentage", "gauge", [
-        f'q5_spot_position_gain_pct{{symbol="{_clean_label(s.get("symbol"))}",chain="{_clean_label(s.get("chain"))}"}} {float(s.get("gain_pct") or 0.0)}'
-        for s in spots
-    ])
-    add_metric("q5_spot_position_peak_gain_pct", "Open Spot Position Peak Gain Percentage", "gauge", [
-        f'q5_spot_position_peak_gain_pct{{symbol="{_clean_label(s.get("symbol"))}",chain="{_clean_label(s.get("chain"))}"}} {float(s.get("peak_gain_pct") or 0.0)}'
-        for s in spots
-    ])
-    add_metric("q5_spot_position_upnl_usd", "Open Spot Position Unrealized PnL in USD", "gauge", [
-        f'q5_spot_position_upnl_usd{{symbol="{_clean_label(s.get("symbol"))}",chain="{_clean_label(s.get("chain"))}"}} {float(s.get("unrealized_pnl_usd") or 0.0)}'
-        for s in spots
-    ])
-    add_metric("q5_spot_position_hold_hours", "Open Spot Position Hold Duration in Hours", "gauge", [
-        f'q5_spot_position_hold_hours{{symbol="{_clean_label(s.get("symbol"))}",chain="{_clean_label(s.get("chain"))}"}} {float(s.get("hold_hours") or 0.0)}'
-        for s in spots
-    ])
-
     hfts = summary.get("hft_positions") or []
     add_metric("q5_hft_position_upnl_usd", "Open Solana HFT Position Unrealized PnL in USD", "gauge", [
         f'q5_hft_position_upnl_usd{{symbol="{_clean_label(h.get("symbol"))}"}} {float(h.get("unrealized_pnl_usd") or 0.0)}'
@@ -148,7 +103,6 @@ def generate_prometheus_metrics(summary: Dict[str, Any]) -> str:
     add_metric("q5_idle_cash_swept_usd", "Idle Cash Swept by Protocol in USD", "gauge", [
         f'q5_idle_cash_swept_usd{{protocol="kamino_usdc"}} {float(brk.get("kamino_usdc_8_45_apy_usd") or 0.0)}',
         f'q5_idle_cash_swept_usd{{protocol="jitosol"}} {float(brk.get("jitosol_4_86_apy_usd") or 0.0)}',
-        f'q5_idle_cash_swept_usd{{protocol="hl_carry"}} {float(brk.get("hl_spot_perp_carry_7_30_apr_usd") or 0.0)}',
     ])
 
     add_metric("q5_trades_executed_total", "Total Cumulative Trades", "counter", [
@@ -158,10 +112,8 @@ def generate_prometheus_metrics(summary: Dict[str, Any]) -> str:
         f"q5_ws_events_per_second {float(ws.get('events_per_second') or 20.0)}"
     ])
     add_metric("q5_ws_events_received_total", "Cumulative WebSocket Events by Channel", "counter", [
-        f'q5_ws_events_received_total{{channel="hl_allMids"}} {int(ws.get("mids_ticks_received") or 0)}',
         f'q5_ws_events_received_total{{channel="hl_l2Book"}} {int(ws.get("l2_book_updates_received") or 0)}',
         f'q5_ws_events_received_total{{channel="solana_helius"}} {int(ws.get("solana_slot_events_pushed") or 0)}',
-        f'q5_ws_events_received_total{{channel="base_l2"}} {int(ws.get("base_block_events_pushed") or 0)}',
     ])
 
     http_lats = ws.get("http_keepalive_latency_ms") or {}

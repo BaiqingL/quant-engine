@@ -87,10 +87,6 @@ class ReadinessTest(unittest.TestCase):
     def test_native_rejects_nonfinite_and_nonpositive_inputs(self):
         lib = Web3QuantRustCore().lib
         cases = [
-            ('perp_entry', [1, 1, 100., 100., .9, 3, 1, 0, 0., 0., .01, 20e6, 10e6, 200.], [2, 3, 10, 11, 12, 13]),
-            ('perp_tick', [1, 100., 100., 100., 95., 105., 101., 110., 200., 4., .9, 0, 0, 0., 4.5, 0.], [1, 2, 3, 8, 9, 10]),
-            ('perp_limit', [1, 100., 101., 101., 105., 0., 4500., .02, .005, 200., 4., 1.5], [1, 2, 3, 6, 7, 8, 9, 10]),
-            ('spot_tick', [1, 100., 100., 100., 0., 0., 150., 150000., 150000., 0., 0, 0, 0, 0, 0], [1, 2, 3, 6, 7, 8]),
             ('hft_scalp_tick', [100., 100., 100., 0., 150., 150000., 0., 900., 0, 0., 0.], [0, 1, 2, 4, 5, 7]),
         ]
         for name, args, positive in cases:
@@ -113,29 +109,6 @@ class ReadinessTest(unittest.TestCase):
                     bad[index] = value
                     self.assertEqual(fn(*bad).action_code, -9, (name, index, value))
 
-    def test_prefetch_does_not_hold_portfolio_lock(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            engine = CopyTradingEngine(state_path=str(Path(tmp) / 'state.json'))
-            def assert_unlocked(*args, **kwargs):
-                with portfolio_lock(engine.state_path, blocking=False) as acquired:
-                    self.assertTrue(acquired)
-                return {}
-            engine.fetch_hl_all_mids = Mock(side_effect=assert_unlocked)
-            engine.fetch_dexscreener_live_tape = Mock(side_effect=assert_unlocked)
-            engine.security_shield.verify_token = Mock(side_effect=assert_unlocked)
-            engine.fill_verifier.fetch_hl_l2_book = Mock(side_effect=assert_unlocked)
-            data = {'dex_markets': {'solana_breakout_tokens': [{'token_address':'mint', 'chain':'solana'}]},
-                    'strategy_p6_perp_ensemble': {'immediate_actionable_orders':[{'coin':'SOL'}]}}
-            engine._sync_perp_positions = Mock()
-            engine._sync_spot_positions = Mock()
-            engine._sync_hft_scalp_positions = Mock()
-            engine.sync_perp_positions(data)
-            engine.sync_spot_positions(data)
-            engine.sync_hft_scalp_positions(data)
-            engine.fetch_hl_all_mids.assert_called_once()
-            self.assertEqual(engine.fetch_dexscreener_live_tape.call_count, 2)
-            self.assertEqual(engine.security_shield.verify_token.call_count, 2)
-            engine.fill_verifier.fetch_hl_l2_book.assert_called_once_with('SOL')
 
 
 class RealtimeLatencyTest(unittest.IsolatedAsyncioTestCase):
@@ -179,7 +152,7 @@ class RealtimeLatencyTest(unittest.IsolatedAsyncioTestCase):
                 with portfolio_lock(streamer.state_path, blocking=False) as acquired:
                     self.assertTrue(acquired)
                 return {}, {}
-            streamer._fetch_spot_prices = fetch
+            streamer._fetch_pool_prices = fetch
             streamer._apply_realtime_tick = Mock()
             await asyncio.to_thread(streamer._process_realtime_tick, True)
             streamer._apply_realtime_tick.assert_called_once_with(({}, {}))

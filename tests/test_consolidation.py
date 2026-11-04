@@ -69,7 +69,7 @@ class TapeMergeTest(unittest.TestCase):
         self.engine = CopyTradingEngine.__new__(CopyTradingEngine)
         self.engine.state = {}
         self.engine._known_solana_items = {'Token': {'token_address': 'Token', 'pool_address': 'Pool'}}
-        self.engine.fetch_hl_all_mids = Mock(return_value={'SOL': 150})
+        self.engine.fetch_sol_sensor_mid = Mock(return_value=150)
         self.live = dict(price_usd=2, liquidity_usd=200000, pool_address='Pool',
                          m5_chg_pct=0, h1_chg_pct=0, m5_buys=0, m5_sells=0,
                          m5_bs_ratio=1, h1_bs_ratio=1, observed_window_seconds=0)
@@ -129,13 +129,13 @@ class StatePublicationTest(unittest.TestCase):
                          'base_block_events', 'whale_fills_received', 'latest_solana_slot', 'latest_base_block'):
                 setattr(streamer, name, 0)
             def update(state):
-                state['balances']['perp_cash_usd'] = 123
+                state['balances']['hft_cash_usd'] = 123
                 return True
-            streamer._evaluate_subsecond_l2_obi_hft = update
+            streamer._refresh_hft_prices_on_push = lambda state, prices: update(state)
             with patch.object(state_store, 'DEFAULT_STATE_PATH', str(disk)), patch.object(state_store, 'SHM_STATE_PATH', str(mirror)), patch('network.ws_streamer.orjson', None), patch('network.ws_streamer.json.dumps', side_effect=OSError('optional book telemetry unavailable')):
-                streamer._process_realtime_tick()
+                streamer._apply_realtime_tick(({}, {}))
             result = json.loads(disk.read_text())
-            self.assertEqual(result['balances']['perp_cash_usd'], 123)
+            self.assertEqual(result['balances']['hft_cash_usd'], 123)
             self.assertNotEqual(result['updated_at'], 'old')
             self.assertEqual(disk.read_bytes(), mirror.read_bytes())
 

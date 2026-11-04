@@ -1,13 +1,4 @@
-"""
-Unified Master Runtime (`web3-quant.service`) for the Dual-Engine Upswing / Downswing Trading System.
-Runs the entire stack inside a single managed service:
-  1. In-Process HTTP Server Thread (`127.0.0.1:8080`): Serves Web UI (/sleeves),
-     /api/v5/status, and Prometheus /metrics exporter.
-  2. In-Process uvloop Coroutine 1: 3-Chain Sub-Second Push WebSocket Streamer
-     (Hyperliquid L1 + Solana Helius + Base L2 + Telegram @defi_quant_bot command listener).
-  3. In-Process uvloop Coroutine 2: Dual-Engine Discovery & Portfolio Sync Loop (every 45s).
-  4. Supervised Child Subprocess: Freqtrade + FreqUI Candlestick Terminal (`127.0.0.1:8081`).
-"""
+"""Solana DEX HFT supervisor: discovery, pool execution, push streaming and dashboard."""
 
 import asyncio
 import json
@@ -35,8 +26,6 @@ def write_live_status_markdown(summary: Dict[str, Any], report_path: str) -> Non
     lines = [
         f"# Quantum V{summary.get('version', '6.0')} — {summary.get('architecture', '')}",
         f"- **Total Equity:** `${summary.get('total_equity_usd', 10000.0):,.2f}` (`${summary.get('net_pnl_usd', 0.0):+,.2f}` Net PnL | `-${summary.get('total_fees_paid_usd', 0.0):,.2f}` Fees)",
-        f"- **Open Perp Positions (`P8`):** `{summary.get('open_perp_positions_count', 0)}`",
-        f"- **Open Spot Positions (`S8`):** `{summary.get('open_spot_positions_count', 0)}`",
         "",
         "## Active Strategy Pods",
     ]
@@ -53,13 +42,12 @@ def write_live_status_markdown(summary: Dict[str, Any], report_path: str) -> Non
 
 
 class Web3QuantSupervisor:
-    def __init__(self, sync_interval: int = 45) -> None:
+    def __init__(self, sync_interval: int = 15) -> None:
         self.sync_interval = sync_interval
         self.cfg = AppConfig()
         self.discovery_engine = AutoDiscoveryEngine(self.cfg)
         self.copy_engine = CopyTradingEngine(state_path="data/portfolio_state.json", config=self.cfg)
         self.ws_streamer = MultiChainPushStreamer(state_path="data/portfolio_state.json")
-        self.freqtrade_proc: Optional[subprocess.Popen] = None
         self.stop_event = asyncio.Event()
 
     def start_dashboard_thread(self) -> None:
@@ -73,35 +61,7 @@ class Web3QuantSupervisor:
         )
         t.start()
 
-    def start_freqtrade_subprocess(self) -> None:
-        ft_bin = "/opt/freqtrade-venv/bin/freqtrade"
-        ft_cfg = "/opt/freqtrade/user_data/config.json"
-        if not (os.path.exists(ft_bin) and os.path.exists(ft_cfg)):
-            return
-        cmd = [
-            ft_bin,
-            "trade",
-            "--config", ft_cfg,
-            "--strategy", "DualityPerpStrategy",
-            "--strategy-path", "/opt/freqtrade/user_data/strategies",
-            "--db-url", "sqlite:////opt/freqtrade/user_data/tradesv3.dryrun.sqlite",
-        ]
-        self.freqtrade_proc = subprocess.Popen(
-            cmd,
-            cwd="/opt/freqtrade",
-            stdout=sys.stdout,
-            stderr=sys.stderr,
-        )
-        print(f"[QuantumMaster] Started supervised Freqtrade + FreqUI subprocess (PID={self.freqtrade_proc.pid})")
 
-    async def supervise_freqtrade_loop(self) -> None:
-        self.start_freqtrade_subprocess()
-        while not self.stop_event.is_set():
-            if self.freqtrade_proc is not None and self.freqtrade_proc.poll() is not None:
-                print("[QuantumMaster] Freqtrade subprocess exited; restarting in 5s...")
-                await asyncio.sleep(5.0)
-                self.start_freqtrade_subprocess()
-            await asyncio.sleep(5.0)
 
     async def portfolio_sync_loop(self) -> None:
         os.makedirs("data", exist_ok=True)
@@ -109,11 +69,11 @@ class Web3QuantSupervisor:
         watchlist_path = "data/watchlist.json"
         report_path = "reports/latest_discovery_report.md"
 
-        print(f"[QuantumMaster] Starting Dual-Engine Duality Sync loop (interval={self.sync_interval}s)...")
+        print(f"[QuantumMaster] Starting Solana HFT Sync loop (interval={self.sync_interval}s)...")
         while not self.stop_event.is_set():
             try:
                 def _run_sync_tick() -> str:
-                    if os.path.exists(watchlist_path) and (time.time() - os.path.getmtime(watchlist_path)) < 180:
+                    if os.path.exists(watchlist_path) and (time.time() - os.path.getmtime(watchlist_path)) < 60:
                         with open(watchlist_path, "r", encoding="utf-8") as f:
                             data = json.load(f)
                     else:
@@ -130,7 +90,6 @@ class Web3QuantSupervisor:
                         f"[{now_utc}] Equity=${summary['total_equity_usd']:,.2f} "
                         f"(Net=${summary['net_pnl_usd']:+,.2f} | uPnL=${summary['live_scorecard']['combined_unrealized_pnl_usd']:+,.2f} | "
                         f"rPnL=${summary['live_scorecard']['realized_trading_pnl_usd']:+,.2f} | Fees=-${summary['total_fees_paid_usd']:,.2f}) | "
-                        f"PerpPos={summary['open_perp_positions_count']} | SpotPos={summary['open_spot_positions_count']} | "
                         f"HftPos={summary.get('open_hft_positions_count', 0)}"
                     )
 
@@ -143,13 +102,6 @@ class Web3QuantSupervisor:
 
     def shutdown(self) -> None:
         self.stop_event.set()
-        if self.freqtrade_proc is not None and self.freqtrade_proc.poll() is None:
-            self.freqtrade_proc.terminate()
-            try:
-                self.freqtrade_proc.wait(timeout=5)
-            except Exception:
-                self.freqtrade_proc.kill()
-
     async def run_forever(self) -> None:
         loop = asyncio.get_running_loop()
         for sig in (signal.SIGINT, signal.SIGTERM):
@@ -162,12 +114,11 @@ class Web3QuantSupervisor:
         await asyncio.gather(
             self.ws_streamer.run_forever(),
             self.portfolio_sync_loop(),
-            self.supervise_freqtrade_loop(),
         )
 
 
 def main() -> None:
-    supervisor = Web3QuantSupervisor(sync_interval=45)
+    supervisor = Web3QuantSupervisor(sync_interval=15)
     if uvloop is not None:
         uvloop.run(supervisor.run_forever())
     else:

@@ -44,7 +44,7 @@ def portfolio_lock(path, blocking=True):
 
 
 def refresh_position_marks(state):
-    for group in ("spot_positions", "hft_positions"):
+    for group in ("hft_positions",):
         for pos in state.get(group, {}).values():
             cost = float(pos.get("remaining_cost_usd") or 0)
             entry = float(pos.get("entry_px_usd") or 0)
@@ -52,8 +52,6 @@ def refresh_position_marks(state):
             if entry <= 0 or current <= 0:
                 continue
             gain = current / entry - 1
-            if pos.get("scalp_type") == "L2_OFI_SCALP":
-                gain *= float(pos.get("leverage") or 1) * (-1 if pos.get("side") == "SHORT" else 1)
             pos["unrealized_pnl_usd"] = round(cost * gain, 2)
             pos["current_value_usd"] = round(cost + pos["unrealized_pnl_usd"], 2)
 
@@ -78,7 +76,7 @@ def publish_portfolio_state(path, state):
     """Publish disk first, then the optional shared-memory mirror under caller's lock.
 
     Custom portfolios must not overwrite the single default portfolio mirror.
-    Dashboard and FreqUI readers use the authoritative disk snapshot.
+    Dashboard readers use the authoritative disk snapshot.
     """
     # Apply the same rolling history limit to supervisor and websocket writers.
     if len(state.get("trade_log", [])) > 300:

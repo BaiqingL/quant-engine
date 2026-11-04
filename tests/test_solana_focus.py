@@ -23,7 +23,9 @@ class SolanaFocusTest(unittest.TestCase):
     def test_initial_capital_and_sweep_no_double_counting(self):
         e = self.engine
         b = e.state['balances']
-        self.assertEqual((b['hft_cash_usd'], b['perp_cash_usd'], b['spot_cash_usd']), (15000, 0, 0))
+        self.assertEqual(b['hft_cash_usd'], 15000)
+        self.assertNotIn('perp_cash_usd', b)
+        self.assertNotIn('spot_cash_usd', b)
         b['last_yield_accrual_epoch'] = time.time() + 1
         before = e.get_portfolio_summary()['total_equity_usd']
         e._save_state()
@@ -35,18 +37,6 @@ class SolanaFocusTest(unittest.TestCase):
         self.assertEqual(e.get_portfolio_summary()['total_equity_usd'], before)
         self.assertEqual(sum(p['allocated_capital_usd'] for p in StrategyPodRegistry.POD_DEFINITIONS), 15000)
 
-    def test_disabled_entries_and_resting_limits(self):
-        e = self.engine
-        e.state['perp_resting_limit_orders'] = {'SOL': {}}
-        e.state['spot_resting_limit_orders'] = {'Token': {}}
-        # Nonzero leftover cash cannot override the configuration gate.
-        e.state['balances']['perp_cash_usd'] = 5000
-        e._save_state()
-        self.assertIsNone(e._open_p8_perp_position({}, 100))
-        self.assertEqual(e._sync_perp_positions({}, {}, {})['opened'], [])
-        self.assertEqual(e._sync_spot_positions({}, {}, {})['opened'], [])
-        self.assertEqual(e.state['perp_resting_limit_orders'], {})
-        self.assertEqual(e.state['spot_resting_limit_orders'], {})
 
     def test_legacy_cash_migration_is_idempotent(self):
         e = self.engine
@@ -58,7 +48,7 @@ class SolanaFocusTest(unittest.TestCase):
             e._sync_hft_scalp_positions({}, {}, {})
         b = e.state['balances']
         self.assertEqual(b['hft_cash_usd'], 10000)
-        self.assertEqual(b['perp_cash_usd'] + b['spot_cash_usd'] + b['spot_solana_cash_usd'] + b['spot_base_cash_usd'], 0)
+        self.assertFalse(any(k.startswith(('perp_', 'spot_')) for k in b))
 
     def test_native_depth_impulse_sizing_and_crash_guard(self):
         def entry(depth, impulse, crash=0, obi=0):
@@ -86,10 +76,9 @@ class SolanaFocusTest(unittest.TestCase):
             st.live_l2_books = {'SOL': book(t, px)}
             with patch('network.ws_streamer.time.time', return_value=t):
                 st._update_cross_chain_sol_impulse()
-                st._evaluate_subsecond_l2_obi_hft(state)
         self.assertEqual(st.sol_perp_3s_impulse_pct, -1)
         self.assertEqual(st.sensor_updated_at_epoch, 1003)
-        self.assertEqual(state['hft_positions'], {})
+        self.assertNotIn('hft_positions', state)
         with patch('network.ws_streamer.time.time', return_value=1010):
             st._update_cross_chain_sol_impulse()
         self.assertEqual(st.sensor_updated_at_epoch, 0)

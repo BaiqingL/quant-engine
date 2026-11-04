@@ -4,73 +4,6 @@ import time
 from typing import Any, Dict
 
 
-
-class PerpEntryDecisionC(ctypes.Structure):
-    _fields_ = [
-        ("action_code", ctypes.c_int32),
-        ("leverage", ctypes.c_double),
-        ("size_boost_mult", ctypes.c_double),
-        ("margin_usd", ctypes.c_double),
-        ("notional_usd", ctypes.c_double),
-        ("recommended_entry_px", ctypes.c_double),
-        ("stop_loss_px", ctypes.c_double),
-        ("tp1_px", ctypes.c_double),
-        ("breakeven_ratchet_px", ctypes.c_double),
-        ("tp2_px", ctypes.c_double),
-    ]
-
-
-class PerpTickResultC(ctypes.Structure):
-    _fields_ = [
-        ("action_code", ctypes.c_int32),
-        ("unrealized_pnl_usd", ctypes.c_double),
-        ("margin_roi_pct", ctypes.c_double),
-        ("peak_favor_px", ctypes.c_double),
-        ("peak_favor_atr_mult", ctypes.c_double),
-        ("current_atr_mult", ctypes.c_double),
-        ("new_stop_loss_px", ctypes.c_double),
-        ("new_margin_usd", ctypes.c_double),
-        ("new_notional_usd", ctypes.c_double),
-        ("new_size_coins", ctypes.c_double),
-        ("gross_realized_pnl_usd", ctypes.c_double),
-        ("fee_paid_usd", ctypes.c_double),
-        ("net_realized_pnl_usd", ctypes.c_double),
-        ("cash_returned_usd", ctypes.c_double),
-    ]
-
-
-class LimitTickResultC(ctypes.Structure):
-    _fields_ = [
-        ("action_code", ctypes.c_int32),
-        ("best_favorable_px", ctypes.c_double),
-        ("runaway_pct", ctypes.c_double),
-        ("expires_in_minutes", ctypes.c_double),
-        ("maker_fee_usd", ctypes.c_double),
-        ("size_coins", ctypes.c_double),
-    ]
-
-
-class SpotTickResultC(ctypes.Structure):
-    _fields_ = [
-        ("action_code", ctypes.c_int32),
-        ("fraction_to_sell", ctypes.c_double),
-        ("gain_pct", ctypes.c_double),
-        ("peak_gain_pct", ctypes.c_double),
-        ("peak_px_usd", ctypes.c_double),
-        ("current_value_usd", ctypes.c_double),
-        ("unrealized_pnl_usd", ctypes.c_double),
-        ("new_stop_loss_px_usd", ctypes.c_double),
-        ("stage1_5_locked", ctypes.c_int32),
-        ("stage2_locked", ctypes.c_int32),
-        ("cost_sold_usd", ctypes.c_double),
-        ("gross_proceeds_usd", ctypes.c_double),
-        ("sell_fee_usd", ctypes.c_double),
-        ("net_proceeds_usd", ctypes.c_double),
-        ("gross_realized_pnl_usd", ctypes.c_double),
-        ("net_realized_pnl_usd", ctypes.c_double),
-    ]
-
-
 class L2WalkResultC(ctypes.Structure):
     _fields_ = [
         ("fillable", ctypes.c_int32),
@@ -101,22 +34,6 @@ class AmmFillResultC(ctypes.Structure):
     ]
 
 
-class DualitySweepResultC(ctypes.Structure):
-    _fields_ = [
-        ("downswing_mode", ctypes.c_int32),
-        ("perp_short_ratio", ctypes.c_double),
-        ("eff_min_liquidity_usd", ctypes.c_double),
-        ("eff_min_buy_sell_ratio", ctypes.c_double),
-        ("max_spot_slots", ctypes.c_int32),
-        ("kamino_usdc_swept_usd", ctypes.c_double),
-        ("jitosol_swept_usd", ctypes.c_double),
-        ("hl_carry_swept_usd", ctypes.c_double),
-        ("total_idle_swept_usd", ctypes.c_double),
-        ("annual_sweep_yield_usd", ctypes.c_double),
-        ("accrued_tick_yield_usd", ctypes.c_double),
-    ]
-
-
 class HftSignalDecisionC(ctypes.Structure):
     _fields_ = [
         ("action_code", ctypes.c_int32),
@@ -139,11 +56,9 @@ class HftTickExitC(ctypes.Structure):
     ]
 
 
-class L2HftEntryC(ctypes.Structure):
-    _fields_ = [("action_code", ctypes.c_int32)] + [(name, ctypes.c_double) for name in ['mid', 'spread_bps', 'depth_usd', 'obi_5', 'micro_edge_bps', 'vel_8s_bps', 'score', 'entry_fee', 'bullet_usd', 'tp_px', 'sl_px']]
+class SolL2SensorC(ctypes.Structure):
+    _fields_ = [(name, ctypes.c_double) for name in ["mid", "spread_bps", "depth_usd", "obi_5", "micro_edge_bps", "vel_8s_bps"]]
 
-class L2HftTickC(ctypes.Structure):
-    _fields_ = [("action_code", ctypes.c_int32)] + [(name, ctypes.c_double) for name in ['fraction', 'peak_move', 'peak_px', 'gain_pct', 'peak_gain_pct', 'upnl', 'value', 'stop', 'cost_sold', 'fee', 'pnl', 'proceeds', 'remaining']]
 
 class SolanaPoolC(ctypes.Structure):
     _fields_ = [("status", ctypes.c_int32), ("keys", (ctypes.c_ubyte * 32) * 4)]
@@ -165,36 +80,6 @@ class Web3QuantRustCore:
         self.so_path = full_path
         self.lib = ctypes.CDLL(full_path)
 
-        self.lib.rust_evaluate_perp_entry.argtypes = [
-            ctypes.c_int32, ctypes.c_int32, ctypes.c_double, ctypes.c_double,
-            ctypes.c_double, ctypes.c_int32, ctypes.c_int32, ctypes.c_int32,
-            ctypes.c_double, ctypes.c_double, ctypes.c_double, ctypes.c_double,
-            ctypes.c_double, ctypes.c_double,
-        ]
-        self.lib.rust_evaluate_perp_entry.restype = PerpEntryDecisionC
-
-        self.lib.rust_evaluate_perp_tick.argtypes = [
-            ctypes.c_int32, ctypes.c_double, ctypes.c_double, ctypes.c_double,
-            ctypes.c_double, ctypes.c_double, ctypes.c_double, ctypes.c_double,
-            ctypes.c_double, ctypes.c_double, ctypes.c_double, ctypes.c_int32,
-            ctypes.c_int32, ctypes.c_double, ctypes.c_double, ctypes.c_double,
-        ]
-        self.lib.rust_evaluate_perp_tick.restype = PerpTickResultC
-
-        self.lib.rust_evaluate_perp_limit.argtypes = [
-            ctypes.c_int32, ctypes.c_double, ctypes.c_double, ctypes.c_double,
-            ctypes.c_double, ctypes.c_double, ctypes.c_double, ctypes.c_double,
-            ctypes.c_double, ctypes.c_double, ctypes.c_double, ctypes.c_double,
-        ]
-        self.lib.rust_evaluate_perp_limit.restype = LimitTickResultC
-
-        self.lib.rust_evaluate_spot_tick.argtypes = [
-            ctypes.c_int32, ctypes.c_double, ctypes.c_double, ctypes.c_double,
-            ctypes.c_double, ctypes.c_double, ctypes.c_double, ctypes.c_double,
-            ctypes.c_double, ctypes.c_double, ctypes.c_int32, ctypes.c_int32,
-            ctypes.c_int32, ctypes.c_int32, ctypes.c_int32,
-        ]
-        self.lib.rust_evaluate_spot_tick.restype = SpotTickResultC
 
         self.lib.rust_walk_l2_book.argtypes = [
             ctypes.c_int32, ctypes.c_double,
@@ -210,12 +95,6 @@ class Web3QuantRustCore:
         ]
         self.lib.rust_verify_amm_fill.restype = AmmFillResultC
 
-        self.lib.rust_compute_duality_sweep.argtypes = [
-            ctypes.c_int32, ctypes.c_int32, ctypes.c_double,
-            ctypes.c_double, ctypes.c_double, ctypes.c_double,
-            ctypes.c_double, ctypes.c_double,
-        ]
-        self.lib.rust_compute_duality_sweep.restype = DualitySweepResultC
 
         self.lib.rust_evaluate_hft_slot0_entry.argtypes = [
             ctypes.c_double, ctypes.c_double, ctypes.c_int32,
@@ -250,16 +129,14 @@ class Web3QuantRustCore:
         self.lib.rust_solana_pool_price.argtypes = byte_args + [ctypes.c_uint64]*2 + [ctypes.c_int32]*3 + [ctypes.c_double]*2
         self.lib.rust_solana_pool_price.restype = SolanaPriceC
         ptr = ctypes.POINTER(ctypes.c_double)
-        self.lib.rust_evaluate_l2_hft_entry.argtypes = [ptr, ptr, ctypes.c_size_t, ptr, ptr, ctypes.c_size_t, ctypes.c_double, ctypes.c_int32]
-        self.lib.rust_evaluate_l2_hft_entry.restype = L2HftEntryC
-        self.lib.rust_evaluate_l2_hft_tick.argtypes = [ctypes.c_int32] + [ctypes.c_double]*8 + [ctypes.c_int32, ctypes.c_double]
-        self.lib.rust_evaluate_l2_hft_tick.restype = L2HftTickC
+        self.lib.rust_evaluate_sol_l2_sensor.argtypes = [ptr, ptr, ctypes.c_size_t, ptr, ptr, ctypes.c_size_t, ctypes.c_double, ctypes.c_int32]
+        self.lib.rust_evaluate_sol_l2_sensor.restype = SolL2SensorC
 
-    def evaluate_l2_hft_entry(self, bids, asks, old_mid, samples):
+    def evaluate_sol_l2_sensor(self, bids, asks, old_mid, samples):
         def array(levels, key):
             return (ctypes.c_double * len(levels))(*(float(x[key]) for x in levels))
         bids, asks = bids[:5], asks[:5]
-        return self.lib.rust_evaluate_l2_hft_entry(array(bids, "px"), array(bids, "sz"), len(bids), array(asks, "px"), array(asks, "sz"), len(asks), old_mid, samples)
+        return self.lib.rust_evaluate_sol_l2_sensor(array(bids, "px"), array(bids, "sz"), len(bids), array(asks, "px"), array(asks, "sz"), len(asks), old_mid, samples)
 
     def io_uring_write_state(self, path: str, raw_bytes: bytes) -> int:
         p_bytes = path.encode("utf-8")
