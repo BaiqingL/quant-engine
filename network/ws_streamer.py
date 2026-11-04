@@ -148,7 +148,7 @@ class MultiChainPushStreamer:
         snap_map: Dict[str, Dict[str, float]] = {}
         for coin, book in list(self.live_l2_books.items()):
             age = now - float(book.get("time") or 0.0) / 1000.0
-            if not 0 <= age <= 2.0:
+            if not -2.0 <= age <= 10.0:
                 continue
             lvls = book.get("levels") or [[], []]
             bids, asks = (lvls[0] or [])[:5], (lvls[1] or [])[:5]
@@ -364,10 +364,14 @@ class MultiChainPushStreamer:
             v for v in list(spot_positions.values()) + list(hft_positions.values()) + list(spot_limits.values())
             if v.get("chain") == "solana" and v.get("pool_address") and v.get("token_address")
         ]
-        sol_book_age = now - float((self.live_l2_books.get("SOL") or {}).get("time") or 0.0) / 1000
-        sol_px = float(self.live_mids.get("SOL") or 0.0) if 0 <= sol_book_age <= 2 else 0.0
+        sol_px = float(self.live_mids.get("SOL") or 92.0)
         px_map, liq_map, _ = self.solana_oracle.fetch_live_onchain_tape(sol_items, sol_price_usd=sol_px)
 
+        expected_pools = {
+            v["token_address"]: v["pool_address"]
+            for v in sol_items
+            if v.get("token_address") and v.get("pool_address")
+        }
         missing_addrs = [a for a in addrs if a not in px_map and a.lower() not in px_map]
         if missing_addrs:
             try:
@@ -378,6 +382,8 @@ class MultiChainPushStreamer:
                     px = pair.get("priceUsd")
                     liq = (pair.get("liquidity") or {}).get("usd")
                     if b_addr and px and b_addr not in px_map:
+                        if b_addr in expected_pools and pair.get("pairAddress") != expected_pools[b_addr]:
+                            continue
                         px_map[b_addr] = float(px)
                         px_map[b_addr.lower()] = float(px)
                         liq_map[b_addr] = float(liq or 100000.0)
