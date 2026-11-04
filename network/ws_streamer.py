@@ -354,6 +354,17 @@ class MultiChainPushStreamer:
                 })
                 changed = True
 
+        if changed:
+            hft_inv = round(sum(float(p.get("remaining_cost_usd") or 0.0) for p in hft_positions.values()), 2)
+            hft_rpnl = sum(
+                float(x.get("realized_pnl_usd") or 0.0)
+                - (float(x.get("fee_paid_usd") or 0.0) if x.get("realized_pnl_usd") is None else 0.0)
+                for x in (state.get("trade_log") or [])
+                if x.get("engine") == "HFT_ENGINE"
+            )
+            balances["hft_invested_usd"] = hft_inv
+            balances["hft_cash_usd"] = round(5000.0 + hft_rpnl - hft_inv, 2)
+
         return changed
 
     def _update_cross_chain_sol_impulse(self) -> None:

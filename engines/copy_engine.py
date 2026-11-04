@@ -138,10 +138,6 @@ class CopyTradingEngine:
                     for hk, hv in shm_hft.items():
                         if str(hk).startswith("L2:"):
                             cur_hft[hk] = hv
-                    shm_b = shm_st.get("balances") or {}
-                    if "hft_cash_usd" in shm_b:
-                        st["balances"]["hft_cash_usd"] = shm_b["hft_cash_usd"]
-                        st["balances"]["hft_invested_usd"] = shm_b.get("hft_invested_usd", 0.0)
                     st.setdefault("hft_token_cooldowns", {}).update(shm_st.get("hft_token_cooldowns") or {})
                     cur_tlog = st.setdefault("trade_log", [])
                     cur_keys = {(x.get("timestamp"), x.get("action"), x.get("symbol")) for x in cur_tlog}
@@ -151,6 +147,16 @@ class CopyTradingEngine:
                             if tk not in cur_keys:
                                 cur_tlog.append(tx)
                                 cur_keys.add(tk)
+                    # Enforce exact HFT capital conservation: cash + invested == $5,000 + net HFT realized PnL
+                    hft_inv = round(sum(float(p.get("remaining_cost_usd") or 0.0) for p in cur_hft.values()), 2)
+                    hft_rpnl = sum(
+                        float(x.get("realized_pnl_usd") or 0.0)
+                        - (float(x.get("fee_paid_usd") or 0.0) if x.get("realized_pnl_usd") is None else 0.0)
+                        for x in cur_tlog
+                        if x.get("engine") == "HFT_ENGINE"
+                    )
+                    st["balances"]["hft_invested_usd"] = hft_inv
+                    st["balances"]["hft_cash_usd"] = round(self.config.hft.allocated_capital_usd + hft_rpnl - hft_inv, 2)
             except Exception:
                 pass
         st["version"] = self.config.version
