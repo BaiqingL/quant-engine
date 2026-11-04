@@ -245,18 +245,17 @@ class MultiChainPushStreamer:
         result = self.rust_core.evaluate_l2_hft_entry(levels[0], levels[1], 0.0, 0)
         if result.mid <= 0:
             return
+        self.sol_perp_l2_obi = result.obi_5
+        self.sensor_updated_at_epoch = observed
         history = getattr(self, "sol_px_history", [])
         if not history or observed > history[-1][0]:
             history.append((observed, result.mid))
         history = [x for x in history if observed - x[0] <= 8.0]
         self.sol_px_history = history
-        prior = [x for x in history if x[0] <= observed - 3.0] or (history[:1] if len(history) >= 2 and (observed - history[0][0]) >= 1.5 else [])
-        if not prior:
-            return
-        old_px = prior[-1][1]
-        self.sol_perp_3s_impulse_pct = round((result.mid / old_px - 1) * 100, 3)
-        self.sol_perp_l2_obi = result.obi_5
-        self.sensor_updated_at_epoch = observed
+        prior = [x for x in history if x[0] <= observed - 3.0]
+        if prior:
+            old_px = prior[-1][1]
+            self.sol_perp_3s_impulse_pct = round((result.mid / old_px - 1) * 100, 3)
 
     def _check_l2_fillable(self, coin: str, is_buy: bool, notional_usd: float) -> Dict[str, Any]:
         book = self.live_l2_books.get(coin)
