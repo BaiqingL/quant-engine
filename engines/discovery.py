@@ -558,7 +558,9 @@ class AutoDiscoveryEngine:
     def discover_dex_tokens_and_wallets(self) -> Dict[str, Any]:
         spot_cfg = self.config.spot
         sol_urls = [
-            f"{GECKOTERMINAL_BASE}/networks/solana/trending_pools?include=base_token",
+            f"{GECKOTERMINAL_BASE}/networks/solana/trending_pools?include=base_token&duration=5m",
+            f"{GECKOTERMINAL_BASE}/networks/solana/trending_pools?include=base_token&duration=1h",
+            f"{GECKOTERMINAL_BASE}/networks/solana/trending_pools?include=base_token&duration=6h",
             f"{GECKOTERMINAL_BASE}/networks/solana/pools?include=base_token&sort=h6_tx_count_desc",
         ]
         base_urls = [

@@ -249,11 +249,11 @@ class HftScalpConfig:
     base_bullet_usd: float = 140.0
     min_pool_liquidity_usd: float = 120_000.0
     max_cabal_slots_delta: int = 8
-    min_1m_buy_sell_ratio: float = 2.10
-    min_5m_buys_count: int = 35
-    min_10s_impulse_pct: float = 1.80
+    min_1m_buy_sell_ratio: float = 1.85
+    min_5m_buys_count: int = 15
+    min_10s_impulse_pct: float = 0.60
     max_10s_impulse_pct: float = 6.50
-    min_1h_trend_chg_pct: float = 3.00
+    min_1h_trend_chg_pct: float = 2.00
     token_cooldown_seconds: float = 21600.0
     loss_quarantine_seconds: float = 86400.0
     # Ablated Wave TP & Stop-Loss Configs (dynamically scaled by pool liquidity & impulse in Rust):

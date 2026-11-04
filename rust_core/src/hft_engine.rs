@@ -65,9 +65,9 @@ pub fn evaluate_hft_slot0_entry(
     }
 
     // Cont, Kukanov & Stoikov (2014, J. Financial Econometrics 12(1), 47-88):
-    // Require Slot-0..8 Cabal trigger + strong Order Flow Imbalance (B/S >= 2.10x)
-    // + breakout velocity (+1.80% to +6.50%) to exceed 2.5x the 106 bps round-trip LP+Jito friction hurdle.
-    if cabal_slots_delta > 8 || buy_sell_ratio_1m < 2.10 || !(1.80..=6.50).contains(&price_impulse_10s_pct) {
+    // Require Slot-0..8 Cabal trigger + strong Order Flow Imbalance (B/S >= 1.85x)
+    // + early breakout velocity (+0.60% to +6.50% in $120k-$400k AMM pools) before exhaustion.
+    if cabal_slots_delta > 8 || buy_sell_ratio_1m < 1.85 || !(0.60..=6.50).contains(&price_impulse_10s_pct) {
         return zero;
     }
 
