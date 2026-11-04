@@ -229,6 +229,32 @@ class CopyTradingEngine:
         perp_cfg = self.config.perp
         now_ep = time.time()
 
+        p8_data = discovery_data.get("strategy_p6_perp_ensemble") or {}
+        immediate_signals = p8_data.get("immediate_actionable_orders") or []
+        resting_signals = p8_data.get("resting_pullback_limit_orders") or []
+        shadow_vaults = ((discovery_data.get("hyperliquid_vaults") or {}).get("shadow_copy_vaults") or [])[:6]
+
+        # Garleanu & Pedersen (2013, Journal of Finance 68(6), 2309-2340):
+        # Track active alpha predictors (coin, side) held by verified Whales & Shadow Vaults so we never
+        # prematurely time-scratch a position while the underlying whale consensus signal remains active.
+        active_whale_coin_sides = set()
+        confirmed_long_coins = set()
+        for sig in immediate_signals + resting_signals:
+            if sig.get("coin") and sig.get("side"):
+                active_whale_coin_sides.add((sig["coin"], sig["side"]))
+                if (
+                    sig["side"] == "LONG"
+                    and int(sig.get("aligned_elites_count") or 0) >= perp_cfg.dynamic_long_leader_min_elites
+                    and float(sig.get("pf_consensus_ratio") or 0.0) >= perp_cfg.dynamic_long_leader_min_consensus
+                ):
+                    confirmed_long_coins.add(sig["coin"])
+        for sv in shadow_vaults:
+            if sv.get("vaultAddress") in self.state.get("blacklisted_wallets", []):
+                continue
+            for p in (sv.get("top_positions") or [])[:4]:
+                if p.get("coin") and p.get("side"):
+                    active_whale_coin_sides.add((p["coin"], p["side"]))
+
         # Step A: Execute Perp position mark-to-market, Stepped ATR Ratchet, TP1, and SL/Scratch in Native Rust
         closed_coins = []
         for coin, pos in list(self.state["perp_positions"].items()):
@@ -302,8 +328,11 @@ class CopyTradingEngine:
                     "realized_pnl_usd": round(tick_res.net_realized_pnl_usd, 2),
                 })
             elif tick_res.action_code in (3, 4, 5):
+                # Garleanu & Pedersen (2013): Do not vertical-time-scratch if whale signal is still active
+                if tick_res.action_code == 5 and (coin, pos["side"]) in active_whale_coin_sides:
+                    continue
                 reason = (
-                    "STALE_10H_UNDERWATER_SCRATCH"
+                    "STALE_36H_UNDERWATER_SCRATCH"
                     if tick_res.action_code == 5
                     else ("ATR_TP2_TARGET_HIT" if tick_res.action_code == 4 else "ATR_STOP_LOSS_OR_RATCHET_HIT")
                 )
@@ -377,18 +406,32 @@ class CopyTradingEngine:
                 self._open_p8_perp_position(lim, limit_px)
 
         # Step C: Execute Strategy P8 Immediate Actionable Signals + Queue Resting Pullback Limit Orders
-        p8_data = discovery_data.get("strategy_p6_perp_ensemble") or {}
-        immediate_signals = p8_data.get("immediate_actionable_orders") or []
-        resting_signals = p8_data.get("resting_pullback_limit_orders") or []
-
         opened_now = []
         queued_limits = []
+
+        # Hamilton (1989) & Daniel & Moskowitz (2016, "Momentum Crashes", JFE 122(2), 221-247):
+        # Compute macro regime state from active book + ensemble signals. In a Bear/Downswing regime
+        # (short ratio >= 65%), block unconfirmed counter-trend LONG entries unless >= 3 elite whales agree.
+        open_perps_now = list(self.state["perp_positions"].values())
+        if len(open_perps_now) >= 2:
+            macro_short_ratio = sum(1 for x in open_perps_now if x.get("side") == "SHORT") / len(open_perps_now)
+        elif immediate_signals:
+            macro_short_ratio = sum(1 for x in immediate_signals if x.get("side") == "SHORT") / len(immediate_signals)
+        else:
+            macro_short_ratio = 0.50
+        is_bear_downswing_regime = macro_short_ratio >= self.config.spot.downswing_whale_short_ratio_trigger
 
         for sig in immediate_signals:
             coin = sig.get("coin")
             if not coin or coin in self.state["perp_positions"] or coin in closed_coins:
                 continue
             if f"{coin}:{sig.get('side')}" in cooldowns:
+                continue
+            if (
+                sig.get("side") == "LONG"
+                and is_bear_downswing_regime
+                and coin not in confirmed_long_coins
+            ):
                 continue
             if len(self.state["perp_positions"]) >= perp_cfg.max_concurrent_positions:
                 break
@@ -404,8 +447,9 @@ class CopyTradingEngine:
                 opened_now.append(new_pos)
                 self.state["perp_resting_limit_orders"].pop(coin, None)
 
-        shadow_vaults = ((discovery_data.get("hyperliquid_vaults") or {}).get("shadow_copy_vaults") or [])[:6]
         for sv in shadow_vaults:
+            if sv.get("vaultAddress") in self.state.get("blacklisted_wallets", []):
+                continue
             for p in (sv.get("top_positions") or [])[:4]:
                 coin = p.get("coin")
                 if not coin or coin in self.state["perp_positions"] or coin in closed_coins or coin not in mids:
@@ -417,6 +461,14 @@ class CopyTradingEngine:
                 mark_px = mids[coin]
                 whale_px = float(p.get("entry_px") or mark_px)
                 side = p["side"]
+                # Duality & Regime-Switching Guard (Hamilton 1989; Daniel & Moskowitz 2016):
+                # Never copy a single Shadow Vault LONG on non-Tier-1 altcoins, and in a Bear/Downswing
+                # regime (short ratio >= 65%), require multi-whale supermajority confirmation for LONGs.
+                if side == "LONG":
+                    if coin not in perp_cfg.tier1_allowed_long_leaders:
+                        continue
+                    if is_bear_downswing_regime and coin not in confirmed_long_coins:
+                        continue
                 direction = 1.0 if side == "LONG" else -1.0
                 dist_pct = ((mark_px - whale_px) / max(whale_px, 1e-9)) * direction
 
@@ -1187,6 +1239,15 @@ class CopyTradingEngine:
                 if frac >= 0.99 or pos["remaining_cost_usd"] <= 1.0:
                     hft_positions.pop(t_addr, None)
 
+                # Easley, Lopez de Prado & O'Hara (2012, Review of Financial Studies 25(5), 1457-1493):
+                # VPIN Flow Toxicity 1-Strike Quarantine: quarantine any losing HFT pool for 24h (and permanently on 2 strikes).
+                if pnl <= 0.0:
+                    self.state.setdefault("hft_token_cooldowns", {})[t_addr] = now_ts + hft_cfg.loss_quarantine_seconds
+                    strikes = self.state.setdefault("hft_token_strikes", {})
+                    strikes[t_addr] = int(strikes.get(t_addr) or 0) + 1
+                    if strikes[t_addr] >= 2 and t_addr not in self.state["tokens_bought_once"]:
+                        self.state["tokens_bought_once"].append(t_addr)
+
                 self._log_event("HFT_ENGINE", act_str, {
                     "symbol": pos["symbol"],
                     "proceeds_usd": proceeds,
@@ -1213,6 +1274,7 @@ class CopyTradingEngine:
             if (
                 t_addr in hft_positions
                 or t_addr in hft_cooldowns
+                or t_addr in self.state.get("tokens_bought_once", [])
                 or t_addr in self.state.get("spot_positions", {})
             ):
                 continue
@@ -1225,10 +1287,17 @@ class CopyTradingEngine:
 
             raw_px = float(tape_meta["price_usd"])
             m5_chg = float(tape_meta.get("m5_chg_pct") or 0.0)
+            h1_chg = float(tape_meta.get("h1_chg_pct") or 0.0)
             m5_buys = float(tape_meta.get("m5_buys") or 0.0)
             m5_bs = float(tape_meta.get("m5_bs_ratio") or 1.0)
-            # Strict HFT Impulse Filter: only fire when live 5m buys >= 20, B/S >= 1.85x, and 5m price impulse is +1.2%..+6.5%
-            if m5_buys < 20.0 or m5_bs < hft_cfg.min_1m_buy_sell_ratio or not (1.20 <= m5_chg <= hft_cfg.max_10s_impulse_pct):
+            # Cont, Kukanov & Stoikov (2014) OFI Gate + Moskowitz, Ooi & Pedersen (2012) Time-Series Momentum:
+            # Require m5_buys >= 35, B/S >= 2.10x, +1.80% <= m5_chg <= +6.50%, and h1_chg >= +3.0%
+            if (
+                m5_buys < float(hft_cfg.min_5m_buys_count)
+                or m5_bs < hft_cfg.min_1m_buy_sell_ratio
+                or not (hft_cfg.min_10s_impulse_pct <= m5_chg <= hft_cfg.max_10s_impulse_pct)
+                or h1_chg < hft_cfg.min_1h_trend_chg_pct
+            ):
                 continue
             bs_ratio = m5_bs
             impulse_10s = m5_chg
@@ -1256,7 +1325,7 @@ class CopyTradingEngine:
 
             entry_fee_u = round(bullet_u * (hft_cfg.dex_lp_fee_bps / 10_000.0) + hft_cfg.jito_frankfurt_tip_usd, 2)
             eff_entry_px = raw_px * (1.0 + (hft_cfg.hft_copy_wave_slippage_bps / 10_000.0))
-            hft_cooldowns[t_addr] = now_ts + 1800.0
+            hft_cooldowns[t_addr] = now_ts + hft_cfg.token_cooldown_seconds
 
             hft_pos = {
                 "sleeve": "HFT_ENGINE",

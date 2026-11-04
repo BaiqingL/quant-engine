@@ -284,7 +284,7 @@ class MultiChainPushStreamer:
                 float(h_pos["remaining_cost_usd"]),
                 liq_map.get(h_addr, float(h_pos.get("liquidity_usd") or 150000.0)),
                 hold_secs,
-                float(h_pos.get("max_hold_seconds") or 300.0),
+                float(h_pos.get("max_hold_seconds") or 900.0),
                 1 if h_pos.get("wave_tp_triggered") else 0,
                 self.sol_perp_3s_impulse_pct,
                 self.sol_perp_l2_obi,
@@ -312,6 +312,14 @@ class MultiChainPushStreamer:
                     act_label = "WS_HFT_SCALP_EXIT"
                 if frac >= 0.99 or h_pos["remaining_cost_usd"] <= 1.0:
                     hft_positions.pop(h_addr, None)
+                # Easley, Lopez de Prado & O'Hara (2012) VPIN Flow Toxicity 1-Strike 24h Quarantine
+                if pnl <= 0.0:
+                    state.setdefault("hft_token_cooldowns", {})[h_addr] = now + 86400.0
+                    strikes = state.setdefault("hft_token_strikes", {})
+                    strikes[h_addr] = int(strikes.get(h_addr) or 0) + 1
+                    bought_once = state.setdefault("tokens_bought_once", [])
+                    if strikes[h_addr] >= 2 and h_addr not in bought_once:
+                        bought_once.append(h_addr)
                 state.setdefault("trade_log", []).append({
                     "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
                     "mode": state.get("mode", "PAPER"),

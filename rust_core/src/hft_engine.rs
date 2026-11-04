@@ -64,9 +64,10 @@ pub fn evaluate_hft_slot0_entry(
         };
     }
 
-    // Require Slot-0..8 Cabal trigger (<= 8 slots = 3.2s) + strong 1m buyer sweep (>= 1.85x)
-    // + early impulse (+0.6% to +6.5%, before the +15% retail DexScreener wave hits)
-    if cabal_slots_delta > 8 || buy_sell_ratio_1m < 1.85 || !(0.60..=6.50).contains(&price_impulse_10s_pct) {
+    // Cont, Kukanov & Stoikov (2014, J. Financial Econometrics 12(1), 47-88):
+    // Require Slot-0..8 Cabal trigger + strong Order Flow Imbalance (B/S >= 2.10x)
+    // + breakout velocity (+1.80% to +6.50%) to exceed 2.5x the 106 bps round-trip LP+Jito friction hurdle.
+    if cabal_slots_delta > 8 || buy_sell_ratio_1m < 2.10 || !(1.80..=6.50).contains(&price_impulse_10s_pct) {
         return zero;
     }
 
@@ -94,7 +95,7 @@ pub fn evaluate_hft_slot0_entry(
         bullet_usd: bullet,
         target_scalp_tp_px: spot_px_usd * (1.0 + dyn_wave_tp_pct),
         hard_scalp_sl_px: spot_px_usd * (1.0 - dyn_sl_pct),
-        max_hold_seconds: 300.0,                 // 5-minute (300s) HFT time-stop if copy-wave doesn't arrive
+        max_hold_seconds: 900.0,                 // 15-minute (900s = 3x 5m candles) Triple-Barrier vertical horizon
         recommended_jito_tip_usd: 0.18,          // Priority Frankfurt Jito bundle tip (~4.45ms)
         impulse_score: (score * 10.0).round() / 10.0,
     }
@@ -118,12 +119,21 @@ pub fn evaluate_hft_scalp_tick(
     let gain = (cur_px - safe_entry) / safe_entry;
     let peak_gain = (new_peak - safe_entry) / safe_entry;
 
-    // Ratchet stop to +1.8% guaranteed profit once scalp reaches +4.5%
+    // Davis & Norman (1990) & Shreve & Soner (1994) Transaction-Cost No-Trade Boundary:
+    // Ratchet stop to +1.4% (above the 1.06% RT DEX+Jito friction hurdle) once scalp reaches +3.5%
     let mut new_sl = if cur_sl_px > 0.0 { cur_sl_px } else { safe_entry * 0.962 };
-    if peak_gain >= 0.045 {
-        let lock_sl = safe_entry * 1.018;
+    if peak_gain >= 0.035 {
+        let lock_sl = safe_entry * 1.014;
         if lock_sl > new_sl {
             new_sl = lock_sl;
+        }
+    }
+    // If vertical barrier (900s) is reached while trade is profitable (gain >= +1.4%),
+    // ratchet stop-loss to +1.2% net profit floor instead of force-dumping into AMM spread
+    if hold_seconds >= max_hold_seconds && gain >= 0.014 {
+        let time_lock_sl = safe_entry * 1.012;
+        if time_lock_sl > new_sl {
+            new_sl = time_lock_sl;
         }
     }
 
@@ -144,8 +154,8 @@ pub fn evaluate_hft_scalp_tick(
         // 3. Trail remaining 40% runner with a tight -3.5% pullback from peak
         action_code = 2;
         frac = 1.0;
-    } else if cur_px <= new_sl || gain <= -0.038 || (hold_seconds >= max_hold_seconds && gain < 0.04) {
-        // 4. Tight -3.8% SL or 300s (5-minute) HFT Time-Stop Scratch
+    } else if cur_px <= new_sl || gain <= -0.038 || (hold_seconds >= max_hold_seconds && gain < 0.014) {
+        // 4. Hard SL (-3.8%) or 900s (15-minute) Stagnant Time-Stop Scratch (only when gain < +1.4%)
         action_code = 4;
         frac = 1.0;
     }

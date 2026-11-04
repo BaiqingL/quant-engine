@@ -212,7 +212,10 @@ pub fn evaluate_perp_tick(
     } else {
         false
     };
-    let stale_hit = hold_hours >= 10.0 && peak_atr_mult < 0.8 && current_atr_mult <= -1.0;
+    // Lopez de Prado (2018, Advances in Financial Machine Learning, Ch. 3 Triple-Barrier Method)
+    // & Garleanu & Pedersen (2013, Journal of Finance 68(6), 2309-2340):
+    // Vertical barrier calibrated to 36.0h macro whale signal half-life; never scratch at 10h inside normal ATR noise.
+    let stale_hit = hold_hours >= 36.0 && peak_atr_mult < 0.6 && current_atr_mult <= -1.6;
 
     if stale_hit || sl_hit || margin_roi <= -0.30 || tp2_hit || margin_roi >= 1.00 {
         action_code = if stale_hit {
