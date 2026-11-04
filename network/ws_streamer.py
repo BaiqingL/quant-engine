@@ -127,7 +127,7 @@ class MultiChainPushStreamer:
           - Avellaneda & Stoikov (2008, Quantitative Finance 8(3), 217-224): Maker/CLMM 1.5 bps execution
         """
         now = time.time()
-        if now - self.last_l2_hft_ts < 2.0 or not self.live_l2_books:
+        if now - self.last_l2_hft_ts < 0.15 or not self.live_l2_books:
             return False
         self.last_l2_hft_ts = now
 
@@ -753,7 +753,7 @@ class MultiChainPushStreamer:
 
     def _process_realtime_tick(self, trigger_spot_check: bool = False) -> None:
         now = time.time()
-        if now - self.last_flush_ts < 1.0 or not os.path.exists(self.state_path):
+        if now - self.last_flush_ts < 0.15 or not os.path.exists(self.state_path):
             return
         self.last_flush_ts = now
 
@@ -1061,6 +1061,22 @@ class MultiChainPushStreamer:
                             if c:
                                 self.live_l2_books[c] = data
                                 self.l2_updates_received += 1
+                                lvls = data.get("levels") or [[], []]
+                                bids, asks = (lvls[0] or [])[:5], (lvls[1] or [])[:5]
+                                if bids and asks:
+                                    b_px, a_px = float(bids[0]["px"]), float(asks[0]["px"])
+                                    if b_px > 0.0 and a_px > 0.0:
+                                        mid_c = 0.5 * (b_px + a_px)
+                                        self.live_mids[c] = mid_c
+                                        b_u = sum(float(x["px"]) * float(x["sz"]) for x in bids)
+                                        a_u = sum(float(x["px"]) * float(x["sz"]) for x in asks)
+                                        if (b_u + a_u) > 0.0:
+                                            obi_c = (b_u - a_u) / (b_u + a_u)
+                                            h_arr = self.hft_l2_history.setdefault(c, [])
+                                            h_arr.append((now_ws, mid_c, obi_c))
+                                            if len(h_arr) > 80:
+                                                self.hft_l2_history[c] = [x for x in h_arr if (now_ws - x[0]) <= 10.0]
+                                self._process_realtime_tick(trigger_spot_check=False)
                         elif ch == "userFills":
                             if not data.get("isSnapshot"):
                                 self.whale_fills_received += len(data.get("fills") or [])
@@ -1072,10 +1088,9 @@ class MultiChainPushStreamer:
         while True:
             ws_url = SOLANA_WS_ENDPOINTS[endpoint_idx % len(SOLANA_WS_ENDPOINTS)]
             self.active_solana_ws_url = ws_url
-            # PublicNode EU bare-metal edge uses application-level JSON-RPC frames rather than RFC6455 control pings
-            ping_int = None if "publicnode.com" in ws_url else 20
+            ping_int = None if "publicnode.com" in ws_url else 30
             try:
-                async with websockets.connect(ws_url, ping_interval=ping_int, ping_timeout=15) as ws:
+                async with websockets.connect(ws_url, ping_interval=ping_int, ping_timeout=30) as ws:
                     _set_ws_tcp_nodelay(ws)
                     await ws.send(json.dumps({"jsonrpc": "2.0", "id": 999, "method": "slotSubscribe"}))
                     for idx, target in enumerate(TRACKED_SOLANA_CABAL_AND_POOLS):
