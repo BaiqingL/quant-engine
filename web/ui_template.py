@@ -552,8 +552,8 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
 
     <!-- Tab 4: Solana HFT Engine -->
     <section id="tab-hft" class="tab-panel">
-      <div class="card">
-        <div class="section-title">Open Solana Sub-Slot HFT Scalps (Jito Frankfurt 4.45ms · Dynamic Wave TP · 300s Max Hold)</div>
+      <div class="card" style="margin-bottom:16px;">
+        <div class="section-title">Open Solana Sub-Slot HFT Scalps (Jito Frankfurt 4.45ms · Dynamic Wave TP · 900s Max Hold)</div>
         <div style="overflow-x:auto;">
           <table>
             <thead>
@@ -571,6 +571,25 @@ DASHBOARD_HTML = r"""<!DOCTYPE html>
               </tr>
             </thead>
             <tbody id="hft-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+      <div class="card">
+        <div class="section-title">Completed Solana HFT Scalp Executions (Entries, +8.5% Wave TPs &amp; Runner Exits)</div>
+        <div style="overflow-x:auto;">
+          <table>
+            <thead>
+              <tr>
+                <th>Time (UTC)</th>
+                <th>Symbol</th>
+                <th>Execution Action</th>
+                <th>Bullet / Entry</th>
+                <th>Hold Time</th>
+                <th>LP + Jito Fee</th>
+                <th>Net Realized PnL</th>
+              </tr>
+            </thead>
+            <tbody id="hft-history-tbody"></tbody>
           </table>
         </div>
       </div>
@@ -984,10 +1003,13 @@ async function refresh() {
     document.getElementById('kpi-spot-eq').textContent = fmtUsd(combSpotHftEq);
     document.getElementById('kpi-spot-sub').textContent = `${spots.length} Swing · ${hfts.length} HFT · ${fmtUsd(swept)} Swept`;
 
+    const allTrades = (d.all_trade_log || d.recent_trades || []).slice().reverse();
+    const hftTrades = allTrades.filter(t => t.engine === 'HFT_ENGINE');
+
     document.getElementById('tab-perp-cnt').textContent = perps.length;
     document.getElementById('tab-spot-cnt').textContent = spots.length;
-    document.getElementById('tab-hft-cnt').textContent = hfts.length;
-    document.getElementById('tab-trade-cnt').textContent = (d.recent_trades || []).length;
+    document.getElementById('tab-hft-cnt').textContent = hfts.length > 0 ? `${hfts.length} Open` : (hftTrades.length > 0 ? `${hftTrades.length} Fills` : '0');
+    document.getElementById('tab-trade-cnt').textContent = allTrades.length;
 
     rawEquityHistory = d.equity_history || [];
     renderChart(rawEquityHistory);
@@ -1081,7 +1103,7 @@ async function refresh() {
     document.getElementById('hft-tbody').innerHTML = hfts.length ? hfts.map(h => {
       const up = Number(h.unrealized_pnl_usd || 0);
       const holdSec = Math.round(Number(h.hold_seconds || 0));
-      const maxHold = Number(h.max_hold_seconds || 300);
+      const maxHold = Number(h.max_hold_seconds || 900);
       const holdPct = Math.max(2, Math.min(100, Math.round((holdSec / maxHold) * 100)));
       const barCol = holdPct > 80 ? 'var(--amber)' : 'var(--green)';
       const imp = Number(h.impulse_score || 85);
@@ -1096,28 +1118,51 @@ async function refresh() {
         <td class="mono ${h.gain_pct >= 0 ? 'pos' : 'neg'}">${h.gain_pct}%</td>
         <td class="mono">
           <div class="prog-cell">
-            <span>${holdSec}s / 300s</span>
+            <span>${holdSec}s / ${maxHold}s</span>
             <div class="prog-track"><div class="prog-fill" style="width:${holdPct}%;background:${barCol};"></div></div>
           </div>
         </td>
         <td><span class="badge ${impClass} mono">${imp.toFixed(1)}</span></td>
         <td class="mono ${up >= 0 ? 'pos' : 'neg'}"><b>${fmtUsd(up, true)}</b></td>
       </tr>`;
-    }).join('') : '<tr><td colspan="10" style="color:#a1a1aa;text-align:center;">Scanning Solana Slot-0 Cabal &amp; Jito Frankfurt HFT impulses...</td></tr>';
+    }).join('') : '<tr><td colspan="10" style="color:#a1a1aa;text-align:center;">No open scalp right now — scanning live 5m Solana OFI impulses (completed scalps shown below)</td></tr>';
+
+    document.getElementById('hft-history-tbody').innerHTML = hftTrades.length ? hftTrades.map(t => {
+      const isBuy = String(t.action || '').includes('BUY');
+      const actBadge = isBuy ? 'badge-blue' : (Number(t.realized_pnl_usd || 0) >= 0 ? 'badge-green' : 'badge-red');
+      const bulletOrEntry = isBuy
+        ? `${fmtUsd(t.bullet_usd || 140)} @ $${t.entry_px_usd || '-'} (Score ${t.impulse_score || '-'})`
+        : (t.proceeds_usd != null ? `Proceeds: ${fmtUsd(t.proceeds_usd)}` : 'Wave / Runner Exit');
+      const holdStr = t.hold_seconds != null ? `${Number(t.hold_seconds).toFixed(1)}s` : 'Slot-0 Entry';
+      const fp = t.fee_paid_usd != null ? ('-' + fmtUsd(t.fee_paid_usd)) : '-';
+      const rp = t.realized_pnl_usd != null ? fmtUsd(t.realized_pnl_usd, true) : 'Entry';
+      const rpClass = t.realized_pnl_usd == null ? '' : (Number(t.realized_pnl_usd) >= 0 ? 'pos' : 'neg');
+      return `<tr>
+        <td class="mono">${(t.timestamp || '').replace('T', ' ').replace('Z', '')}</td>
+        <td class="mono"><b>${t.symbol || '-'}</b></td>
+        <td><span class="badge ${actBadge} mono">${t.action || ''}</span></td>
+        <td class="mono">${bulletOrEntry}</td>
+        <td class="mono">${holdStr}</td>
+        <td class="mono neg">${fp}</td>
+        <td class="mono ${rpClass}"><b>${rp}</b></td>
+      </tr>`;
+    }).join('') : '<tr><td colspan="7" style="color:#a1a1aa;text-align:center;">No HFT scalps executed yet in this session</td></tr>';
 
     const trades = (d.recent_trades || []).slice().reverse();
     document.getElementById('trades-tbody').innerHTML = trades.length ? trades.map(t => {
       const rp = t.realized_pnl_usd != null ? fmtUsd(t.realized_pnl_usd, true) : '-';
       const fp = t.fee_paid_usd != null ? ('-' + fmtUsd(t.fee_paid_usd)) : '-';
       const asset = t.coin || t.symbol || '-';
+      const engLabel = String(t.engine || '').includes('PERP') ? 'PERP_ENGINE' : (String(t.engine || '').includes('SPOT') ? 'SPOT_ENGINE' : (t.engine || ''));
+      const detailStr = t.reason || t.copied_from || (t.hold_seconds != null ? `Hold: ${t.hold_seconds}s` : (t.impulse_score != null ? `Bullet: ${fmtUsd(t.bullet_usd || 140)} · Score: ${t.impulse_score}` : (t.limit_px != null ? `Limit: $${t.limit_px}` : '')));
       return `<tr>
         <td class="mono">${(t.timestamp || '').replace('T', ' ').replace('Z', '')}</td>
-        <td><span class="badge">${t.engine || ''}</span></td>
+        <td><span class="badge">${engLabel}</span></td>
         <td class="mono">${t.action || ''}</td>
         <td class="mono"><b>${asset}</b></td>
         <td class="mono neg">${fp}</td>
         <td class="mono ${Number(t.realized_pnl_usd || 0) >= 0 ? 'pos' : 'neg'}">${rp}</td>
-        <td>${t.reason || t.copied_from || ''}</td>
+        <td>${detailStr}</td>
       </tr>`;
     }).join('') : '<tr><td colspan="7" style="color:#a1a1aa;text-align:center;">Clean slate — waiting for next trade execution</td></tr>';
   } catch (e) {}
