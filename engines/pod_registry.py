@@ -86,8 +86,9 @@ class StrategyPodRegistry:
         for entry in trade_log:
             eng = str(entry.get("engine") or "").upper()
             act = str(entry.get("action") or "").upper()
-            rpnl = float(entry.get("realized_pnl_usd") or 0.0)
             explicit_fee = float(entry.get("fee_paid_usd") or 0.0)
+            raw_rpnl = entry.get("realized_pnl_usd")
+            rpnl = float(raw_rpnl) if raw_rpnl is not None else (-explicit_fee if explicit_fee > 0 else 0.0)
 
             if "HFT" in eng or "HFT_" in act or "SLOT0" in act:
                 target_id = "HFT_ENGINE"
