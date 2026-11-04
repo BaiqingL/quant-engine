@@ -232,9 +232,13 @@ class SolanaOnChainOracle:
                     self.rolling_tape[key] = dict(samples=samples, events=events, q=q_ui, t=tok_ui, time=now, slot=slot)
                     buys, sells = sum(e[1] > 0 for e in events), sum(e[1] < 0 for e in events)
                     drift = (px/samples[0][1]-1)*100
-                    entry = dict(price_usd=px, liquidity_usd=liq, m5_chg_pct=drift,
+                    b5 = float(item.get('buys_5m') or item.get('m5_buys') or 0)
+                    s5 = float(item.get('sells_5m') or item.get('m5_sells') or 0)
+                    bs5 = round((b5 + 1.0) / (s5 + 1.0), 2) if (b5 or s5) else 1.0
+                    c5 = drift if abs(drift) > 0.05 else float(item.get('price_change_5m_pct') or item.get('m5_chg_pct') or 0)
+                    entry = dict(price_usd=px, liquidity_usd=liq, m5_chg_pct=c5,
                                  h1_chg_pct=float(item.get('price_change_1h_pct') or 0),
-                                 m5_buys=0, m5_sells=0, m5_bs_ratio=1.0, h1_bs_ratio=1.0,
+                                 m5_buys=b5, m5_sells=s5, m5_bs_ratio=bs5, h1_bs_ratio=bs5,
                                  reserve_buy_observations=buys, reserve_sell_observations=sells,
                                  observed_window_seconds=now-samples[0][0], slot=slot, pool_address=pool,
                                  source='PROCESSED_POOL_OBSERVATION', execution_liquidity_supported=kind != 'WHIRLPOOL')

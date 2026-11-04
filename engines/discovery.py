@@ -15,7 +15,7 @@ class AutoDiscoveryEngine:
 
     def discover_dex_tokens_and_wallets(self):
         root = f'{GECKOTERMINAL_BASE}/networks/solana'
-        urls = [f'{root}/trending_pools?include=base_token&duration={window}' for window in ('5m', '1h', '6h')]
+        urls = [f'{root}/trending_pools?include=base_token&duration={window}&page={pg}' for window in ('5m', '1h', '6h') for pg in (1, 2)]
         urls.append(f'{root}/pools?include=base_token&sort=h6_tx_count_desc')
 
         def fetch(url):
