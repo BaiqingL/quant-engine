@@ -466,13 +466,172 @@ class MultiChainPushStreamer:
             "priority_boost": micro_eval["priority_boost"],
         }
 
+    def _b58encode(self, b: bytes) -> str:
+        alphabet = b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+        n = int.from_bytes(b, "big")
+        res = bytearray()
+        while n > 0:
+            n, r = divmod(n, 58)
+            res.append(alphabet[r])
+        for byte in b:
+            if byte == 0:
+                res.append(alphabet[0])
+            else:
+                break
+        return res[::-1].decode("ascii")
+
+    def _fetch_onchain_solana_pool_reserves(self, items: List[Dict[str, Any]]) -> Any:
+        """
+        Zero-Indexer-Lag (~30ms) On-Chain Solana Pool Reserve Decoder via Helius Frankfurt
+        `getMultipleAccounts` at `processed` commitment. Decodes raw SPL & Token-2022 vault
+        balances for PumpSwap (301B), Raydium CPMM (637B), and Raydium V4 (752B) pools.
+        """
+        import base64
+        import struct
+
+        px_map: Dict[str, float] = {}
+        liq_map: Dict[str, float] = {}
+        if not _HELIUS_KEY or not items:
+            return px_map, liq_map
+
+        rpc_url = f"https://mainnet.helius-rpc.com/?api-key={_HELIUS_KEY}"
+        cache = getattr(self, "_solana_pool_vault_cache", None)
+        if cache is None:
+            cache = {}
+            self._solana_pool_vault_cache = cache
+
+        uncached = [x for x in items if x.get("pool_address") and x.get("pool_address") not in cache]
+        if uncached:
+            try:
+                p_addrs = [x["pool_address"] for x in uncached[:20]]
+                r_pools = (
+                    self.http.post(
+                        rpc_url,
+                        json={
+                            "jsonrpc": "2.0",
+                            "id": 1,
+                            "method": "getMultipleAccounts",
+                            "params": [p_addrs, {"encoding": "base64", "commitment": "processed"}],
+                        },
+                        timeout=4,
+                    ).json().get("result", {}).get("value")
+                    or []
+                )
+                decoded_meta = []
+                mint_addrs = []
+                for x, acc in zip(uncached[:20], r_pools):
+                    if not acc:
+                        continue
+                    raw = base64.b64decode(acc["data"][0])
+                    if len(raw) == 301:  # PumpSwap AMM
+                        m0, m1 = self._b58encode(raw[43:75]), self._b58encode(raw[75:107])
+                        v0, v1 = self._b58encode(raw[139:171]), self._b58encode(raw[171:203])
+                    elif len(raw) == 637:  # Raydium CPMM
+                        v0, v1 = self._b58encode(raw[72:104]), self._b58encode(raw[104:136])
+                        m0, m1 = self._b58encode(raw[168:200]), self._b58encode(raw[200:232])
+                    elif len(raw) == 752:  # Raydium Liquidity Pool V4
+                        v0, v1 = self._b58encode(raw[336:368]), self._b58encode(raw[368:400])
+                        m0, m1 = self._b58encode(raw[400:432]), self._b58encode(raw[432:464])
+                    else:
+                        continue
+                    decoded_meta.append((x, m0, m1, v0, v1))
+                    mint_addrs.extend([m0, m1])
+
+                if mint_addrs:
+                    r_mints = (
+                        self.http.post(
+                            rpc_url,
+                            json={
+                                "jsonrpc": "2.0",
+                                "id": 2,
+                                "method": "getMultipleAccounts",
+                                "params": [mint_addrs, {"encoding": "base64", "commitment": "processed"}],
+                            },
+                            timeout=4,
+                        ).json().get("result", {}).get("value")
+                        or []
+                    )
+                    for idx, (x, m0, m1, v0, v1) in enumerate(decoded_meta):
+                        am0, am1 = r_mints[2 * idx], r_mints[2 * idx + 1]
+                        if not am0 or not am1:
+                            continue
+                        d0 = base64.b64decode(am0["data"][0])[44]
+                        d1 = base64.b64decode(am1["data"][0])[44]
+                        t_addr = x["token_address"]
+                        if m0 == t_addr:
+                            tok_v, q_v, tok_d, q_d, q_m = v0, v1, d0, d1, m1
+                        else:
+                            tok_v, q_v, tok_d, q_d, q_m = v1, v0, d1, d0, m0
+                        if q_m.startswith("So111111"):
+                            q_type = "SOL"
+                        elif q_m.startswith(("EPjFWdd5", "Es9vMFrz", "USD1ttGY")):
+                            q_type = "USD"
+                        else:
+                            continue
+                        cache[x["pool_address"]] = {
+                            "token_address": t_addr,
+                            "tok_vault": tok_v,
+                            "quote_vault": q_v,
+                            "tok_dec": tok_d,
+                            "quote_dec": q_d,
+                            "quote_type": q_type,
+                        }
+            except Exception:
+                pass
+
+        cached_items = [cache[x["pool_address"]] for x in items if x.get("pool_address") in cache]
+        if not cached_items:
+            return px_map, liq_map
+
+        try:
+            vault_list = []
+            for ci in cached_items:
+                vault_list.extend([ci["tok_vault"], ci["quote_vault"]])
+            r_v = (
+                self.http.post(
+                    rpc_url,
+                    json={
+                        "jsonrpc": "2.0",
+                        "id": 3,
+                        "method": "getMultipleAccounts",
+                        "params": [vault_list, {"encoding": "base64", "commitment": "processed"}],
+                    },
+                    timeout=3,
+                ).json().get("result", {}).get("value")
+                or []
+            )
+            sol_px = float(self.live_mids.get("SOL") or 92.0)
+            for idx, ci in enumerate(cached_items):
+                av0, av1 = r_v[2 * idx], r_v[2 * idx + 1]
+                if not av0 or not av1:
+                    continue
+                tok_raw = struct.unpack_from("<Q", base64.b64decode(av0["data"][0]), 64)[0]
+                q_raw = struct.unpack_from("<Q", base64.b64decode(av1["data"][0]), 64)[0]
+                tok_ui = tok_raw / (10 ** ci["tok_dec"])
+                q_ui = q_raw / (10 ** ci["quote_dec"])
+                if tok_ui <= 0 or q_ui <= 0:
+                    continue
+                q_px = sol_px if ci["quote_type"] == "SOL" else 1.0
+                px_usd = (q_ui * q_px) / tok_ui
+                liq_usd = 2.0 * q_ui * q_px
+                t_addr = ci["token_address"]
+                px_map[t_addr] = px_usd
+                px_map[t_addr.lower()] = px_usd
+                liq_map[t_addr] = liq_usd
+                liq_map[t_addr.lower()] = liq_usd
+        except Exception:
+            pass
+        return px_map, liq_map
+
     def _refresh_spot_prices_on_push(self, state: Dict[str, Any]) -> bool:
         """
-        Triggered immediately when Solana `logsSubscribe` or Base `newHeads` pushes an on-chain swap/block event
-        (throttled to max once every 3 seconds to stay well under DexScreener's 300 req/min limit).
+        Triggered immediately when Solana `logsSubscribe` or Base `newHeads` pushes an on-chain swap/block event:
+          - Primary (~30ms, 0ms indexer lag): Direct Helius Frankfurt `getMultipleAccounts` (`commitment: "processed"`)
+            vault reserve decoding (`R_SOL / R_TOKEN * P_SOL`).
+          - Fallback: DexScreener REST API for non-standard quote mints or Base L2 tokens.
         """
         now = time.time()
-        if now - self.last_spot_dex_push_ts < 3.0:
+        if now - self.last_spot_dex_push_ts < 1.0:
             return False
         self.last_spot_dex_push_ts = now
 
@@ -488,22 +647,29 @@ class MultiChainPushStreamer:
         if not addrs:
             return False
 
-        try:
-            url = f"https://api.dexscreener.com/latest/dex/tokens/{','.join(addrs[:25])}"
-            data = self.http.get(url, timeout=6).json() or {}
-            px_map: Dict[str, float] = {}
-            liq_map: Dict[str, float] = {}
-            for pair in data.get("pairs") or []:
-                b_addr = (pair.get("baseToken") or {}).get("address")
-                px = pair.get("priceUsd")
-                liq = (pair.get("liquidity") or {}).get("usd")
-                if b_addr and px and b_addr not in px_map:
-                    px_map[b_addr] = float(px)
-                    px_map[b_addr.lower()] = float(px)
-                    liq_map[b_addr] = float(liq or 100000.0)
-                    liq_map[b_addr.lower()] = float(liq or 100000.0)
-        except Exception:
-            return False
+        sol_items = [
+            v for v in list(spot_positions.values()) + list(hft_positions.values()) + list(spot_limits.values())
+            if v.get("chain") == "solana" and v.get("pool_address") and v.get("token_address")
+        ]
+        px_map, liq_map = self._fetch_onchain_solana_pool_reserves(sol_items)
+
+        missing_addrs = [a for a in addrs if a not in px_map and a.lower() not in px_map]
+        if missing_addrs:
+            try:
+                url = f"https://api.dexscreener.com/latest/dex/tokens/{','.join(missing_addrs[:25])}"
+                data = self.http.get(url, timeout=6).json() or {}
+                for pair in data.get("pairs") or []:
+                    b_addr = (pair.get("baseToken") or {}).get("address")
+                    px = pair.get("priceUsd")
+                    liq = (pair.get("liquidity") or {}).get("usd")
+                    if b_addr and px and b_addr not in px_map:
+                        px_map[b_addr] = float(px)
+                        px_map[b_addr.lower()] = float(px)
+                        liq_map[b_addr] = float(liq or 100000.0)
+                        liq_map[b_addr.lower()] = float(liq or 100000.0)
+            except Exception:
+                if not px_map:
+                    return False
 
         changed = False
         self._update_cross_chain_sol_impulse()
