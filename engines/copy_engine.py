@@ -2,6 +2,7 @@
 PAPER mode models Jito fees and yield, without signed swaps or deposits.
 """
 
+from core.schema import normalize_portfolio, equity_history_points
 from core.bounded_cache import BoundedCache
 import calendar
 import json
@@ -24,9 +25,6 @@ from core.guards import (
 from network.telegram_notifier import default_telegram_notifier
 from engines.pod_registry import StrategyPodRegistry
 from network.solana_onchain_oracle import SolanaOnChainOracle
-
-
-HL_INFO_URL = "https://api.hyperliquid.xyz/info"
 
 
 class CopyTradingEngine:
@@ -354,7 +352,6 @@ class CopyTradingEngine:
             hft_cooldowns[t_addr] = now_ts + hft_cfg.token_cooldown_seconds
 
             hft_pos = {
-                "sleeve": "HFT_ENGINE",
                 "execution_mode": "PAPER",
                 "execution_endpoint": hft_cfg.jito_bundle_url,
                 "strategy_id": hft_cfg.strategy_id,
@@ -410,7 +407,7 @@ class CopyTradingEngine:
         reader.state_path = state_path
         reader.config = config or AppConfig()
         with open(state_path, "rb") as handle:
-            reader.state = json.load(handle)
+            reader.state = normalize_portfolio(json.load(handle))
         if live_path is not None:
             from web.live_marks import overlay_live_marks
             overlay_live_marks(reader.state, live_path)
@@ -420,34 +417,15 @@ class CopyTradingEngine:
         if os.path.exists(self.state_path):
             with open(self.state_path, 'rb') as handle:
                 state = json.load(handle)
-            # Refuse to silently discard existing exposure. Migration is cash-only.
-            retired = ('perp_positions', 'spot_positions', 'polymarket_positions')
-            if any(state.get(key) for key in retired) or any(
-                p.get('chain', 'solana') != 'solana' or str(k).startswith('L2:')
-                for k, p in state.get('hft_positions', {}).items()
-            ):
-                raise ValueError('Portfolio contains retired strategy exposure; reconcile it before running Solana HFT')
-            b = state['balances']
-            if any(float(b.get(k, 0)) != 0 for k in ('perp_margin_used_usd', 'spot_invested_usd', 'polymarket_invested_usd', 'vault_allocated_usd')):
-                raise ValueError('Portfolio contains retired invested capital; reconcile it before running Solana HFT')
-            for key in ('perp_cash_usd', 'spot_cash_usd', 'polymarket_cash_usd', 'vault_cash_usd'):
-                b['hft_cash_usd'] = round(float(b.get('hft_cash_usd', 0)) + float(b.pop(key, 0)), 2)
-            b['sweep_cash_usd'] = b.get('sweep_cash_usd', b.pop('sleeve5_core_cash_usd', 0))
-            b['skimmed_profit_vault_usd'] = b.get('skimmed_profit_vault_usd', b.get('skimmed_profit_hlp_vault_usd', 0))
-            for key in list(b):
-                if key.startswith(('perp_', 'spot_', 'polymarket_', 'vault_', 'sleeve5_', 'skimmed_profit_hlp_')):
-                    b.pop(key)
-            for key in list(state):
-                if key.startswith(('perp_', 'spot_', 'polymarket_', 'vault_', 'sleeve5_')):
-                    state.pop(key)
+            normalize_portfolio(state)
             return state
         state = {
             'version': self.config.version, 'architecture': self.config.architecture,
             'mode': self.config.mode, 'created_at': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
             'balances': {'hft_cash_usd': self.config.hft.allocated_capital_usd,
                          'hft_invested_usd': 0., 'sweep_cash_usd': 0.,
-                         'realized_pnl_usd': 0., 'accrued_funding_and_carry_usd': 0.,
-                         'skimmed_profit_vault_usd': 0.,
+                         'realized_pnl_usd': 0., 'accrued_yield_usd': 0.,
+                         'profit_reserve_usd': 0.,
                          'last_ratchet_watermark_usd': self.config.total_capital_usd},
             'hft_positions': {}, 'yield_sweep_state': {}, 'tokens_bought_once': [],
             'trade_log': [],
@@ -479,7 +457,7 @@ class CopyTradingEngine:
         dt = max(0., min(7200., now - b.get('last_yield_accrual_epoch', now)))
         accrued = round(annual * dt / (365 * 86400), 4)
         b['last_yield_accrual_epoch'] = now
-        b['accrued_funding_and_carry_usd'] = round(b.get('accrued_funding_and_carry_usd', 0) + accrued, 4)
+        b['accrued_yield_usd'] = round(b.get('accrued_yield_usd', 0) + accrued, 4)
         b['sweep_cash_usd'] = round(b.get('sweep_cash_usd', 0) + accrued, 4)
         equity = self.get_portfolio_summary()['total_equity_usd']
         watermark = b.get('last_ratchet_watermark_usd', self.config.total_capital_usd)
@@ -487,7 +465,7 @@ class CopyTradingEngine:
         if equity >= watermark + cfg.profit_ratchet_watermark_step_usd and idle >= cfg.profit_ratchet_skim_usd:
             skim = cfg.profit_ratchet_skim_usd
             b['hft_cash_usd'] = round(idle - skim, 2)
-            b['skimmed_profit_vault_usd'] = round(b.get('skimmed_profit_vault_usd', 0) + skim, 2)
+            b['profit_reserve_usd'] = round(b.get('profit_reserve_usd', 0) + skim, 2)
             b['last_ratchet_watermark_usd'] = watermark + cfg.profit_ratchet_watermark_step_usd
             skimmed = True
             self._log_event('CASH_SWEEP_OVERLAY', 'PAPER_PROFIT_RESERVE', {'skim_amount_usd': skim})
@@ -497,17 +475,15 @@ class CopyTradingEngine:
         annual = kamino * cfg.kamino_usdc_apy_pct / 100 + jitosol * cfg.jitosol_apy_pct / 100
         self.state['yield_sweep_state'] = {
             'mode': 'MODELED_ONLY',
-            'idle_cash_swept_breakdown': {'kamino_usdc_8_45_apy_usd': kamino, 'jitosol_4_86_apy_usd': jitosol},
+            'idle_cash_swept_breakdown': {'kamino_usdc': kamino, 'jitosol': jitosol},
             'total_idle_cash_swept_usd': idle,
             'est_annual_idle_sweep_yield_usd': round(annual, 2),
-            'combined_sleeve5_annual_yield_usd': round(annual, 2),
         }
-        b['idle_cash_swept_total_usd'] = idle
         self._save_state()
         self._record_equity_history_point(self.get_portfolio_summary())
         return {'yield_sweep_state': self.state['yield_sweep_state'], 'profit_ratchet_skim_triggered': skimmed}
 
-    def sync_all_sleeves(self, discovery_data):
+    def sync_portfolio(self, discovery_data):
         return {'engine_hft': self.sync_hft_scalp_positions(discovery_data),
                 'overlay_yield_sweep': self.sync_yield_sweep_and_ratchet()}
 
@@ -515,7 +491,7 @@ class CopyTradingEngine:
         path = os.path.join(os.path.dirname(self.state_path), 'equity_history.json')
         try:
             with open(path) as handle:
-                history = json.load(handle)
+                history = equity_history_points(json.load(handle))
         except (OSError, ValueError):
             history = []
         now = time.time()
@@ -538,25 +514,23 @@ class CopyTradingEngine:
         positions = list(self.state.get('hft_positions', {}).values())
         upnl = round(sum(float(p.get('unrealized_pnl_usd', 0)) for p in positions), 2)
         equity = round(b.get('hft_cash_usd', 0) + b.get('hft_invested_usd', 0) + upnl +
-                       b.get('sweep_cash_usd', 0) + b.get('skimmed_profit_vault_usd', 0), 2)
-        pods = StrategyPodRegistry.compute_all_pod_metrics(self.state, {})
+                       b.get('sweep_cash_usd', 0) + b.get('profit_reserve_usd', 0), 2)
+        pods = StrategyPodRegistry.compute_all_pod_metrics(self.state)
         fees = round(sum(p['fees_paid_usd'] for p in pods), 2)
         net = round(equity - self.config.total_capital_usd, 2)
         trades = self.state.get('trade_log', [])
         try:
             with open(os.path.join(os.path.dirname(self.state_path), 'equity_history.json')) as handle:
-                history = json.load(handle)[-60:]
+                history = equity_history_points(json.load(handle))
         except (OSError, ValueError):
             history = []
         return {'version': self.config.version, 'architecture': self.config.architecture,
                 'mode': self.state.get('mode', 'PAPER'), 'total_equity_usd': equity,
                 'net_pnl_usd': net, 'total_fees_paid_usd': fees, 'gross_pnl_before_fees_usd': net + fees,
+                'initial_capital_usd': self.config.total_capital_usd,
                 'strategy_pods': pods, 'balances': b, 'equity_history': history,
-                'live_scorecard': {'combined_unrealized_pnl_usd': upnl,
-                    'realized_trading_pnl_usd': b.get('realized_pnl_usd', 0),
-                    'accrued_funding_and_carry_usd': b.get('accrued_funding_and_carry_usd', 0)},
                 'open_hft_positions_count': len(positions), 'hft_positions': positions,
                 'unrealized_hft_pnl_usd': upnl, 'yield_sweep_state': self.state.get('yield_sweep_state', {}),
                 'cross_chain_sensor': self.state.get('cross_chain_sensor', {}),
                 'ws_stream_telemetry': self.state.get('ws_stream_telemetry', {}),
-                'all_trade_log': trades, 'recent_trades': trades[-25:], 'trade_log_total_count': len(trades)}
+                'trade_log': trades}

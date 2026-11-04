@@ -31,8 +31,8 @@ class SolanaFocusTest(unittest.TestCase):
         e._save_state()
         e.sync_yield_sweep_and_ratchet()
         sweep = e.state['yield_sweep_state']
-        self.assertEqual(sweep['idle_cash_swept_breakdown']['kamino_usdc_8_45_apy_usd'], 10500)
-        self.assertEqual(sweep['idle_cash_swept_breakdown']['jitosol_4_86_apy_usd'], 4500)
+        self.assertEqual(sweep['idle_cash_swept_breakdown']['kamino_usdc'], 10500)
+        self.assertEqual(sweep['idle_cash_swept_breakdown']['jitosol'], 4500)
         self.assertEqual(sweep['total_idle_cash_swept_usd'], 15000)
         self.assertEqual(e.get_portfolio_summary()['total_equity_usd'], before)
         self.assertEqual(sum(p['allocated_capital_usd'] for p in StrategyPodRegistry.POD_DEFINITIONS), 15000)

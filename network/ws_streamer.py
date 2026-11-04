@@ -293,7 +293,8 @@ class MultiChainPushStreamer:
 
         try:
             with open(self.state_path, "rb") as f:
-                state = fast_loads(f.read())
+                from core.schema import normalize_portfolio
+                state = normalize_portfolio(fast_loads(f.read()))
         except Exception:
             return
 

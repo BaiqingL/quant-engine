@@ -8,7 +8,7 @@ class StrategyPodRegistry:
     ]
 
     @classmethod
-    def compute_all_pod_metrics(cls, state, summary):
+    def compute_all_pod_metrics(cls, state):
         result = []
         b = state.get('balances', {})
         for definition in cls.POD_DEFINITIONS:
@@ -17,9 +17,9 @@ class StrategyPodRegistry:
             fees = sum(float(t.get('fee_paid_usd', 0)) for t in trades)
             positions = list(state.get('hft_positions', {}).values()) if hft else []
             upnl = sum(float(p.get('unrealized_pnl_usd', 0)) for p in positions)
-            realized = b.get('realized_pnl_usd', 0) if hft else b.get('accrued_funding_and_carry_usd', 0)
+            realized = b.get('realized_pnl_usd', 0) if hft else b.get('accrued_yield_usd', 0)
             equity = (b.get('hft_cash_usd', 0) + b.get('hft_invested_usd', 0) + upnl if hft else
-                      b.get('sweep_cash_usd', 0) + b.get('skimmed_profit_vault_usd', 0))
+                      b.get('sweep_cash_usd', 0) + b.get('profit_reserve_usd', 0))
             wins = sum(t.get('realized_pnl_usd', 0) > 0 for t in trades)
             losses = sum(t.get('realized_pnl_usd', 0) < 0 for t in trades)
             result.append({**definition, 'status': 'ACTIVE' if hft else 'MODELED_ONLY',

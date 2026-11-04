@@ -353,7 +353,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     <div class="nav-title">
       <span>Solana DEX + Jito Frankfurt HFT</span>
       <span class="badge badge-green" id="mode-badge">PAPER</span>
-      <span class="badge" id="duality-regime-badge">Connecting...</span>
+      <span class="badge" id="sensor-status-badge">Connecting...</span>
     </div>
     <div class="nav-links">
       <a class="btn" href="https://grafana.autolycus.media/d/web3-quant-v6-cmd/" target="_blank">Grafana</a>
@@ -370,19 +370,19 @@ DASHBOARD_HTML = """<!DOCTYPE html>
         <div class="kpi-sub mono" id="kpi-pnl">Net: +$0.00 (0.00%)</div>
       </div>
       <div class="card">
-        <div class="kpi-label">Benchmark Alpha (vs. Hold $15k)</div>
+        <div class="kpi-label">Return vs. Initial Capital</div>
         <div class="kpi-val mono" id="kpi-alpha">+$0.00</div>
-        <div class="kpi-sub mono" id="kpi-btc">Hold Benchmark: $15,000.00</div>
+        <div class="kpi-sub mono" id="kpi-benchmark">Hold Benchmark: $15,000.00</div>
       </div>
       <div class="card">
         <div class="kpi-label">Solana DEX HFT Engine ($15,000)</div>
-        <div class="kpi-val mono" id="kpi-perp-eq">$15,000.00</div>
-        <div class="kpi-sub mono" id="kpi-perp-sub">0 Open Scalps · $15,000.00 Cash</div>
+        <div class="kpi-val mono" id="kpi-hft-eq">$15,000.00</div>
+        <div class="kpi-sub mono" id="kpi-hft-sub">0 Open Scalps · $15,000.00 Cash</div>
       </div>
       <div class="card">
         <div class="kpi-label">SOL Crash Sensor &amp; Cash Sweep</div>
-        <div class="kpi-val mono" id="kpi-spot-eq">$15,000.00</div>
-        <div class="kpi-sub mono" id="kpi-spot-sub">Kamino USDC + JitoSOL Active</div>
+        <div class="kpi-val mono" id="kpi-sweep-eq">$15,000.00</div>
+        <div class="kpi-sub mono" id="kpi-sweep-sub">Modeled Kamino USDC + JitoSOL</div>
       </div>
     </div>
 
@@ -398,7 +398,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
             </span>
             <span class="legend-item">
               <span class="legend-dash"></span>
-              <span>Hold $15k Benchmark (<span class="mono" id="leg-btc">$15,000.00</span>)</span>
+              <span>Initial Capital Benchmark (<span class="mono" id="leg-benchmark">$15,000.00</span>)</span>
             </span>
           </div>
         </div>
@@ -565,6 +565,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   </main>
 
 <script>
+let initialCapital = 15000;
 let currentChartRange = 'ALL';
 let rawEquityHistory = [];
 let activeChartGeom = null;
@@ -631,41 +632,6 @@ function buildSmoothPath(pts) {
   return d;
 }
 
-function expandSparseHistory(hist) {
-  if (!Array.isArray(hist) || hist.length < 2 || hist.length >= 24) return hist || [];
-  const targetSteps = 24;
-  const out = [];
-  const n = hist.length - 1;
-  for (let s = 0; s <= targetSteps; s++) {
-    const pos = (s / targetSteps) * n;
-    const i0 = Math.floor(pos);
-    const i1 = Math.min(n, i0 + 1);
-    const frac = pos - i0;
-    const a = hist[i0];
-    const b = hist[i1];
-    const eqA = Number(a.total_equity_usd ?? 15000);
-    const eqB = Number(b.total_equity_usd ?? 15000);
-    const btcA = Number(a.btc_benchmark_usd ?? 15000);
-    const btcB = Number(b.btc_benchmark_usd ?? 15000);
-    const pnlA = Number(a.net_pnl_usd ?? (eqA - 15000));
-    const pnlB = Number(b.net_pnl_usd ?? (eqB - 15000));
-    const epA = Number(a.epoch || 0);
-    const epB = Number(b.epoch || epA);
-    const ep = epA + (epB - epA) * frac;
-    const ts = ep > 1000000000
-      ? new Date(ep * 1000).toISOString().replace(/\\.\\d{3}Z$/, 'Z')
-      : (frac < 0.5 ? a.timestamp : b.timestamp);
-    out.push({
-      epoch: ep,
-      timestamp: ts,
-      total_equity_usd: Number((eqA + (eqB - eqA) * frac).toFixed(2)),
-      btc_benchmark_usd: Number((btcA + (btcB - btcA) * frac).toFixed(2)),
-      net_pnl_usd: Number((pnlA + (pnlB - pnlA) * frac).toFixed(2)),
-    });
-  }
-  return out;
-}
-
 function renderChart(fullHist) {
   const box = document.getElementById('chart-box');
   const rawFiltered = filterHistoryByRange(fullHist || [], currentChartRange);
@@ -674,7 +640,7 @@ function renderChart(fullHist) {
     box.innerHTML = '<div style="color:#a1a1aa;padding:65px 0;text-align:center;">Collecting live equity data points...</div>';
     return;
   }
-  const hist = expandSparseHistory(rawFiltered);
+  const hist = rawFiltered.map(p => ({...p, timestamp: new Date(p.epoch * 1000).toISOString()}));
 
   const w = Math.max(box.clientWidth || 920, 320);
   const h = 250;
@@ -683,13 +649,13 @@ function renderChart(fullHist) {
   const plotH = h - padT - padB;
   const bottomY = padT + plotH;
 
-  const eqs = hist.map(p => Number(p.total_equity_usd || 15000));
-  const btcs = hist.map(p => Number(p.btc_benchmark_usd || 15000));
+  const eqs = hist.map(p => Number(p.total_equity_usd ?? initialCapital));
+  const benchmarks = hist.map(p => Number(initialCapital));
 
   document.getElementById('leg-eq').textContent = fmtUsd(eqs[eqs.length - 1]);
-  document.getElementById('leg-btc').textContent = fmtUsd(btcs[btcs.length - 1]);
+  document.getElementById('leg-benchmark').textContent = fmtUsd(benchmarks[benchmarks.length - 1]);
 
-  const all = eqs.concat(btcs);
+  const all = eqs.concat(benchmarks);
   const rawMin = Math.min(...all);
   const rawMax = Math.max(...all);
   const padVal = Math.max((rawMax - rawMin) * 0.18, 12);
@@ -700,12 +666,12 @@ function renderChart(fullHist) {
 
   const toY = v => padT + plotH - ((v - minV) / span) * plotH;
   const ptsEq = eqs.map((v, i) => ({ x: padL + i * xStep, y: toY(v), v }));
-  const ptsBtc = btcs.map((v, i) => ({ x: padL + i * xStep, y: toY(v), v }));
+  const ptsBenchmark = benchmarks.map((v, i) => ({ x: padL + i * xStep, y: toY(v), v }));
 
   const pathEq = buildSmoothPath(ptsEq);
-  const pathBtc = buildSmoothPath(ptsBtc);
+  const pathBenchmark = buildSmoothPath(ptsBenchmark);
   const areaEq = `${pathEq} L ${ptsEq[ptsEq.length - 1].x.toFixed(1)} ${bottomY} L ${ptsEq[0].x.toFixed(1)} ${bottomY} Z`;
-  const areaBtc = `${pathBtc} L ${ptsBtc[ptsBtc.length - 1].x.toFixed(1)} ${bottomY} L ${ptsBtc[0].x.toFixed(1)} ${bottomY} Z`;
+  const areaBenchmark = `${pathBenchmark} L ${ptsBenchmark[ptsBenchmark.length - 1].x.toFixed(1)} ${bottomY} L ${ptsBenchmark[0].x.toFixed(1)} ${bottomY} Z`;
 
   const gridLevels = 4;
   let gridSvg = '';
@@ -734,7 +700,7 @@ function renderChart(fullHist) {
     return `<text x="${px}" y="${h - 8}" text-anchor="${anchor}" fill="#71717a" font-size="10.5" font-family="JetBrains Mono, monospace">${lbl}</text>`;
   }).join('');
 
-  activeChartGeom = { w, h, padL, padR, padT, padB, plotW, plotH, bottomY, hist, ptsEq, ptsBtc };
+  activeChartGeom = { w, h, padL, padR, padT, padB, plotW, plotH, bottomY, hist, ptsEq, ptsBenchmark };
 
   box.innerHTML = `
     <svg id="equity-svg" width="100%" height="${h}" viewBox="0 0 ${w} ${h}" style="display:block;overflow:visible;">
@@ -743,21 +709,21 @@ function renderChart(fullHist) {
           <stop offset="0%" stop-color="#10b981" stop-opacity="0.24"/>
           <stop offset="100%" stop-color="#10b981" stop-opacity="0.0"/>
         </linearGradient>
-        <linearGradient id="btc-grad" x1="0" y1="0" x2="0" y2="1">
+        <linearGradient id="benchmark-grad" x1="0" y1="0" x2="0" y2="1">
           <stop offset="0%" stop-color="#71717a" stop-opacity="0.12"/>
           <stop offset="100%" stop-color="#71717a" stop-opacity="0.0"/>
         </linearGradient>
       </defs>
       ${gridSvg}
-      <path d="${areaBtc}" fill="url(#btc-grad)" />
+      <path d="${areaBenchmark}" fill="url(#benchmark-grad)" />
       <path d="${areaEq}" fill="url(#eq-grad)" />
-      <path d="${pathBtc}" fill="none" stroke="#71717a" stroke-width="1.6" stroke-dasharray="4 4" />
+      <path d="${pathBenchmark}" fill="none" stroke="#71717a" stroke-width="1.6" stroke-dasharray="4 4" />
       <path d="${pathEq}" fill="none" stroke="#10b981" stroke-width="2.25" />
       ${xTicksSvg}
       <line id="chart-crosshair" x1="0" y1="${padT}" x2="0" y2="${bottomY}" stroke="#52525b" stroke-width="1" stroke-dasharray="3 3" visibility="hidden" />
-      <circle id="chart-halo-btc" cx="0" cy="0" r="8" fill="rgba(161, 161, 170, 0.18)" visibility="hidden" />
+      <circle id="chart-halo-benchmark" cx="0" cy="0" r="8" fill="rgba(161, 161, 170, 0.18)" visibility="hidden" />
       <circle id="chart-halo-eq" cx="0" cy="0" r="9" fill="rgba(16, 185, 129, 0.22)" visibility="hidden" />
-      <circle id="chart-dot-btc" cx="0" cy="0" r="4" fill="#a1a1aa" stroke="#09090b" stroke-width="2" visibility="hidden" />
+      <circle id="chart-dot-benchmark" cx="0" cy="0" r="4" fill="#a1a1aa" stroke="#09090b" stroke-width="2" visibility="hidden" />
       <circle id="chart-dot-eq" cx="0" cy="0" r="4.5" fill="#10b981" stroke="#09090b" stroke-width="2" visibility="hidden" />
     </svg>
     <div id="chart-tooltip" class="chart-tooltip"></div>
@@ -773,15 +739,15 @@ function handleChartPointer(clientX) {
   const box = document.getElementById('chart-box');
   const cross = document.getElementById('chart-crosshair');
   const haloEq = document.getElementById('chart-halo-eq');
-  const haloBtc = document.getElementById('chart-halo-btc');
+  const haloBenchmark = document.getElementById('chart-halo-benchmark');
   const dotEq = document.getElementById('chart-dot-eq');
-  const dotBtc = document.getElementById('chart-dot-btc');
+  const dotBenchmark = document.getElementById('chart-dot-benchmark');
   const tt = document.getElementById('chart-tooltip');
-  if (!box || !cross || !dotEq || !dotBtc || !tt) return;
+  if (!box || !cross || !dotEq || !dotBenchmark || !tt) return;
 
   const rect = box.getBoundingClientRect();
   const relX = ((clientX - rect.left) / Math.max(rect.width, 1)) * activeChartGeom.w;
-  const { ptsEq, ptsBtc, hist, w } = activeChartGeom;
+  const { ptsEq, ptsBenchmark, hist, w } = activeChartGeom;
 
   let bestIdx = 0;
   let bestDist = Infinity;
@@ -794,14 +760,12 @@ function handleChartPointer(clientX) {
   }
 
   const pEq = ptsEq[bestIdx];
-  const pBtc = ptsBtc[bestIdx];
+  const pBenchmark = ptsBenchmark[bestIdx];
   const item = hist[bestIdx] || {};
   const eqVal = Number(item.total_equity_usd ?? pEq.v);
-  const btcVal = Number(item.btc_benchmark_usd ?? pBtc.v);
-  const netPnl = item.net_pnl_usd != null ? Number(item.net_pnl_usd) : (eqVal - 15000);
-  const upnlVal = Number(item.unrealized_pnl_usd || 0);
-  const rpnlVal = Number(item.realized_pnl_usd || 0);
-  const netAlpha = eqVal - btcVal;
+  const benchmarkVal = Number(pBenchmark.v);
+  const netPnl = item.net_pnl_usd != null ? Number(item.net_pnl_usd) : (eqVal - initialCapital);
+  const netAlpha = eqVal - benchmarkVal;
 
   cross.setAttribute('x1', pEq.x.toFixed(1));
   cross.setAttribute('x2', pEq.x.toFixed(1));
@@ -812,19 +776,19 @@ function handleChartPointer(clientX) {
     haloEq.setAttribute('cy', pEq.y.toFixed(1));
     haloEq.setAttribute('visibility', 'visible');
   }
-  if (haloBtc) {
-    haloBtc.setAttribute('cx', pBtc.x.toFixed(1));
-    haloBtc.setAttribute('cy', pBtc.y.toFixed(1));
-    haloBtc.setAttribute('visibility', 'visible');
+  if (haloBenchmark) {
+    haloBenchmark.setAttribute('cx', pBenchmark.x.toFixed(1));
+    haloBenchmark.setAttribute('cy', pBenchmark.y.toFixed(1));
+    haloBenchmark.setAttribute('visibility', 'visible');
   }
 
   dotEq.setAttribute('cx', pEq.x.toFixed(1));
   dotEq.setAttribute('cy', pEq.y.toFixed(1));
   dotEq.setAttribute('visibility', 'visible');
 
-  dotBtc.setAttribute('cx', pBtc.x.toFixed(1));
-  dotBtc.setAttribute('cy', pBtc.y.toFixed(1));
-  dotBtc.setAttribute('visibility', 'visible');
+  dotBenchmark.setAttribute('cx', pBenchmark.x.toFixed(1));
+  dotBenchmark.setAttribute('cy', pBenchmark.y.toFixed(1));
+  dotBenchmark.setAttribute('visibility', 'visible');
 
   tt.innerHTML = `
     <div class="tt-time mono">${fmtTimeFull(item.timestamp)}</div>
@@ -833,21 +797,13 @@ function handleChartPointer(clientX) {
       <span class="mono"><b>${fmtUsd(eqVal)}</b></span>
     </div>
     <div class="tt-row">
-      <span class="tt-label"><span class="legend-dot" style="background:#a1a1aa;"></span>Hold $15k Benchmark</span>
-      <span class="mono">${fmtUsd(btcVal)}</span>
+      <span class="tt-label"><span class="legend-dot" style="background:#a1a1aa;"></span>Initial Capital Benchmark</span>
+      <span class="mono">${fmtUsd(benchmarkVal)}</span>
     </div>
     <div class="tt-divider"></div>
     <div class="tt-row">
       <span class="tt-label">Net Alpha</span>
       <span class="mono ${netAlpha >= 0 ? 'pos' : 'neg'}"><b>${fmtUsd(netAlpha, true)}</b></span>
-    </div>
-    <div class="tt-row">
-      <span class="tt-label">Unrealized PnL (Open)</span>
-      <span class="mono ${upnlVal >= 0 ? 'pos' : 'neg'}">${fmtUsd(upnlVal, true)}</span>
-    </div>
-    <div class="tt-row">
-      <span class="tt-label">Realized PnL (Closed)</span>
-      <span class="mono ${rpnlVal >= 0 ? 'pos' : 'neg'}">${fmtUsd(rpnlVal, true)}</span>
     </div>
     <div class="tt-row">
       <span class="tt-label">Total Net PnL</span>
@@ -869,15 +825,15 @@ function hideChartPointer() {
   lastHoverClientX = null;
   const cross = document.getElementById('chart-crosshair');
   const haloEq = document.getElementById('chart-halo-eq');
-  const haloBtc = document.getElementById('chart-halo-btc');
+  const haloBenchmark = document.getElementById('chart-halo-benchmark');
   const dotEq = document.getElementById('chart-dot-eq');
-  const dotBtc = document.getElementById('chart-dot-btc');
+  const dotBenchmark = document.getElementById('chart-dot-benchmark');
   const tt = document.getElementById('chart-tooltip');
   if (cross) cross.setAttribute('visibility', 'hidden');
   if (haloEq) haloEq.setAttribute('visibility', 'hidden');
-  if (haloBtc) haloBtc.setAttribute('visibility', 'hidden');
+  if (haloBenchmark) haloBenchmark.setAttribute('visibility', 'hidden');
   if (dotEq) dotEq.setAttribute('visibility', 'hidden');
-  if (dotBtc) dotBtc.setAttribute('visibility', 'hidden');
+  if (dotBenchmark) dotBenchmark.setAttribute('visibility', 'hidden');
   if (tt) tt.classList.remove('visible');
 }
 
@@ -919,7 +875,7 @@ function renderHftPositions(hfts) {
     const imp = Number(h.impulse_score ?? 0);
     const impClass = imp >= 80 ? 'badge-green' : 'badge-blue';
     return `<tr>
-      <td class="mono"><b>${escapeHtml(h.symbol || h.coin || '-')}</b></td>
+      <td class="mono"><b>${escapeHtml(h.symbol || '-')}</b></td>
       <td class="mono">${fmtUsd(h.remaining_cost_usd)}</td>
       <td class="mono">$${escapeHtml(h.entry_px_usd)}</td>
       <td class="mono">$${escapeHtml(h.current_px_usd)}</td>
@@ -951,7 +907,7 @@ function renderHftHistory(hftTrades) {
     const rpClass = isBuy || t.realized_pnl_usd == null ? '' : (Number(t.realized_pnl_usd) >= 0 ? 'pos' : 'neg');
     return `<tr>
       <td class="mono">${escapeHtml((t.timestamp || '').replace('T', ' ').replace('Z', ''))}</td>
-      <td class="mono"><b>${escapeHtml(t.symbol || t.coin || '-')}</b></td>
+      <td class="mono"><b>${escapeHtml(t.symbol || '-')}</b></td>
       <td><span class="badge ${actBadge} mono">${escapeHtml(t.action)}</span></td>
       <td class="mono">${bulletOrEntry}</td>
       <td class="mono">${holdStr}</td>
@@ -968,22 +924,22 @@ let lastChartSnapshot = null;
 
 function applySnapshot(d) {
   if (!d || typeof d !== 'object' || d.error) throw new Error('Snapshot unavailable');
-  const eq = Number(d.total_equity_usd || 15000);
+  initialCapital = Number(d.initial_capital_usd ?? 15000);
+  const eq = Number(d.total_equity_usd ?? initialCapital);
   const pnl = Number(d.net_pnl_usd || 0);
-  const sc = d.live_scorecard || {};
-  const alpha = Number(sc.net_alpha_vs_btc_usd || 0);
-  const btcEq = Number(sc.btc_benchmark_equity_usd || 15000);
-  const combUpnl = Number(sc.combined_unrealized_pnl_usd || 0);
+  const alpha = eq - initialCapital;
+  const benchmarkEq = initialCapital;
+  const combUpnl = Number(d.unrealized_hft_pnl_usd ?? 0);
 
   document.getElementById('kpi-equity').textContent = fmtUsd(eq);
   const pnlEl = document.getElementById('kpi-pnl');
-  pnlEl.textContent = `Net: ${fmtUsd(pnl, true)} (${(pnl/150).toFixed(2)}%) · uPnL: ${fmtUsd(combUpnl, true)} · Fees: -${fmtUsd(d.total_fees_paid_usd || 0)}`;
+  pnlEl.textContent = `Net: ${fmtUsd(pnl, true)} (${(initialCapital ? pnl / initialCapital * 100 : 0).toFixed(2)}%) · uPnL: ${fmtUsd(combUpnl, true)} · Fees: -${fmtUsd(d.total_fees_paid_usd || 0)}`;
   pnlEl.className = 'kpi-sub mono ' + (pnl >= 0 ? 'pos' : 'neg');
 
   const alphaEl = document.getElementById('kpi-alpha');
   alphaEl.textContent = fmtUsd(alpha, true);
   alphaEl.className = 'kpi-val mono ' + (alpha >= 0 ? 'pos' : 'neg');
-  document.getElementById('kpi-btc').textContent = `Hold Benchmark: ${fmtUsd(btcEq)}`;
+  document.getElementById('kpi-benchmark').textContent = `Hold Benchmark: ${fmtUsd(benchmarkEq)}`;
 
   const pods = d.strategy_pods || [];
   const hftPod = pods.find(p => p.pod_id === 'HFT_ENGINE') || {};
@@ -993,7 +949,7 @@ function applySnapshot(d) {
   const solImp = Number(sensor.sol_perp_3s_impulse_pct || 0);
   const solObi = Number(sensor.sol_perp_l2_obi || 0);
 
-  const regBadge = document.getElementById('duality-regime-badge');
+  const regBadge = document.getElementById('sensor-status-badge');
   if (solImp <= -0.60 || solObi < -0.45) {
     regBadge.textContent = `SOL Sensor Veto (3s: ${solImp.toFixed(2)}% · OBI: ${solObi.toFixed(2)})`;
     regBadge.className = 'badge badge-red';
@@ -1002,15 +958,15 @@ function applySnapshot(d) {
     regBadge.className = 'badge badge-green';
   }
 
-  const hftEq = Number(b.hft_cash_usd || 15000) + Number(b.hft_invested_usd || 0) + Number(hftPod.unrealized_pnl_usd || 0);
-  document.getElementById('kpi-perp-eq').textContent = fmtUsd(hftEq);
-  document.getElementById('kpi-perp-sub').textContent = `${hfts.length} Open Scalps · ${fmtUsd(b.hft_cash_usd ?? 15000)} Cash`;
+  const hftEq = Number(b.hft_cash_usd ?? 0) + Number(b.hft_invested_usd || 0) + Number(hftPod.unrealized_pnl_usd || 0);
+  document.getElementById('kpi-hft-eq').textContent = fmtUsd(hftEq);
+  document.getElementById('kpi-hft-sub').textContent = `${hfts.length} Open Scalps · ${fmtUsd(b.hft_cash_usd ?? 0)} Cash`;
 
-  const swept = Number(b.idle_cash_swept_total_usd || 15000);
-  document.getElementById('kpi-spot-eq').textContent = fmtUsd(swept);
-  document.getElementById('kpi-spot-sub').textContent = `Swept (70% Kamino · 30% JitoSOL) · Yield: +${fmtUsd(b.accrued_funding_and_carry_usd || 0)}`;
+  const swept = Number(d.yield_sweep_state?.total_idle_cash_swept_usd ?? 0);
+  document.getElementById('kpi-sweep-eq').textContent = fmtUsd(swept);
+  document.getElementById('kpi-sweep-sub').textContent = `Modeled sweep (70% Kamino · 30% JitoSOL) · Yield: +${fmtUsd(b.accrued_yield_usd || 0)}`;
 
-  const allTrades = (d.all_trade_log || d.recent_trades || []).slice().reverse();
+  const allTrades = (d.trade_log || []).slice().reverse();
   const hftTrades = allTrades.filter(t => t.engine === 'HFT_ENGINE');
 
   document.getElementById('tab-hft-cnt').textContent = hfts.length > 0 ? `${hfts.length} Open` : (hftTrades.length > 0 ? `${hftTrades.length} Fills` : '0');
@@ -1050,11 +1006,11 @@ function applySnapshot(d) {
     document.getElementById(id).innerHTML = histHtml;
   }
 
-  const trades = (d.recent_trades || []).slice().reverse();
+  const trades = allTrades.slice(0, 25);
   document.getElementById('trades-tbody').innerHTML = trades.length ? trades.map(t => {
     const rp = t.realized_pnl_usd != null ? fmtUsd(t.realized_pnl_usd, true) : '-';
     const fp = t.fee_paid_usd != null ? ('-' + fmtUsd(t.fee_paid_usd)) : '-';
-    const asset = t.coin || t.symbol || '-';
+    const asset = t.symbol || '-';
     const detailStr = t.reason || (t.hold_seconds != null ? `Hold: ${escapeHtml(t.hold_seconds)}s` : (t.impulse_score != null ? `Bullet: ${fmtUsd(t.bullet_usd || 140)} · Score: ${escapeHtml(t.impulse_score)}` : ''));
     return `<tr>
       <td class="mono">${escapeHtml((t.timestamp || '').replace('T', ' ').replace('Z', ''))}</td>

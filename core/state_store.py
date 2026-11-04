@@ -78,6 +78,9 @@ def publish_portfolio_state(path, state):
     Custom portfolios must not overwrite the single default portfolio mirror.
     Dashboard readers use the authoritative disk snapshot.
     """
+    if 'balances' in state:
+        from core.schema import normalize_portfolio
+        normalize_portfolio(state)
     # Apply the same rolling history limit to supervisor and websocket writers.
     if len(state.get("trade_log", [])) > 300:
         state["trade_log"] = state["trade_log"][-300:]

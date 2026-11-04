@@ -82,14 +82,14 @@ class Web3QuantSupervisor:
                             json.dump(data, f, indent=2)
 
                     self.copy_engine.state = self.copy_engine._load_or_init_state()
-                    self.copy_engine.sync_all_sleeves(data)
+                    self.copy_engine.sync_portfolio(data)
                     summary = self.copy_engine.get_portfolio_summary()
                     write_live_status_markdown(summary, report_path)
                     now_utc = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
                     return (
                         f"[{now_utc}] Equity=${summary['total_equity_usd']:,.2f} "
-                        f"(Net=${summary['net_pnl_usd']:+,.2f} | uPnL=${summary['live_scorecard']['combined_unrealized_pnl_usd']:+,.2f} | "
-                        f"rPnL=${summary['live_scorecard']['realized_trading_pnl_usd']:+,.2f} | Fees=-${summary['total_fees_paid_usd']:,.2f}) | "
+                        f"(Net=${summary['net_pnl_usd']:+,.2f} | uPnL=${summary['unrealized_hft_pnl_usd']:+,.2f} | "
+                        f"rPnL=${summary['balances'].get('realized_pnl_usd', 0):+,.2f} | Fees=-${summary['total_fees_paid_usd']:,.2f}) | "
                         f"HftPos={summary.get('open_hft_positions_count', 0)}"
                     )
 

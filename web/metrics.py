@@ -18,28 +18,27 @@ def generate_prometheus_metrics(summary: Dict[str, Any]) -> str:
         lines.append(f"# TYPE {name} {mtype}")
         lines.extend(samples)
 
-    sc = summary.get("live_scorecard") or {}
     b = summary.get("balances") or {}
     ys = summary.get("yield_sweep_state") or {}
     ws = summary.get("ws_stream_telemetry") or {}
 
-    total_eq = float(summary.get("total_equity_usd") or 10000.0)
+    total_eq = float(summary.get("total_equity_usd", 0))
     net_pnl = float(summary.get("net_pnl_usd") or 0.0)
-    realized_pnl = float(sc.get("realized_trading_pnl_usd") or b.get("realized_pnl_usd") or 0.0)
-    accrued_carry = float(sc.get("accrued_funding_and_carry_usd") or b.get("accrued_funding_and_carry_usd") or 0.0)
-    combined_upnl = float(sc.get("combined_unrealized_pnl_usd") or 0.0)
-    total_fees_paid = float(sc.get("total_fees_paid_usd") or summary.get("total_fees_paid_usd") or 0.0)
-    gross_pnl = float(sc.get("gross_pnl_before_fees_usd") or summary.get("gross_pnl_before_fees_usd") or (net_pnl + total_fees_paid))
+    realized_pnl = float(b.get("realized_pnl_usd") or 0.0)
+    accrued_carry = float(b.get("accrued_yield_usd") or 0.0)
+    combined_upnl = float(summary.get("unrealized_hft_pnl_usd") or 0.0)
+    total_fees_paid = float(summary.get("total_fees_paid_usd") or 0.0)
+    gross_pnl = float(summary.get("gross_pnl_before_fees_usd") or (net_pnl + total_fees_paid))
 
     add_metric("q5_portfolio_total_equity_usd", "Total Portfolio Equity in USD", "gauge", [f"q5_portfolio_total_equity_usd {total_eq}"])
     add_metric("q5_portfolio_net_pnl_usd", "Total Portfolio Net PnL in USD", "gauge", [f"q5_portfolio_net_pnl_usd {net_pnl}"])
     add_metric("q5_portfolio_gross_pnl_usd", "Total Portfolio Gross PnL before Fees in USD", "gauge", [f"q5_portfolio_gross_pnl_usd {gross_pnl}"])
-    add_metric("q5_portfolio_total_fees_paid_usd", "Cumulative Fees Paid in USD", "counter", [f"q5_portfolio_total_fees_paid_usd {total_fees_paid}"])
+    add_metric("q5_portfolio_total_fees_paid_usd", "Fees Paid in Retained Events in USD", "gauge", [f"q5_portfolio_total_fees_paid_usd {total_fees_paid}"])
     add_metric("q5_realized_trading_pnl_usd", "Cumulative Realized Trading PnL in USD", "gauge", [f"q5_realized_trading_pnl_usd {realized_pnl}"])
     add_metric("q5_combined_unrealized_pnl_usd", "Combined Open Unrealized PnL in USD", "gauge", [f"q5_combined_unrealized_pnl_usd {combined_upnl}"])
-    add_metric("q5_accrued_funding_and_carry_usd", "Cumulative Accrued Carry Yield in USD", "counter", [f"q5_accrued_funding_and_carry_usd {accrued_carry}"])
-    add_metric("q5_combined_annual_carry_runrate_usd", "Annualized Run-Rate Yield from Cash Sweep in USD/yr", "gauge", [
-        f"q5_combined_annual_carry_runrate_usd {float(ys.get('combined_sleeve5_annual_yield_usd') or 0.0)}"
+    add_metric("q5_accrued_yield_usd", "Accrued Modeled Sweep Yield in USD", "counter", [f"q5_accrued_yield_usd {accrued_carry}"])
+    add_metric("q5_annual_sweep_yield_usd", "Annualized Run-Rate Yield from Cash Sweep in USD/yr", "gauge", [
+        f"q5_annual_sweep_yield_usd {float(ys.get('est_annual_idle_sweep_yield_usd') or 0.0)}"
     ])
 
     pods = summary.get("strategy_pods") or []
@@ -68,7 +67,7 @@ def generate_prometheus_metrics(summary: Dict[str, Any]) -> str:
             f'q5_strategy_pod_gross_pnl_usd{{pod_id="{p["pod_id"]}",strategy="{_clean_label(p["short_name"])}"}} {float(p.get("gross_pnl_usd") or p["net_pnl_usd"])}'
             for p in pods
         ])
-        add_metric("q5_strategy_pod_fees_paid_usd", "Engine Cumulative Fees Paid in USD", "counter", [
+        add_metric("q5_strategy_pod_fees_paid_usd", "Engine Fees Paid in Retained Events in USD", "gauge", [
             f'q5_strategy_pod_fees_paid_usd{{pod_id="{p["pod_id"]}",strategy="{_clean_label(p["short_name"])}"}} {float(p.get("fees_paid_usd") or 0.0)}'
             for p in pods
         ])
@@ -80,7 +79,7 @@ def generate_prometheus_metrics(summary: Dict[str, Any]) -> str:
             f'q5_strategy_pod_win_rate_pct{{pod_id="{p["pod_id"]}",strategy="{_clean_label(p["short_name"])}"}} {float(p["win_rate_pct"])}'
             for p in pods
         ])
-        add_metric("q5_strategy_pod_trades_total", "Cumulative Trades Executed by Engine", "counter", [
+        add_metric("q5_strategy_pod_trades_total", "Retained Trade Events by Engine", "gauge", [
             f'q5_strategy_pod_trades_total{{pod_id="{p["pod_id"]}",strategy="{_clean_label(p["short_name"])}"}} {int(p["trades_executed"])}'
             for p in pods
         ])
@@ -101,15 +100,15 @@ def generate_prometheus_metrics(summary: Dict[str, Any]) -> str:
 
     brk = ys.get("idle_cash_swept_breakdown") or {}
     add_metric("q5_idle_cash_swept_usd", "Idle Cash Swept by Protocol in USD", "gauge", [
-        f'q5_idle_cash_swept_usd{{protocol="kamino_usdc"}} {float(brk.get("kamino_usdc_8_45_apy_usd") or 0.0)}',
-        f'q5_idle_cash_swept_usd{{protocol="jitosol"}} {float(brk.get("jitosol_4_86_apy_usd") or 0.0)}',
+        f'q5_idle_cash_swept_usd{{protocol="kamino_usdc"}} {float(brk.get("kamino_usdc") or 0.0)}',
+        f'q5_idle_cash_swept_usd{{protocol="jitosol"}} {float(brk.get("jitosol") or 0.0)}',
     ])
 
-    add_metric("q5_trades_executed_total", "Total Cumulative Trades", "counter", [
-        f"q5_trades_executed_total {int(summary.get('trade_log_total_count') or 0)}"
+    add_metric("q5_retained_trade_events", "Retained Trade Events", "gauge", [
+        f"q5_retained_trade_events {len(summary.get('trade_log') or [])}"
     ])
     add_metric("q5_ws_events_per_second", "WebSocket Events Per Second", "gauge", [
-        f"q5_ws_events_per_second {float(ws.get('events_per_second') or 20.0)}"
+        f"q5_ws_events_per_second {float(ws.get('events_per_second') or 0.0)}"
     ])
     add_metric("q5_ws_events_received_total", "Cumulative WebSocket Events by Channel", "counter", [
         f'q5_ws_events_received_total{{channel="hl_l2Book"}} {int(ws.get("l2_book_updates_received") or 0)}',
@@ -127,10 +126,6 @@ def generate_prometheus_metrics(summary: Dict[str, Any]) -> str:
             for h, v in http_lats.items()
         ])
 
-    uring_ns = float(ws.get("io_uring_flush_ns") or 295000.0)
-    add_metric("q5_io_uring_flush_latency_ns", "Linux io_uring State Flush Latency in ns", "gauge", [
-        f"q5_io_uring_flush_latency_ns {uring_ns}"
-    ])
     try:
         load1 = os.getloadavg()[0]
     except Exception:
