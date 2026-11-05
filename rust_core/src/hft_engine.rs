@@ -10,9 +10,9 @@
 
 use crate::config::{
     DEX_LP_FEE_BPS, HARD_STOP_LOSS_PCT, HFT_COPY_WAVE_SLIPPAGE_BPS, JITO_FRANKFURT_TIP_USD,
-    MAX_10S_IMPULSE_PCT, MAX_CABAL_SLOTS_DELTA, MAX_HOLD_SECONDS, MIN_10S_IMPULSE_PCT,
-    MIN_1M_BUY_SELL_RATIO, MIN_POOL_LIQUIDITY_USD, RATCHET_LOCK_GAIN_PCT, RATCHET_TRIGGER_GAIN_PCT,
-    RUNNER_TRAIL_PCT, WAVE_TP_GAIN_PCT, WAVE_TP_SELL_FRACTION,
+    MAX_10S_IMPULSE_PCT, MAX_CABAL_SLOTS_DELTA, MAX_HOLD_SECONDS, MAX_SINGLE_BULLET_USD,
+    MIN_10S_IMPULSE_PCT, MIN_1M_BUY_SELL_RATIO, MIN_POOL_LIQUIDITY_USD, RATCHET_LOCK_GAIN_PCT,
+    RATCHET_TRIGGER_GAIN_PCT, RUNNER_TRAIL_PCT, WAVE_TP_GAIN_PCT, WAVE_TP_SELL_FRACTION,
 };
 use crate::config::{
     HFT_DRAIN_PENALTY_SLIPPAGE_BPS, HFT_RUNNER_EXIT_SLIPPAGE_BPS, HFT_STRESS_EXIT_SLIPPAGE_BPS,
@@ -150,14 +150,14 @@ pub fn evaluate_hft_slot0_entry(input: HftEntryInput) -> HftSignalDecision {
     };
     // Local sizing policy, motivated by CFMM impact and execution-cost control.
     // Symmetric constant-product reserves: y=L/2; marginal impact=(1+q/y)^2-1.
-    // Cap marginal impact at 10% of the observed impulse (at most 30 bps).
-    // This is not a calibrated Almgren-Chriss optimal execution solution.
+    // Allow 28 bps to 55 bps of one-way average fill impact (56 bps to 110 bps marginal impact),
+    // capped at MAX_SINGLE_BULLET_USD ($1,250) per pool across up to 8 concurrent scalps ($7,500 / 50% max deployed).
     let depth_scale = (pool_liquidity_usd / 180_000.0).sqrt().clamp(0.75, 2.0);
     let impulse_scale = (price_impulse_10s_pct / 1.5).sqrt().clamp(0.75, 1.5);
-    let impact_budget = (price_impulse_10s_pct / 100.0 * 0.10).min(0.003);
+    let impact_budget = (price_impulse_10s_pct / 100.0 * 0.45).clamp(0.0056, 0.0110);
     let impact_cap = pool_liquidity_usd * 0.5 * ((1.0 + impact_budget).sqrt() - 1.0);
-    let desired =
-        (base_hft_bullet_usd * cross_chain_boost * depth_scale * impulse_scale).min(150.0);
+    let desired = (base_hft_bullet_usd * cross_chain_boost * depth_scale * impulse_scale)
+        .min(MAX_SINGLE_BULLET_USD);
     let bullet = round2(desired.min(impact_cap)).min((impact_cap * 100.0).floor() / 100.0);
     let score =
         ((buy_sell_ratio_1m * 25.0) + (price_impulse_10s_pct * 6.0) + (sol_perp_l2_obi * 20.0))
@@ -643,10 +643,10 @@ mod tests {
                 sol_perp_3s_impulse_pct: 0.4,
                 sol_perp_l2_obi: 0.25,
                 is_pre_cached_safe: 1,
-                base_hft_bullet_usd: 140.0,
+                base_hft_bullet_usd: 650.0,
             });
             assert_eq!(decision.action_code, expected);
-            assert!(decision.bullet_usd <= 150.0);
+            assert!(decision.bullet_usd <= MAX_SINGLE_BULLET_USD);
         }
     }
 
@@ -662,12 +662,12 @@ mod tests {
                 sol_perp_3s_impulse_pct: 0.4,
                 sol_perp_l2_obi: 0.3,
                 is_pre_cached_safe: 1,
-                base_hft_bullet_usd: 140.0,
+                base_hft_bullet_usd: 650.0,
             });
             assert_eq!(d.action_code, 1);
-            assert!(d.bullet_usd <= 150.0);
+            assert!(d.bullet_usd <= MAX_SINGLE_BULLET_USD);
             let impact = (1.0 + d.bullet_usd / (liquidity / 2.0)).powi(2) - 1.0;
-            assert!(impact <= 0.0024);
+            assert!(impact <= 0.0110);
             assert!(d.hard_scalp_sl_px < 1.0 && d.target_scalp_tp_px > 1.0);
         }
         for (price, slots, safe, impulse, expected) in [
