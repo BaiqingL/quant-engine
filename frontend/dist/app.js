@@ -1,3 +1,4 @@
+import { escapeHtml } from './html.js';
 import { bindChartEvents, fmtUsd, handleChartPointer, hideChartPointer, renderChart, setChartContext, setChartRange, setRawEquityHistory, } from './chart.js';
 let dashboardSocket = null;
 let reconnectTimer = null;
@@ -17,14 +18,6 @@ export function showTab(name, btn) {
         panel.classList.add('active');
     if (btn)
         btn.classList.add('active');
-}
-export function escapeHtml(val) {
-    return String(val ?? '')
-        .replace(/&/g, '&amp;')
-        .replace(/</g, '&lt;')
-        .replace(/>/g, '&gt;')
-        .replace(/"/g, '&quot;')
-        .replace(/'/g, '&#39;');
 }
 export function isHftEntry(action) {
     const a = String(action || '').toUpperCase();
@@ -222,7 +215,7 @@ export function applySnapshot(d) {
                 const rp = t.realized_pnl_usd != null ? fmtUsd(t.realized_pnl_usd, true) : '-';
                 const fp = t.fee_paid_usd != null ? '-' + fmtUsd(t.fee_paid_usd) : '-';
                 const asset = t.symbol || t.coin || '-';
-                const detailStr = t.reason ||
+                const detailStr = (t.reason ? escapeHtml(t.reason) : '') ||
                     (t.hold_seconds != null
                         ? `Hold: ${escapeHtml(t.hold_seconds)}s`
                         : t.impulse_score != null

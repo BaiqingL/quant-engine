@@ -195,6 +195,22 @@ pub struct SolanaOnChainOracle {
     pub last_rtt_ms: AtomicU64, // scaled by 100 (e.g. 431 = 4.31ms)
 }
 
+/// Named inputs for `record_pool_observation`.
+#[derive(Clone, Copy, Debug)]
+pub struct PoolObservationInput<'a> {
+    pub cand: &'a DiscoveredTokenCandidate,
+    pub meta: &'a CachedPoolMetadata,
+    pub pool_raw: &'a [u8],
+    pub v0_raw: &'a [u8],
+    pub v0_owner: i32,
+    pub v1_raw: &'a [u8],
+    pub v1_owner: i32,
+    pub sol_price_usd: f64,
+    pub slot: u64,
+    pub cabal_slots_delta: i32,
+    pub now: f64,
+}
+
 impl SolanaOnChainOracle {
     pub fn new(rpc_url: Option<String>) -> Self {
         let env_map = load_dotenv_map();
@@ -247,16 +263,6 @@ impl SolanaOnChainOracle {
             TOKEN_2022_PROGRAM => 2,
             _ => 0,
         }
-    }
-
-    #[inline]
-    pub fn b58encode(raw_bytes: &[u8]) -> String {
-        b58encode(raw_bytes)
-    }
-
-    #[inline]
-    pub fn b58decode_32(input: &str) -> Result<[u8; 32], String> {
-        b58decode_32(input)
     }
 
     pub fn decode_account_base64(account: &Value) -> Result<(String, Vec<u8>), String> {
@@ -447,18 +453,21 @@ impl SolanaOnChainOracle {
     ///Evaluates a single pool + vault observation against the 5-minute (`300.0s`) rolling reserve & swap delta tape.
     pub fn record_pool_observation(
         &self,
-        cand: &DiscoveredTokenCandidate,
-        meta: &CachedPoolMetadata,
-        pool_raw: &[u8],
-        v0_raw: &[u8],
-        v0_owner: i32,
-        v1_raw: &[u8],
-        v1_owner: i32,
-        sol_price_usd: f64,
-        slot: u64,
-        cabal_slots_delta: i32,
-        now: f64,
+        input: PoolObservationInput<'_>,
     ) -> Result<PoolTapeObservation, String> {
+        let PoolObservationInput {
+            cand,
+            meta,
+            pool_raw,
+            v0_raw,
+            v0_owner,
+            v1_raw,
+            v1_owner,
+            sol_price_usd,
+            slot,
+            cabal_slots_delta,
+            now,
+        } = input;
         let actual_pool = crate::solana_oracle::decode_pool(pool_raw, meta.kind);
         if actual_pool.status != 0 {
             return Err("invalid pool layout".to_string());
@@ -605,12 +614,7 @@ impl SolanaOnChainOracle {
             let cache = self.pool_meta_cache.read().expect("pool_meta_cache lock");
             items
                 .iter()
-                .filter_map(|c| {
-                    cache
-                        .get(&c.pool_address)
-                        .cloned()
-                        .map(|m| (c.clone(), m))
-                })
+                .filter_map(|c| cache.get(&c.pool_address).cloned().map(|m| (c.clone(), m)))
                 .collect()
         };
 
@@ -652,23 +656,25 @@ impl SolanaOnChainOracle {
                     continue;
                 };
 
-                match self.record_pool_observation(
+                match self.record_pool_observation(crate::oracle::PoolObservationInput {
                     cand,
                     meta,
-                    &pool_raw,
-                    &v0_raw,
-                    Self::token_owner_code(&v0_owner),
-                    &v1_raw,
-                    Self::token_owner_code(&v1_owner),
+                    pool_raw: &pool_raw,
+                    v0_raw: &v0_raw,
+                    v0_owner: Self::token_owner_code(&v0_owner),
+                    v1_raw: &v1_raw,
+                    v1_owner: Self::token_owner_code(&v1_owner),
                     sol_price_usd,
                     slot,
                     cabal_slots_delta,
                     now,
-                ) {
+                }) {
                     Ok(obs) => {
                         let replace = out
                             .get(&cand.token_address)
-                            .map(|prev: &PoolTapeObservation| obs.liquidity_usd > prev.liquidity_usd)
+                            .map(|prev: &PoolTapeObservation| {
+                                obs.liquidity_usd > prev.liquidity_usd
+                            })
                             .unwrap_or(true);
                         if replace {
                             out.insert(cand.token_address.clone(), obs);
@@ -695,9 +701,21 @@ mod tests {
 
     fn synthetic_pool_raw(kind: i32, keys: [[u8; 32]; 4]) -> Vec<u8> {
         let (len, disc, offsets) = match kind {
-            1 => (301, [241, 154, 109, 4, 17, 177, 109, 188], [43, 75, 139, 171]),
-            2 => (637, [247, 237, 227, 245, 215, 195, 222, 70], [168, 200, 72, 104]),
-            _ => (653, [63, 149, 209, 12, 225, 128, 99, 9], [101, 181, 133, 213]),
+            1 => (
+                301,
+                [241, 154, 109, 4, 17, 177, 109, 188],
+                [43, 75, 139, 171],
+            ),
+            2 => (
+                637,
+                [247, 237, 227, 245, 215, 195, 222, 70],
+                [168, 200, 72, 104],
+            ),
+            _ => (
+                653,
+                [63, 149, 209, 12, 225, 128, 99, 9],
+                [101, 181, 133, 213],
+            ),
         };
         let mut r = vec![0u8; len];
         r[..8].copy_from_slice(&disc);
@@ -806,9 +824,19 @@ mod tests {
         let v0_t0 = synthetic_vault_raw(token_mint, 1_000_000_000_000); // 1,000,000 tokens
         let v1_t0 = synthetic_vault_raw(wsol_mint, 1_000_000_000_000); // 1,000 SOL @ $200 = $200k quote
         let obs0 = oracle
-            .record_pool_observation(
-                &cand, &meta_pump, &pool_pump, &v0_t0, 1, &v1_t0, 1, 200.0, 300_001, 2, 1000.0,
-            )
+            .record_pool_observation(crate::oracle::PoolObservationInput {
+                cand: &cand,
+                meta: &meta_pump,
+                pool_raw: &pool_pump,
+                v0_raw: &v0_t0,
+                v0_owner: 1,
+                v1_raw: &v1_t0,
+                v1_owner: 1,
+                sol_price_usd: 200.0,
+                slot: 300_001,
+                cabal_slots_delta: 2,
+                now: 1000.0,
+            })
             .unwrap();
         assert_eq!(obs0.price_usd, 0.2);
         assert_eq!(obs0.liquidity_usd, 400_000.0);
@@ -818,9 +846,19 @@ mod tests {
         let v0_t1 = synthetic_vault_raw(token_mint, 995_050_000_000);
         let v1_t1 = synthetic_vault_raw(wsol_mint, 1_010_000_000_000);
         let obs1 = oracle
-            .record_pool_observation(
-                &cand, &meta_pump, &pool_pump, &v0_t1, 1, &v1_t1, 1, 200.0, 300_002, 2, 1005.0,
-            )
+            .record_pool_observation(crate::oracle::PoolObservationInput {
+                cand: &cand,
+                meta: &meta_pump,
+                pool_raw: &pool_pump,
+                v0_raw: &v0_t1,
+                v0_owner: 1,
+                v1_raw: &v1_t1,
+                v1_owner: 1,
+                sol_price_usd: 200.0,
+                slot: 300_002,
+                cabal_slots_delta: 2,
+                now: 1005.0,
+            })
             .unwrap();
         assert!(obs1.price_usd > obs0.price_usd);
         assert!(obs1.m5_chg_pct > 1.4);
@@ -833,9 +871,19 @@ mod tests {
         };
         let pool_cpmm = synthetic_pool_raw(2, keys_raw);
         let obs_cpmm = oracle
-            .record_pool_observation(
-                &cand, &meta_cpmm, &pool_cpmm, &v0_t1, 1, &v1_t1, 1, 200.0, 300_003, 2, 1010.0,
-            )
+            .record_pool_observation(crate::oracle::PoolObservationInput {
+                cand: &cand,
+                meta: &meta_cpmm,
+                pool_raw: &pool_cpmm,
+                v0_raw: &v0_t1,
+                v0_owner: 1,
+                v1_raw: &v1_t1,
+                v1_owner: 1,
+                sol_price_usd: 200.0,
+                slot: 300_003,
+                cabal_slots_delta: 2,
+                now: 1010.0,
+            })
             .unwrap();
         assert!(obs_cpmm.execution_liquidity_supported);
         assert!(obs_cpmm.liquidity_usd > 400_000.0);
@@ -849,19 +897,19 @@ mod tests {
         let mut pool_whirl = synthetic_pool_raw(3, keys_raw);
         pool_whirl[65..81].copy_from_slice(&(1u128 << 64).to_le_bytes());
         let obs_whirl = oracle
-            .record_pool_observation(
-                &cand,
-                &meta_whirl,
-                &pool_whirl,
-                &v0_t1,
-                1,
-                &v1_t1,
-                1,
-                200.0,
-                300_004,
-                2,
-                1015.0,
-            )
+            .record_pool_observation(crate::oracle::PoolObservationInput {
+                cand: &cand,
+                meta: &meta_whirl,
+                pool_raw: &pool_whirl,
+                v0_raw: &v0_t1,
+                v0_owner: 1,
+                v1_raw: &v1_t1,
+                v1_owner: 1,
+                sol_price_usd: 200.0,
+                slot: 300_004,
+                cabal_slots_delta: 2,
+                now: 1015.0,
+            })
             .unwrap();
         assert_eq!(obs_whirl.liquidity_usd, 0.0);
         assert!(!obs_whirl.execution_liquidity_supported);

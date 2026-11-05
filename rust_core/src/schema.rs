@@ -77,11 +77,15 @@ pub const ALLOWED_WS_TELEMETRY_KEYS: &[&str] = &[
 pub struct CacheAlignedAtomicU64(AtomicU64);
 
 impl CacheAlignedAtomicU64 {
-    pub const fn new(value: u64) -> Self { Self(AtomicU64::new(value)) }
+    pub const fn new(value: u64) -> Self {
+        Self(AtomicU64::new(value))
+    }
 }
 impl std::ops::Deref for CacheAlignedAtomicU64 {
     type Target = AtomicU64;
-    fn deref(&self) -> &AtomicU64 { &self.0 }
+    fn deref(&self) -> &AtomicU64 {
+        &self.0
+    }
 }
 
 #[repr(C, align(64))]
@@ -109,7 +113,8 @@ impl AtomicTickTelemetry {
     #[inline]
     pub fn record_tick_processing_ns(&self, ns: u64) {
         let clamped = ns.max(1);
-        self.last_tick_processing_ns.store(clamped, Ordering::Relaxed);
+        self.last_tick_processing_ns
+            .store(clamped, Ordering::Relaxed);
         let prev_ticks = self.total_ticks_processed.fetch_add(1, Ordering::Relaxed);
         let prev_ema = self.ema_tick_processing_ns.load(Ordering::Relaxed);
         let next_ema = if prev_ticks == 0 || prev_ema == 0 {
@@ -117,7 +122,8 @@ impl AtomicTickTelemetry {
         } else {
             ((prev_ema as u128 * 7 + clamped as u128 * 3) / 10).max(1) as u64
         };
-        self.ema_tick_processing_ns.store(next_ema, Ordering::Relaxed);
+        self.ema_tick_processing_ns
+            .store(next_ema, Ordering::Relaxed);
 
         let mut cur_min = self.min_tick_processing_ns.load(Ordering::Relaxed);
         while clamped < cur_min {
@@ -546,10 +552,7 @@ pub fn normalize_portfolio_value(state: &mut Value) -> Result<(), String> {
     }
     if let Some(hft_pos) = obj.get("hft_positions").and_then(Value::as_object) {
         for (k, p) in hft_pos {
-            let chain = p
-                .get("chain")
-                .and_then(Value::as_str)
-                .unwrap_or("solana");
+            let chain = p.get("chain").and_then(Value::as_str).unwrap_or("solana");
             if chain != "solana" || k.starts_with("L2:") {
                 return Err(
                     "Portfolio contains retired strategy exposure; reconcile it before running Solana HFT"
@@ -583,7 +586,10 @@ pub fn normalize_portfolio_value(state: &mut Value) -> Result<(), String> {
             "polymarket_cash_usd",
             "vault_cash_usd",
         ] {
-            let added = b.remove(legacy_cash).map(|v| value_as_f64(Some(&v))).unwrap_or(0.0);
+            let added = b
+                .remove(legacy_cash)
+                .map(|v| value_as_f64(Some(&v)))
+                .unwrap_or(0.0);
             let cur = value_as_f64(b.get("hft_cash_usd"));
             b.insert("hft_cash_usd".to_string(), json!(round2(cur + added)));
         }
@@ -619,7 +625,10 @@ pub fn normalize_portfolio_value(state: &mut Value) -> Result<(), String> {
                     .get("idle_cash_swept_breakdown")
                     .and_then(Value::as_object);
                 let kamino = brk
-                    .and_then(|b| b.get("kamino_usdc").or_else(|| b.get("kamino_usdc_8_45_apy_usd")))
+                    .and_then(|b| {
+                        b.get("kamino_usdc")
+                            .or_else(|| b.get("kamino_usdc_8_45_apy_usd"))
+                    })
                     .cloned()
                     .unwrap_or_else(|| json!(0));
                 let jitosol = brk
@@ -723,7 +732,10 @@ mod tests {
         assert_eq!(state["balances"]["accrued_yield_usd"], json!(3.0));
         assert_eq!(state["balances"]["profit_reserve_usd"], json!(5.0));
         assert!(state.get("wallet_strikes").is_none());
-        assert_eq!(state["ws_stream_telemetry"], json!({"latest_solana_slot": 3}));
+        assert_eq!(
+            state["ws_stream_telemetry"],
+            json!({"latest_solana_slot": 3})
+        );
 
         let mut bad = json!({
             "balances": {},

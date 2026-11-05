@@ -12,6 +12,10 @@
 use crate::engine::{
     load_dotenv_map, now_epoch_seconds, HftExecutionEngine, PortfolioSummary, GLOBAL_TICK_TELEMETRY,
 };
+use base64::{
+    engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
+    Engine,
+};
 use hmac::{Hmac, Mac};
 use serde_json::Value;
 use sha1::Sha1;
@@ -109,7 +113,8 @@ impl AuthManager {
 
     pub fn verify_credentials(&self, username: &str, password: &str) -> bool {
         let (expected_u, expected_p) = self.load_credentials();
-        !expected_p.is_empty() && constant_time_eq(username.as_bytes(), expected_u.as_bytes())
+        !expected_p.is_empty()
+            && constant_time_eq(username.as_bytes(), expected_u.as_bytes())
             && constant_time_eq(password.as_bytes(), expected_p.as_bytes())
     }
 
@@ -127,7 +132,9 @@ impl AuthManager {
     }
 
     pub fn verify_session_token(&self, token: &str) -> bool {
-        if self.load_credentials().1.is_empty() { return false; }
+        if self.load_credentials().1.is_empty() {
+            return false;
+        }
         let Some((payload_b64, sig_hex)) = token.trim().split_once('.') else {
             return false;
         };
@@ -168,7 +175,10 @@ impl AuthManager {
         }
         if let Some(auth_hdr) = headers.get("authorization") {
             let trimmed = auth_hdr.trim();
-            if trimmed.get(..6).is_some_and(|prefix| prefix.eq_ignore_ascii_case("basic ")) {
+            if trimmed
+                .get(..6)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("basic "))
+            {
                 if let Ok(decoded) = base64_std_decode(trimmed[6..].trim()) {
                     if let Ok(creds) = String::from_utf8(decoded) {
                         if let Some((u, p)) = creds.split_once(':') {
@@ -234,7 +244,7 @@ pub fn pop_control(buffer: &mut Vec<u8>) -> Result<Option<(u8, Vec<u8>)>, Protoc
     if (first & 0x70) != 0
         || (first & 0x80) == 0
         || (second & 0x80) == 0
-        || !matches!(opcode, 8 | 9 | 10)
+        || !matches!(opcode, 8..=10)
         || size > 125
     {
         return Err(ProtocolError("invalid or unsupported client frame"));
@@ -290,13 +300,19 @@ pub fn generate_prometheus_metrics(summary: &PortfolioSummary) -> String {
         "q5_portfolio_total_equity_usd",
         "Total Portfolio Equity in USD",
         "gauge",
-        vec![format!("q5_portfolio_total_equity_usd {:.2}", summary.total_equity_usd)],
+        vec![format!(
+            "q5_portfolio_total_equity_usd {:.2}",
+            summary.total_equity_usd
+        )],
     );
     add_metric(
         "q5_portfolio_net_pnl_usd",
         "Total Portfolio Net PnL in USD",
         "gauge",
-        vec![format!("q5_portfolio_net_pnl_usd {:.2}", summary.net_pnl_usd)],
+        vec![format!(
+            "q5_portfolio_net_pnl_usd {:.2}",
+            summary.net_pnl_usd
+        )],
     );
     add_metric(
         "q5_portfolio_gross_pnl_usd",
@@ -320,7 +336,10 @@ pub fn generate_prometheus_metrics(summary: &PortfolioSummary) -> String {
         "q5_realized_trading_pnl_usd",
         "Cumulative Realized Trading PnL in USD",
         "gauge",
-        vec![format!("q5_realized_trading_pnl_usd {:.2}", b.realized_pnl_usd)],
+        vec![format!(
+            "q5_realized_trading_pnl_usd {:.2}",
+            b.realized_pnl_usd
+        )],
     );
     add_metric(
         "q5_combined_unrealized_pnl_usd",
@@ -556,7 +575,7 @@ impl DashboardServer {
         if reader.read_line(&mut request_line)? == 0 {
             return Ok(());
         }
-        let parts: Vec<&str> = request_line.trim().split_whitespace().collect();
+        let parts: Vec<&str> = request_line.split_whitespace().collect();
         if parts.len() < 2 {
             return Ok(());
         }
@@ -1098,10 +1117,7 @@ fn url_decode(s: &str) -> String {
 }
 
 fn extract_url_host(url: &str) -> &str {
-    let after_scheme = url
-        .split_once("://")
-        .map(|(_, rest)| rest)
-        .unwrap_or(url);
+    let after_scheme = url.split_once("://").map(|(_, rest)| rest).unwrap_or(url);
     after_scheme.split('/').next().unwrap_or_default()
 }
 
@@ -1110,14 +1126,17 @@ fn file_stamp(path: &Path) -> Option<(u128, u64)> {
     let mtime_ns = meta
         .modified()
         .ok()?
-        .duration_since( std::time::UNIX_EPOCH )
+        .duration_since(std::time::UNIX_EPOCH)
         .ok()?
         .as_nanos();
     Some((mtime_ns, meta.len()))
 }
 
 fn clean_label(s: &str) -> String {
-    s.replace('\\', "").replace('"', "").replace('\n', " ").trim().to_string()
+    s.replace(['\\', '"'], "")
+        .replace('\n', " ")
+        .trim()
+        .to_string()
 }
 
 fn read_loadavg_1m() -> f64 {
@@ -1149,85 +1168,19 @@ fn hex_encode(bytes: &[u8]) -> String {
 }
 
 fn base64_std_encode(data: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity((data.len() + 2) / 3 * 4);
-    for chunk in data.chunks(3) {
-        let b0 = chunk[0] as u32;
-        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
-        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
-        let triple = (b0 << 16) | (b1 << 8) | b2;
-        out.push(TABLE[((triple >> 18) & 0x3F) as usize] as char);
-        out.push(TABLE[((triple >> 12) & 0x3F) as usize] as char);
-        if chunk.len() > 1 {
-            out.push(TABLE[((triple >> 6) & 0x3F) as usize] as char);
-        } else {
-            out.push('=');
-        }
-        if chunk.len() > 2 {
-            out.push(TABLE[(triple & 0x3F) as usize] as char);
-        } else {
-            out.push('=');
-        }
-    }
-    out
+    STANDARD.encode(data)
 }
 
 fn base64url_encode_nopad(data: &[u8]) -> String {
-    base64_std_encode(data)
-        .replace('+', "-")
-        .replace('/', "_")
-        .trim_end_matches('=')
-        .to_string()
+    URL_SAFE_NO_PAD.encode(data)
 }
 
-fn base64_std_decode(input: &str) -> Result<Vec<u8>, ()> {
-    let bytes = input.trim().as_bytes();
-    if bytes.is_empty() || bytes.len() % 4 != 0 {
-        return Err(());
-    }
-    let mut out = Vec::with_capacity(bytes.len() * 3 / 4);
-    for chunk in bytes.chunks(4) {
-        let mut vals = [0u8; 4];
-        let mut pad = 0usize;
-        for (i, &b) in chunk.iter().enumerate() {
-            if b == b'=' {
-                if i < 2 || (i == 2 && chunk[3] != b'=') {
-                    return Err(());
-                }
-                pad += 1;
-                vals[i] = 0;
-            } else {
-                vals[i] = match b {
-                    b'A'..=b'Z' => b - b'A',
-                    b'a'..=b'z' => b - b'a' + 26,
-                    b'0'..=b'9' => b - b'0' + 52,
-                    b'+' => 62,
-                    b'/' => 63,
-                    _ => return Err(()),
-                };
-            }
-        }
-        let triple = ((vals[0] as u32) << 18)
-            | ((vals[1] as u32) << 12)
-            | ((vals[2] as u32) << 6)
-            | (vals[3] as u32);
-        out.push(((triple >> 16) & 0xFF) as u8);
-        if pad < 2 {
-            out.push(((triple >> 8) & 0xFF) as u8);
-        }
-        if pad < 1 {
-            out.push((triple & 0xFF) as u8);
-        }
-    }
-    Ok(out)
+fn base64_std_decode(input: &str) -> Result<Vec<u8>, base64::DecodeError> {
+    STANDARD.decode(input.trim())
 }
 
-fn base64url_decode(input: &str) -> Result<Vec<u8>, ()> {
-    let mut std_b64 = input.trim().replace('-', "+").replace('_', "/");
-    while std_b64.len() % 4 != 0 {
-        std_b64.push('=');
-    }
-    base64_std_decode(&std_b64)
+fn base64url_decode(input: &str) -> Result<Vec<u8>, base64::DecodeError> {
+    URL_SAFE_NO_PAD.decode(input.trim())
 }
 
 #[cfg(test)]
@@ -1267,7 +1220,8 @@ mod tests {
 
     #[test]
     fn hmac_cookie_and_prometheus_metrics() {
-        let credential_path = std::env::temp_dir().join(format!("auth-unit-{}", std::process::id()));
+        let credential_path =
+            std::env::temp_dir().join(format!("auth-unit-{}", std::process::id()));
         std::fs::write(&credential_path, "USERNAME=admin\nPASSWORD=unit-test\n").unwrap();
         let auth = AuthManager::new(&credential_path);
         let tok = auth.create_session_token("admin");
@@ -1280,7 +1234,10 @@ mod tests {
 
         let tmp_dir = std::env::temp_dir().join(format!("q5_srv_test_{}", std::process::id()));
         let _ = std::fs::create_dir_all(&tmp_dir);
-        let engine = HftExecutionEngine::new_with_mirror(tmp_dir.join("portfolio_state.json"), tmp_dir.join("mirror.json"));
+        let engine = HftExecutionEngine::new_with_mirror(
+            tmp_dir.join("portfolio_state.json"),
+            tmp_dir.join("mirror.json"),
+        );
         std::fs::remove_file(&credential_path).unwrap();
         let metrics = generate_prometheus_metrics(&engine.get_portfolio_summary());
         assert!(metrics.contains("q5_rust_tick_processing_ns"));
@@ -1297,9 +1254,16 @@ mod tests {
         std::fs::write(tmp_dir.join("login.html"), "<html>LOGIN</html>").unwrap();
         std::fs::write(tmp_dir.join("dist/app.js"), "console.log('ok');").unwrap();
 
-        let engine = Arc::new(HftExecutionEngine::new_with_mirror(tmp_dir.join("portfolio_state.json"), tmp_dir.join("mirror.json")));
+        let engine = Arc::new(HftExecutionEngine::new_with_mirror(
+            tmp_dir.join("portfolio_state.json"),
+            tmp_dir.join("mirror.json"),
+        ));
         let mut server = DashboardServer::new(Arc::clone(&engine), &tmp_dir);
-        std::fs::write(tmp_dir.join("credentials"), "USERNAME=admin\nPASSWORD=unit-test\n").unwrap();
+        std::fs::write(
+            tmp_dir.join("credentials"),
+            "USERNAME=admin\nPASSWORD=unit-test\n",
+        )
+        .unwrap();
         server.auth = Arc::new(AuthManager::new(tmp_dir.join("credentials")));
         server.poll_duration = Duration::from_millis(20);
         server.tick_duration = Duration::from_millis(50);
@@ -1405,7 +1369,16 @@ mod tests {
 
             // Send masked Ping frame -> expect Pong
             let mask = [1u8, 2, 3, 4];
-            let ping = [0x89, 0x82, mask[0], mask[1], mask[2], mask[3], b'o' ^ mask[0], b'k' ^ mask[1]];
+            let ping = [
+                0x89,
+                0x82,
+                mask[0],
+                mask[1],
+                mask[2],
+                mask[3],
+                b'o' ^ mask[0],
+                b'k' ^ mask[1],
+            ];
             s.write_all(&ping).unwrap();
             s.read_exact(&mut fh).unwrap();
             assert_eq!(fh[0] & 0x0F, 10);

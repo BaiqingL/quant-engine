@@ -16,7 +16,7 @@ export interface Balances {
     accrued_funding_and_carry_usd?: number;
 }
 export interface HftPosition {
-    execution_mode?: 'PAPER' | 'LIVE' | string;
+    execution_mode?: string;
     execution_endpoint?: string;
     strategy_id?: string;
     chain?: string;
@@ -63,13 +63,13 @@ export interface TradeEvent {
     reason?: string;
 }
 export interface PodMetrics {
-    pod_id: 'HFT_ENGINE' | 'CASH_SWEEP_OVERLAY' | string;
+    pod_id: string;
     short_name: string;
     engine_tag: string;
     market: string;
     allocated_capital_usd: number;
     target_weight_pct: number;
-    status: 'ACTIVE' | 'MODELED_ONLY' | string;
+    status: string;
     fees_paid_usd: number;
     realized_pnl_usd: number;
     unrealized_pnl_usd: number;
@@ -121,7 +121,7 @@ export interface YieldSweepBreakdown {
     jitosol: number;
 }
 export interface YieldSweepState {
-    mode?: 'MODELED_ONLY' | string;
+    mode?: string;
     idle_cash_swept_breakdown?: YieldSweepBreakdown;
     total_idle_cash_swept_usd: number;
     est_annual_idle_sweep_yield_usd: number;
@@ -129,7 +129,7 @@ export interface YieldSweepState {
 export interface PortfolioSummary {
     version: string;
     architecture: string;
-    mode: 'PAPER' | 'LIVE' | string;
+    mode: string;
     total_equity_usd: number;
     net_pnl_usd: number;
     total_fees_paid_usd: number;

@@ -1,3 +1,4 @@
+import { escapeHtml } from './html.js';
 import type { ChartGeometry, ChartPoint, ChartRange, EquityPoint } from './types.js';
 
 let initialCapital = 15000;
@@ -26,14 +27,6 @@ export function setChartContext(ctx: {
 
 export function setRawEquityHistory(hist: EquityPoint[]): void {
   rawEquityHistory = Array.isArray(hist) ? hist : [];
-}
-
-export function getRawEquityHistory(): EquityPoint[] {
-  return rawEquityHistory;
-}
-
-export function getActiveChartGeom(): ChartGeometry | null {
-  return activeChartGeom;
 }
 
 export function fmtUsd(v: number | string | null | undefined, signed = false): string {
@@ -163,7 +156,7 @@ export function renderChart(fullHist: EquityPoint[]): void {
     const lbl = fmtUsd(gVal);
     gridSvg += `
       <line x1="${padL}" y1="${gy}" x2="${w - padR}" y2="${gy}" stroke="#27272a" stroke-width="1" stroke-dasharray="3 3" />
-      <text x="${padL - 8}" y="${Number(gy) + 3.5}" text-anchor="end" fill="#71717a" font-size="10.5" font-family="JetBrains Mono, monospace">${lbl}</text>
+      <text x="${padL - 8}" y="${Number(gy) + 3.5}" text-anchor="end" fill="#71717a" font-size="10.5" font-family="JetBrains Mono, monospace">${escapeHtml(lbl)}</text>
       <text x="${w - padR + 8}" y="${Number(gy) + 3.5}" text-anchor="start" fill="#71717a" font-size="10.5" font-family="JetBrains Mono, monospace">${lbl}</text>
     `;
   }
@@ -297,7 +290,7 @@ export function handleChartPointer(clientX: number): void {
   dotBenchmark.setAttribute('visibility', 'visible');
 
   tt.innerHTML = `
-    <div class="tt-time mono">${fmtTimeFull(item.timestamp)}</div>
+    <div class="tt-time mono">${escapeHtml(fmtTimeFull(item.timestamp))}</div>
     <div class="tt-row">
       <span class="tt-label"><span class="legend-dot" style="background:var(--green);"></span>Portfolio Equity</span>
       <span class="mono"><b>${fmtUsd(eqVal)}</b></span>

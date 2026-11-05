@@ -24,8 +24,6 @@ use tungstenite::{connect, Message, WebSocket};
 pub const DEFAULT_HL_WS_URL: &str = "wss://api.hyperliquid.xyz/ws";
 pub const DEFAULT_SOLANA_PUBLICNODE_WS_URL: &str = "wss://solana-rpc.publicnode.com";
 pub const DEFAULT_SOLANA_FALLBACK_WS_URL: &str = "wss://api.mainnet-beta.solana.com";
-pub const GECKOTERMINAL_SOLANA_BASE: &str = "https://api.geckoterminal.com/api/v2/networks/solana";
-
 
 pub const TRACKED_SOLANA_CABAL_AND_POOLS: &[&str] = &[
     "Jd97uyw9wb6PxV2jawAjS7aU6XUMHbcfn4En8xRP7Mg", // Top Cabal Rotator #1
@@ -33,12 +31,15 @@ pub const TRACKED_SOLANA_CABAL_AND_POOLS: &[&str] = &[
     "MriyaNN8TMp6qRWjfr723PK7xgQK7yCt7Kg2v2PQu7X", // Top Cabal Rotator #3
     "7iVCXQn4u6tiTEfNVqbWSEsRdEi69E9oYsSMiepuECwi", // Top Cabal Rotator #4
     "HJa61kEfSAwRt3DW9p15mLh6U5MaQgZGbE51ngg7bYtT", // Anakin Pool
-    "xg71xrhn7MEj5akrZGteuYeiTLbBzyNCpBn69bRYd5a",  // GTA6 Pool
+    "xg71xrhn7MEj5akrZGteuYeiTLbBzyNCpBn69bRYd5a", // GTA6 Pool
     "3UydvHKHxDm77yPPDsKsvd73Kt8uQ48N4PNjuWN42HDJ", // uni Pool
     "H4sb6cH4bJ4G9vJG3cDA2h3gYAMgCfuzXu8h56RhkVnC", // PEAK Pool
 ];
 
-pub use crate::oracle::{CachedPoolMetadata, SolanaOnChainOracle, DEFAULT_SOLANA_PUBLICNODE_RPC_URL, WSOL_MINT, USDC_MINT, SPL_TOKEN_PROGRAM, TOKEN_2022_PROGRAM};
+pub use crate::oracle::{
+    CachedPoolMetadata, SolanaOnChainOracle, DEFAULT_SOLANA_PUBLICNODE_RPC_URL, SPL_TOKEN_PROGRAM,
+    TOKEN_2022_PROGRAM, USDC_MINT, WSOL_MINT,
+};
 
 pub struct MultiChainPushStreamer {
     pub engine: Arc<HftExecutionEngine>,
@@ -150,7 +151,7 @@ impl MultiChainPushStreamer {
         if levels.len() < 2 {
             return false;
         }
-        let ( Some(bids_arr), Some(asks_arr) ) = (levels[0].as_array(), levels[1].as_array()) else {
+        let (Some(bids_arr), Some(asks_arr)) = (levels[0].as_array(), levels[1].as_array()) else {
             return false;
         };
 
@@ -222,12 +223,7 @@ impl MultiChainPushStreamer {
             });
             if let Ok(raw) = serde_json::to_vec(&shm_payload) {
                 let shm_path = "/dev/shm/q5_live_l2_books.json";
-                let _ = crate::io_uring_writer::write_state_atomic(
-                    shm_path.as_ptr(),
-                    shm_path.len(),
-                    raw.as_ptr(),
-                    raw.len(),
-                );
+                let _ = crate::io_uring_writer::write_path_atomic(shm_path, &raw);
             }
         }
 
@@ -314,7 +310,9 @@ impl MultiChainPushStreamer {
         } else {
             i32::MAX
         };
-        let observations = self.oracle.fetch_live_onchain_tape(&items, sol_px, slots_delta);
+        let observations = self
+            .oracle
+            .fetch_live_onchain_tape(&items, sol_px, slots_delta);
         if !observations.is_empty() {
             self.engine.update_live_tape(observations);
         }
@@ -366,19 +364,11 @@ impl MultiChainPushStreamer {
         let pools = dex_markets.solana_breakout_tokens;
 
         let mut verdicts = HashMap::new();
-        let existing_sec = self
-            .engine
-            .security_cache
-            .read()
-            .map(|c| c.clone())
-            .unwrap_or_default();
         for cand in pools.iter().take(20) {
-            if let Some(&cached) = existing_sec.get(&cand.token_address) {
-                verdicts.insert(cand.token_address.clone(), cached);
-            } else {
-                let verdict = self.security_shield.verify_solana_token(&cand.token_address);
-                verdicts.insert(cand.token_address.clone(), verdict.is_safe);
-            }
+            let verdict = self
+                .security_shield
+                .verify_solana_token(&cand.token_address);
+            verdicts.insert(cand.token_address.clone(), verdict.is_safe);
         }
 
         if !pools.is_empty() {
@@ -532,7 +522,10 @@ mod tests {
         let tmp_dir = std::env::temp_dir().join(format!("q5_streamer_test_{}", std::process::id()));
         let _ = std::fs::create_dir_all(&tmp_dir);
         let state_path = tmp_dir.join("portfolio_state.json");
-        let engine = Arc::new(HftExecutionEngine::new_with_mirror(&state_path, tmp_dir.join("mirror.json")));
+        let engine = Arc::new(HftExecutionEngine::new_with_mirror(
+            &state_path,
+            tmp_dir.join("mirror.json"),
+        ));
         let streamer = MultiChainPushStreamer::new(Arc::clone(&engine));
 
         let hl_frame_t0 = json!({
@@ -595,7 +588,10 @@ mod tests {
             "params": { "result": { "slot": 321_654_987u64 } }
         });
         assert!(streamer.handle_solana_ws_msg(&slot_msg.to_string(), 1_760_000_004.0));
-        assert_eq!(streamer.latest_solana_slot.load(Ordering::Relaxed), 321_654_987);
+        assert_eq!(
+            streamer.latest_solana_slot.load(Ordering::Relaxed),
+            321_654_987
+        );
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }

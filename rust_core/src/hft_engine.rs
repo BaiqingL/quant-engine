@@ -8,9 +8,8 @@
 //!      impulse from Hyperliquid WS to front-run on-chain Solana AMM repricing (ejecting
 //!      HFT scalps in 4.31ms via Jito Frankfurt when SOL Perp dumps <= -0.8% in 3s).
 
-#[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
-pub struct HftSignalDecisionC {
+pub struct HftSignalDecision {
     pub action_code: i32, // 0 = NO_SIGNAL, 1 = FIRE_JITO_SLOT0_BUY, 2 = CROSS_CHAIN_DUMP_VETO
     pub bullet_usd: f64,
     pub target_scalp_tp_px: f64,
@@ -20,9 +19,8 @@ pub struct HftSignalDecisionC {
     pub impulse_score: f64,
 }
 
-#[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
-pub struct HftTickExitC {
+pub struct HftTickExit {
     pub action_code: i32, // 0 = HOLD, 1 = HFT_WAVE_TP_60PCT, 2 = HFT_RUNNER_TRAIL_EXIT, 3 = HFT_CROSS_CHAIN_DUMP_EJECT, 4 = HFT_TIME_OR_SL_SCRATCH
     pub fraction_to_sell: f64,
     pub new_stop_loss_px: f64,
@@ -30,18 +28,33 @@ pub struct HftTickExitC {
     pub fee_and_jito_usd: f64,
 }
 
-pub fn evaluate_hft_slot0_entry(
-    spot_px_usd: f64,
-    pool_liquidity_usd: f64,
-    cabal_slots_delta: i32,       // Slots since lead Cabal wallet swap (<= 8 slots = 3.2s)
-    buy_sell_ratio_1m: f64,       // Short-window orderflow imbalance (>= 1.85x)
-    price_impulse_10s_pct: f64,   // 10-second price velocity (+0.8% to +6.5%)
-    sol_perp_3s_impulse_pct: f64, // Cross-chain SOL Perp 3s move from Hyperliquid WS
-    sol_perp_l2_obi: f64,         // Cross-chain SOL Perp L2 Orderbook Imbalance (-1.0 to +1.0)
-    is_pre_cached_safe: i32,      // 1 if Mint/Freeze/RugCheck already verified in RAM cache (0ms wait)
-    base_hft_bullet_usd: f64,
-) -> HftSignalDecisionC {
-    let zero = HftSignalDecisionC {
+/// Named inputs for `evaluate_hft_slot0_entry`.
+#[derive(Clone, Copy, Debug)]
+pub struct HftEntryInput {
+    pub spot_px_usd: f64,
+    pub pool_liquidity_usd: f64,
+    pub cabal_slots_delta: i32,
+    pub buy_sell_ratio_1m: f64,
+    pub price_impulse_10s_pct: f64,
+    pub sol_perp_3s_impulse_pct: f64,
+    pub sol_perp_l2_obi: f64,
+    pub is_pre_cached_safe: i32,
+    pub base_hft_bullet_usd: f64,
+}
+
+pub fn evaluate_hft_slot0_entry(input: HftEntryInput) -> HftSignalDecision {
+    let HftEntryInput {
+        spot_px_usd,
+        pool_liquidity_usd,
+        cabal_slots_delta,
+        buy_sell_ratio_1m,
+        price_impulse_10s_pct,
+        sol_perp_3s_impulse_pct,
+        sol_perp_l2_obi,
+        is_pre_cached_safe,
+        base_hft_bullet_usd,
+    } = input;
+    let zero = HftSignalDecision {
         action_code: 0,
         bullet_usd: 0.0,
         target_scalp_tp_px: 0.0,
@@ -51,17 +64,30 @@ pub fn evaluate_hft_slot0_entry(
         impulse_score: 0.0,
     };
 
-    if ![spot_px_usd, pool_liquidity_usd, buy_sell_ratio_1m, price_impulse_10s_pct,
-        sol_perp_3s_impulse_pct, sol_perp_l2_obi, base_hft_bullet_usd].iter().all(|v| v.is_finite())
-        || cabal_slots_delta < 0 || base_hft_bullet_usd <= 0.0
-        || is_pre_cached_safe == 0 || spot_px_usd <= 0.0 || pool_liquidity_usd < 120_000.0 {
+    if ![
+        spot_px_usd,
+        pool_liquidity_usd,
+        buy_sell_ratio_1m,
+        price_impulse_10s_pct,
+        sol_perp_3s_impulse_pct,
+        sol_perp_l2_obi,
+        base_hft_bullet_usd,
+    ]
+    .iter()
+    .all(|v| v.is_finite())
+        || cabal_slots_delta < 0
+        || base_hft_bullet_usd <= 0.0
+        || is_pre_cached_safe == 0
+        || spot_px_usd <= 0.0
+        || pool_liquidity_usd < 120_000.0
+    {
         return zero;
     }
 
     // Cross-Chain Lead-Lag Veto: If SOL Perp on Hyperliquid is dumping (<= -0.6% in 3s or OBI < -0.45),
     // block any Solana DEX buy before the on-chain pool reprices downward!
     if sol_perp_3s_impulse_pct <= -0.60 || sol_perp_l2_obi < -0.45 {
-        return HftSignalDecisionC {
+        return HftSignalDecision {
             action_code: 2,
             ..zero
         };
@@ -70,7 +96,10 @@ pub fn evaluate_hft_slot0_entry(
     // Cont, Kukanov & Stoikov (2014, J. Financial Econometrics 12(1), 47-88):
     // Require Slot-0..8 Cabal trigger + strong Order Flow Imbalance (B/S >= 1.85x)
     // + early breakout velocity (+0.60% to +6.50% in $120k-$400k AMM pools) before exhaustion.
-    if cabal_slots_delta > 8 || buy_sell_ratio_1m < 1.85 || !(0.60..=6.50).contains(&price_impulse_10s_pct) {
+    if cabal_slots_delta > 8
+        || buy_sell_ratio_1m < 1.85
+        || !(0.60..=6.50).contains(&price_impulse_10s_pct)
+    {
         return zero;
     }
 
@@ -90,7 +119,9 @@ pub fn evaluate_hft_slot0_entry(
     let impact_cap = pool_liquidity_usd * 0.5 * ((1.0 + impact_budget).sqrt() - 1.0);
     let desired = base_hft_bullet_usd * cross_chain_boost * depth_scale * impulse_scale;
     let bullet = cents(desired.min(impact_cap)).min((impact_cap * 100.0).floor() / 100.0);
-    let score = ((buy_sell_ratio_1m * 25.0) + (price_impulse_10s_pct * 6.0) + (sol_perp_l2_obi * 20.0)).clamp(50.0, 99.9);
+    let score =
+        ((buy_sell_ratio_1m * 25.0) + (price_impulse_10s_pct * 6.0) + (sol_perp_l2_obi * 20.0))
+            .clamp(50.0, 99.9);
 
     // Dynamic Pool-Depth & Orderflow-Impulse Scaling for Wave TP and Stop-Loss:
     //   - Shallower pools ($120k-$180k) with high 1m B/S ratio (>=2.2x) get pushed further by the retail
@@ -102,35 +133,80 @@ pub fn evaluate_hft_slot0_entry(
     let dyn_wave_tp_pct = (0.085 * liq_factor * impulse_factor).clamp(0.060, 0.125);
     let dyn_sl_pct = (0.038 * liq_factor).clamp(0.026, 0.045);
 
-    HftSignalDecisionC {
+    HftSignalDecision {
         action_code: 1,
         bullet_usd: bullet,
         target_scalp_tp_px: spot_px_usd * (1.0 + dyn_wave_tp_pct),
         hard_scalp_sl_px: spot_px_usd * (1.0 - dyn_sl_pct),
-        max_hold_seconds: 900.0,                 // 15-minute (900s = 3x 5m candles) Triple-Barrier vertical horizon
-        recommended_jito_tip_usd: 0.18,          // Priority Frankfurt Jito bundle tip (~4.31ms)
+        max_hold_seconds: 900.0, // 15-minute (900s = 3x 5m candles) Triple-Barrier vertical horizon
+        recommended_jito_tip_usd: 0.18, // Priority Frankfurt Jito bundle tip (~4.31ms)
         impulse_score: (score * 10.0).round() / 10.0,
     }
 }
 
-pub fn evaluate_hft_scalp_tick(
-    entry_px: f64,
-    cur_px: f64,
-    peak_px: f64,
-    cur_sl_px: f64,
-    remaining_cost_usd: f64,
-    pool_liquidity_usd: f64,
-    hold_seconds: f64,
-    max_hold_seconds: f64,
-    wave_tp_triggered: i32,
-    sol_perp_3s_impulse_pct: f64,
-    sol_perp_l2_obi: f64,
-) -> HftTickExitC {
+/// Named inputs for `evaluate_hft_scalp_tick`.
+#[derive(Clone, Copy, Debug)]
+pub struct HftExitInput {
+    pub entry_px: f64,
+    pub cur_px: f64,
+    pub peak_px: f64,
+    pub cur_sl_px: f64,
+    pub remaining_cost_usd: f64,
+    pub pool_liquidity_usd: f64,
+    pub hold_seconds: f64,
+    pub max_hold_seconds: f64,
+    pub wave_tp_triggered: i32,
+    pub sol_perp_3s_impulse_pct: f64,
+    pub sol_perp_l2_obi: f64,
+}
+
+pub fn evaluate_hft_scalp_tick(input: HftExitInput) -> HftTickExit {
+    let HftExitInput {
+        entry_px,
+        cur_px,
+        peak_px,
+        cur_sl_px,
+        remaining_cost_usd,
+        pool_liquidity_usd,
+        hold_seconds,
+        max_hold_seconds,
+        wave_tp_triggered,
+        sol_perp_3s_impulse_pct,
+        sol_perp_l2_obi,
+    } = input;
     // -9 rejects malformed observations; callers must preserve position state.
-    if [entry_px, cur_px, peak_px, cur_sl_px, remaining_cost_usd, pool_liquidity_usd, hold_seconds, max_hold_seconds, sol_perp_3s_impulse_pct, sol_perp_l2_obi].iter().any(|v| !v.is_finite())
-        || [entry_px, cur_px, peak_px, remaining_cost_usd, pool_liquidity_usd, max_hold_seconds].iter().any(|v| *v <= 0.0)
-        || hold_seconds < 0.0 || cur_sl_px < 0.0 || sol_perp_l2_obi.abs() > 1.0 {
-        return HftTickExitC { action_code: -9, ..Default::default() };
+    if [
+        entry_px,
+        cur_px,
+        peak_px,
+        cur_sl_px,
+        remaining_cost_usd,
+        pool_liquidity_usd,
+        hold_seconds,
+        max_hold_seconds,
+        sol_perp_3s_impulse_pct,
+        sol_perp_l2_obi,
+    ]
+    .iter()
+    .any(|v| !v.is_finite())
+        || [
+            entry_px,
+            cur_px,
+            peak_px,
+            remaining_cost_usd,
+            pool_liquidity_usd,
+            max_hold_seconds,
+        ]
+        .iter()
+        .any(|v| *v <= 0.0)
+        || hold_seconds < 0.0
+        || cur_sl_px < 0.0
+        || sol_perp_l2_obi.abs() > 1.0
+    {
+        return HftTickExit {
+            action_code: -9,
+            ..Default::default()
+        };
     }
 
     let safe_entry = entry_px.max(1e-12);
@@ -140,7 +216,11 @@ pub fn evaluate_hft_scalp_tick(
 
     // Davis & Norman (1990) & Shreve & Soner (1994) Transaction-Cost No-Trade Boundary:
     // Ratchet stop to +1.4% (above the 1.06% RT DEX+Jito friction hurdle) once scalp reaches +3.5%
-    let mut new_sl = if cur_sl_px > 0.0 { cur_sl_px } else { safe_entry * 0.962 };
+    let mut new_sl = if cur_sl_px > 0.0 {
+        cur_sl_px
+    } else {
+        safe_entry * 0.962
+    };
     if peak_gain >= 0.035 {
         let lock_sl = safe_entry * 1.014;
         if lock_sl > new_sl {
@@ -173,7 +253,10 @@ pub fn evaluate_hft_scalp_tick(
         // 3. Trail remaining 40% runner with a tight -3.5% pullback from peak
         action_code = 2;
         frac = 1.0;
-    } else if cur_px <= new_sl || gain <= -0.038 || (hold_seconds >= max_hold_seconds && gain < 0.014) {
+    } else if cur_px <= new_sl
+        || gain <= -0.038
+        || (hold_seconds >= max_hold_seconds && gain < 0.014)
+    {
         // 4. Hard SL (-3.8%) or 900s (15-minute) Stagnant Time-Stop Scratch (only when gain < +1.4%)
         action_code = 4;
         frac = 1.0;
@@ -193,7 +276,7 @@ pub fn evaluate_hft_scalp_tick(
         net_rpnl = ((net_proc - cost_sold) * 100.0).round() / 100.0;
     }
 
-    HftTickExitC {
+    HftTickExit {
         action_code,
         fraction_to_sell: frac,
         new_stop_loss_px: new_sl,
@@ -205,24 +288,50 @@ pub fn evaluate_hft_scalp_tick(
 // Five-level notional imbalance with a top-of-book weighted-mid proxy.
 // This preserves the existing strategy; it is not a calibrated Stoikov estimator
 // or the event-based OFI regression from Cont/Kukanov/Stoikov.
-pub fn evaluate_sol_l2_sensor(bp: &[f64], bs: &[f64], ap: &[f64], az: &[f64], old_mid: f64, samples: i32) -> crate::types::SolL2SensorC {
-    let mut r = crate::types::SolL2SensorC::default();
-    if bp.is_empty() || ap.is_empty() || bp.len()!=bs.len() || ap.len()!=az.len() { return r; }
-    if bp.iter().chain(bs).chain(ap).chain(az).any(|x| !x.is_finite() || *x <= 0.0) || ap[0] <= bp[0] || bp.windows(2).any(|x|x[1]>x[0]) || ap.windows(2).any(|x|x[1]<x[0]) { return r; }
-    r.mid = (bp[0]+ap[0])*0.5;
-    r.spread_bps = (ap[0]-bp[0])/r.mid*10000.0;
-    let b: f64 = bp.iter().zip(bs).take(5).map(|(p,s)|p*s).sum();
-    let a: f64 = ap.iter().zip(az).take(5).map(|(p,s)|p*s).sum();
-    r.depth_usd = b+a;
-    if !r.depth_usd.is_finite() || r.depth_usd <= 1000.0 { return crate::types::SolL2SensorC::default(); }
-    r.obi_5 = (b-a)/(b+a);
-    let micro = (b*ap[0]+a*bp[0])/(b+a);
-    r.micro_edge_bps = (micro-r.mid)/r.mid*10000.0;
-    if samples >= 2 && old_mid.is_finite() && old_mid > 0.0 { r.vel_8s_bps = (r.mid-old_mid)/old_mid*10000.0; }
+pub fn evaluate_sol_l2_sensor(
+    bp: &[f64],
+    bs: &[f64],
+    ap: &[f64],
+    az: &[f64],
+    old_mid: f64,
+    samples: i32,
+) -> crate::types::SolL2Sensor {
+    let mut r = crate::types::SolL2Sensor::default();
+    if bp.is_empty() || ap.is_empty() || bp.len() != bs.len() || ap.len() != az.len() {
+        return r;
+    }
+    if bp
+        .iter()
+        .chain(bs)
+        .chain(ap)
+        .chain(az)
+        .any(|x| !x.is_finite() || *x <= 0.0)
+        || ap[0] <= bp[0]
+        || bp.windows(2).any(|x| x[1] > x[0])
+        || ap.windows(2).any(|x| x[1] < x[0])
+    {
+        return r;
+    }
+    r.mid = (bp[0] + ap[0]) * 0.5;
+    r.spread_bps = (ap[0] - bp[0]) / r.mid * 10000.0;
+    let b: f64 = bp.iter().zip(bs).take(5).map(|(p, s)| p * s).sum();
+    let a: f64 = ap.iter().zip(az).take(5).map(|(p, s)| p * s).sum();
+    r.depth_usd = b + a;
+    if !r.depth_usd.is_finite() || r.depth_usd <= 1000.0 {
+        return crate::types::SolL2Sensor::default();
+    }
+    r.obi_5 = (b - a) / (b + a);
+    let micro = (b * ap[0] + a * bp[0]) / (b + a);
+    r.micro_edge_bps = (micro - r.mid) / r.mid * 10000.0;
+    if samples >= 2 && old_mid.is_finite() && old_mid > 0.0 {
+        r.vel_8s_bps = (r.mid - old_mid) / old_mid * 10000.0;
+    }
     r
 }
 
-fn cents(x: f64) -> f64 { (x * 100.0).round() / 100.0 }
+fn cents(x: f64) -> f64 {
+    (x * 100.0).round() / 100.0
+}
 
 #[cfg(test)]
 mod tests {
@@ -231,17 +340,44 @@ mod tests {
     #[test]
     fn entry_guards_and_impact_budget() {
         for liquidity in [120_000.0, 220_000.0, 600_000.0] {
-            let d = evaluate_hft_slot0_entry(1.0, liquidity, 2, 3.0, 2.4, 0.4, 0.3, 1, 140.0);
+            let d = evaluate_hft_slot0_entry(crate::hft_engine::HftEntryInput {
+                spot_px_usd: 1.0,
+                pool_liquidity_usd: liquidity,
+                cabal_slots_delta: 2,
+                buy_sell_ratio_1m: 3.0,
+                price_impulse_10s_pct: 2.4,
+                sol_perp_3s_impulse_pct: 0.4,
+                sol_perp_l2_obi: 0.3,
+                is_pre_cached_safe: 1,
+                base_hft_bullet_usd: 140.0,
+            });
             assert_eq!(d.action_code, 1);
             let impact = (1.0 + d.bullet_usd / (liquidity / 2.0)).powi(2) - 1.0;
             assert!(impact <= 0.0024);
             assert!(d.hard_scalp_sl_px < 1.0 && d.target_scalp_tp_px > 1.0);
         }
         for (price, slots, safe, impulse, expected) in [
-            (f64::NAN, 2, 1, 0.4, 0), (1.0, -1, 1, 0.4, 0),
-            (1.0, 9, 1, 0.4, 0), (1.0, 2, 0, 0.4, 0), (1.0, 2, 1, -0.6, 2),
+            (f64::NAN, 2, 1, 0.4, 0),
+            (1.0, -1, 1, 0.4, 0),
+            (1.0, 9, 1, 0.4, 0),
+            (1.0, 2, 0, 0.4, 0),
+            (1.0, 2, 1, -0.6, 2),
         ] {
-            assert_eq!(evaluate_hft_slot0_entry(price, 220_000.0, slots, 3.0, 2.4, impulse, 0.3, safe, 140.0).action_code, expected);
+            assert_eq!(
+                evaluate_hft_slot0_entry(crate::hft_engine::HftEntryInput {
+                    spot_px_usd: price,
+                    pool_liquidity_usd: 220_000.0,
+                    cabal_slots_delta: slots,
+                    buy_sell_ratio_1m: 3.0,
+                    price_impulse_10s_pct: 2.4,
+                    sol_perp_3s_impulse_pct: impulse,
+                    sol_perp_l2_obi: 0.3,
+                    is_pre_cached_safe: safe,
+                    base_hft_bullet_usd: 140.0,
+                })
+                .action_code,
+                expected
+            );
         }
     }
 
@@ -256,10 +392,24 @@ mod tests {
             (1.0, 1.0, 0, 0.0, 0.0, 901.0, 4, 1.0),
             (f64::NAN, 1.0, 0, 0.0, 0.0, 10.0, -9, 0.0),
         ] {
-            let d = evaluate_hft_scalp_tick(1.0, price, peak, 0.962, 100.0, 220_000.0, age, 900.0, wave, impulse, obi);
+            let d = evaluate_hft_scalp_tick(crate::hft_engine::HftExitInput {
+                entry_px: 1.0,
+                cur_px: price,
+                peak_px: peak,
+                cur_sl_px: 0.962,
+                remaining_cost_usd: 100.0,
+                pool_liquidity_usd: 220_000.0,
+                hold_seconds: age,
+                max_hold_seconds: 900.0,
+                wave_tp_triggered: wave,
+                sol_perp_3s_impulse_pct: impulse,
+                sol_perp_l2_obi: obi,
+            });
             assert_eq!(d.action_code, expected);
             assert_eq!(d.fraction_to_sell, fraction);
-            if fraction > 0.0 { assert!(d.fee_and_jito_usd > 0.0); }
+            if fraction > 0.0 {
+                assert!(d.fee_and_jito_usd > 0.0);
+            }
         }
     }
 }

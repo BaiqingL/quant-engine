@@ -1,6 +1,5 @@
 import type { HftPosition, PortfolioSummary, TabName, TradeEvent, WsStreamTelemetry } from './types.js';
 export declare function showTab(name: TabName, btn?: HTMLElement | null): void;
-export declare function escapeHtml(val: unknown): string;
 export declare function isHftEntry(action?: string | null): boolean;
 export declare function renderHftPositions(hfts: HftPosition[]): string;
 export declare function renderHftHistory(hftTrades: TradeEvent[]): string;

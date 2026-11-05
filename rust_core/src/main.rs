@@ -8,7 +8,9 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
-use web3_quant_core::engine::{format_utc_iso, now_epoch_seconds, HftExecutionEngine, GLOBAL_TICK_TELEMETRY};
+use web3_quant_core::engine::{
+    format_utc_iso, now_epoch_seconds, HftExecutionEngine, GLOBAL_TICK_TELEMETRY,
+};
 use web3_quant_core::server::DashboardServer;
 use web3_quant_core::streamer::MultiChainPushStreamer;
 

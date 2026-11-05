@@ -4,10 +4,6 @@ version = "1.0.0"
 edition = "2021"
 description = "Native Rust Execution & Decision Core for Web3 Quant Duality Engine"
 
-[lib]
-name = "web3_quant_core"
-crate-type = ["cdylib", "rlib"]
-
 [[bin]]
 name = "web3_quant_daemon"
 path = "src/main.rs"

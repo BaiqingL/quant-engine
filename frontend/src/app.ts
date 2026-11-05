@@ -1,3 +1,4 @@
+import { escapeHtml } from './html.js';
 import type {
   Balances,
   CrossChainSensor,
@@ -38,14 +39,6 @@ export function showTab(name: TabName, btn?: HTMLElement | null): void {
   if (btn) btn.classList.add('active');
 }
 
-export function escapeHtml(val: unknown): string {
-  return String(val ?? '')
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&#39;');
-}
 
 export function isHftEntry(action?: string | null): boolean {
   const a = String(action || '').toUpperCase();
@@ -276,7 +269,7 @@ export function applySnapshot(d: PortfolioSummary): void {
             const fp = t.fee_paid_usd != null ? '-' + fmtUsd(t.fee_paid_usd) : '-';
             const asset = t.symbol || t.coin || '-';
             const detailStr =
-              t.reason ||
+              (t.reason ? escapeHtml(t.reason) : '') ||
               (t.hold_seconds != null
                 ? `Hold: ${escapeHtml(t.hold_seconds)}s`
                 : t.impulse_score != null

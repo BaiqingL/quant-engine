@@ -6,9 +6,7 @@
 //!   `freezeAuthority == None`, and RugCheck summary with a bounded 512-entry FIFO cache.
 
 use crate::config::AppConfig;
-use crate::engine::{
-    format_utc_iso, load_dotenv_map, now_epoch_seconds, DiscoveredTokenCandidate,
-};
+use crate::engine::{format_utc_iso, load_dotenv_map, now_epoch_seconds, DiscoveredTokenCandidate};
 use crate::oracle::{
     b58encode, BoundedFifoCache, DEFAULT_SOLANA_PUBLICNODE_RPC_URL, SPL_TOKEN_PROGRAM,
     TOKEN_2022_PROGRAM,
@@ -76,7 +74,9 @@ impl AutoDiscoveryEngine {
                 ));
             }
         }
-        urls.push(format!("{root}/pools?include=base_token&sort=h6_tx_count_desc"));
+        urls.push(format!(
+            "{root}/pools?include=base_token&sort=h6_tx_count_desc"
+        ));
         urls
     }
 
@@ -305,7 +305,7 @@ impl ContractSecurityShield {
             "jsonrpc": "2.0",
             "id": 1,
             "method": "getAccountInfo",
-            "params": [mint_address, { "encoding": "jsonParsed" }]
+            "params": [mint_address, { "encoding": "base64" }]
         });
         let resp = match self
             .agent
@@ -327,21 +327,22 @@ impl ContractSecurityShield {
                 Some("RPC_VERIFY_WARNING (invalid json)".to_string()),
             );
         };
-        let info = val
+        match Self::decode_rpc_mint(&val) {
+            Ok((mint_auth, freeze_auth)) => (mint_auth, freeze_auth, None),
+            Err(err) => (None, None, Some(format!("RPC_VERIFY_WARNING ({err})"))),
+        }
+    }
+
+    fn decode_rpc_mint(val: &Value) -> Result<(Option<String>, Option<String>), String> {
+        if val.get("error").is_some() {
+            return Err("RPC returned an error".to_string());
+        }
+        let account = val
             .get("result")
             .and_then(|r| r.get("value"))
-            .and_then(|v| v.get("data"))
-            .and_then(|d| d.get("parsed"))
-            .and_then(|p| p.get("info"));
-        let mint_auth = info
-            .and_then(|i| i.get("mintAuthority"))
-            .and_then(Value::as_str)
-            .map(ToString::to_string);
-        let freeze_auth = info
-            .and_then(|i| i.get("freezeAuthority"))
-            .and_then(Value::as_str)
-            .map(ToString::to_string);
-        (mint_auth, freeze_auth, None)
+            .ok_or_else(|| "missing mint account".to_string())?;
+        let (owner, raw) = crate::oracle::SolanaOnChainOracle::decode_account_base64(account)?;
+        Self::decode_binary_mint_authorities(&owner, &raw)
     }
 
     fn rugcheck_summary(&self, mint_address: &str) -> (i64, f64, Vec<String>) {
@@ -353,10 +354,18 @@ impl ContractSecurityShield {
             .set("Accept", "application/json")
             .call()
         else {
-            return (1, 0.0, danger_risks);
+            return (
+                1,
+                0.0,
+                vec!["RugCheck verification unavailable".to_string()],
+            );
         };
         let Ok(rc) = resp.into_json::<Value>() else {
-            return (1, 0.0, danger_risks);
+            return (
+                1,
+                0.0,
+                vec!["RugCheck verification unavailable".to_string()],
+            );
         };
         Self::parse_rugcheck_json(&rc, &mut danger_risks)
     }
@@ -365,6 +374,9 @@ impl ContractSecurityShield {
         rc: &Value,
         danger_risks: &mut Vec<String>,
     ) -> (i64, f64, Vec<String>) {
+        if !rc.get("risks").is_some_and(Value::is_array) {
+            danger_risks.push("Invalid RugCheck response".to_string());
+        }
         let score = rc
             .get("score_normalised")
             .or_else(|| rc.get("score"))
@@ -426,6 +438,7 @@ impl ContractSecurityShield {
             r.starts_with("ACTIVE_MINT_AUTHORITY")
                 || r.starts_with("ACTIVE_FREEZE_AUTHORITY")
                 || r.starts_with("RUGCHECK_DANGER")
+                || r.starts_with("RPC_VERIFY_WARNING")
         });
 
         TokenSecurityVerdict {
@@ -455,8 +468,16 @@ impl ContractSecurityShield {
         let (rpc_res, rc_res) = std::thread::scope(|s| {
             let h_rpc = s.spawn(|| self.rpc_check_mint(mint_address));
             let h_rc = s.spawn(|| self.rugcheck_summary(mint_address));
-            let rpc_out = h_rpc.join().unwrap_or((None, None, None));
-            let rc_out = h_rc.join().unwrap_or((1, 0.0, Vec::new()));
+            let rpc_out = h_rpc.join().unwrap_or_else(|_| {
+                (
+                    None,
+                    None,
+                    Some("RPC_VERIFY_WARNING (worker failed)".to_string()),
+                )
+            });
+            let rc_out = h_rc
+                .join()
+                .unwrap_or_else(|_| (1, 0.0, vec!["RugCheck worker failed".to_string()]));
             (rpc_out, rc_out)
         });
 
@@ -472,8 +493,10 @@ impl ContractSecurityShield {
             &danger_risks,
         );
 
-        if let Ok(mut cache) = self.cache.write() {
-            cache.insert(mint_address.to_string(), verdict.clone());
+        if verdict.is_safe {
+            if let Ok(mut cache) = self.cache.write() {
+                cache.insert(mint_address.to_string(), verdict.clone());
+            }
         }
         verdict
     }
@@ -513,6 +536,47 @@ fn parse_f64(v: Option<&Value>) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn verification_errors_and_malformed_accounts_fail_closed() {
+        use base64::Engine;
+        for value in [
+            json!({}),
+            json!({"error": {"code": -1}}),
+            json!({"result": {"value": null}}),
+        ] {
+            assert!(ContractSecurityShield::decode_rpc_mint(&value).is_err());
+        }
+        let mut raw = vec![0u8; 82];
+        raw[45] = 1;
+        let response = |raw: &[u8]| {
+            json!({"result": {"value": {
+                "owner": TOKEN_2022_PROGRAM,
+                "data": [base64::engine::general_purpose::STANDARD.encode(raw), "base64"]
+            }}})
+        };
+        assert_eq!(
+            ContractSecurityShield::decode_rpc_mint(&response(&raw)).unwrap(),
+            (None, None)
+        );
+        raw.resize(166, 0);
+        raw[165] = 1;
+        raw.extend([1, 0, 0, 0]);
+        assert!(ContractSecurityShield::decode_rpc_mint(&response(&raw)).is_err());
+        let verdict = ContractSecurityShield::build_verdict(
+            "mint",
+            None,
+            None,
+            Some("RPC_VERIFY_WARNING (unavailable)".into()),
+            1,
+            0.0,
+            &[],
+        );
+        assert!(!verdict.is_safe);
+        let (_, _, risks) =
+            ContractSecurityShield::parse_rugcheck_json(&json!({}), &mut Vec::new());
+        assert!(!risks.is_empty());
+    }
 
     #[test]
     fn discovery_urls_and_pool_filtering() {

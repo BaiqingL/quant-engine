@@ -3,7 +3,7 @@
 //!     VWAP fill price, 4.8 bps Tokyo transit drift, and OBI micro-price
 //!   - `verify_amm_fill`: Constant-product (`x * y = k`) AMM reserve impact + block latency drift
 
-use crate::types::{AmmFillResultC, L2WalkResultC};
+use crate::types::{AmmFillResult, L2WalkResult};
 
 pub fn evaluate_l2_microstructure(
     bid_depth_10bps: f64,
@@ -37,21 +37,35 @@ pub fn evaluate_l2_microstructure(
     (neutral_score * 1000.0).round() / 1000.0
 }
 
-pub fn walk_l2_book(
-    is_buy: i32,
-    notional_usd: f64,
-    bid_prices: *const f64,
-    bid_sizes: *const f64,
-    bids_len: usize,
-    ask_prices: *const f64,
-    ask_sizes: *const f64,
-    asks_len: usize,
-    max_slippage_bps: f64,
-    min_10bps_depth_usd: f64,
-    _fee_bps: f64,
-    latency_drift_bps: f64,
-) -> L2WalkResultC {
-    let empty = L2WalkResultC {
+/// Named inputs for `walk_l2_book`.
+#[derive(Clone, Copy, Debug)]
+pub struct L2BookInput<'a> {
+    pub is_buy: i32,
+    pub notional_usd: f64,
+    pub b_px: &'a [f64],
+    pub b_sz: &'a [f64],
+    pub a_px: &'a [f64],
+    pub a_sz: &'a [f64],
+    pub max_slippage_bps: f64,
+    pub min_10bps_depth_usd: f64,
+    pub latency_drift_bps: f64,
+}
+
+pub fn walk_l2_book(input: L2BookInput<'_>) -> L2WalkResult {
+    let L2BookInput {
+        is_buy,
+        notional_usd,
+        b_px,
+        b_sz,
+        a_px,
+        a_sz,
+        max_slippage_bps,
+        min_10bps_depth_usd,
+        latency_drift_bps,
+    } = input;
+    let bids_len = b_px.len();
+    let asks_len = a_px.len();
+    let empty = L2WalkResult {
         fillable: 0,
         mid_px: 0.0,
         spread_bps: 0.0,
@@ -67,23 +81,28 @@ pub fn walk_l2_book(
         execution_score: 0.0,
         levels_consumed: 0,
     };
-    if bids_len == 0 || asks_len == 0 || bids_len > 10000 || asks_len > 10000
-        || bid_prices.is_null() || ask_prices.is_null() || bid_sizes.is_null() || ask_sizes.is_null()
-        || !notional_usd.is_finite() || notional_usd <= 0.0
-        || ![max_slippage_bps, min_10bps_depth_usd, latency_drift_bps].iter().all(|v| v.is_finite() && *v >= 0.0)
-        || latency_drift_bps >= 10000.0 {
+    if bids_len == 0
+        || asks_len == 0
+        || bids_len > 10000
+        || asks_len > 10000
+        || bids_len != b_sz.len()
+        || asks_len != a_sz.len()
+        || !notional_usd.is_finite()
+        || notional_usd <= 0.0
+        || ![max_slippage_bps, min_10bps_depth_usd, latency_drift_bps]
+            .iter()
+            .all(|v| v.is_finite() && *v >= 0.0)
+        || latency_drift_bps >= 10000.0
+    {
         return empty;
     }
-
-    let b_px = unsafe { std::slice::from_raw_parts(bid_prices, bids_len) };
-    let b_sz = unsafe { std::slice::from_raw_parts(bid_sizes, bids_len) };
-    let a_px = unsafe { std::slice::from_raw_parts(ask_prices, asks_len) };
-    let a_sz = unsafe { std::slice::from_raw_parts(ask_sizes, asks_len) };
 
     if !b_px.iter().chain(a_px).all(|v| v.is_finite() && *v > 0.0)
         || !b_sz.iter().chain(a_sz).all(|v| v.is_finite() && *v >= 0.0)
         || b_px.windows(2).any(|w| w[0] < w[1])
-        || a_px.windows(2).any(|w| w[0] > w[1]) || b_px[0] >= a_px[0] {
+        || a_px.windows(2).any(|w| w[0] > w[1])
+        || b_px[0] >= a_px[0]
+    {
         return empty;
     }
     let best_bid = b_px[0];
@@ -156,15 +175,20 @@ pub fn walk_l2_book(
     let tot_d = (bid_depth_10 + ask_depth_10).max(1e-9);
     let obi = (bid_depth_10 - ask_depth_10) / tot_d;
     let aligned_obi = obi * (if side_sign >= 0 { 1.0 } else { -1.0 });
-    let micro_px = (best_bid * best_ask_sz + best_ask * best_bid_sz) / (best_bid_sz + best_ask_sz).max(1e-9);
+    let micro_px =
+        (best_bid * best_ask_sz + best_ask * best_bid_sz) / (best_bid_sz + best_ask_sz).max(1e-9);
 
-    let fillable = if opp_depth >= min_10bps_depth_usd && slip_bps <= max_slippage_bps && aligned_obi >= -0.60 && exec_score > 0.0 {
+    let fillable = if opp_depth >= min_10bps_depth_usd
+        && slip_bps <= max_slippage_bps
+        && aligned_obi >= -0.60
+        && exec_score > 0.0
+    {
         1
     } else {
         0
     };
 
-    L2WalkResultC {
+    L2WalkResult {
         fillable,
         mid_px: mid,
         spread_bps,
@@ -189,12 +213,21 @@ pub fn verify_amm_fill(
     is_buy: i32,
     is_solana: i32,
     lp_fee_bps: f64,
-) -> AmmFillResultC {
-    if ![spot_px_usd, total_liquidity_usd, bullet_usd].iter().all(|v| v.is_finite() && *v > 0.0)
-        || !lp_fee_bps.is_finite() || lp_fee_bps < 0.0 {
-        return AmmFillResultC { fillable: 0, quote_reserve_usd: 0.0,
-            effective_fill_px_usd: 0.0, one_way_friction_bps: 0.0,
-            amm_impact_bps: 0.0, buy_fee_usd: 0.0 };
+) -> AmmFillResult {
+    if ![spot_px_usd, total_liquidity_usd, bullet_usd]
+        .iter()
+        .all(|v| v.is_finite() && *v > 0.0)
+        || !lp_fee_bps.is_finite()
+        || lp_fee_bps < 0.0
+    {
+        return AmmFillResult {
+            fillable: 0,
+            quote_reserve_usd: 0.0,
+            effective_fill_px_usd: 0.0,
+            one_way_friction_bps: 0.0,
+            amm_impact_bps: 0.0,
+            buy_fee_usd: 0.0,
+        };
     }
     let quote_res = (total_liquidity_usd * 0.50).max(1.0);
     let amm_impact_bps = (2.0 * (bullet_usd / quote_res)) * 10000.0;
@@ -203,7 +236,11 @@ pub fn verify_amm_fill(
     let gas_bps = (gas_usd / bullet_usd.max(1.0)) * 10000.0;
 
     let total_bps = lp_fee_bps + amm_impact_bps + latency_bps + gas_bps;
-    let fillable = if total_liquidity_usd >= 110_000.0 && total_bps <= 220.0 { 1 } else { 0 };
+    let fillable = if total_liquidity_usd >= 110_000.0 && total_bps <= 220.0 {
+        1
+    } else {
+        0
+    };
     // Apply AMM price impact + block latency drift to execution price; explicit LP fee + gas is accounted in fees_paid_usd
     let price_select_bps = amm_impact_bps + latency_bps;
     let eff_px = if is_buy != 0 {
@@ -213,12 +250,55 @@ pub fn verify_amm_fill(
     };
     let buy_fee_usd = ((bullet_usd * (lp_fee_bps / 10000.0) + gas_usd) * 100.0).round() / 100.0;
 
-    AmmFillResultC {
+    AmmFillResult {
         fillable,
         quote_reserve_usd: quote_res,
         effective_fill_px_usd: eff_px,
         one_way_friction_bps: total_bps,
         amm_impact_bps,
         buy_fee_usd,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn native_book_slices_reject_mismatches_and_preserve_fills() {
+        let bids = [99.95, 99.90];
+        let asks = [100.05, 100.10];
+        let sizes = [10.0, 10.0];
+        let fill = walk_l2_book(crate::orderbook::L2BookInput {
+            is_buy: 1,
+            notional_usd: 100.0,
+            b_px: &bids,
+            b_sz: &sizes,
+            a_px: &asks,
+            a_sz: &sizes,
+            max_slippage_bps: 20.0,
+            min_10bps_depth_usd: 100.0,
+            latency_drift_bps: 1.0,
+        });
+        assert_eq!(fill.fillable, 1);
+        assert!((fill.raw_vwap_px - asks[0]).abs() < 1e-10);
+        assert!(fill.fee_and_latency_adjusted_px > fill.raw_vwap_px);
+        for (prices, amounts) in [(&bids[..], &sizes[..1]), (&[][..], &[][..])] {
+            assert_eq!(
+                walk_l2_book(crate::orderbook::L2BookInput {
+                    is_buy: 1,
+                    notional_usd: 100.0,
+                    b_px: prices,
+                    b_sz: amounts,
+                    a_px: &asks,
+                    a_sz: &sizes,
+                    max_slippage_bps: 20.0,
+                    min_10bps_depth_usd: 100.0,
+                    latency_drift_bps: 1.0,
+                })
+                .fillable,
+                0
+            );
+        }
     }
 }

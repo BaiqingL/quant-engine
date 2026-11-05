@@ -1,11 +1,13 @@
 //! Linux `x86_64` `io_uring` (`SYS_io_uring_setup` = 425, `SYS_io_uring_enter` = 426,
 //! `IORING_OP_WRITEV` = 2) atomic state writer with safe fallback to `std::fs::OpenOptions`
-//! + `sync_all` + `rename`, recording `io_uring_flush_ns` in `GLOBAL_TICK_TELEMETRY` and
+//! with `sync_all` and `rename`, recording `io_uring_flush_ns` in `GLOBAL_TICK_TELEMETRY` and
 //! publishing both `data/portfolio_state.json` and `/dev/shm/q5_portfolio_state.json`.
 
 use crate::schema::GLOBAL_TICK_TELEMETRY;
 use std::fs::OpenOptions;
-use std::io::{Seek, SeekFrom, Write};
+use std::io::Write;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+use std::io::{Seek, SeekFrom};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
@@ -114,11 +116,8 @@ pub mod linux_uring {
     impl PersistentRing {
         unsafe fn new() -> Result<Self, i32> {
             let mut params = IoUringParams::default();
-            let fd = libc::syscall(
-                SYS_IO_URING_SETUP,
-                8u32,
-                &mut params as *mut IoUringParams,
-            ) as libc::c_int;
+            let fd = libc::syscall(SYS_IO_URING_SETUP, 8u32, &mut params as *mut IoUringParams)
+                as libc::c_int;
             if fd < 0 {
                 return Err(-10);
             }
@@ -266,6 +265,9 @@ fn write_single_file_atomic(path: &str, data: &[u8]) -> std::io::Result<()> {
     );
     let result = (|| -> std::io::Result<()> {
         let mut file = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+        let wrote_via_uring = false;
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         let mut wrote_via_uring = false;
 
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -288,7 +290,10 @@ fn write_single_file_atomic(path: &str, data: &[u8]) -> std::io::Result<()> {
         drop(file);
         std::fs::rename(&tmp, path)?;
         // Persist the directory entry as well as the file contents.
-        let parent = Path::new(path).parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        let parent = Path::new(path)
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
         std::fs::File::open(parent)?.sync_all()?;
         Ok(())
     })();
@@ -335,57 +340,19 @@ pub fn write_state_pair_atomic(path: &Path, mirror: &Path, data: &[u8]) -> Resul
     Ok(ns)
 }
 
-/// Publishes `data` to both `data/portfolio_state.json` and `/dev/shm/q5_portfolio_state.json`.
-pub fn publish_portfolio_state_bytes(data: &[u8]) -> Result<u64, i64> {
-    if let Some(parent) = Path::new(DEFAULT_DISK_STATE_PATH).parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    write_path_atomic(DEFAULT_DISK_STATE_PATH, data)
-}
-
-pub fn write_state_atomic(
-    path_ptr: *const u8,
-    path_len: usize,
-    data_ptr: *const u8,
-    data_len: usize,
-) -> i64 {
-    if path_ptr.is_null()
-        || data_ptr.is_null()
-        || path_len == 0
-        || path_len > isize::MAX as usize
-        || data_len > isize::MAX as usize
-    {
-        return -1;
-    }
-    // FFI caller must provide live buffers of the stated lengths.
-    let path = unsafe { std::slice::from_raw_parts(path_ptr, path_len) };
-    let data = unsafe { std::slice::from_raw_parts(data_ptr, data_len) };
-    let path = match std::str::from_utf8(path) {
-        Ok(path) => path,
-        Err(_) => return -2,
-    };
-    match write_path_atomic(path, data) {
-        Ok(ns) => ns as i64,
-        Err(code) => code,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn rejects_null_buffers() {
-        assert_eq!(
-            write_state_atomic(std::ptr::null(), 1, std::ptr::null(), 1),
-            -1
-        );
+    fn rejects_empty_path() {
+        assert_eq!(write_path_atomic("", b"{}"), Err(-1));
     }
 
     #[test]
     fn reports_missing_parent() {
         let path = format!("/nonexistent-quant-{}/state", std::process::id());
-        assert!(write_state_atomic(path.as_ptr(), path.len(), b"{}".as_ptr(), 2) < 0);
+        assert!(write_path_atomic(&path, b"{}").is_err());
     }
 
     #[test]
@@ -395,7 +362,7 @@ mod tests {
         let file_path = tmp_dir.join("portfolio_state.json");
         let p_str = file_path.to_string_lossy();
         let payload = br#"{"version":"1.0","mode":"PAPER"}"#;
-        let ns = write_state_atomic(p_str.as_ptr(), p_str.len(), payload.as_ptr(), payload.len());
+        let ns = write_path_atomic(&p_str, payload).unwrap();
         assert!(ns > 0);
         assert_eq!(std::fs::read(&file_path).unwrap(), payload);
         assert!(GLOBAL_TICK_TELEMETRY.io_uring_flush_ns() > 0);
