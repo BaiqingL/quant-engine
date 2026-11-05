@@ -1,7 +1,7 @@
 //! Bounded, concurrent Solana DEX pool discovery & SPL/Token-2022 + RugCheck contract security shield (`discovery.rs`).
 //!
 //! - `AutoDiscoveryEngine`: Concurrently polls GeckoTerminal's 5m/1h/6h (pages 1 & 2) + `h6_tx_count_desc`
-//!   Solana pools across scoped worker threads.
+//!   Solana pools plus DexScreener searches across scoped worker threads.
 //! - `ContractSecurityShield`: Concurrently verifies SPL/Token-2022 `mintAuthority == None`,
 //!   `freezeAuthority == None`, and RugCheck summary with a bounded 512-entry FIFO cache.
 
@@ -15,7 +15,7 @@ use crate::util::load_dotenv_map;
 use crate::util::parse_f64;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::sync::RwLock;
 use std::time::Duration;
 
@@ -75,6 +75,24 @@ impl AutoDiscoveryEngine {
         urls
     }
 
+    fn build_discovery_urls(&self) -> Vec<String> {
+        let mut urls = Vec::with_capacity(10);
+        if self.base_url == GECKOTERMINAL_BASE {
+            for query in [
+                "pumpswap",
+                "raydium",
+                "So11111111111111111111111111111111111111112",
+            ] {
+                urls.push(format!(
+                    "https://api.dexscreener.com/latest/dex/search?q={query}"
+                ));
+            }
+        }
+        // Keep all three DexScreener searches in the same concurrent worker batch.
+        urls.extend(self.build_solana_pool_urls());
+        urls
+    }
+
     fn fetch_page(&self, url: &str) -> Vec<Value> {
         let Ok(resp) = self
             .agent
@@ -89,19 +107,28 @@ impl AutoDiscoveryEngine {
             return Vec::new();
         };
         body.get("data")
+            .or_else(|| body.get("pairs"))
             .and_then(Value::as_array)
             .cloned()
             .unwrap_or_default()
     }
 
-    /// Parses and filters GeckoTerminal pool JSON pages into sorted `DiscoveredTokenCandidate` items.
+    /// Parses both providers, keeping the deepest eligible pool per token and ranking breakouts first.
     fn parse_pool_pages(&self, pages: &[Vec<Value>]) -> Vec<DiscoveredTokenCandidate> {
-        let mut seen = HashSet::new();
         let mut pools = Vec::new();
         let min_liq = self.config.hft.min_pool_liquidity_usd;
 
         for page in pages {
             for pool in page {
+                if let Some(candidate) = Self::parse_dexscreener_pair(pool) {
+                    pools.push(candidate);
+                    continue;
+                }
+                if let Some(dex) = pool.pointer("/relationships/dex/data/id") {
+                    if !matches!(dex.as_str(), Some("pumpswap" | "raydium" | "orca")) {
+                        continue;
+                    }
+                }
                 let Some(attr) = pool.get("attributes") else {
                     continue;
                 };
@@ -125,15 +152,14 @@ impl AutoDiscoveryEngine {
                 let price = parse_f64(attr.get("base_token_price_usd"));
                 let liquidity = parse_f64(attr.get("reserve_in_usd"));
                 if address.is_empty()
-                    || seen.contains(address)
                     || !price.is_finite()
                     || !liquidity.is_finite()
                     || price <= 0.0
                     || liquidity < min_liq
+                    || liquidity > 2_500_000.0
                 {
                     continue;
                 }
-                seen.insert(address.to_string());
                 let name = attr.get("name").and_then(Value::as_str).unwrap_or("");
                 let symbol = name.split(" / ").next().unwrap_or(name).to_string();
                 let changes = attr.get("price_change_percentage");
@@ -162,21 +188,74 @@ impl AutoDiscoveryEngine {
             }
         }
 
+        let mut by_token: HashMap<String, DiscoveredTokenCandidate> = HashMap::new();
+        for candidate in pools {
+            if candidate.token_address.trim().is_empty()
+                || candidate.pool_address.trim().is_empty()
+                || !candidate.price_usd.is_finite()
+                || candidate.price_usd <= 0.0
+                || !candidate.liquidity_usd.is_finite()
+                || candidate.liquidity_usd < min_liq
+                || candidate.liquidity_usd > 2_500_000.0
+            {
+                continue;
+            }
+            let entry = by_token
+                .entry(candidate.token_address.clone())
+                .or_insert_with(|| candidate.clone());
+            if candidate.liquidity_usd > entry.liquidity_usd {
+                *entry = candidate;
+            }
+        }
+        let mut pools: Vec<_> = by_token.into_values().collect();
+        let is_breakout = |c: &DiscoveredTokenCandidate| {
+            c.buys_5m >= 12 && c.buys_5m > c.sells_5m && c.price_change_5m_pct >= 0.40
+        };
         pools.sort_by(|a, b| {
-            b.buys_5m.cmp(&a.buys_5m).then_with(|| {
-                b.liquidity_usd
-                    .partial_cmp(&a.liquidity_usd)
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            })
+            is_breakout(b)
+                .cmp(&is_breakout(a))
+                .then_with(|| b.buys_5m.cmp(&a.buys_5m))
+                .then_with(|| b.liquidity_usd.total_cmp(&a.liquidity_usd))
+                .then_with(|| a.token_address.cmp(&b.token_address))
         });
         pools
     }
 
+    fn parse_dexscreener_pair(pair: &Value) -> Option<DiscoveredTokenCandidate> {
+        if pair.get("chainId")?.as_str()? != "solana"
+            || !matches!(pair.get("dexId")?.as_str()?, "pumpswap" | "raydium")
+        {
+            return None;
+        }
+        Some(DiscoveredTokenCandidate {
+            chain: "solana".to_string(),
+            pool_address: pair.get("pairAddress")?.as_str()?.trim().to_string(),
+            token_address: pair.pointer("/baseToken/address")?.as_str()?.to_string(),
+            symbol: pair
+                .pointer("/baseToken/symbol")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+            price_usd: parse_f64(pair.get("priceUsd")),
+            liquidity_usd: parse_f64(pair.pointer("/liquidity/usd")),
+            price_change_5m_pct: parse_f64(pair.pointer("/priceChange/m5")),
+            price_change_1h_pct: parse_f64(pair.pointer("/priceChange/h1")),
+            buys_5m: pair
+                .pointer("/txns/m5/buys")
+                .and_then(Value::as_u64)
+                .unwrap_or(0) as u32,
+            sells_5m: pair
+                .pointer("/txns/m5/sells")
+                .and_then(Value::as_u64)
+                .unwrap_or(0) as u32,
+        })
+    }
+
     pub fn discover_dex_tokens_and_wallets(&self) -> DexMarketsDiscovery {
-        let urls = self.build_solana_pool_urls();
+        let urls = self.build_discovery_urls();
         let mut pages = vec![Vec::new(); urls.len()];
 
-        // Poll GeckoTerminal's 5m/1h/6h (pages 1 & 2) + h6_tx_count_desc concurrently (max 4 worker batches)
+        // Poll both providers concurrently in bounded batches of at most four workers.
         for chunk_start in (0..urls.len()).step_by(4) {
             let end = (chunk_start + 4).min(urls.len());
             let slice_urls = &urls[chunk_start..end];
@@ -665,6 +744,143 @@ mod tests {
         assert_eq!(parsed[0].symbol, "ALPHA");
         assert_eq!(parsed[0].token_address, "MintAlpha111");
         assert_eq!(parsed[0].buys_5m, 42);
+    }
+
+    #[test]
+    fn multi_source_pools_filter_deduplicate_and_rank_breakouts() {
+        let mut engine = AutoDiscoveryEngine::new(None);
+        engine.config.hft.min_pool_liquidity_usd = 110_000.0;
+        let gecko = |address: &str, mint: &str, dex: &str, liquidity: f64| {
+            json!({
+                "attributes": {
+                    "address": address, "name": "TOKEN / SOL",
+                    "base_token_price_usd": "0.15", "reserve_in_usd": liquidity,
+                    "price_change_percentage": {"m5": "-1", "h1": "8.5"},
+                    "transactions": {"m5": {"buys": 100, "sells": 120}}
+                },
+                "relationships": {
+                    "base_token": {"data": {"id": format!("solana_{mint}")}},
+                    "dex": {"data": {"id": dex}}
+                }
+            })
+        };
+        let mut gecko_pools = vec![
+            gecko("shallow", "duplicate", "pumpswap", 120_000.0),
+            gecko("deep", "duplicate", "raydium", 240_000.0),
+            gecko("mega", "mega", "raydium", 2_500_001.0),
+            gecko("max", "max", "orca", 2_500_000.0),
+            gecko("min", "min", "pumpswap", 110_000.0),
+            gecko("below", "below", "pumpswap", 109_999.0),
+        ];
+        for dex in ["meteora", "meteora-damm-v2", "raydium-clmm", "pump-fun"] {
+            gecko_pools.push(gecko(dex, dex, dex, 200_000.0));
+        }
+        let pair = json!({
+            "chainId": "solana", "dexId": "pumpswap", "pairAddress": "ds-breakout",
+            "baseToken": {"address": "breakout", "symbol": "BO"},
+            "priceUsd": "0.25", "liquidity": {"usd": 150_000.0},
+            "priceChange": {"m5": 0.40, "h1": 7.5},
+            "txns": {"m5": {"buys": 12, "sells": 11}}
+        });
+        let mut pairs = vec![pair.clone()];
+        for (field, value) in [("chainId", "ethereum"), ("dexId", "orca")] {
+            let mut invalid = pair.clone();
+            invalid[field] = json!(value);
+            invalid["baseToken"]["address"] = json!(value);
+            pairs.push(invalid);
+        }
+        let mut duplicate = pair.clone();
+        duplicate["dexId"] = json!("raydium");
+        duplicate["baseToken"]["address"] = json!("duplicate");
+        duplicate["pairAddress"] = json!("ds-deepest");
+        duplicate["liquidity"]["usd"] = json!(300_000.0);
+        pairs.push(duplicate);
+        let mut mega = pair.clone();
+        mega["baseToken"]["address"] = json!("ds-mega");
+        mega["liquidity"]["usd"] = json!(5_000_000.0);
+        pairs.push(mega);
+        let mut sell_heavy = pair.clone();
+        sell_heavy["baseToken"]["address"] = json!("sell-heavy");
+        sell_heavy["txns"]["m5"] = json!({"buys": 200, "sells": 201});
+        pairs.push(sell_heavy);
+        let mut faster = pair;
+        faster["baseToken"]["address"] = json!("faster");
+        faster["txns"]["m5"]["buys"] = json!(13);
+        pairs.push(faster);
+
+        let parsed = engine.parse_pool_pages(&[gecko_pools.clone()]);
+        assert_eq!(parsed.len(), 3);
+        let deepest = parsed
+            .iter()
+            .find(|c| c.token_address == "duplicate")
+            .unwrap();
+        assert_eq!(deepest.pool_address, "deep");
+        let parsed = engine.parse_pool_pages(&[gecko_pools, pairs]);
+        let tokens: Vec<_> = parsed.iter().map(|c| c.token_address.as_str()).collect();
+        assert_eq!(
+            tokens,
+            [
+                "faster",
+                "duplicate",
+                "breakout",
+                "sell-heavy",
+                "max",
+                "min"
+            ]
+        );
+        assert_eq!(parsed[1].pool_address, "ds-deepest");
+        let breakout = &parsed[2];
+        assert_eq!(breakout.chain, "solana");
+        assert_eq!(breakout.pool_address, "ds-breakout");
+        assert_eq!(breakout.symbol, "BO");
+        assert_eq!(breakout.price_usd, 0.25);
+        assert_eq!(breakout.liquidity_usd, 150_000.0);
+        assert_eq!(breakout.price_change_5m_pct, 0.40);
+        assert_eq!(breakout.price_change_1h_pct, 7.5);
+        assert_eq!((breakout.buys_5m, breakout.sells_5m), (12, 11));
+    }
+
+    #[test]
+    fn dexscreener_urls_are_production_only_and_pairs_response_is_parsed() {
+        use std::io::{Read, Write};
+        let mut engine = AutoDiscoveryEngine::new(None);
+        let urls = engine.build_discovery_urls();
+        assert_eq!(urls.len(), 10);
+        for query in [
+            "pumpswap",
+            "raydium",
+            "So11111111111111111111111111111111111111112",
+        ] {
+            assert!(urls.contains(&format!(
+                "https://api.dexscreener.com/latest/dex/search?q={query}"
+            )));
+        }
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        engine.base_url = format!("http://{}", listener.local_addr().unwrap());
+        let urls = engine.build_discovery_urls();
+        assert_eq!(urls.len(), 7);
+        assert!(urls.iter().all(|url| url.starts_with(&engine.base_url)));
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                let mut byte = [0];
+                socket.read_exact(&mut byte).unwrap();
+                request.push(byte[0]);
+                assert!(request.len() < 4096);
+            }
+            let body = r#"{"pairs":[{"chainId":"solana","dexId":"raydium","pairAddress":"pool","baseToken":{"address":"mint","symbol":"TEST"},"priceUsd":"1","liquidity":{"usd":200000},"priceChange":{"m5":1,"h1":2},"txns":{"m5":{"buys":15,"sells":5}}}]}"#;
+            write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body).unwrap();
+        });
+        let page = engine.fetch_page(&engine.base_url);
+        server.join().unwrap();
+        let candidates = engine.parse_pool_pages(&[page]);
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].token_address, "mint");
+        assert_eq!(candidates[0].buys_5m, 15);
     }
 
     #[test]
