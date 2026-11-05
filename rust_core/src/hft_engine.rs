@@ -158,6 +158,7 @@ pub fn evaluate_hft_slot0_entry(input: HftEntryInput) -> HftSignalDecision {
 #[derive(Clone, Copy, Debug)]
 pub struct HftExitInput {
     pub entry_px: f64,
+    pub target_tp_px: f64,
     pub cur_px: f64,
     pub peak_px: f64,
     pub cur_sl_px: f64,
@@ -173,6 +174,7 @@ pub struct HftExitInput {
 pub fn evaluate_hft_scalp_tick(input: HftExitInput) -> HftTickExit {
     let HftExitInput {
         entry_px,
+        target_tp_px,
         cur_px,
         peak_px,
         cur_sl_px,
@@ -187,6 +189,7 @@ pub fn evaluate_hft_scalp_tick(input: HftExitInput) -> HftTickExit {
     // -9 rejects malformed observations; callers must preserve position state.
     if [
         entry_px,
+        target_tp_px,
         cur_px,
         peak_px,
         cur_sl_px,
@@ -210,6 +213,7 @@ pub fn evaluate_hft_scalp_tick(input: HftExitInput) -> HftTickExit {
         .iter()
         .any(|v| *v <= 0.0)
         || hold_seconds < 0.0
+        || target_tp_px < 0.0
         || cur_sl_px < 0.0
         || sol_perp_l2_obi.abs() > 1.0
     {
@@ -225,13 +229,13 @@ pub fn evaluate_hft_scalp_tick(input: HftExitInput) -> HftTickExit {
     let peak_gain = (new_peak - safe_entry) / safe_entry;
 
     // Davis & Norman (1990) & Shreve & Soner (1994) Transaction-Cost No-Trade Boundary:
-    // Ratchet stop to +1.4% (above the 1.06% RT DEX+Jito friction hurdle) once scalp reaches +3.5%
+    // Ratchet stop to +1.4% (above the 1.06% RT DEX+Jito friction hurdle) once scalp reaches +3.2%
     let mut new_sl = if cur_sl_px > 0.0 {
         cur_sl_px
     } else {
         safe_entry * (1.0 + HARD_STOP_LOSS_PCT)
     };
-    if peak_gain >= RATCHET_TRIGGER_GAIN_PCT {
+    if new_peak >= safe_entry * (1.0 + RATCHET_TRIGGER_GAIN_PCT) {
         let lock_sl = safe_entry * (1.0 + RATCHET_LOCK_GAIN_PCT);
         if lock_sl > new_sl {
             new_sl = lock_sl;
@@ -246,6 +250,27 @@ pub fn evaluate_hft_scalp_tick(input: HftExitInput) -> HftTickExit {
         }
     }
 
+    // Local convex ratchet / runner policy, motivated by transaction-cost control
+    // (Davis-Norman; Shreve-Soner; Cartea-Jaimungal-Penalva, Ch. 8).
+    // These thresholds are strategy parameters, not calibrated paper results.
+    let dyn_runner_trail_pct = if new_peak >= safe_entry * 1.140 {
+        0.022
+    } else {
+        RUNNER_TRAIL_PCT
+    };
+    if new_peak >= safe_entry * 1.065 {
+        new_sl = new_sl.max(safe_entry * (1.0 + (peak_gain - 0.016).max(0.049)));
+    } else if new_peak >= safe_entry * 1.048 {
+        new_sl = new_sl.max(safe_entry * (1.0 + (peak_gain - 0.018).max(0.030)));
+    }
+    if wave_tp_triggered != 0 {
+        new_sl = new_sl.max((safe_entry * 1.035).max(new_peak * (1.0 - dyn_runner_trail_pct)));
+    }
+    let eff_tp_px = if target_tp_px > safe_entry {
+        target_tp_px
+    } else {
+        safe_entry * (1.0 + WAVE_TP_GAIN_PCT)
+    };
     let mut action_code = 0;
     let mut frac = 0.0;
 
@@ -254,15 +279,15 @@ pub fn evaluate_hft_scalp_tick(input: HftExitInput) -> HftTickExit {
     if sol_perp_3s_impulse_pct <= -0.80 && sol_perp_l2_obi <= -0.55 {
         action_code = 3;
         frac = 1.0;
-    } else if wave_tp_triggered == 0 && gain >= WAVE_TP_GAIN_PCT {
-        // 2. Sell 60% directly into the retail DexScreener copy-bot wave at +8.5%
+    } else if wave_tp_triggered == 0 && cur_px >= eff_tp_px {
+        // 2. Sell 60% at the entry-specific target (+8.5% fallback).
         action_code = 1;
         frac = WAVE_TP_SELL_FRACTION;
         new_sl = new_sl.max(safe_entry * 1.025);
     } else if wave_tp_triggered != 0
-        && ((new_peak - cur_px) / new_peak.max(1e-12)) >= RUNNER_TRAIL_PCT
+        && ((new_peak - cur_px) / new_peak.max(1e-12)) >= dyn_runner_trail_pct
     {
-        // 3. Trail remaining 40% runner with a tight -3.5% pullback from peak
+        // 3. Trail the runner by 3.5%, tightening to 2.2% at a +14% peak.
         action_code = 2;
         frac = 1.0;
     } else if cur_px <= new_sl
@@ -341,6 +366,80 @@ pub fn evaluate_sol_l2_sensor(
 mod tests {
     use super::*;
 
+    fn exit_input() -> HftExitInput {
+        HftExitInput {
+            entry_px: 1.0,
+            target_tp_px: 0.0,
+            cur_px: 1.01,
+            peak_px: 1.01,
+            cur_sl_px: 0.962,
+            remaining_cost_usd: 100.0,
+            pool_liquidity_usd: 500_000.0,
+            hold_seconds: 10.0,
+            max_hold_seconds: 900.0,
+            wave_tp_triggered: 0,
+            sol_perp_3s_impulse_pct: 0.0,
+            sol_perp_l2_obi: 0.0,
+        }
+    }
+
+    #[test]
+    fn dynamic_wave_target_and_invalid_targets() {
+        let mut input = exit_input();
+        input.target_tp_px = 1.062;
+        input.cur_px = 1.0619;
+        assert_eq!(evaluate_hft_scalp_tick(input).action_code, 0);
+        input.cur_px = 1.062;
+        let result = evaluate_hft_scalp_tick(input);
+        assert_eq!(result.action_code, 1);
+        assert_eq!(result.fraction_to_sell, 0.60);
+        for target in [0.0, 0.9, 1.0] {
+            input.target_tp_px = target;
+            assert_eq!(evaluate_hft_scalp_tick(input).action_code, 0);
+            input.cur_px = 1.085;
+            assert_eq!(evaluate_hft_scalp_tick(input).action_code, 1);
+            input.cur_px = 1.062;
+        }
+        for target in [-1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            input.target_tp_px = target;
+            assert_eq!(evaluate_hft_scalp_tick(input).action_code, -9);
+        }
+    }
+
+    #[test]
+    fn convex_ratchet_and_runner_floor_are_monotonic() {
+        let mut input = exit_input();
+        for (peak, floor) in [
+            (1.032, 1.014),
+            (1.048, 1.030),
+            (1.060, 1.042),
+            (1.065, 1.049),
+            (1.080, 1.064),
+        ] {
+            input.cur_px = peak;
+            input.peak_px = peak;
+            let result = evaluate_hft_scalp_tick(input);
+            assert!((result.new_stop_loss_px - floor).abs() < 1e-12);
+            input.cur_sl_px = result.new_stop_loss_px;
+        }
+        input.wave_tp_triggered = 1;
+        input.cur_px = 1.14;
+        input.peak_px = 1.14;
+        let result = evaluate_hft_scalp_tick(input);
+        // Convex tier 3 is tighter than the 2.2% trail; never loosen that stop.
+        assert!(result.new_stop_loss_px >= 1.14 * 0.978);
+        input.cur_px = 1.14 * 0.977;
+        assert_eq!(evaluate_hft_scalp_tick(input).action_code, 2);
+        input.peak_px = 1.139;
+        input.cur_px = 1.139 * 0.977;
+        assert_eq!(evaluate_hft_scalp_tick(input).action_code, 4);
+        input = exit_input();
+        input.wave_tp_triggered = 1;
+        input.cur_px = 1.04;
+        input.peak_px = 1.04;
+        assert!((evaluate_hft_scalp_tick(input).new_stop_loss_px - 1.035).abs() < 1e-12);
+    }
+
     #[test]
     fn entry_requires_minimum_score() {
         for (ratio, expected) in [(1.85, 0), (2.0, 1)] {
@@ -418,6 +517,7 @@ mod tests {
         ] {
             let d = evaluate_hft_scalp_tick(crate::hft_engine::HftExitInput {
                 entry_px: 1.0,
+                target_tp_px: 0.0,
                 cur_px: price,
                 peak_px: peak,
                 cur_sl_px: 0.962,

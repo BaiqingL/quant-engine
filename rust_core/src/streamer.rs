@@ -56,6 +56,9 @@ pub struct MultiChainPushStreamer {
     pub sol_mid_usd: RwLock<f64>,
     pub sol_px_history: Mutex<Vec<(f64, f64)>>,
     pub started_at: Instant,
+    pending_accounts: Mutex<HashMap<u64, String>>,
+    account_subscriptions: Mutex<HashMap<u64, String>>,
+    last_open_refresh: Mutex<Option<Instant>>,
     pub stop_flag: Arc<AtomicBool>,
 }
 
@@ -110,19 +113,38 @@ impl MultiChainPushStreamer {
             sol_mid_usd: RwLock::new(180.0),
             sol_px_history: Mutex::new(Vec::new()),
             started_at: Instant::now(),
+            pending_accounts: Mutex::new(HashMap::new()),
+            account_subscriptions: Mutex::new(HashMap::new()),
+            last_open_refresh: Mutex::new(None),
             stop_flag: Arc::new(AtomicBool::new(false)),
         }
     }
 
     fn set_tcp_nodelay(ws: &mut WebSocket<MaybeTlsStream<TcpStream>>) {
-        match ws.get_mut() {
-            MaybeTlsStream::Plain(tcp) => {
-                let _ = tcp.set_nodelay(true);
+        let tcp = match ws.get_mut() {
+            MaybeTlsStream::Plain(tcp) => tcp,
+            MaybeTlsStream::NativeTls(tls) => tls.get_mut(),
+            _ => return,
+        };
+        let _ = tcp.set_nodelay(true);
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::fd::AsRawFd;
+            for (level, option, value) in [
+                (libc::SOL_SOCKET, libc::SO_BUSY_POLL, 50i32),
+                (libc::IPPROTO_TCP, libc::TCP_QUICKACK, 1i32),
+            ] {
+                // SAFETY: value points to a live i32 with the supplied size; fd is borrowed.
+                unsafe {
+                    libc::setsockopt(
+                        tcp.as_raw_fd(),
+                        level,
+                        option,
+                        &value as *const i32 as *const libc::c_void,
+                        std::mem::size_of_val(&value) as libc::socklen_t,
+                    );
+                }
             }
-            MaybeTlsStream::NativeTls(tls) => {
-                let _ = tls.get_mut().set_nodelay(true);
-            }
-            _ => {}
         }
     }
 
@@ -230,10 +252,52 @@ impl MultiChainPushStreamer {
         let Ok(msg) = serde_json::from_str::<Value>(raw_json) else {
             return false;
         };
+        if let Some(id) = msg.get("id").and_then(Value::as_u64) {
+            if let Some(key) = self
+                .pending_accounts
+                .lock()
+                .expect("pending lock")
+                .remove(&id)
+            {
+                if let Some(subscription) = msg.get("result").and_then(Value::as_u64) {
+                    self.account_subscriptions
+                        .lock()
+                        .expect("subscriptions lock")
+                        .insert(subscription, key);
+                    return true;
+                }
+            }
+            return false;
+        }
         let Some(method) = msg.get("method").and_then(Value::as_str) else {
             return false;
         };
         match method {
+            "accountNotification" => {
+                let Some(id) = msg.pointer("/params/subscription").and_then(Value::as_u64) else {
+                    return false;
+                };
+                let key = self
+                    .account_subscriptions
+                    .lock()
+                    .expect("subscriptions lock")
+                    .get(&id)
+                    .cloned();
+                let Some(key) = key else { return false };
+                let observations = self.oracle.ingest_ws_account_notification(
+                    &key,
+                    &msg["params"]["result"],
+                    &self.oracle_items(false),
+                    self.sol_mid_usd.read().map(|v| *v).unwrap_or(180.0),
+                    self.cabal_slots_delta(),
+                    now_epoch,
+                );
+                if !observations.is_empty() {
+                    self.engine.update_live_tape(observations);
+                    self.engine.sync_portfolio_on_tick(now_epoch);
+                }
+                true
+            }
             "logsNotification" => {
                 self.solana_slot_events.fetch_add(1, Ordering::Relaxed);
                 if let Some(slot) = msg
@@ -259,6 +323,25 @@ impl MultiChainPushStreamer {
                 {
                     self.latest_solana_slot.store(slot, Ordering::Relaxed);
                 }
+                let refresh = {
+                    let mut last = self.last_open_refresh.lock().expect("refresh lock");
+                    if last.is_none_or(|time| time.elapsed() >= Duration::from_millis(400)) {
+                        *last = Some(Instant::now());
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if refresh {
+                    let observations = self.oracle.fetch_live_onchain_tape(
+                        &self.oracle_items(true),
+                        self.sol_mid_usd.read().map(|v| *v).unwrap_or(180.0),
+                        self.cabal_slots_delta(),
+                    );
+                    if !observations.is_empty() {
+                        self.engine.update_live_tape(observations);
+                    }
+                }
                 self.refresh_ws_telemetry(now_epoch);
                 self.engine.sync_portfolio_on_tick(now_epoch);
                 true
@@ -267,16 +350,24 @@ impl MultiChainPushStreamer {
         }
     }
 
-    fn refresh_oracle_and_sync(&self, now_epoch: f64) {
+    fn oracle_items(&self, open_only: bool) -> Vec<DiscoveredTokenCandidate> {
         let mut items: Vec<DiscoveredTokenCandidate> = self
             .engine
             .candidates
             .read()
-            .map(|c| c.iter().take(24).cloned().collect())
+            .map(|c| {
+                if open_only {
+                    Vec::new()
+                } else {
+                    c.iter().take(24).cloned().collect()
+                }
+            })
             .unwrap_or_default();
         if let Ok(st) = self.engine.state.read() {
             for pos in st.hft_positions.values() {
-                if !items.iter().any(|i| i.token_address == pos.token_address) {
+                if !items.iter().any(|i| {
+                    i.token_address == pos.token_address && i.pool_address == pos.pool_address
+                }) {
                     items.push(DiscoveredTokenCandidate {
                         chain: "solana".to_string(),
                         pool_address: pos.pool_address.clone(),
@@ -292,6 +383,22 @@ impl MultiChainPushStreamer {
                 }
             }
         }
+        items
+    }
+
+    fn cabal_slots_delta(&self) -> i32 {
+        let slot = self.latest_solana_slot.load(Ordering::Relaxed);
+        let cabal = self.last_cabal_slot.load(Ordering::Relaxed);
+        if cabal > 0 && slot >= cabal {
+            (slot - cabal).min(i32::MAX as u64) as i32
+        } else {
+            i32::MAX
+        }
+    }
+
+    fn refresh_oracle_and_sync(&self, now_epoch: f64) {
+        let items = self.oracle_items(false);
+        *self.last_open_refresh.lock().expect("refresh lock") = Some(Instant::now());
         let sol_px = self.sol_mid_usd.read().map(|v| *v).unwrap_or(180.0);
         let cur_slot = self.latest_solana_slot.load(Ordering::Relaxed);
         let cabal_slot = self.last_cabal_slot.load(Ordering::Relaxed);
@@ -468,7 +575,63 @@ impl MultiChainPushStreamer {
                     });
                     let _ = ws.send(Message::Text(sub.to_string()));
                 }
+                self.pending_accounts.lock().expect("pending lock").clear();
+                self.account_subscriptions
+                    .lock()
+                    .expect("subscriptions lock")
+                    .clear();
+                let mut next_id = 10_000u64;
                 while !self.stop_flag.load(Ordering::Relaxed) {
+                    let desired = self
+                        .oracle
+                        .get_subscribable_accounts(&self.oracle_items(false));
+                    let stale: Vec<_> = self
+                        .account_subscriptions
+                        .lock()
+                        .expect("subscriptions lock")
+                        .iter()
+                        .filter(|(_, key)| !desired.contains(key))
+                        .map(|(id, _)| *id)
+                        .collect();
+                    for id in stale {
+                        self.account_subscriptions
+                            .lock()
+                            .expect("subscriptions lock")
+                            .remove(&id);
+                        let _ = ws.send(Message::Text(
+                            json!({"jsonrpc":"2.0", "id":next_id,
+                            "method":"accountUnsubscribe", "params":[id]})
+                            .to_string(),
+                        ));
+                        next_id += 1;
+                    }
+                    for key in desired {
+                        let subscribed = self
+                            .account_subscriptions
+                            .lock()
+                            .expect("subscriptions lock")
+                            .values()
+                            .any(|v| v == &key);
+                        let pending = self
+                            .pending_accounts
+                            .lock()
+                            .expect("pending lock")
+                            .values()
+                            .any(|v| v == &key);
+                        if subscribed || pending {
+                            continue;
+                        }
+                        let request = json!({"jsonrpc":"2.0", "id":next_id, "method":"accountSubscribe",
+                            "params":[key, {"encoding":"base64", "commitment":"processed"}]});
+                        if ws.send(Message::Text(request.to_string())).is_err() {
+                            break;
+                        }
+                        self.pending_accounts
+                            .lock()
+                            .expect("pending lock")
+                            .insert(next_id, key);
+                        next_id += 1;
+                    }
                     match ws.read() {
                         Ok(Message::Text(txt)) => {
                             self.handle_solana_ws_msg(&txt, now_epoch_seconds());
@@ -498,6 +661,49 @@ fn mask_api_key(url: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn account_confirmation_and_notification_update_live_tape() {
+        let dir = std::env::temp_dir().join(format!("q5_account_push_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let engine = Arc::new(HftExecutionEngine::new_with_mirror(
+            dir.join("state.json"),
+            dir.join("mirror.json"),
+        ));
+        let mut streamer = MultiChainPushStreamer::new(Arc::clone(&engine));
+        streamer.oracle = Arc::new(SolanaOnChainOracle::new(Some("http://127.0.0.1:9".into())));
+        let (cand, frames) = crate::oracle::tests::push_fixture(&streamer.oracle);
+        engine.candidates.write().unwrap().push(cand.clone());
+        for (index, (key, frame)) in frames.iter().enumerate() {
+            let id = 10_000 + index as u64;
+            streamer
+                .pending_accounts
+                .lock()
+                .unwrap()
+                .insert(id, key.clone());
+            assert!(streamer
+                .handle_solana_ws_msg(&json!({"id":id,"result":id+100}).to_string(), 1000.0));
+            assert!(streamer.handle_solana_ws_msg(
+                &json!({"method":"accountNotification",
+                "params":{"subscription":id+100,"result":frame}})
+                .to_string(),
+                1000.0
+            ));
+        }
+        assert!(engine
+            .live_tape
+            .read()
+            .unwrap()
+            .contains_key(&cand.token_address));
+        assert_eq!(streamer.oracle.last_rtt_ms.load(Ordering::Relaxed), 431);
+        assert!(!streamer.handle_solana_ws_msg(
+            &json!({"method":"accountNotification",
+            "params":{"subscription":999999,"result":frames[0].1}})
+            .to_string(),
+            1000.0
+        ));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn hyperliquid_l2_and_solana_slot_push_update_sensor_and_engine() {

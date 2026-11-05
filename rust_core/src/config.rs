@@ -40,7 +40,7 @@ pub const WATERMARK_SKIM_USD: f64 = 450.0;
 pub const MAX_CABAL_SLOTS_DELTA: i32 = 8;
 pub const WAVE_TP_GAIN_PCT: f64 = 0.085;
 pub const WAVE_TP_SELL_FRACTION: f64 = 0.60;
-pub const RATCHET_TRIGGER_GAIN_PCT: f64 = 0.035;
+pub const RATCHET_TRIGGER_GAIN_PCT: f64 = 0.032;
 pub const RATCHET_LOCK_GAIN_PCT: f64 = 0.014;
 pub const RUNNER_TRAIL_PCT: f64 = 0.035;
 pub const HARD_STOP_LOSS_PCT: f64 = -0.038;
@@ -289,6 +289,11 @@ pub const RESEARCH_NOTES: &[(&str, ResearchNote)] = &[
             scope: "5% total depth, 4x leverage and cent rounding are engineering choices. This participation cap is impact-motivated; it does not solve the Almgren–Chriss trajectory or estimate eta/gamma. No minimum size overrides the cap.",
         },
     ),
+    ("hawkes", ResearchNote { family: "hawkes", citation: "Bacry, E., Mastromatteo, I. & Muzy, J.-F. (2015), Hawkes Processes in Finance.", url: Some("https://arxiv.org/abs/1502.04592"), formula: "w=exp(-age/60); ratio=(sum_buy(w)+1)/(sum_sell(w)+1); chain_weight=min(0.15*n,0.60).", scope: "Exponential reserve-delta proxy, not calibrated Hawkes excitation. All weights and windows are local choices." }),
+    ("momentum", ResearchNote { family: "momentum", citation: "Moskowitz, T., Ooi, Y.H. & Pedersen, L.H. (2012), Time Series Momentum, Journal of Financial Economics 104, 228-250.", url: Some("https://pages.stern.nyu.edu/~lpederse/papers/TimeSeriesMomentum.pdf"), formula: "drift=100*(price/prior-1); drawdown=100*(price/peak60-1).", scope: "The paper studies longer horizons. The 10-60 second reversal veto and thresholds are local policies, not results from the paper." }),
+    ("snap", ResearchNote { family: "snap", citation: "Marty et al. (2019), Snap: a Microkernel Approach to Host Networking, SOSP.", url: Some("https://www.gribble.org/papers/snap_sosp_19.pdf"), formula: "Reduce critical-path scheduling and communication overhead.", scope: "Motivates latency engineering; Linux socket tuning here does not implement Snap or establish a latency guarantee." }),
+    ("software_cache", ResearchNote { family: "software_cache", citation: "Silberstein, Schuster & Owens, Applying Software-Managed Caching and CPU/GPU Task Scheduling for Accelerating Dynamic Workloads (listed under 2010 by author; published 2011), GPU Computing Gems Jade Edition.", url: Some("https://marksilberstein.ece.technion.ac.il/publications/"), formula: "Reuse decoded metadata and account bytes to avoid repeated remote work.", scope: "General software-managed caching analogy; this code uses neither GPU scratchpad memory nor the paper task scheduler." }),
+    ("rdma", ResearchNote { family: "rdma", citation: "Kalia, A., Kaminsky, M. & Andersen, D.G. (2016), Design Guidelines for High Performance RDMA Systems, USENIX ATC.", url: Some("https://www.cs.cmu.edu/~xia/resources/Documents/kalia-usenix2016.pdf"), formula: "Deduplicate keys; batch at most 100 accounts per HTTP request.", scope: "Batching and reducing round trips are systems design motivations. This TCP/WebSocket implementation does not use RDMA." }),
     (
         "policy",
         ResearchNote {
@@ -429,7 +434,7 @@ mod tests {
         assert_eq!(app.hft.base_bullet_usd, 140.0);
         assert_eq!(app.yield_sweep.kamino_usdc_apy_pct, 8.45);
         assert_eq!(app.yield_sweep.jitosol_apy_pct, 4.86);
-        assert_eq!(RESEARCH_NOTES.len(), 12);
+        assert_eq!(RESEARCH_NOTES.len(), 17);
 
         let research = parameter_research();
         assert!(research.contains_key("HftScalpConfig.min_pool_liquidity_usd"));

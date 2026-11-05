@@ -374,6 +374,7 @@ impl HftExecutionEngine {
                 let res =
                     crate::hft_engine::evaluate_hft_scalp_tick(crate::hft_engine::HftExitInput {
                         entry_px,
+                        target_tp_px: pos.target_wave_tp_px_usd,
                         cur_px,
                         peak_px,
                         cur_sl_px: sl_in,
