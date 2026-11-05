@@ -97,6 +97,13 @@ impl MultiChainPushStreamer {
         let security_shield = Arc::new(crate::discovery::ContractSecurityShield::new(Some(
             oracle.rpc_url.clone(),
         )));
+        let initial_sol_mid = engine
+            .state
+            .read()
+            .ok()
+            .and_then(|s| s.cross_chain_sensor.sol_mid_px_usd)
+            .filter(|px| px.is_finite() && *px > 0.0)
+            .unwrap_or(0.0);
 
         Self {
             engine,
@@ -110,7 +117,7 @@ impl MultiChainPushStreamer {
             solana_slot_events: AtomicU64::new(0),
             latest_solana_slot: AtomicU64::new(0),
             last_cabal_slot: AtomicU64::new(0),
-            sol_mid_usd: RwLock::new(180.0),
+            sol_mid_usd: RwLock::new(initial_sol_mid),
             sol_px_history: Mutex::new(Vec::new()),
             started_at: Instant::now(),
             pending_accounts: Mutex::new(HashMap::new()),
@@ -284,11 +291,15 @@ impl MultiChainPushStreamer {
                     .get(&id)
                     .cloned();
                 let Some(key) = key else { return false };
+                let sol_px = self.sol_mid_usd.read().map(|v| *v).unwrap_or(0.0);
+                if sol_px <= 0.0 {
+                    return false;
+                }
                 let observations = self.oracle.ingest_ws_account_notification(
                     &key,
                     &msg["params"]["result"],
                     &self.oracle_items(false),
-                    self.sol_mid_usd.read().map(|v| *v).unwrap_or(180.0),
+                    sol_px,
                     self.cabal_slots_delta(),
                     now_epoch,
                 );
@@ -323,7 +334,8 @@ impl MultiChainPushStreamer {
                 {
                     self.latest_solana_slot.store(slot, Ordering::Relaxed);
                 }
-                let refresh = {
+                let sol_px = self.sol_mid_usd.read().map(|v| *v).unwrap_or(0.0);
+                let refresh = if sol_px > 0.0 {
                     let mut last = self.last_open_refresh.lock().expect("refresh lock");
                     if last.is_none_or(|time| time.elapsed() >= Duration::from_millis(400)) {
                         *last = Some(Instant::now());
@@ -331,11 +343,13 @@ impl MultiChainPushStreamer {
                     } else {
                         false
                     }
+                } else {
+                    false
                 };
                 if refresh {
                     let observations = self.oracle.fetch_live_onchain_tape(
                         &self.oracle_items(true),
-                        self.sol_mid_usd.read().map(|v| *v).unwrap_or(180.0),
+                        sol_px,
                         self.cabal_slots_delta(),
                     );
                     if !observations.is_empty() {
@@ -397,9 +411,14 @@ impl MultiChainPushStreamer {
     }
 
     fn refresh_oracle_and_sync(&self, now_epoch: f64) {
+        let sol_px = self.sol_mid_usd.read().map(|v| *v).unwrap_or(0.0);
+        if sol_px <= 0.0 {
+            self.refresh_ws_telemetry(now_epoch);
+            self.engine.sync_portfolio_on_tick(now_epoch);
+            return;
+        }
         let items = self.oracle_items(false);
         *self.last_open_refresh.lock().expect("refresh lock") = Some(Instant::now());
-        let sol_px = self.sol_mid_usd.read().map(|v| *v).unwrap_or(180.0);
         let cur_slot = self.latest_solana_slot.load(Ordering::Relaxed);
         let cabal_slot = self.last_cabal_slot.load(Ordering::Relaxed);
         let slots_delta = if cur_slot >= cabal_slot && cabal_slot > 0 {
@@ -692,6 +711,22 @@ mod tests {
         streamer.oracle = Arc::new(SolanaOnChainOracle::new(Some("http://127.0.0.1:9".into())));
         let (cand, frames) = crate::oracle::tests::push_fixture(&streamer.oracle);
         engine.candidates.write().unwrap().push(cand.clone());
+        // Before SOL mid is seeded, account notifications must not price WSOL pools using a fake fallback.
+        streamer
+            .pending_accounts
+            .lock()
+            .unwrap()
+            .insert(9_999, frames[0].0.clone());
+        assert!(
+            streamer.handle_solana_ws_msg(&json!({"id":9_999,"result":10_099}).to_string(), 1000.0)
+        );
+        assert!(!streamer.handle_solana_ws_msg(
+            &json!({"method":"accountNotification",
+            "params":{"subscription":10_099,"result":frames[0].1}})
+            .to_string(),
+            1000.0
+        ));
+        *streamer.sol_mid_usd.write().unwrap() = 200.0;
         for (index, (key, frame)) in frames.iter().enumerate() {
             let id = 10_000 + index as u64;
             streamer
