@@ -491,8 +491,27 @@ pub struct PodMetrics {
     pub roi_pct: f64,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Default)]
+pub struct QuantScorecard {
+    pub net_profit_factor: f64,
+    pub win_rate_pct: f64,
+    pub winning_exits: usize,
+    pub losing_exits: usize,
+    pub avg_win_usd: f64,
+    pub avg_loss_usd: f64,
+    pub payoff_ratio: f64,
+    pub wave_tp_hits: usize,
+    pub completed_round_trips: usize,
+    pub wave_tp_hit_rate_pct: f64,
+    pub fee_drag_pct: f64,
+    pub max_drawdown_usd: f64,
+    pub max_drawdown_pct: f64,
+    pub ema_tick_latency_us: f64,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct PortfolioSummary {
+    pub quant_scorecard: QuantScorecard,
     pub version: String,
     pub architecture: String,
     pub mode: String,

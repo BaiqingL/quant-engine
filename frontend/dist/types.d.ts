@@ -126,7 +126,24 @@ export interface YieldSweepState {
     total_idle_cash_swept_usd: number;
     est_annual_idle_sweep_yield_usd: number;
 }
+export interface QuantScorecard {
+    net_profit_factor: number;
+    win_rate_pct: number;
+    winning_exits: number;
+    losing_exits: number;
+    avg_win_usd: number;
+    avg_loss_usd: number;
+    payoff_ratio: number;
+    wave_tp_hits: number;
+    completed_round_trips: number;
+    wave_tp_hit_rate_pct: number;
+    fee_drag_pct: number;
+    max_drawdown_usd: number;
+    max_drawdown_pct: number;
+    ema_tick_latency_us: number;
+}
 export interface PortfolioSummary {
+    quant_scorecard: QuantScorecard;
     version: string;
     architecture: string;
     mode: string;

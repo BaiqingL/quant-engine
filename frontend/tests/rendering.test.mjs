@@ -38,3 +38,28 @@ test('untrusted trade reasons and timestamps remain text in HTML and SVG', () =>
     delete globalThis.document;
   }
 });
+
+test('scorecard renders live values and clears stale values for older snapshots', () => {
+  const ids = ['pf', 'wr', 'payoff', 'wavetp', 'feedrag', 'dd'];
+  const elements = new Map(ids.map(id => [`sc-${id}`, { textContent: '' }]));
+  globalThis.document = {
+    getElementById(id) { return elements.get(id) ?? null; },
+    querySelectorAll() { return []; },
+  };
+  try {
+    applySnapshot({ quant_scorecard: {
+      net_profit_factor: 1.5, win_rate_pct: 60, winning_exits: 3, losing_exits: 2,
+      avg_win_usd: 10, avg_loss_usd: -10, payoff_ratio: 1,
+      wave_tp_hits: 2, completed_round_trips: 4, wave_tp_hit_rate_pct: 50,
+      fee_drag_pct: 12, max_drawdown_usd: 300, max_drawdown_pct: 2,
+      ema_tick_latency_us: 1.25,
+    } });
+    const expected = ['1.50x', '60.0% · 3 / 2', '+$10.00 / -$10.00 (1.00x)',
+      '50.0% · 2 / 4', '12%', '-$300.00 (2.00%) · 1.25 µs'];
+    ids.forEach((id, i) => assert.equal(elements.get(`sc-${id}`).textContent, expected[i]));
+    applySnapshot({});
+    ids.forEach(id => assert.equal(elements.get(`sc-${id}`).textContent, '—'));
+  } finally {
+    delete globalThis.document;
+  }
+});

@@ -43,7 +43,7 @@ pub use crate::config::DEFAULT_JITO_BUNDLE_URL as JITO_BUNDLE_URL;
 
 pub use crate::schema::{
     AtomicTickTelemetry as TickTelemetry, Balances, CrossChainSensor, EquityPoint, HftPosition,
-    PodMetrics, PortfolioState, PortfolioSummary, TradeEvent, WsStreamTelemetry,
+    PodMetrics, PortfolioState, PortfolioSummary, QuantScorecard, TradeEvent, WsStreamTelemetry,
     YieldSweepBreakdown, YieldSweepState, GLOBAL_TICK_TELEMETRY,
 };
 
@@ -868,14 +868,79 @@ pub fn build_portfolio_summary(
         telemetry.io_uring_flush_ns = Some(GLOBAL_TICK_TELEMETRY.last_io_uring_flush_ns());
     }
 
+    let mut scorecard = QuantScorecard::default();
+    let mut gross_wins = 0.0;
+    let mut gross_losses = 0.0;
+    for trade in &state.trade_log {
+        if trade.action == "HFT_WAVE_TP_60PCT_AT_8_5PCT" {
+            scorecard.wave_tp_hits += 1;
+        }
+        if matches!(
+            trade.action.as_str(),
+            "HFT_SCALP_EXIT" | "WS_HFT_CROSS_CHAIN_SOL_DUMP_EJECT"
+        ) {
+            scorecard.completed_round_trips += 1;
+        }
+        if let Some(pnl) = trade.realized_pnl_usd {
+            if pnl > 0.0 {
+                gross_wins += pnl;
+                scorecard.winning_exits += 1;
+            } else if pnl < 0.0 {
+                gross_losses += pnl;
+                scorecard.losing_exits += 1;
+            }
+        }
+    }
+    scorecard.net_profit_factor = if gross_losses < 0.0 {
+        gross_wins / gross_losses.abs()
+    } else if gross_wins > 0.0 {
+        99.9
+    } else {
+        0.0
+    };
+    let exits = scorecard.winning_exits + scorecard.losing_exits;
+    if exits > 0 {
+        scorecard.win_rate_pct = 100.0 * scorecard.winning_exits as f64 / exits as f64;
+    }
+    if scorecard.winning_exits > 0 {
+        scorecard.avg_win_usd = gross_wins / scorecard.winning_exits as f64;
+    }
+    if scorecard.losing_exits > 0 {
+        scorecard.avg_loss_usd = gross_losses / scorecard.losing_exits as f64;
+        scorecard.payoff_ratio = scorecard.avg_win_usd / scorecard.avg_loss_usd.abs();
+    }
+    if scorecard.completed_round_trips > 0 {
+        scorecard.wave_tp_hit_rate_pct =
+            100.0 * scorecard.wave_tp_hits as f64 / scorecard.completed_round_trips as f64;
+    }
+    let gross_pnl_before_fees = round2(net_pnl + total_fees);
+    if gross_pnl_before_fees > 0.0 {
+        scorecard.fee_drag_pct = (total_fees / gross_pnl_before_fees * 100.0).round();
+    }
+    let mut peak = DEFAULT_INITIAL_CAPITAL_USD;
+    for equity in equity_history
+        .iter()
+        .map(|p| p.total_equity_usd)
+        .chain(std::iter::once(total_equity))
+    {
+        peak = peak.max(equity);
+        let drawdown = peak - equity;
+        scorecard.max_drawdown_usd = scorecard.max_drawdown_usd.max(drawdown);
+        if peak > 0.0 {
+            scorecard.max_drawdown_pct = scorecard.max_drawdown_pct.max(100.0 * drawdown / peak);
+        }
+    }
+    scorecard.ema_tick_latency_us = telemetry.ema_tick_processing_ns.unwrap_or(0) as f64 / 1000.0;
+
     PortfolioSummary {
+        quant_scorecard: scorecard,
         version: state.version.clone(),
         architecture: state.architecture.clone(),
         mode: state.mode.clone(),
         total_equity_usd: total_equity,
         net_pnl_usd: net_pnl,
         total_fees_paid_usd: total_fees,
-        gross_pnl_before_fees_usd: round2(net_pnl + total_fees),
+        gross_pnl_before_fees_usd: gross_pnl_before_fees,
         initial_capital_usd: DEFAULT_INITIAL_CAPITAL_USD,
         strategy_pods: pods,
         balances: b.clone(),
@@ -1082,6 +1147,60 @@ fn round4(x: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quantitative_scorecard_metrics_and_empty_history() {
+        let mut state = PortfolioState::default();
+        state.ws_stream_telemetry.ema_tick_processing_ns = Some(1250);
+        let empty = build_portfolio_summary(&state, vec![]).quant_scorecard;
+        assert_eq!(empty.net_profit_factor, 0.0);
+        assert_eq!(empty.payoff_ratio, 0.0);
+        assert_eq!(empty.win_rate_pct, 0.0);
+        assert_eq!(empty.wave_tp_hit_rate_pct, 0.0);
+        for (action, pnl) in [
+            ("HFT_WAVE_TP_60PCT_AT_8_5PCT", 30.0),
+            ("HFT_SCALP_EXIT", 10.0),
+            ("WS_HFT_CROSS_CHAIN_SOL_DUMP_EJECT", -20.0),
+            ("HFT_SCALP_EXIT", 0.0),
+        ] {
+            state.trade_log.push(TradeEvent {
+                action: action.into(),
+                realized_pnl_usd: Some(pnl),
+                ..Default::default()
+            });
+        }
+        let history = [16000.0, 15200.0]
+            .into_iter()
+            .enumerate()
+            .map(|(i, equity)| EquityPoint {
+                epoch: i as f64,
+                total_equity_usd: equity,
+                net_pnl_usd: equity - 15000.0,
+            })
+            .collect();
+        let sc = build_portfolio_summary(&state, history).quant_scorecard;
+        assert_eq!(sc.net_profit_factor, 2.0);
+        assert_eq!((sc.winning_exits, sc.losing_exits), (2, 1));
+        assert_eq!(sc.win_rate_pct, 200.0 / 3.0);
+        assert_eq!(
+            (sc.avg_win_usd, sc.avg_loss_usd, sc.payoff_ratio),
+            (20.0, -20.0, 1.0)
+        );
+        assert_eq!((sc.wave_tp_hits, sc.completed_round_trips), (1, 3));
+        assert_eq!(sc.wave_tp_hit_rate_pct, 100.0 / 3.0);
+        assert_eq!(sc.max_drawdown_usd, 1000.0);
+        assert_eq!(sc.max_drawdown_pct, 6.25);
+        assert_eq!(sc.ema_tick_latency_us, 1.25);
+        state
+            .trade_log
+            .retain(|t| t.realized_pnl_usd.unwrap_or(0.0) > 0.0);
+        assert_eq!(
+            build_portfolio_summary(&state, vec![])
+                .quant_scorecard
+                .net_profit_factor,
+            99.9
+        );
+    }
 
     #[test]
     fn tick_entry_exit_and_yield_ratchet() {

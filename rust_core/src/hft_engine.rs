@@ -117,11 +117,16 @@ pub fn evaluate_hft_slot0_entry(input: HftEntryInput) -> HftSignalDecision {
     let impulse_scale = (price_impulse_10s_pct / 1.5).sqrt().clamp(0.75, 1.5);
     let impact_budget = (price_impulse_10s_pct / 100.0 * 0.10).min(0.003);
     let impact_cap = pool_liquidity_usd * 0.5 * ((1.0 + impact_budget).sqrt() - 1.0);
-    let desired = base_hft_bullet_usd * cross_chain_boost * depth_scale * impulse_scale;
+    let desired =
+        (base_hft_bullet_usd * cross_chain_boost * depth_scale * impulse_scale).min(150.0);
     let bullet = cents(desired.min(impact_cap)).min((impact_cap * 100.0).floor() / 100.0);
     let score =
         ((buy_sell_ratio_1m * 25.0) + (price_impulse_10s_pct * 6.0) + (sol_perp_l2_obi * 20.0))
             .clamp(50.0, 99.9);
+
+    if score < 60.0 {
+        return zero;
+    }
 
     // Dynamic Pool-Depth & Orderflow-Impulse Scaling for Wave TP and Stop-Loss:
     //   - Shallower pools ($120k-$180k) with high 1m B/S ratio (>=2.2x) get pushed further by the retail
@@ -338,6 +343,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn entry_requires_minimum_score() {
+        for (ratio, expected) in [(1.85, 0), (2.0, 1)] {
+            let decision = evaluate_hft_slot0_entry(HftEntryInput {
+                spot_px_usd: 1.0,
+                pool_liquidity_usd: 5_000_000.0,
+                cabal_slots_delta: 2,
+                buy_sell_ratio_1m: ratio,
+                price_impulse_10s_pct: 1.0,
+                sol_perp_3s_impulse_pct: 0.4,
+                sol_perp_l2_obi: 0.25,
+                is_pre_cached_safe: 1,
+                base_hft_bullet_usd: 140.0,
+            });
+            assert_eq!(decision.action_code, expected);
+            assert!(decision.bullet_usd <= 150.0);
+        }
+    }
+
+    #[test]
     fn entry_guards_and_impact_budget() {
         for liquidity in [120_000.0, 220_000.0, 600_000.0] {
             let d = evaluate_hft_slot0_entry(crate::hft_engine::HftEntryInput {
@@ -352,6 +376,7 @@ mod tests {
                 base_hft_bullet_usd: 140.0,
             });
             assert_eq!(d.action_code, 1);
+            assert!(d.bullet_usd <= 150.0);
             let impact = (1.0 + d.bullet_usd / (liquidity / 2.0)).powi(2) - 1.0;
             assert!(impact <= 0.0024);
             assert!(d.hard_scalp_sl_px < 1.0 && d.target_scalp_tp_px > 1.0);

@@ -149,6 +149,18 @@ export function applySnapshot(d: PortfolioSummary): void {
     setText('mode-badge', String(d.mode));
   }
 
+  const sc = d.quant_scorecard;
+  if (sc) {
+    setText('sc-pf', `${sc.net_profit_factor.toFixed(2)}x`);
+    setText('sc-wr', `${sc.win_rate_pct.toFixed(1)}% · ${sc.winning_exits} / ${sc.losing_exits}`);
+    setText('sc-payoff', `+${fmtUsd(sc.avg_win_usd)} / -${fmtUsd(Math.abs(sc.avg_loss_usd))} (${sc.payoff_ratio.toFixed(2)}x)`);
+    setText('sc-wavetp', `${sc.wave_tp_hit_rate_pct.toFixed(1)}% · ${sc.wave_tp_hits} / ${sc.completed_round_trips}`);
+    setText('sc-feedrag', `${sc.fee_drag_pct.toFixed(0)}%`);
+    setText('sc-dd', `-${fmtUsd(sc.max_drawdown_usd)} (${sc.max_drawdown_pct.toFixed(2)}%) · ${sc.ema_tick_latency_us.toFixed(2)} µs`);
+  } else {
+    for (const id of ['pf', 'wr', 'payoff', 'wavetp', 'feedrag', 'dd']) setText(`sc-${id}`, '—');
+  }
+
   setText('kpi-equity', fmtUsd(eq));
   const pnlEl = document.getElementById('kpi-pnl');
   if (pnlEl) {

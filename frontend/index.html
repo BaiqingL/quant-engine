@@ -94,6 +94,10 @@
 
   .wrap { max-width: 1320px; margin: 0 auto; padding: 24px; }
 
+  .scorecard-grid { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 16px; }
+  .scorecard-value { margin-top: 10px; font-size: 14px; overflow-wrap: anywhere; }
+  @media (max-width: 1200px) { .scorecard-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
+  @media (max-width: 560px) { .scorecard-grid { grid-template-columns: 1fr; } }
   .kpi-grid {
     display: grid;
     grid-template-columns: repeat(4, 1fr);
@@ -378,6 +382,18 @@
         <div class="kpi-sub mono" id="kpi-spot-sub" style="margin-top:4px;font-size:11.5px;color:var(--muted-dim);">Awaiting measured latency telemetry</div>
       </div>
     </div>
+
+    <section class="card" aria-labelledby="scorecard-title" style="margin-bottom: 20px;">
+      <div class="section-title" id="scorecard-title">Quant Algorithm Scorecard</div>
+      <div class="scorecard-grid">
+        <div><div class="kpi-label">Net Profit Factor</div><div class="scorecard-value mono" id="sc-pf">—</div><div class="kpi-sub">Target ≥ 1.45x</div></div>
+        <div><div class="kpi-label">Win Rate (Exits)</div><div class="scorecard-value mono" id="sc-wr">—</div></div>
+        <div><div class="kpi-label">Avg Win / Avg Loss</div><div class="scorecard-value mono" id="sc-payoff">—</div></div>
+        <div><div class="kpi-label">Wave TP (+8.5%) Hit Rate</div><div class="scorecard-value mono" id="sc-wavetp">—</div></div>
+        <div><div class="kpi-label">Friction Drag (Fees / Gross)</div><div class="scorecard-value mono" id="sc-feedrag">—</div></div>
+        <div><div class="kpi-label">Max Drawdown &amp; Tick Latency</div><div class="scorecard-value mono" id="sc-dd">—</div></div>
+      </div>
+    </section>
 
     <!-- Interactive Equity Curve Chart -->
     <div class="card" style="margin-bottom: 20px;">
