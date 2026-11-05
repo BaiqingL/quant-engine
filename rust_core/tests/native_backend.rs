@@ -31,6 +31,7 @@ fn native_entry_exit_telemetry_and_atomic_mirror() {
     };
     engine.update_discovery_and_security(vec![candidate], HashMap::from([("mint".into(), true)]));
     let mut observation = PoolTapeObservation {
+        updated_at_epoch: 0.0,
         token_address: "mint".into(),
         pool_address: "pool".into(),
         price_usd: 1.0,

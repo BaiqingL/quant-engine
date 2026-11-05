@@ -619,6 +619,7 @@ impl SolanaOnChainOracle {
         };
 
         Ok(PoolTapeObservation {
+            updated_at_epoch: now,
             token_address: cand.token_address.clone(),
             pool_address: cand.pool_address.clone(),
             price_usd: price_c.price,

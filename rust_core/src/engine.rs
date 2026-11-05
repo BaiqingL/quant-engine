@@ -17,6 +17,8 @@ use crate::config::{
     MIN_1M_BUY_SELL_RATIO, MIN_5M_BUYS_COUNT, MIN_CASH_RESERVE_USD, MIN_POOL_LIQUIDITY_USD,
     TOKEN_COOLDOWN_SECONDS, WATERMARK_SKIM_USD, WATERMARK_STEP_USD,
 };
+use crate::config::{MAX_TAPE_STALENESS_SECONDS, SOLANA_BASE_AND_CU_FEE_USD};
+use crate::hft_engine::{cpmm_average_price_impact, estimate_net_liquidation_value_usd};
 use crate::util::{format_utc_iso, load_dotenv_map, now_epoch_seconds, round1, round2, round4};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -52,6 +54,8 @@ pub struct DiscoveredTokenCandidate {
 /// Live processed-commitment pool observation from `SolanaOnChainOracle`.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct PoolTapeObservation {
+    #[serde(default)]
+    pub updated_at_epoch: f64,
     pub token_address: String,
     pub pool_address: String,
     pub price_usd: f64,
@@ -350,8 +354,13 @@ impl HftExecutionEngine {
                 let gain = (cur_px - entry_px) / entry_px;
                 pos.gain_pct = round2(gain * 100.0);
                 pos.peak_gain_pct = round2(((peak_px - entry_px) / entry_px) * 100.0);
-                pos.current_value_usd = round2(pos.remaining_cost_usd * (1.0 + gain));
-                pos.unrealized_pnl_usd = round2(pos.current_value_usd - pos.remaining_cost_usd);
+                (pos.current_value_usd, pos.unrealized_pnl_usd) =
+                    estimate_net_liquidation_value_usd(
+                        pos.remaining_cost_usd,
+                        entry_px,
+                        cur_px,
+                        pos.liquidity_usd,
+                    );
                 let hold_secs = (now_epoch - pos.opened_at_epoch).max(0.0);
                 pos.hold_seconds = round1(hold_secs);
 
@@ -400,6 +409,14 @@ impl HftExecutionEngine {
                     let pnl = round2(res.net_realized_pnl_usd);
                     let proceeds = round2((cost_sold + pnl).max(0.0));
                     pos.remaining_cost_usd = round2((pos.remaining_cost_usd - cost_sold).max(0.0));
+                    pos.fees_paid_usd = round2(pos.fees_paid_usd + fee_u);
+                    (pos.current_value_usd, pos.unrealized_pnl_usd) =
+                        estimate_net_liquidation_value_usd(
+                            pos.remaining_cost_usd,
+                            entry_px,
+                            cur_px,
+                            pos.liquidity_usd,
+                        );
                     if res.action_code == 1 {
                         pos.wave_tp_triggered = true;
                     }
@@ -501,6 +518,12 @@ impl HftExecutionEngine {
                     Some(o) => o,
                     None => continue,
                 };
+                if obs.updated_at_epoch > 0.0
+                    && !(-0.5..=MAX_TAPE_STALENESS_SECONDS)
+                        .contains(&(now_epoch - obs.updated_at_epoch))
+                {
+                    continue;
+                }
                 if obs.source != "PROCESSED_POOL_OBSERVATION"
                     || obs.pool_address != cand.pool_address
                     || !obs.execution_liquidity_supported
@@ -544,13 +567,20 @@ impl HftExecutionEngine {
                 }
 
                 let bullet_u = round2(decision.bullet_usd);
-                let entry_fee_u =
-                    round2(bullet_u * (DEX_LP_FEE_BPS / 10_000.0) + JITO_FRANKFURT_TIP_USD);
+                let entry_fee_u = round2(
+                    bullet_u * (DEX_LP_FEE_BPS / 10_000.0)
+                        + JITO_FRANKFURT_TIP_USD
+                        + SOLANA_BASE_AND_CU_FEE_USD,
+                );
                 if state.balances.hft_cash_usd - bullet_u - entry_fee_u < MIN_CASH_RESERVE_USD {
                     continue;
                 }
 
-                let eff_entry_px = obs.price_usd * (1.0 + (HFT_COPY_WAVE_SLIPPAGE_BPS / 10_000.0));
+                let entry_amm_impact = cpmm_average_price_impact(bullet_u, liq);
+                let eff_entry_px = obs.price_usd
+                    * (1.0 + entry_amm_impact + (HFT_COPY_WAVE_SLIPPAGE_BPS / 10_000.0));
+                let (current_value_usd, unrealized_pnl_usd) =
+                    estimate_net_liquidation_value_usd(bullet_u, eff_entry_px, obs.price_usd, liq);
                 state
                     .hft_token_cooldowns
                     .insert(t_addr.clone(), now_epoch + TOKEN_COOLDOWN_SECONDS);
@@ -568,9 +598,9 @@ impl HftExecutionEngine {
                     peak_px_usd: obs.price_usd,
                     initial_cost_usd: bullet_u,
                     remaining_cost_usd: bullet_u,
-                    current_value_usd: bullet_u,
+                    current_value_usd,
                     fees_paid_usd: entry_fee_u,
-                    unrealized_pnl_usd: 0.0,
+                    unrealized_pnl_usd,
                     gain_pct: 0.0,
                     peak_gain_pct: 0.0,
                     liquidity_usd: liq,
@@ -1137,6 +1167,7 @@ mod tests {
         tape.insert(
             cand.token_address.clone(),
             PoolTapeObservation {
+                updated_at_epoch: now,
                 token_address: cand.token_address.clone(),
                 pool_address: cand.pool_address.clone(),
                 price_usd: 1.0,
@@ -1155,17 +1186,58 @@ mod tests {
         );
         engine.update_live_tape(tape);
 
+        // Reject stale and excessively future-dated quotes without opening a position.
+        for age in [3.5001, 30.0, -0.5001] {
+            engine
+                .live_tape
+                .write()
+                .unwrap()
+                .get_mut(&cand.token_address)
+                .unwrap()
+                .updated_at_epoch = now + 1.0 - age;
+            assert!(engine.sync_portfolio_on_tick(now + 1.0).opened.is_empty());
+            assert!(engine.state.read().unwrap().hft_positions.is_empty());
+        }
+        engine
+            .live_tape
+            .write()
+            .unwrap()
+            .get_mut(&cand.token_address)
+            .unwrap()
+            .updated_at_epoch = now + 1.0 - 3.5;
+
         // 1. Trigger Slot-0 Entry on tick
         let out_entry = engine.sync_portfolio_on_tick(now + 1.0);
         assert_eq!(out_entry.opened, vec![cand.token_address.clone()]);
         assert!(out_entry.tick_processing_ns > 0);
         assert_eq!(engine.get_portfolio_summary().open_hft_positions_count, 1);
 
+        let initial = engine.state.read().unwrap().hft_positions[&cand.token_address].clone();
+        assert_eq!(
+            initial.fees_paid_usd,
+            round2(initial.initial_cost_usd * 0.003 + 0.20)
+        );
+        assert_eq!(
+            initial.entry_px_usd,
+            1.0 + cpmm_average_price_impact(initial.initial_cost_usd, 220_000.0) + 0.0018
+        );
+        assert!(initial.unrealized_pnl_usd < 0.0);
+        assert_eq!(
+            (initial.current_value_usd, initial.unrealized_pnl_usd),
+            estimate_net_liquidation_value_usd(
+                initial.remaining_cost_usd,
+                initial.entry_px_usd,
+                1.0,
+                220_000.0
+            )
+        );
+
         // 2. Trigger +10% Wave TP 60% partial exit on next tick
         let mut tape2 = HashMap::new();
         tape2.insert(
             cand.token_address.clone(),
             PoolTapeObservation {
+                updated_at_epoch: now,
                 token_address: cand.token_address.clone(),
                 pool_address: cand.pool_address.clone(),
                 price_usd: 1.10,
@@ -1185,6 +1257,34 @@ mod tests {
         engine.update_live_tape(tape2);
         let out_tp = engine.sync_portfolio_on_tick(now + 15.0);
         assert_eq!(out_tp.closed_or_trimmed, vec![cand.token_address.clone()]);
+        // Inspect raw tick state before summary refresh can repair incorrect marks.
+        {
+            let state = engine.state.read().unwrap();
+            let pos = &state.hft_positions[&cand.token_address];
+            assert_eq!(
+                pos.remaining_cost_usd,
+                round2(initial.remaining_cost_usd - round2(initial.remaining_cost_usd * 0.60))
+            );
+            let expected = estimate_net_liquidation_value_usd(
+                pos.remaining_cost_usd,
+                pos.entry_px_usd,
+                1.10,
+                pos.liquidity_usd,
+            );
+            assert_eq!((pos.current_value_usd, pos.unrealized_pnl_usd), expected);
+            assert_eq!(
+                pos.fees_paid_usd,
+                round2(
+                    initial.fees_paid_usd + state.trade_log.last().unwrap().fee_paid_usd.unwrap()
+                )
+            );
+            let mut reloaded = state.clone();
+            reloaded.refresh_position_marks(now + 15.0);
+            assert_eq!(
+                reloaded.hft_positions[&cand.token_address].unrealized_pnl_usd,
+                expected.1
+            );
+        }
         let summary = engine.get_portfolio_summary();
         assert_eq!(summary.open_hft_positions_count, 1);
         assert!(summary.hft_positions[0].wave_tp_triggered);

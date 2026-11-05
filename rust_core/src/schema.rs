@@ -414,8 +414,13 @@ impl PortfolioState {
             if entry > 0.0 && current > 0.0 {
                 let gain = current / entry - 1.0;
                 pos.gain_pct = round2(gain * 100.0);
-                pos.unrealized_pnl_usd = round2(cost * gain);
-                pos.current_value_usd = round2(cost + pos.unrealized_pnl_usd);
+                (pos.current_value_usd, pos.unrealized_pnl_usd) =
+                    crate::hft_engine::estimate_net_liquidation_value_usd(
+                        cost,
+                        entry,
+                        current,
+                        pos.liquidity_usd,
+                    );
             }
             if pos.opened_at_epoch > 0.0 && now_epoch >= pos.opened_at_epoch {
                 pos.hold_seconds = round1(now_epoch - pos.opened_at_epoch);

@@ -14,7 +14,40 @@ use crate::config::{
     MIN_1M_BUY_SELL_RATIO, MIN_POOL_LIQUIDITY_USD, RATCHET_LOCK_GAIN_PCT, RATCHET_TRIGGER_GAIN_PCT,
     RUNNER_TRAIL_PCT, WAVE_TP_GAIN_PCT, WAVE_TP_SELL_FRACTION,
 };
+use crate::config::{
+    HFT_DRAIN_PENALTY_SLIPPAGE_BPS, HFT_RUNNER_EXIT_SLIPPAGE_BPS, HFT_STRESS_EXIT_SLIPPAGE_BPS,
+    SOLANA_ATA_RENT_EXEMPT_USD, SOLANA_BASE_AND_CU_FEE_USD,
+};
 use crate::util::{round1, round2};
+
+/// Constant-product average fill haircut relative to spot, with quote reserve L/2.
+pub fn cpmm_average_price_impact(notional_usd: f64, pool_liquidity_usd: f64) -> f64 {
+    (2.0 * notional_usd) / (pool_liquidity_usd + 2.0 * notional_usd)
+}
+
+/// Estimated cash proceeds and unrealized P&L after a normal full liquidation.
+/// Entry fees are already realized and must not be deducted a second time.
+pub fn estimate_net_liquidation_value_usd(
+    remaining_cost_usd: f64,
+    entry_px_usd: f64,
+    current_px_usd: f64,
+    pool_liquidity_usd: f64,
+) -> (f64, f64) {
+    if remaining_cost_usd <= 0.0 {
+        return (0.0, 0.0);
+    }
+    let gross = remaining_cost_usd * current_px_usd / entry_px_usd;
+    let fees = round2(
+        gross
+            * (DEX_LP_FEE_BPS / 10_000.0
+                + cpmm_average_price_impact(gross, pool_liquidity_usd)
+                + HFT_COPY_WAVE_SLIPPAGE_BPS / 10_000.0)
+            + JITO_FRANKFURT_TIP_USD
+            + SOLANA_BASE_AND_CU_FEE_USD,
+    );
+    let nlv = round2((gross - fees).max(0.0));
+    (nlv, round2(nlv - remaining_cost_usd))
+}
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct HftSignalDecision {
@@ -316,14 +349,36 @@ pub(crate) fn evaluate_hft_scalp_tick_with_security(
     if action_code != 0 && frac > 0.0 {
         let cost_sold = remaining_cost_usd * frac;
         let gross_proc = cost_sold * (1.0 + gain);
-        let liq = pool_liquidity_usd.max(50_000.0);
-        let amm_impact = gross_proc / (2.0 * liq);
-        // Because HFT executes in Slot N+1 via 4.31ms Jito Frankfurt (selling INTO incoming retail buyers),
-        // adverse copy-race latency drift is only 18 bps instead of 65 bps!
+        let amm_impact = cpmm_average_price_impact(gross_proc, pool_liquidity_usd);
+        let benign_scratch = action_code == 4
+            && !security_failed
+            && pool_liquidity_usd >= 65_000.0
+            && cur_px > new_sl
+            && gain > HARD_STOP_LOSS_PCT;
+        let exit_slippage_bps = if action_code == 1 {
+            HFT_COPY_WAVE_SLIPPAGE_BPS
+        } else if (action_code == 2 && !security_failed && pool_liquidity_usd >= 65_000.0)
+            || benign_scratch
+        {
+            HFT_RUNNER_EXIT_SLIPPAGE_BPS
+        } else {
+            HFT_STRESS_EXIT_SLIPPAGE_BPS
+                + (10.0 * (-sol_perp_3s_impulse_pct).max(0.0)).min(18.0)
+                + if security_failed || pool_liquidity_usd < 65_000.0 {
+                    HFT_DRAIN_PENALTY_SLIPPAGE_BPS
+                } else {
+                    0.0
+                }
+        };
         fee_usd = round2(
-            gross_proc
-                * (DEX_LP_FEE_BPS / 10_000.0 + amm_impact + HFT_COPY_WAVE_SLIPPAGE_BPS / 10_000.0)
-                + JITO_FRANKFURT_TIP_USD,
+            gross_proc * (DEX_LP_FEE_BPS / 10_000.0 + amm_impact + exit_slippage_bps / 10_000.0)
+                + JITO_FRANKFURT_TIP_USD
+                + SOLANA_BASE_AND_CU_FEE_USD
+                + if security_failed {
+                    SOLANA_ATA_RENT_EXEMPT_USD
+                } else {
+                    0.0
+                },
         );
         let net_proc = (gross_proc - fee_usd).max(0.0);
         net_rpnl = round2(net_proc - cost_sold);
@@ -392,6 +447,98 @@ mod tests {
             wave_tp_triggered: 0,
             sol_perp_3s_impulse_pct: 0.0,
             sol_perp_l2_obi: 0.0,
+        }
+    }
+
+    #[test]
+    fn exact_cpmm_impact_and_net_liquidation() {
+        for (q, liq) in [(0.0, 120_000.0), (100.0, 120_000.0), (100.0, 200.0)] {
+            assert_eq!(cpmm_average_price_impact(q, liq), 2.0 * q / (liq + 2.0 * q));
+        }
+        // $110 gross, $0.528 LP/slippage, $0.120867 impact, $0.20 fixed.
+        assert_eq!(
+            estimate_net_liquidation_value_usd(100.0, 1.0, 1.1, 200_000.0),
+            (109.15, 9.15)
+        );
+        assert_eq!(
+            estimate_net_liquidation_value_usd(0.0, 1.0, 1.0, 200_000.0),
+            (0.0, 0.0)
+        );
+        assert_eq!(
+            estimate_net_liquidation_value_usd(0.1, 1.0, 1.0, 200_000.0),
+            (0.0, -0.1)
+        );
+        assert!(estimate_net_liquidation_value_usd(100.0, 1.0, 1.0, 200_000.0).1 < 0.0);
+    }
+
+    #[test]
+    fn exit_slippage_regimes_include_stress_drain_and_rent() {
+        let base = exit_input();
+        let wave = HftExitInput {
+            cur_px: 1.1,
+            peak_px: 1.1,
+            ..base
+        };
+        let runner = HftExitInput {
+            cur_px: 1.1,
+            peak_px: 1.15,
+            wave_tp_triggered: 1,
+            ..base
+        };
+        let scratch = HftExitInput {
+            hold_seconds: 900.0,
+            ..base
+        };
+        let stop = HftExitInput {
+            cur_px: 0.96,
+            ..base
+        };
+        let dump = HftExitInput {
+            sol_perp_3s_impulse_pct: -0.8,
+            sol_perp_l2_obi: -0.6,
+            ..base
+        };
+        let severe_dump = HftExitInput {
+            sol_perp_3s_impulse_pct: -3.0,
+            ..dump
+        };
+        let drain = HftExitInput {
+            pool_liquidity_usd: 20_000.0,
+            ..base
+        };
+        for (input, security, action, bps) in [
+            (wave, false, 1, 18.0),
+            (runner, false, 2, 24.0),
+            (scratch, false, 4, 24.0),
+            (stop, false, 4, 32.0),
+            (dump, false, 3, 40.0),
+            (severe_dump, false, 3, 50.0),
+            (drain, false, 4, 47.0),
+            (base, true, 4, 47.0),
+            (severe_dump, true, 4, 65.0),
+            (
+                HftExitInput {
+                    pool_liquidity_usd: 20_000.0,
+                    ..runner
+                },
+                false,
+                2,
+                47.0,
+            ),
+        ] {
+            let result = evaluate_hft_scalp_tick_with_security(input, security);
+            assert_eq!(result.action_code, action);
+            let gross =
+                input.remaining_cost_usd * result.fraction_to_sell * input.cur_px / input.entry_px;
+            let expected = round2(
+                gross
+                    * (0.003
+                        + 2.0 * gross / (input.pool_liquidity_usd + 2.0 * gross)
+                        + bps / 10_000.0)
+                    + 0.20
+                    + if security { 0.37 } else { 0.0 },
+            );
+            assert_eq!(result.fee_and_jito_usd, expected);
         }
     }
 

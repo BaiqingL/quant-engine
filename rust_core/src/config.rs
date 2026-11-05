@@ -30,6 +30,12 @@ pub const TOKEN_COOLDOWN_SECONDS: f64 = 21_600.0;
 pub const LOSS_QUARANTINE_SECONDS: f64 = 86_400.0;
 pub const MAX_HOLD_SECONDS: f64 = 900.0;
 pub const JITO_FRANKFURT_TIP_USD: f64 = 0.18;
+pub const SOLANA_BASE_AND_CU_FEE_USD: f64 = 0.02;
+pub const SOLANA_ATA_RENT_EXEMPT_USD: f64 = 0.37;
+pub const HFT_RUNNER_EXIT_SLIPPAGE_BPS: f64 = 24.0;
+pub const HFT_STRESS_EXIT_SLIPPAGE_BPS: f64 = 32.0;
+pub const HFT_DRAIN_PENALTY_SLIPPAGE_BPS: f64 = 15.0;
+pub const MAX_TAPE_STALENESS_SECONDS: f64 = 3.5;
 pub const DEX_LP_FEE_BPS: f64 = 30.0;
 pub const HFT_COPY_WAVE_SLIPPAGE_BPS: f64 = 18.0;
 pub const KAMINO_USDC_APY_PCT: f64 = 8.45;
@@ -179,6 +185,20 @@ pub struct ResearchNote {
 }
 
 pub const RESEARCH_NOTES: &[(&str, ResearchNote)] = &[
+    ("adverse_selection", ResearchNote {
+        family: "adverse_selection",
+        citation: "Glosten, L.R. & Milgrom, P.R. (1985), Journal of Financial Economics 14(1), 71-100.",
+        url: None,
+        formula: "Exit slippage increases with adverse order flow and liquidity stress.",
+        scope: "Motivates adverse-selection costs; all slippage and rent constants are local paper-trading assumptions, not calibrated results from the paper.",
+    }),
+    ("backtest_overfitting", ResearchNote {
+        family: "backtest_overfitting",
+        citation: "Bailey, D.H., Borwein, J.M., López de Prado, M. & Zhu, Q.J. (2014), Notices of the AMS 61(5), 458-471.",
+        url: None,
+        formula: "Report net liquidation value after modeled execution costs and reject stale entry quotes.",
+        scope: "Motivates skepticism about backtest performance; these accounting and freshness policies do not eliminate overfitting or establish live profitability.",
+    }),
     (
         "anti_rug",
         ResearchNote {
@@ -235,7 +255,7 @@ pub const RESEARCH_NOTES: &[(&str, ResearchNote)] = &[
             family: "amm",
             citation: "Angeris, G., Agrawal, A., Evans, A., Chitra, T. & Boyd, S. (2021), Constant Function Market Makers: Multi-Asset Trades via Convex Optimization, arXiv:2107.12484.",
             url: Some("https://web.stanford.edu/~boyd/papers/pdf/cfmm.pdf"),
-            formula: "Constant product xy=k; quote input q, retained fee fraction gamma: token_out=x*gamma*q/(y+gamma*q). With gamma=1, average price impact=q/y; marginal price impact=(1+q/y)^2-1. Code uses conservative first-order marginal proxy 2*q/y, y=liquidity/2.",
+            formula: "Constant product xy=k; quote input q, retained fee fraction gamma: token_out=x*gamma*q/(y+gamma*q). With gamma=1, average price impact=q/y; marginal price impact=(1+q/y)^2-1. Code liquidation haircut=q/(y+q)=2*q/(liquidity+2*q), y=liquidity/2.",
             scope: "Symmetric reserves, fee/drift/bribe constants and liquidity limits are local assumptions, not measured venue guarantees.",
         },
     ),
@@ -444,7 +464,7 @@ mod tests {
         assert_eq!(app.hft.base_bullet_usd, 140.0);
         assert_eq!(app.yield_sweep.kamino_usdc_apy_pct, 8.45);
         assert_eq!(app.yield_sweep.jitosol_apy_pct, 4.86);
-        assert_eq!(RESEARCH_NOTES.len(), 18);
+        assert_eq!(RESEARCH_NOTES.len(), 20);
 
         let research = parameter_research();
         assert!(research.contains_key("HftScalpConfig.min_pool_liquidity_usd"));
