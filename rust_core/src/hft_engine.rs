@@ -172,6 +172,14 @@ pub struct HftExitInput {
 }
 
 pub fn evaluate_hft_scalp_tick(input: HftExitInput) -> HftTickExit {
+    evaluate_hft_scalp_tick_with_security(input, false)
+}
+
+/// Security ejections share the normal full-exit accounting and override profit taking.
+pub(crate) fn evaluate_hft_scalp_tick_with_security(
+    input: HftExitInput,
+    security_failed: bool,
+) -> HftTickExit {
     let HftExitInput {
         entry_px,
         target_tp_px,
@@ -276,10 +284,13 @@ pub fn evaluate_hft_scalp_tick(input: HftExitInput) -> HftTickExit {
 
     // 1. Cross-Chain SOL Perp Dump Eject: If SOL Perp dumps <= -0.8% in 3s with toxic OBI < -0.55,
     //    front-run the on-chain Solana AMM repricing and eject immediately via Jito Frankfurt!
-    if sol_perp_3s_impulse_pct <= -0.80 && sol_perp_l2_obi <= -0.55 {
+    if security_failed {
+        action_code = 4;
+        frac = 1.0;
+    } else if sol_perp_3s_impulse_pct <= -0.80 && sol_perp_l2_obi <= -0.55 {
         action_code = 3;
         frac = 1.0;
-    } else if wave_tp_triggered == 0 && cur_px >= eff_tp_px {
+    } else if wave_tp_triggered == 0 && cur_px >= eff_tp_px && pool_liquidity_usd >= 65_000.0 {
         // 2. Sell 60% at the entry-specific target (+8.5% fallback).
         action_code = 1;
         frac = WAVE_TP_SELL_FRACTION;
@@ -290,11 +301,12 @@ pub fn evaluate_hft_scalp_tick(input: HftExitInput) -> HftTickExit {
         // 3. Trail the runner by 3.5%, tightening to 2.2% at a +14% peak.
         action_code = 2;
         frac = 1.0;
-    } else if cur_px <= new_sl
+    } else if pool_liquidity_usd < 65_000.0
+        || cur_px <= new_sl
         || gain <= HARD_STOP_LOSS_PCT
         || (hold_seconds >= max_hold_seconds && gain < RATCHET_LOCK_GAIN_PCT)
     {
-        // 4. Hard SL (-3.8%) or 900s (15-minute) Stagnant Time-Stop Scratch (only when gain < +1.4%)
+        // 4. Emergency liquidity drain below $65k, Hard SL (-3.8%) or 900s (15-minute) Stagnant Time-Stop Scratch (only when gain < +1.4%)
         action_code = 4;
         frac = 1.0;
     }
@@ -380,6 +392,38 @@ mod tests {
             wave_tp_triggered: 0,
             sol_perp_3s_impulse_pct: 0.0,
             sol_perp_l2_obi: 0.0,
+        }
+    }
+
+    #[test]
+    fn liquidity_drain_ejects_entire_position_even_at_profit_target() {
+        for price in [1.01, 1.10] {
+            let mut input = exit_input();
+            input.cur_px = price;
+            input.peak_px = price;
+            input.pool_liquidity_usd = 65_000.0;
+            assert_ne!(evaluate_hft_scalp_tick(input).action_code, 4);
+            input.pool_liquidity_usd = 64_999.0;
+            let result = evaluate_hft_scalp_tick(input);
+            assert_eq!(result.action_code, 4);
+            assert_eq!(result.fraction_to_sell, 1.0);
+            assert!(result.fee_and_jito_usd > 0.0);
+        }
+    }
+
+    #[test]
+    fn security_eject_overrides_hold_and_partial_profit_with_full_accounting() {
+        for price in [1.01, 1.10] {
+            let mut input = exit_input();
+            input.cur_px = price;
+            input.peak_px = price;
+            let result = evaluate_hft_scalp_tick_with_security(input, true);
+            assert_eq!(result.action_code, 4);
+            assert_eq!(result.fraction_to_sell, 1.0);
+            assert_eq!(
+                result.net_realized_pnl_usd,
+                round2(100.0 * (price - 1.0) - result.fee_and_jito_usd)
+            );
         }
     }
 

@@ -461,17 +461,35 @@ impl MultiChainPushStreamer {
         let pools = dex_markets.solana_breakout_tokens;
 
         let mut verdicts = HashMap::new();
-        for cand in pools.iter().take(20) {
+        for cand in pools.iter().take(32) {
             let verdict = self
                 .security_shield
                 .verify_solana_token(&cand.token_address);
             verdicts.insert(cand.token_address.clone(), verdict.is_safe);
         }
 
-        if !pools.is_empty() {
-            self.engine.update_discovery_and_security(pools, verdicts);
-            self.refresh_oracle_and_sync(now_epoch_seconds());
+        let open_tokens: Vec<String> = self
+            .engine
+            .state
+            .read()
+            .expect("state lock poisoned")
+            .hft_positions
+            .keys()
+            .cloned()
+            .collect();
+        for token in open_tokens {
+            let verdict = self.security_shield.reverify_solana_token(&token);
+            verdicts.insert(token, verdict.is_safe);
         }
+
+        let safe_pools: Vec<DiscoveredTokenCandidate> = pools
+            .into_iter()
+            .filter(|c| verdicts.get(&c.token_address).copied().unwrap_or(false))
+            .collect();
+        self.engine
+            .update_discovery_and_security(safe_pools, verdicts);
+        self.engine.sync_portfolio_on_tick(now_epoch_seconds());
+        self.refresh_oracle_and_sync(now_epoch_seconds());
     }
 
     pub fn start_background_threads(self: &Arc<Self>) -> Vec<std::thread::JoinHandle<()>> {

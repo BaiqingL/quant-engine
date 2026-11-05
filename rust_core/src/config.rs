@@ -180,6 +180,16 @@ pub struct ResearchNote {
 
 pub const RESEARCH_NOTES: &[(&str, ResearchNote)] = &[
     (
+        "anti_rug",
+        ResearchNote {
+            family: "anti_rug",
+            citation: "Mazorra, B., Adan, V. & Daza, V. (2022), Do Not Rug on Me: Leveraging Machine Learning Techniques for Automated Scam Detection, Mathematics 10(6), 949. doi:10.3390/math10060949",
+            url: Some("https://doi.org/10.3390/math10060949"),
+            formula: "Reject any authority, verification error or danger risk, score > 35, or LP locked < 25%; eject below $65,000 pool liquidity.",
+            scope: "Motivates on-chain scam screening. RugCheck gates, Solana authority checks, liquidity threshold and 24-hour quarantine are local policies, not calibrated results from the paper.",
+        },
+    ),
+    (
         "volatility",
         ResearchNote {
             family: "volatility",
@@ -434,7 +444,7 @@ mod tests {
         assert_eq!(app.hft.base_bullet_usd, 140.0);
         assert_eq!(app.yield_sweep.kamino_usdc_apy_pct, 8.45);
         assert_eq!(app.yield_sweep.jitosol_apy_pct, 4.86);
-        assert_eq!(RESEARCH_NOTES.len(), 17);
+        assert_eq!(RESEARCH_NOTES.len(), 18);
 
         let research = parameter_research();
         assert!(research.contains_key("HftScalpConfig.min_pool_liquidity_usd"));

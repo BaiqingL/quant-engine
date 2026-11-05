@@ -380,13 +380,12 @@ impl ContractSecurityShield {
                     .and_then(Value::as_str)
                     .unwrap_or_default()
                     .to_string();
-                let name_lower = name.to_ascii_lowercase();
-                if lvl == "danger"
-                    && ["freeze", "mint", "honeypot", "rugged"]
-                        .iter()
-                        .any(|k| name_lower.contains(k))
-                {
-                    danger_risks.push(name);
+                if lvl == "danger" {
+                    danger_risks.push(if name.is_empty() {
+                        "unspecified danger".to_string()
+                    } else {
+                        name
+                    });
                 }
             }
         }
@@ -418,12 +417,13 @@ impl ContractSecurityShield {
             reasons.push(format!("RUGCHECK_DANGER ({})", danger_risks.join(", ")));
         }
 
-        let hard_fail = reasons.iter().any(|r| {
-            r.starts_with("ACTIVE_MINT_AUTHORITY")
-                || r.starts_with("ACTIVE_FREEZE_AUTHORITY")
-                || r.starts_with("RUGCHECK_DANGER")
-                || r.starts_with("RPC_VERIFY_WARNING")
-        });
+        if rugcheck_score > 35 {
+            reasons.push(format!("HIGH_RUGCHECK_SCORE ({rugcheck_score})"));
+        }
+        if lp_locked_pct < 25.0 {
+            reasons.push(format!("UNLOCKED_LP ({lp_locked_pct:.1}%)"));
+        }
+        let hard_fail = !reasons.is_empty();
 
         TokenSecurityVerdict {
             chain: "solana".to_string(),
@@ -444,10 +444,17 @@ impl ContractSecurityShield {
     pub fn verify_solana_token(&self, mint_address: &str) -> TokenSecurityVerdict {
         if let Ok(cache) = self.cache.read() {
             if let Some(existing) = cache.get(&mint_address.to_string()) {
-                return existing.clone();
+                if existing.is_safe {
+                    return existing.clone();
+                }
             }
         }
 
+        self.reverify_solana_token(mint_address)
+    }
+
+    /// Bypass cached approval to detect changed authorities or RugCheck risks.
+    pub fn reverify_solana_token(&self, mint_address: &str) -> TokenSecurityVerdict {
         // Run Solana RPC getAccountInfo and RugCheck API concurrently in parallel threads
         let (rpc_res, rc_res) = std::thread::scope(|s| {
             let h_rpc = s.spawn(|| self.rpc_check_mint(mint_address));
@@ -477,10 +484,8 @@ impl ContractSecurityShield {
             &danger_risks,
         );
 
-        if verdict.is_safe {
-            if let Ok(mut cache) = self.cache.write() {
-                cache.insert(mint_address.to_string(), verdict.clone());
-            }
+        if let Ok(mut cache) = self.cache.write() {
+            cache.insert(mint_address.to_string(), verdict.clone());
         }
         verdict
     }
@@ -495,6 +500,85 @@ impl Default for ContractSecurityShield {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn verdict_from_report(report: Value) -> TokenSecurityVerdict {
+        let (score, lp, risks) =
+            ContractSecurityShield::parse_rugcheck_json(&report, &mut Vec::new());
+        ContractSecurityShield::build_verdict("mint", None, None, None, score, lp, &risks)
+    }
+
+    #[test]
+    fn every_danger_risk_fails_closed() {
+        for name in [
+            "Large Amount of LP Unlocked",
+            "Single holder ownership",
+            "Top 10 holders high ownership",
+            "High ownership",
+            "",
+        ] {
+            let verdict = verdict_from_report(json!({
+                "score_normalised": 1, "lpLockedPct": 85.0,
+                "risks": [{"level": "danger", "name": name}]
+            }));
+            assert!(!verdict.is_safe, "{name}");
+            assert!(verdict.verdict.contains("RUGCHECK_DANGER"));
+            if name.is_empty() {
+                assert!(verdict.verdict.contains("unspecified danger"));
+            }
+        }
+    }
+
+    #[test]
+    fn score_and_lp_lock_boundaries() {
+        for (score, lp, safe, reason) in [
+            (1, 85.0, true, ""),
+            (35, 25.0, true, ""),
+            (36, 85.0, false, "HIGH_RUGCHECK_SCORE (36)"),
+            (1, 24.9, false, "UNLOCKED_LP (24.9%)"),
+            (1, 0.0, false, "UNLOCKED_LP (0.0%)"),
+        ] {
+            let verdict = verdict_from_report(json!({
+                "score_normalised": score, "lpLockedPct": lp, "risks": []
+            }));
+            assert_eq!(verdict.is_safe, safe);
+            assert!(verdict.verdict.contains(reason));
+        }
+        let verdict = ContractSecurityShield::build_verdict(
+            "mint",
+            None,
+            None,
+            Some("unexpected verification error".into()),
+            1,
+            85.0,
+            &[],
+        );
+        assert!(!verdict.is_safe);
+    }
+
+    #[test]
+    fn reverify_bypasses_and_replaces_cached_approval() {
+        // A closed local port makes both verification sources fail immediately.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        drop(listener);
+        let mut shield = ContractSecurityShield::new(Some(url.clone()));
+        shield.rugcheck_url_template = url;
+        let safe = verdict_from_report(json!({
+            "score_normalised": 1, "lpLockedPct": 85.0, "risks": []
+        }));
+        shield.cache.write().unwrap().insert("mint".into(), safe);
+        assert!(shield.verify_solana_token("mint").is_safe);
+        assert!(!shield.reverify_solana_token("mint").is_safe);
+        assert!(
+            !shield
+                .cache
+                .read()
+                .unwrap()
+                .get(&"mint".to_string())
+                .unwrap()
+                .is_safe
+        );
+    }
 
     #[test]
     fn verification_errors_and_malformed_accounts_fail_closed() {

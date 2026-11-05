@@ -371,8 +371,8 @@ impl HftExecutionEngine {
                     MAX_HOLD_SECONDS
                 };
 
-                let res =
-                    crate::hft_engine::evaluate_hft_scalp_tick(crate::hft_engine::HftExitInput {
+                let res = crate::hft_engine::evaluate_hft_scalp_tick_with_security(
+                    crate::hft_engine::HftExitInput {
                         entry_px,
                         target_tp_px: pos.target_wave_tp_px_usd,
                         cur_px,
@@ -385,7 +385,9 @@ impl HftExecutionEngine {
                         wave_tp_triggered: if pos.wave_tp_triggered { 1 } else { 0 },
                         sol_perp_3s_impulse_pct: sol_impulse,
                         sol_perp_l2_obi: sol_obi,
-                    });
+                    },
+                    sec_cache.get(&t_addr) == Some(&false),
+                );
                 if res.action_code == -9 {
                     continue;
                 }
@@ -443,7 +445,7 @@ impl HftExecutionEngine {
                 }
 
                 // VPIN 1-Strike 24h Quarantine (permanent on 2 strikes)
-                if pnl <= 0.0 {
+                if pnl <= 0.0 || sec_cache.get(&t_addr) == Some(&false) {
                     state
                         .hft_token_cooldowns
                         .insert(t_addr.clone(), now_epoch + LOSS_QUARANTINE_SECONDS);
@@ -1186,6 +1188,22 @@ mod tests {
         let summary = engine.get_portfolio_summary();
         assert_eq!(summary.open_hft_positions_count, 1);
         assert!(summary.hft_positions[0].wave_tp_triggered);
+
+        // Security revocation must close even a profitable runner and quarantine it.
+        engine.update_discovery_and_security(
+            vec![],
+            HashMap::from([(cand.token_address.clone(), false)]),
+        );
+        let ejected = engine.sync_portfolio_on_tick(now + 16.0);
+        assert_eq!(ejected.closed_or_trimmed, vec![cand.token_address.clone()]);
+        let state = engine.state.read().unwrap();
+        assert!(state.hft_positions.is_empty());
+        assert_eq!(
+            state.hft_token_cooldowns[&cand.token_address],
+            now + 16.0 + LOSS_QUARANTINE_SECONDS
+        );
+        assert!(state.trade_log.last().unwrap().realized_pnl_usd.unwrap() > 0.0);
+        drop(state);
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
