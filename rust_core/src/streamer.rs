@@ -281,6 +281,7 @@ impl MultiChainPushStreamer {
         };
         match method {
             "accountNotification" => {
+                self.solana_slot_events.fetch_add(1, Ordering::Relaxed);
                 let Some(id) = msg.pointer("/params/subscription").and_then(Value::as_u64) else {
                     return false;
                 };
@@ -295,6 +296,13 @@ impl MultiChainPushStreamer {
                 if sol_px <= 0.0 {
                     return false;
                 }
+                if let Some(slot) = msg
+                    .pointer("/params/result/context/slot")
+                    .and_then(Value::as_u64)
+                {
+                    self.latest_solana_slot.store(slot, Ordering::Relaxed);
+                    self.last_cabal_slot.store(slot, Ordering::Relaxed);
+                }
                 let observations = self.oracle.ingest_ws_account_notification(
                     &key,
                     &msg["params"]["result"],
@@ -305,6 +313,7 @@ impl MultiChainPushStreamer {
                 );
                 if !observations.is_empty() {
                     self.engine.update_live_tape(observations);
+                    self.refresh_ws_telemetry(now_epoch);
                     self.engine.sync_portfolio_on_tick(now_epoch);
                 }
                 true
