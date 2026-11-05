@@ -8,11 +8,11 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
-use web3_quant_core::engine::{
-    format_utc_iso, now_epoch_seconds, HftExecutionEngine, GLOBAL_TICK_TELEMETRY,
-};
+use web3_quant_core::engine::HftExecutionEngine;
+use web3_quant_core::schema::GLOBAL_TICK_TELEMETRY;
 use web3_quant_core::server::DashboardServer;
 use web3_quant_core::streamer::MultiChainPushStreamer;
+use web3_quant_core::util::{format_utc_iso, now_epoch_seconds};
 
 fn write_live_status_markdown(engine: &HftExecutionEngine, report_path: &std::path::Path) {
     let summary = engine.get_portfolio_summary();
@@ -44,7 +44,9 @@ fn write_live_status_markdown(engine: &HftExecutionEngine, report_path: &std::pa
 fn main() {
     let state_path = std::env::var("STATE_PATH")
         .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from("data/portfolio_state.json"));
+        .unwrap_or_else(|_| {
+            PathBuf::from(web3_quant_core::io_uring_writer::DEFAULT_DISK_STATE_PATH)
+        });
     let frontend_dir = std::env::var("FRONTEND_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from("frontend"));
@@ -77,7 +79,7 @@ fn main() {
                     summary.total_fees_paid_usd,
                     summary.open_hft_positions_count,
                     outcome.tick_processing_ns.max(GLOBAL_TICK_TELEMETRY.last_tick_processing_ns()),
-                    outcome.flush_ns.max(GLOBAL_TICK_TELEMETRY.last_io_uring_flush_ns()),
+                    outcome.flush_ns.max(GLOBAL_TICK_TELEMETRY.io_uring_flush_ns()),
                 );
                 std::thread::sleep(Duration::from_secs(15));
             }

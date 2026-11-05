@@ -8,6 +8,14 @@
 //!      impulse from Hyperliquid WS to front-run on-chain Solana AMM repricing (ejecting
 //!      HFT scalps in 4.31ms via Jito Frankfurt when SOL Perp dumps <= -0.8% in 3s).
 
+use crate::config::{
+    DEX_LP_FEE_BPS, HARD_STOP_LOSS_PCT, HFT_COPY_WAVE_SLIPPAGE_BPS, JITO_FRANKFURT_TIP_USD,
+    MAX_10S_IMPULSE_PCT, MAX_CABAL_SLOTS_DELTA, MAX_HOLD_SECONDS, MIN_10S_IMPULSE_PCT,
+    MIN_1M_BUY_SELL_RATIO, MIN_POOL_LIQUIDITY_USD, RATCHET_LOCK_GAIN_PCT, RATCHET_TRIGGER_GAIN_PCT,
+    RUNNER_TRAIL_PCT, WAVE_TP_GAIN_PCT, WAVE_TP_SELL_FRACTION,
+};
+use crate::util::{round1, round2};
+
 #[derive(Clone, Copy, Debug, Default)]
 pub struct HftSignalDecision {
     pub action_code: i32, // 0 = NO_SIGNAL, 1 = FIRE_JITO_SLOT0_BUY, 2 = CROSS_CHAIN_DUMP_VETO
@@ -15,7 +23,6 @@ pub struct HftSignalDecision {
     pub target_scalp_tp_px: f64,
     pub hard_scalp_sl_px: f64,
     pub max_hold_seconds: f64,
-    pub recommended_jito_tip_usd: f64,
     pub impulse_score: f64,
 }
 
@@ -60,7 +67,6 @@ pub fn evaluate_hft_slot0_entry(input: HftEntryInput) -> HftSignalDecision {
         target_scalp_tp_px: 0.0,
         hard_scalp_sl_px: 0.0,
         max_hold_seconds: 0.0,
-        recommended_jito_tip_usd: 0.0,
         impulse_score: 0.0,
     };
 
@@ -79,7 +85,7 @@ pub fn evaluate_hft_slot0_entry(input: HftEntryInput) -> HftSignalDecision {
         || base_hft_bullet_usd <= 0.0
         || is_pre_cached_safe == 0
         || spot_px_usd <= 0.0
-        || pool_liquidity_usd < 120_000.0
+        || pool_liquidity_usd < MIN_POOL_LIQUIDITY_USD
     {
         return zero;
     }
@@ -96,9 +102,9 @@ pub fn evaluate_hft_slot0_entry(input: HftEntryInput) -> HftSignalDecision {
     // Cont, Kukanov & Stoikov (2014, J. Financial Econometrics 12(1), 47-88):
     // Require Slot-0..8 Cabal trigger + strong Order Flow Imbalance (B/S >= 1.85x)
     // + early breakout velocity (+0.60% to +6.50% in $120k-$400k AMM pools) before exhaustion.
-    if cabal_slots_delta > 8
-        || buy_sell_ratio_1m < 1.85
-        || !(0.60..=6.50).contains(&price_impulse_10s_pct)
+    if cabal_slots_delta > MAX_CABAL_SLOTS_DELTA
+        || buy_sell_ratio_1m < MIN_1M_BUY_SELL_RATIO
+        || !(MIN_10S_IMPULSE_PCT..=MAX_10S_IMPULSE_PCT).contains(&price_impulse_10s_pct)
     {
         return zero;
     }
@@ -119,7 +125,7 @@ pub fn evaluate_hft_slot0_entry(input: HftEntryInput) -> HftSignalDecision {
     let impact_cap = pool_liquidity_usd * 0.5 * ((1.0 + impact_budget).sqrt() - 1.0);
     let desired =
         (base_hft_bullet_usd * cross_chain_boost * depth_scale * impulse_scale).min(150.0);
-    let bullet = cents(desired.min(impact_cap)).min((impact_cap * 100.0).floor() / 100.0);
+    let bullet = round2(desired.min(impact_cap)).min((impact_cap * 100.0).floor() / 100.0);
     let score =
         ((buy_sell_ratio_1m * 25.0) + (price_impulse_10s_pct * 6.0) + (sol_perp_l2_obi * 20.0))
             .clamp(50.0, 99.9);
@@ -135,17 +141,16 @@ pub fn evaluate_hft_slot0_entry(input: HftEntryInput) -> HftSignalDecision {
     //     always preserving a >= 2.25x Reward-to-Risk ratio after the 0.96% RT LP + Jito fee.
     let liq_factor = (180_000.0 / pool_liquidity_usd.clamp(110_000.0, 600_000.0)).sqrt();
     let impulse_factor = (buy_sell_ratio_1m / 2.0).clamp(0.85, 1.25);
-    let dyn_wave_tp_pct = (0.085 * liq_factor * impulse_factor).clamp(0.060, 0.125);
-    let dyn_sl_pct = (0.038 * liq_factor).clamp(0.026, 0.045);
+    let dyn_wave_tp_pct = (WAVE_TP_GAIN_PCT * liq_factor * impulse_factor).clamp(0.060, 0.125);
+    let dyn_sl_pct = (-HARD_STOP_LOSS_PCT * liq_factor).clamp(0.026, 0.045);
 
     HftSignalDecision {
         action_code: 1,
         bullet_usd: bullet,
         target_scalp_tp_px: spot_px_usd * (1.0 + dyn_wave_tp_pct),
         hard_scalp_sl_px: spot_px_usd * (1.0 - dyn_sl_pct),
-        max_hold_seconds: 900.0, // 15-minute (900s = 3x 5m candles) Triple-Barrier vertical horizon
-        recommended_jito_tip_usd: 0.18, // Priority Frankfurt Jito bundle tip (~4.31ms)
-        impulse_score: (score * 10.0).round() / 10.0,
+        max_hold_seconds: MAX_HOLD_SECONDS, // 15-minute (900s = 3x 5m candles) Triple-Barrier vertical horizon
+        impulse_score: round1(score),
     }
 }
 
@@ -224,17 +229,17 @@ pub fn evaluate_hft_scalp_tick(input: HftExitInput) -> HftTickExit {
     let mut new_sl = if cur_sl_px > 0.0 {
         cur_sl_px
     } else {
-        safe_entry * 0.962
+        safe_entry * (1.0 + HARD_STOP_LOSS_PCT)
     };
-    if peak_gain >= 0.035 {
-        let lock_sl = safe_entry * 1.014;
+    if peak_gain >= RATCHET_TRIGGER_GAIN_PCT {
+        let lock_sl = safe_entry * (1.0 + RATCHET_LOCK_GAIN_PCT);
         if lock_sl > new_sl {
             new_sl = lock_sl;
         }
     }
     // If vertical barrier (900s) is reached while trade is profitable (gain >= +1.4%),
     // ratchet stop-loss to +1.2% net profit floor instead of force-dumping into AMM spread
-    if hold_seconds >= max_hold_seconds && gain >= 0.014 {
+    if hold_seconds >= max_hold_seconds && gain >= RATCHET_LOCK_GAIN_PCT {
         let time_lock_sl = safe_entry * 1.012;
         if time_lock_sl > new_sl {
             new_sl = time_lock_sl;
@@ -249,18 +254,20 @@ pub fn evaluate_hft_scalp_tick(input: HftExitInput) -> HftTickExit {
     if sol_perp_3s_impulse_pct <= -0.80 && sol_perp_l2_obi <= -0.55 {
         action_code = 3;
         frac = 1.0;
-    } else if wave_tp_triggered == 0 && gain >= 0.085 {
+    } else if wave_tp_triggered == 0 && gain >= WAVE_TP_GAIN_PCT {
         // 2. Sell 60% directly into the retail DexScreener copy-bot wave at +8.5%
         action_code = 1;
-        frac = 0.60;
+        frac = WAVE_TP_SELL_FRACTION;
         new_sl = new_sl.max(safe_entry * 1.025);
-    } else if wave_tp_triggered != 0 && ((new_peak - cur_px) / new_peak.max(1e-12)) >= 0.035 {
+    } else if wave_tp_triggered != 0
+        && ((new_peak - cur_px) / new_peak.max(1e-12)) >= RUNNER_TRAIL_PCT
+    {
         // 3. Trail remaining 40% runner with a tight -3.5% pullback from peak
         action_code = 2;
         frac = 1.0;
     } else if cur_px <= new_sl
-        || gain <= -0.038
-        || (hold_seconds >= max_hold_seconds && gain < 0.014)
+        || gain <= HARD_STOP_LOSS_PCT
+        || (hold_seconds >= max_hold_seconds && gain < RATCHET_LOCK_GAIN_PCT)
     {
         // 4. Hard SL (-3.8%) or 900s (15-minute) Stagnant Time-Stop Scratch (only when gain < +1.4%)
         action_code = 4;
@@ -276,9 +283,13 @@ pub fn evaluate_hft_scalp_tick(input: HftExitInput) -> HftTickExit {
         let amm_impact = gross_proc / (2.0 * liq);
         // Because HFT executes in Slot N+1 via 4.31ms Jito Frankfurt (selling INTO incoming retail buyers),
         // adverse copy-race latency drift is only 18 bps instead of 65 bps!
-        fee_usd = ((gross_proc * (0.0030 + amm_impact + 0.0018) + 0.18) * 100.0).round() / 100.0;
+        fee_usd = round2(
+            gross_proc
+                * (DEX_LP_FEE_BPS / 10_000.0 + amm_impact + HFT_COPY_WAVE_SLIPPAGE_BPS / 10_000.0)
+                + JITO_FRANKFURT_TIP_USD,
+        );
         let net_proc = (gross_proc - fee_usd).max(0.0);
-        net_rpnl = ((net_proc - cost_sold) * 100.0).round() / 100.0;
+        net_rpnl = round2(net_proc - cost_sold);
     }
 
     HftTickExit {
@@ -290,7 +301,7 @@ pub fn evaluate_hft_scalp_tick(input: HftExitInput) -> HftTickExit {
     }
 }
 
-// Five-level notional imbalance with a top-of-book weighted-mid proxy.
+// Five-level notional imbalance and top-of-book midpoint.
 // This preserves the existing strategy; it is not a calibrated Stoikov estimator
 // or the event-based OFI regression from Cont/Kukanov/Stoikov.
 pub fn evaluate_sol_l2_sensor(
@@ -298,8 +309,6 @@ pub fn evaluate_sol_l2_sensor(
     bs: &[f64],
     ap: &[f64],
     az: &[f64],
-    old_mid: f64,
-    samples: i32,
 ) -> crate::types::SolL2Sensor {
     let mut r = crate::types::SolL2Sensor::default();
     if bp.is_empty() || ap.is_empty() || bp.len() != bs.len() || ap.len() != az.len() {
@@ -318,7 +327,6 @@ pub fn evaluate_sol_l2_sensor(
         return r;
     }
     r.mid = (bp[0] + ap[0]) * 0.5;
-    r.spread_bps = (ap[0] - bp[0]) / r.mid * 10000.0;
     let b: f64 = bp.iter().zip(bs).take(5).map(|(p, s)| p * s).sum();
     let a: f64 = ap.iter().zip(az).take(5).map(|(p, s)| p * s).sum();
     r.depth_usd = b + a;
@@ -326,16 +334,7 @@ pub fn evaluate_sol_l2_sensor(
         return crate::types::SolL2Sensor::default();
     }
     r.obi_5 = (b - a) / (b + a);
-    let micro = (b * ap[0] + a * bp[0]) / (b + a);
-    r.micro_edge_bps = (micro - r.mid) / r.mid * 10000.0;
-    if samples >= 2 && old_mid.is_finite() && old_mid > 0.0 {
-        r.vel_8s_bps = (r.mid - old_mid) / old_mid * 10000.0;
-    }
     r
-}
-
-fn cents(x: f64) -> f64 {
-    (x * 100.0).round() / 100.0
 }
 
 #[cfg(test)]

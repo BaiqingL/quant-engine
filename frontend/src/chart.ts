@@ -39,18 +39,18 @@ export function fmtUsd(v: number | string | null | undefined, signed = false): s
   return (n >= 0 ? '+$' : '-$') + s;
 }
 
-export function fmtTimeShort(ts?: string | null): string {
+function fmtTimeShort(ts?: string | null): string {
   if (!ts) return '';
   const clean = String(ts).replace('T', ' ').replace('Z', '');
   return clean.length >= 19 ? clean.slice(11, 19) : clean;
 }
 
-export function fmtTimeFull(ts?: string | null): string {
+function fmtTimeFull(ts?: string | null): string {
   if (!ts) return 'Live UTC';
   return String(ts).replace('T', ' ').replace('Z', '') + ' UTC';
 }
 
-export function filterHistoryByRange(hist: EquityPoint[], range: ChartRange): EquityPoint[] {
+function filterHistoryByRange(hist: EquityPoint[], range: ChartRange): EquityPoint[] {
   if (!Array.isArray(hist) || hist.length <= 2 || range === 'ALL') return hist || [];
   const windowSec = range === '15M' ? 900 : range === '1H' ? 3600 : 21600;
   const lastEp = Number(hist[hist.length - 1]?.epoch || 0);
@@ -60,7 +60,7 @@ export function filterHistoryByRange(hist: EquityPoint[], range: ChartRange): Eq
   return hist.slice(-Math.min(hist.length, 2));
 }
 
-export function buildSmoothPath(pts: ChartPoint[]): string {
+function buildSmoothPath(pts: ChartPoint[]): string {
   if (!pts.length) return '';
   if (pts.length === 1) return `M ${pts[0].x.toFixed(1)} ${pts[0].y.toFixed(1)}`;
   if (pts.length === 2) {
@@ -122,8 +122,6 @@ export function renderChart(fullHist: EquityPoint[]): void {
   if (legEq) legEq.textContent = fmtUsd(eqs[eqs.length - 1]);
   const legBenchmark = document.getElementById('leg-benchmark');
   if (legBenchmark) legBenchmark.textContent = fmtUsd(benchmarks[benchmarks.length - 1]);
-  const legBtc = document.getElementById('leg-btc');
-  if (legBtc) legBtc.textContent = fmtUsd(benchmarks[benchmarks.length - 1]);
 
   const all = eqs.concat(benchmarks);
   const rawMin = Math.min(...all);
@@ -157,7 +155,7 @@ export function renderChart(fullHist: EquityPoint[]): void {
     gridSvg += `
       <line x1="${padL}" y1="${gy}" x2="${w - padR}" y2="${gy}" stroke="#27272a" stroke-width="1" stroke-dasharray="3 3" />
       <text x="${padL - 8}" y="${Number(gy) + 3.5}" text-anchor="end" fill="#71717a" font-size="10.5" font-family="JetBrains Mono, monospace">${escapeHtml(lbl)}</text>
-      <text x="${w - padR + 8}" y="${Number(gy) + 3.5}" text-anchor="start" fill="#71717a" font-size="10.5" font-family="JetBrains Mono, monospace">${lbl}</text>
+      <text x="${w - padR + 8}" y="${Number(gy) + 3.5}" text-anchor="start" fill="#71717a" font-size="10.5" font-family="JetBrains Mono, monospace">${escapeHtml(lbl)}</text>
     `;
   }
 
@@ -172,20 +170,12 @@ export function renderChart(fullHist: EquityPoint[]): void {
       const px = ptsEq[idx].x.toFixed(1);
       const anchor = k === 0 ? 'start' : k === xTickIndices.length - 1 ? 'end' : 'middle';
       const lbl = fmtTimeShort(hist[idx].timestamp) || `#${idx + 1}`;
-      return `<text x="${px}" y="${h - 8}" text-anchor="${anchor}" fill="#71717a" font-size="10.5" font-family="JetBrains Mono, monospace">${lbl}</text>`;
+      return `<text x="${px}" y="${h - 8}" text-anchor="${anchor}" fill="#71717a" font-size="10.5" font-family="JetBrains Mono, monospace">${escapeHtml(lbl)}</text>`;
     })
     .join('');
 
   activeChartGeom = {
     w,
-    h,
-    padL,
-    padR,
-    padT,
-    padB,
-    plotW,
-    plotH,
-    bottomY,
     hist,
     ptsEq,
     ptsBenchmark,
@@ -328,7 +318,7 @@ export function handleChartPointer(clientX: number): void {
   tt.style.left = `${leftPx}px`;
 }
 
-export function hideChartPointer(): void {
+function hideChartPointer(): void {
   lastHoverClientX = null;
   const cross = document.getElementById('chart-crosshair');
   const haloEq = document.getElementById('chart-halo-eq');

@@ -185,14 +185,6 @@ export interface ChartPoint {
 
 export interface ChartGeometry {
   w: number;
-  h: number;
-  padL: number;
-  padR: number;
-  padT: number;
-  padB: number;
-  plotW: number;
-  plotH: number;
-  bottomY: number;
   hist: EquityPoint[];
   ptsEq: ChartPoint[];
   ptsBenchmark: ChartPoint[];
@@ -202,12 +194,6 @@ declare global {
   interface Window {
     showTab: (name: TabName, btn?: HTMLElement | null) => void;
     setChartRange: (range: ChartRange, btn?: HTMLElement | null) => void;
-    renderChart: (fullHist: EquityPoint[]) => void;
-    handleChartPointer: (clientX: number) => void;
-    hideChartPointer: () => void;
-    applySnapshot: (d: PortfolioSummary) => void;
-    connectDashboard: () => void;
-    refresh: () => Promise<void>;
     logout: () => Promise<void>;
     doLogin: (e: Event) => Promise<void>;
   }

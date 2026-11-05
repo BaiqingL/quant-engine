@@ -23,10 +23,10 @@ pub mod linux_uring {
     use std::ptr;
     use std::sync::atomic::{AtomicU32, Ordering};
 
-    pub const SYS_IO_URING_SETUP: libc::c_long = 425;
-    pub const SYS_IO_URING_ENTER: libc::c_long = 426;
-    pub const IORING_OP_WRITEV: u8 = 2;
-    pub const IORING_ENTER_GETEVENTS: u32 = 1;
+    const SYS_IO_URING_SETUP: libc::c_long = 425;
+    const SYS_IO_URING_ENTER: libc::c_long = 426;
+    const IORING_OP_WRITEV: u8 = 2;
+    const IORING_ENTER_GETEVENTS: u32 = 1;
 
     const IORING_OFF_SQ_RING: libc::off_t = 0;
     const IORING_OFF_CQ_RING: libc::off_t = 0x8000000;

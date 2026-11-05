@@ -17,6 +17,34 @@ pub const DEFAULT_TOTAL_CAPITAL_USD: f64 = 15_000.0;
 pub const DEFAULT_JITO_BUNDLE_URL: &str =
     "https://frankfurt.mainnet.block-engine.jito.wtf/api/v1/bundles";
 
+pub const DEFAULT_BASE_BULLET_USD: f64 = 140.0;
+pub const MIN_CASH_RESERVE_USD: f64 = 300.0;
+pub const MAX_CONCURRENT_SCALPS: usize = 3;
+pub const MIN_POOL_LIQUIDITY_USD: f64 = 120_000.0;
+pub const MIN_1M_BUY_SELL_RATIO: f64 = 1.85;
+pub const MIN_5M_BUYS_COUNT: u32 = 15;
+pub const MIN_10S_IMPULSE_PCT: f64 = 0.60;
+pub const MAX_10S_IMPULSE_PCT: f64 = 6.50;
+pub const MIN_1H_TREND_CHG_PCT: f64 = 2.00;
+pub const TOKEN_COOLDOWN_SECONDS: f64 = 21_600.0;
+pub const LOSS_QUARANTINE_SECONDS: f64 = 86_400.0;
+pub const MAX_HOLD_SECONDS: f64 = 900.0;
+pub const JITO_FRANKFURT_TIP_USD: f64 = 0.18;
+pub const DEX_LP_FEE_BPS: f64 = 30.0;
+pub const HFT_COPY_WAVE_SLIPPAGE_BPS: f64 = 18.0;
+pub const KAMINO_USDC_APY_PCT: f64 = 8.45;
+pub const JITOSOL_APY_PCT: f64 = 4.86;
+pub const WATERMARK_STEP_USD: f64 = 1_000.0;
+pub const WATERMARK_SKIM_USD: f64 = 450.0;
+
+pub const MAX_CABAL_SLOTS_DELTA: i32 = 8;
+pub const WAVE_TP_GAIN_PCT: f64 = 0.085;
+pub const WAVE_TP_SELL_FRACTION: f64 = 0.60;
+pub const RATCHET_TRIGGER_GAIN_PCT: f64 = 0.035;
+pub const RATCHET_LOCK_GAIN_PCT: f64 = 0.014;
+pub const RUNNER_TRAIL_PCT: f64 = 0.035;
+pub const HARD_STOP_LOSS_PCT: f64 = -0.038;
+
 /// HFT Engine ($15,000 / 100%): Solana Sub-Slot (<400ms) Jito Frankfurt HFT Scalp Engine.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
@@ -52,30 +80,30 @@ impl Default for HftScalpConfig {
     fn default() -> Self {
         Self {
             strategy_id: "SOLANA_JITO_SUBSLOT_HFT_ENGINE".to_string(),
-            allocated_capital_usd: 15_000.0,
+            allocated_capital_usd: DEFAULT_TOTAL_CAPITAL_USD,
             jito_bundle_url: DEFAULT_JITO_BUNDLE_URL.to_string(),
-            min_cash_reserve_usd: 300.0,
-            max_concurrent_scalps: 3,
-            base_bullet_usd: 140.0,
-            min_pool_liquidity_usd: 120_000.0,
-            max_cabal_slots_delta: 8,
-            min_1m_buy_sell_ratio: 1.85,
-            min_5m_buys_count: 15,
-            min_10s_impulse_pct: 0.60,
-            max_10s_impulse_pct: 6.50,
-            min_1h_trend_chg_pct: 2.00,
-            token_cooldown_seconds: 21_600.0,
-            loss_quarantine_seconds: 86_400.0,
-            wave_tp_gain_pct: 0.085,
-            wave_tp_sell_fraction: 0.60,
-            ratchet_trigger_gain_pct: 0.035,
-            ratchet_lock_gain_pct: 0.014,
-            runner_trail_pct: 0.035,
-            hard_stop_loss_pct: -0.038,
-            max_hold_seconds: 900.0,
-            jito_frankfurt_tip_usd: 0.18,
-            dex_lp_fee_bps: 30.0,
-            hft_copy_wave_slippage_bps: 18.0,
+            min_cash_reserve_usd: MIN_CASH_RESERVE_USD,
+            max_concurrent_scalps: MAX_CONCURRENT_SCALPS,
+            base_bullet_usd: DEFAULT_BASE_BULLET_USD,
+            min_pool_liquidity_usd: MIN_POOL_LIQUIDITY_USD,
+            max_cabal_slots_delta: MAX_CABAL_SLOTS_DELTA,
+            min_1m_buy_sell_ratio: MIN_1M_BUY_SELL_RATIO,
+            min_5m_buys_count: MIN_5M_BUYS_COUNT,
+            min_10s_impulse_pct: MIN_10S_IMPULSE_PCT,
+            max_10s_impulse_pct: MAX_10S_IMPULSE_PCT,
+            min_1h_trend_chg_pct: MIN_1H_TREND_CHG_PCT,
+            token_cooldown_seconds: TOKEN_COOLDOWN_SECONDS,
+            loss_quarantine_seconds: LOSS_QUARANTINE_SECONDS,
+            wave_tp_gain_pct: WAVE_TP_GAIN_PCT,
+            wave_tp_sell_fraction: WAVE_TP_SELL_FRACTION,
+            ratchet_trigger_gain_pct: RATCHET_TRIGGER_GAIN_PCT,
+            ratchet_lock_gain_pct: RATCHET_LOCK_GAIN_PCT,
+            runner_trail_pct: RUNNER_TRAIL_PCT,
+            hard_stop_loss_pct: HARD_STOP_LOSS_PCT,
+            max_hold_seconds: MAX_HOLD_SECONDS,
+            jito_frankfurt_tip_usd: JITO_FRANKFURT_TIP_USD,
+            dex_lp_fee_bps: DEX_LP_FEE_BPS,
+            hft_copy_wave_slippage_bps: HFT_COPY_WAVE_SLIPPAGE_BPS,
         }
     }
 }
@@ -97,10 +125,10 @@ impl Default for YieldSweepConfig {
         Self {
             strategy_id: "CASH_SWEEP_OVERLAY".to_string(),
             allocated_capital_usd: 0.0,
-            kamino_usdc_apy_pct: 8.45,
-            jitosol_apy_pct: 4.86,
-            profit_ratchet_watermark_step_usd: 1_000.0,
-            profit_ratchet_skim_usd: 450.0,
+            kamino_usdc_apy_pct: KAMINO_USDC_APY_PCT,
+            jitosol_apy_pct: JITOSOL_APY_PCT,
+            profit_ratchet_watermark_step_usd: WATERMARK_STEP_USD,
+            profit_ratchet_skim_usd: WATERMARK_SKIM_USD,
         }
     }
 }

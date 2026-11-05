@@ -12,8 +12,6 @@ import type {
 import {
   bindChartEvents,
   fmtUsd,
-  handleChartPointer,
-  hideChartPointer,
   renderChart,
   setChartContext,
   setChartRange,
@@ -31,7 +29,7 @@ function setText(id: string, text: string): void {
   if (el) el.textContent = text;
 }
 
-export function showTab(name: TabName, btn?: HTMLElement | null): void {
+function showTab(name: TabName, btn?: HTMLElement | null): void {
   document.querySelectorAll('.tab-panel').forEach((el) => el.classList.remove('active'));
   document.querySelectorAll('.tab-btn').forEach((el) => el.classList.remove('active'));
   const panel = document.getElementById('tab-' + name);
@@ -40,12 +38,12 @@ export function showTab(name: TabName, btn?: HTMLElement | null): void {
 }
 
 
-export function isHftEntry(action?: string | null): boolean {
+function isHftEntry(action?: string | null): boolean {
   const a = String(action || '').toUpperCase();
   return a.includes('BUY') || a.endsWith('_LONG') || a.endsWith('_SHORT') || a.endsWith('_ENTRY');
 }
 
-export function renderHftPositions(hfts: HftPosition[]): string {
+function renderHftPositions(hfts: HftPosition[]): string {
   return hfts.length
     ? hfts
         .map((h) => {
@@ -78,7 +76,7 @@ export function renderHftPositions(hfts: HftPosition[]): string {
     : '<tr><td colspan="10" style="color:#a1a1aa;text-align:center;">No open HFT trades — scanning live Solana DEX pools (Processed Vault Oracle + Jito Frankfurt 4.31ms)</td></tr>';
 }
 
-export function renderHftHistory(hftTrades: TradeEvent[]): string {
+function renderHftHistory(hftTrades: TradeEvent[]): string {
   return hftTrades.length
     ? hftTrades
         .map((t) => {
@@ -113,7 +111,7 @@ export function renderHftHistory(hftTrades: TradeEvent[]): string {
     : '<tr><td colspan="7" style="color:#a1a1aa;text-align:center;">No HFT scalps executed yet in this session</td></tr>';
 }
 
-export function formatLatencyTelemetry(
+function formatLatencyTelemetry(
   telemetry?: WsStreamTelemetry,
   rttOverrideMs?: number | null
 ): string {
@@ -175,7 +173,6 @@ export function applySnapshot(d: PortfolioSummary): void {
     alphaEl.className = 'kpi-val mono ' + (alpha >= 0 ? 'pos' : 'neg');
   }
   setText('kpi-benchmark', `Hold Benchmark: ${fmtUsd(benchmarkEq)}`);
-  setText('kpi-btc', `Hold Benchmark: ${fmtUsd(benchmarkEq)}`);
 
   const pods: PodMetrics[] = d.strategy_pods || [];
   const hftPod: Partial<PodMetrics> = pods.find((p) => p.pod_id === 'HFT_ENGINE') || {};
@@ -201,10 +198,8 @@ export function applySnapshot(d: PortfolioSummary): void {
     Number(b.hft_invested_usd || 0) +
     Number(hftPod.unrealized_pnl_usd || 0);
   setText('kpi-hft-eq', fmtUsd(hftEq));
-  setText('kpi-perp-eq', fmtUsd(hftEq));
   const hftSubText = `${hfts.length} Open Scalps · ${fmtUsd(b.hft_cash_usd ?? 0)} Cash`;
   setText('kpi-hft-sub', hftSubText);
-  setText('kpi-perp-sub', hftSubText);
 
   const swept = Number(
     d.yield_sweep_state?.total_idle_cash_swept_usd ?? b.idle_cash_swept_total_usd ?? 0
@@ -304,7 +299,7 @@ export function applySnapshot(d: PortfolioSummary): void {
   setText('hft-refresh-status', `Updated ${new Date().toLocaleTimeString()}`);
 }
 
-export function connectDashboard(): void {
+function connectDashboard(): void {
   if (typeof WebSocket === 'undefined' || !window.location || !window.location.host) return;
   const path = (window.location.pathname || '').startsWith('/sleeves') ? '/sleeves/ws' : '/ws';
   const scheme = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
@@ -349,7 +344,7 @@ export function connectDashboard(): void {
   };
 }
 
-export async function refresh(): Promise<void> {
+async function refresh(): Promise<void> {
   if (
     refreshInFlight ||
     typeof fetch === 'undefined' ||
@@ -388,7 +383,7 @@ export async function refresh(): Promise<void> {
   }
 }
 
-export async function logout(): Promise<void> {
+async function logout(): Promise<void> {
   for (const url of ['/sleeves/api/logout', '/api/logout']) {
     try {
       await fetch(url, { method: 'POST', credentials: 'same-origin' });
@@ -399,7 +394,7 @@ export async function logout(): Promise<void> {
   window.location.reload();
 }
 
-export async function doLogin(e: Event): Promise<void> {
+async function doLogin(e: Event): Promise<void> {
   e.preventDefault();
   const uEl = document.getElementById('u') as HTMLInputElement | null;
   const pEl = document.getElementById('p') as HTMLInputElement | null;
@@ -428,16 +423,10 @@ export async function doLogin(e: Event): Promise<void> {
   }
 }
 
-export function initDashboard(): void {
+function initDashboard(): void {
   if (typeof window !== 'undefined') {
     window.showTab = showTab;
     window.setChartRange = setChartRange;
-    window.renderChart = renderChart;
-    window.handleChartPointer = handleChartPointer;
-    window.hideChartPointer = hideChartPointer;
-    window.applySnapshot = applySnapshot;
-    window.connectDashboard = connectDashboard;
-    window.refresh = refresh;
     window.logout = logout;
     window.doLogin = doLogin;
   }

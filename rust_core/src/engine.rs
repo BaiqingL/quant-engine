@@ -10,41 +10,28 @@
 //!     `hft_cash_usd` and skims `$450` at each `+$1,000` watermark step.
 //!   - Sends non-blocking Telegram notifications via a bounded single-worker channel.
 
+use crate::config::{
+    DEFAULT_BASE_BULLET_USD, DEX_LP_FEE_BPS, HFT_COPY_WAVE_SLIPPAGE_BPS, JITOSOL_APY_PCT,
+    JITO_FRANKFURT_TIP_USD, KAMINO_USDC_APY_PCT, LOSS_QUARANTINE_SECONDS, MAX_10S_IMPULSE_PCT,
+    MAX_CONCURRENT_SCALPS, MAX_HOLD_SECONDS, MIN_10S_IMPULSE_PCT, MIN_1H_TREND_CHG_PCT,
+    MIN_1M_BUY_SELL_RATIO, MIN_5M_BUYS_COUNT, MIN_CASH_RESERVE_USD, MIN_POOL_LIQUIDITY_USD,
+    TOKEN_COOLDOWN_SECONDS, WATERMARK_SKIM_USD, WATERMARK_STEP_USD,
+};
+use crate::util::{format_utc_iso, load_dotenv_map, now_epoch_seconds, round1, round2, round4};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{sync_channel, SyncSender, TrySendError};
+use std::sync::mpsc::{sync_channel, SyncSender};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::Instant;
 
-pub use crate::config::DEFAULT_TOTAL_CAPITAL_USD as DEFAULT_INITIAL_CAPITAL_USD;
-pub const DEFAULT_BASE_BULLET_USD: f64 = 140.0;
-pub const MIN_CASH_RESERVE_USD: f64 = 300.0;
-pub const MAX_CONCURRENT_SCALPS: usize = 3;
-pub const MIN_POOL_LIQUIDITY_USD: f64 = 120_000.0;
-pub const MIN_1M_BUY_SELL_RATIO: f64 = 1.85;
-pub const MIN_5M_BUYS_COUNT: f64 = 15.0;
-pub const MIN_10S_IMPULSE_PCT: f64 = 0.60;
-pub const MAX_10S_IMPULSE_PCT: f64 = 6.50;
-pub const MIN_1H_TREND_CHG_PCT: f64 = 2.00;
-pub const TOKEN_COOLDOWN_SECONDS: f64 = 21_600.0;
-pub const LOSS_QUARANTINE_SECONDS: f64 = 86_400.0;
-pub const MAX_HOLD_SECONDS: f64 = 900.0;
-pub const JITO_FRANKFURT_TIP_USD: f64 = 0.18;
-pub const DEX_LP_FEE_BPS: f64 = 30.0;
-pub const HFT_COPY_WAVE_SLIPPAGE_BPS: f64 = 18.0;
-pub const KAMINO_USDC_APY_PCT: f64 = 8.45;
-pub const JITOSOL_APY_PCT: f64 = 4.86;
-pub const WATERMARK_STEP_USD: f64 = 1_000.0;
-pub const WATERMARK_SKIM_USD: f64 = 450.0;
-pub use crate::config::DEFAULT_ARCHITECTURE as ARCHITECTURE_NAME;
-pub use crate::config::DEFAULT_JITO_BUNDLE_URL as JITO_BUNDLE_URL;
+use crate::config::DEFAULT_ARCHITECTURE as ARCHITECTURE_NAME;
+use crate::config::DEFAULT_JITO_BUNDLE_URL as JITO_BUNDLE_URL;
+use crate::config::DEFAULT_TOTAL_CAPITAL_USD as DEFAULT_INITIAL_CAPITAL_USD;
 
-pub use crate::schema::{
-    AtomicTickTelemetry as TickTelemetry, Balances, CrossChainSensor, EquityPoint, HftPosition,
-    PodMetrics, PortfolioState, PortfolioSummary, QuantScorecard, TradeEvent, WsStreamTelemetry,
-    YieldSweepBreakdown, YieldSweepState, GLOBAL_TICK_TELEMETRY,
+use crate::schema::{
+    CrossChainSensor, EquityPoint, HftPosition, PodMetrics, PortfolioState, PortfolioSummary,
+    QuantScorecard, TradeEvent, YieldSweepBreakdown, YieldSweepState, GLOBAL_TICK_TELEMETRY,
 };
 
 /// Pre-discovered Solana pool candidate cached by the background 15-second loop.
@@ -85,7 +72,6 @@ pub struct PoolTapeObservation {
 pub struct TickSyncOutcome {
     pub opened: Vec<String>,
     pub closed_or_trimmed: Vec<String>,
-    pub profit_ratchet_skimmed: bool,
     pub tick_processing_ns: u64,
     pub flush_ns: u64,
 }
@@ -93,16 +79,12 @@ pub struct TickSyncOutcome {
 /// Non-blocking single-worker Telegram trade notifier with bounded 512-message queue.
 pub struct TelegramNotifier {
     sender: SyncSender<String>,
-    pub dropped_notifications: AtomicU64,
 }
 
 impl TelegramNotifier {
     pub fn disabled() -> Self {
         let (sender, _) = sync_channel(1);
-        Self {
-            sender,
-            dropped_notifications: AtomicU64::new(0),
-        }
+        Self { sender }
     }
 
     pub fn new() -> Self {
@@ -121,21 +103,16 @@ impl TelegramNotifier {
                 }
             })
             .ok();
-        Self {
-            sender: tx,
-            dropped_notifications: AtomicU64::new(0),
-        }
+        Self { sender: tx }
     }
 
-    pub fn notify_trade_async(&self, event: &TradeEvent) {
+    fn notify_trade_async(&self, event: &TradeEvent) {
         if let Some(html) = Self::format_trade_html(event) {
-            if let Err(TrySendError::Full(_)) = self.sender.try_send(html) {
-                self.dropped_notifications.fetch_add(1, Ordering::Relaxed);
-            }
+            let _ = self.sender.try_send(html);
         }
     }
 
-    pub fn format_trade_html(event: &TradeEvent) -> Option<String> {
+    fn format_trade_html(event: &TradeEvent) -> Option<String> {
         let sym = event.symbol.as_deref().unwrap_or("SOL");
         match event.action.as_str() {
             "HFT_SLOT0_JITO_BUY" => {
@@ -200,7 +177,7 @@ pub struct HftExecutionEngine {
 
 impl HftExecutionEngine {
     pub fn new(state_path: impl Into<PathBuf>) -> Self {
-        Self::new_with_mirror(state_path, "/dev/shm/q5_portfolio_state.json")
+        Self::new_with_mirror(state_path, crate::io_uring_writer::SHM_STATE_PATH)
     }
 
     pub fn new_with_mirror(
@@ -243,13 +220,13 @@ impl HftExecutionEngine {
                 .expect("portfolio migration rejected");
             if let Ok(mut parsed) = serde_json::from_value::<PortfolioState>(value) {
                 if parsed.version.is_empty() {
-                    parsed.version = "1.0".to_string();
+                    parsed.version = crate::config::DEFAULT_VERSION.to_string();
                 }
                 if parsed.architecture.is_empty() {
                     parsed.architecture = ARCHITECTURE_NAME.to_string();
                 }
                 if parsed.mode.is_empty() {
-                    parsed.mode = "PAPER".to_string();
+                    parsed.mode = crate::config::DEFAULT_MODE.to_string();
                 }
                 if parsed.balances.last_ratchet_watermark_usd <= 0.0 {
                     parsed.balances.last_ratchet_watermark_usd = DEFAULT_INITIAL_CAPITAL_USD;
@@ -266,14 +243,10 @@ impl HftExecutionEngine {
         PortfolioState::default()
     }
 
-    pub fn load_equity_history(history_path: &Path) -> Vec<EquityPoint> {
+    fn load_equity_history(history_path: &Path) -> Vec<EquityPoint> {
         if let Ok(raw) = std::fs::read_to_string(history_path) {
-            if let Ok(mut points) = serde_json::from_str::<Vec<EquityPoint>>(&raw) {
-                if points.len() > 1440 {
-                    let drop_n = points.len() - 1440;
-                    points.drain(0..drop_n);
-                }
-                return points;
+            if let Ok(points) = serde_json::from_str::<Vec<EquityPoint>>(&raw) {
+                return crate::schema::equity_history_points(&points);
             }
         }
         Vec::new()
@@ -385,7 +358,7 @@ impl HftExecutionEngine {
                 let sl_in = if pos.stop_loss_px_usd > 0.0 {
                     pos.stop_loss_px_usd
                 } else {
-                    entry_px * 0.962
+                    entry_px * (1.0 + crate::config::HARD_STOP_LOSS_PCT)
                 };
                 let liq_in = if pos.liquidity_usd > 0.0 {
                     pos.liquidity_usd
@@ -539,7 +512,7 @@ impl HftExecutionEngine {
                 if liq < MIN_POOL_LIQUIDITY_USD {
                     continue;
                 }
-                if obs.m5_buys < MIN_5M_BUYS_COUNT
+                if obs.m5_buys < f64::from(MIN_5M_BUYS_COUNT)
                     || obs.m5_bs_ratio < MIN_1M_BUY_SELL_RATIO
                     || !(MIN_10S_IMPULSE_PCT..=MAX_10S_IMPULSE_PCT).contains(&obs.m5_chg_pct)
                     || obs.h1_chg_pct < MIN_1H_TREND_CHG_PCT
@@ -668,13 +641,11 @@ impl HftExecutionEngine {
             DEFAULT_INITIAL_CAPITAL_USD
         };
 
-        let mut skimmed = false;
         if total_equity >= watermark + WATERMARK_STEP_USD && idle_before >= WATERMARK_SKIM_USD {
             state.balances.hft_cash_usd = round2(idle_before - WATERMARK_SKIM_USD);
             state.balances.profit_reserve_usd =
                 round2(state.balances.profit_reserve_usd + WATERMARK_SKIM_USD);
             state.balances.last_ratchet_watermark_usd = watermark + WATERMARK_STEP_USD;
-            skimmed = true;
             pending_events.push(TradeEvent {
                 timestamp: String::new(),
                 mode: state.mode.clone(),
@@ -737,13 +708,12 @@ impl HftExecutionEngine {
         TickSyncOutcome {
             opened,
             closed_or_trimmed,
-            profit_ratchet_skimmed: skimmed,
             tick_processing_ns,
             flush_ns,
         }
     }
 
-    pub fn maybe_record_equity_point(&self, now_epoch: f64) {
+    fn maybe_record_equity_point(&self, now_epoch: f64) {
         let (equity, net_pnl) = {
             let st = self.state.read().expect("state lock poisoned");
             let upnl: f64 = round2(
@@ -789,7 +759,7 @@ impl HftExecutionEngine {
         }
     }
 
-    pub fn save_state(&self) -> Result<u64, String> {
+    fn save_state(&self) -> Result<u64, String> {
         let _publication = self
             .publication_lock
             .lock()
@@ -801,7 +771,7 @@ impl HftExecutionEngine {
             st.ws_stream_telemetry.ema_tick_processing_ns =
                 Some(GLOBAL_TICK_TELEMETRY.ema_tick_processing_ns());
             st.ws_stream_telemetry.io_uring_flush_ns =
-                Some(GLOBAL_TICK_TELEMETRY.last_io_uring_flush_ns());
+                Some(GLOBAL_TICK_TELEMETRY.io_uring_flush_ns());
             serde_json::to_vec(&*st).map_err(|e| e.to_string())?
         };
         if let Some(parent) = self.state_path.parent() {
@@ -843,7 +813,7 @@ impl HftExecutionEngine {
     }
 }
 
-pub fn build_portfolio_summary(
+fn build_portfolio_summary(
     state: &PortfolioState,
     equity_history: Vec<EquityPoint>,
 ) -> PortfolioSummary {
@@ -865,7 +835,7 @@ pub fn build_portfolio_summary(
         telemetry.ema_tick_processing_ns = Some(GLOBAL_TICK_TELEMETRY.ema_tick_processing_ns());
     }
     if telemetry.io_uring_flush_ns.is_none() {
-        telemetry.io_uring_flush_ns = Some(GLOBAL_TICK_TELEMETRY.last_io_uring_flush_ns());
+        telemetry.io_uring_flush_ns = Some(GLOBAL_TICK_TELEMETRY.io_uring_flush_ns());
     }
 
     let mut scorecard = QuantScorecard::default();
@@ -955,7 +925,7 @@ pub fn build_portfolio_summary(
     }
 }
 
-pub fn compute_all_pod_metrics(
+fn compute_all_pod_metrics(
     state: &PortfolioState,
     positions: &[HftPosition],
     hft_upnl: f64,
@@ -1042,59 +1012,6 @@ pub fn compute_all_pod_metrics(
     pods
 }
 
-#[inline]
-pub fn now_epoch_seconds() -> f64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs_f64())
-        .unwrap_or(0.0)
-}
-
-pub fn format_utc_iso(epoch_secs: f64) -> String {
-    let secs = (epoch_secs.max(0.0) as u64) as i64;
-    let days = secs.div_euclid(86_400);
-    let rem = secs.rem_euclid(86_400);
-    let hour = rem / 3600;
-    let min = (rem % 3600) / 60;
-    let sec = rem % 60;
-
-    // Howard Hinnant civil_from_days algorithm
-    let z = days + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = (z - era * 146_097) as u64;
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
-    let y = (yoe as i64) + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = if m <= 2 { y + 1 } else { y };
-    format!("{year:04}-{m:02}-{d:02}T{hour:02}:{min:02}:{sec:02}Z")
-}
-
-pub fn load_dotenv_map() -> HashMap<String, String> {
-    let mut out = HashMap::new();
-    for path in [
-        "/opt/defi-copy-trader/.env",
-        "/home/seed/defi-copy-trader/.env",
-        ".env",
-    ] {
-        if let Ok(content) = std::fs::read_to_string(path) {
-            for raw_line in content.lines() {
-                let line = raw_line.trim();
-                if line.is_empty() || line.starts_with('#') {
-                    continue;
-                }
-                if let Some((k, v)) = line.split_once('=') {
-                    let clean_v = v.trim().trim_matches('"').trim_matches('\'').to_string();
-                    out.insert(k.trim().to_string(), clean_v);
-                }
-            }
-        }
-    }
-    out
-}
-
 fn load_telegram_credentials() -> (String, String) {
     let env_map = load_dotenv_map();
     let token = std::env::var("TELEGRAM_BOT_TOKEN")
@@ -1127,21 +1044,6 @@ fn send_telegram_http(token: &str, chat_id: &str, html_text: &str) -> Result<(),
         .send_string(&body.to_string())
         .map(|_| ())
         .map_err(|e| e.to_string())
-}
-
-#[inline]
-fn round1(x: f64) -> f64 {
-    (x * 10.0).round() / 10.0
-}
-
-#[inline]
-fn round2(x: f64) -> f64 {
-    (x * 100.0).round() / 100.0
-}
-
-#[inline]
-fn round4(x: f64) -> f64 {
-    (x * 10_000.0).round() / 10_000.0
 }
 
 #[cfg(test)]

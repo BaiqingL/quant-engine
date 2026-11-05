@@ -1,14 +1,13 @@
 //! Processed-Commitment Solana On-Chain Pool Vault Oracle (`oracle.rs`):
-//!   - Pure-Rust `b58encode` & `b58decode_32` for 32-byte Solana public keys.
+//!   - Pure-Rust `b58encode` for Solana public keys.
 //!   - `BoundedFifoCache`: 512-entry FIFO cache where updating an existing key does not extend lifetime.
 //!   - `SolanaOnChainOracle`: Calls Helius Frankfurt `getMultipleAccounts` (`commitment: "processed"`)
 //!     via `ureq` and decodes `PumpSwap (301B)`, `Raydium CPMM (637B)`, and `Orca Whirlpool (653B)`
 //!     via `crate::solana_oracle::{decode_pool, token, price}`, maintaining the 5-minute rolling
 //!     reserve & swap delta tape.
 
-use crate::engine::{
-    load_dotenv_map, now_epoch_seconds, DiscoveredTokenCandidate, PoolTapeObservation,
-};
+use crate::engine::{DiscoveredTokenCandidate, PoolTapeObservation};
+use crate::util::{load_dotenv_map, now_epoch_seconds};
 use base64::engine::general_purpose::STANDARD as BASE64_STD;
 use base64::Engine;
 use serde_json::{json, Value};
@@ -18,16 +17,16 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, RwLock};
 use std::time::{Duration, Instant};
 
-pub const B58_ALPHABET: &[u8; 58] = b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+const B58_ALPHABET: &[u8; 58] = b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
 
 pub const WSOL_MINT: &str = "So11111111111111111111111111111111111111112";
 pub const USDC_MINT: &str = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
 pub const SPL_TOKEN_PROGRAM: &str = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA";
 pub const TOKEN_2022_PROGRAM: &str = "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb";
 
-pub const PUMPSWAP_PROGRAM: &str = "pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA";
-pub const RAYDIUM_CPMM_PROGRAM: &str = "CPMMoo8L3F4NbTegBCKVNunggL7H1ZpdTHKxQB5qKP1C";
-pub const ORCA_WHIRLPOOL_PROGRAM: &str = "whirLbMiicVdio4qvUfM5KAg6Ct8VwpYzGff3uctyCc";
+const PUMPSWAP_PROGRAM: &str = "pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA";
+const RAYDIUM_CPMM_PROGRAM: &str = "CPMMoo8L3F4NbTegBCKVNunggL7H1ZpdTHKxQB5qKP1C";
+const ORCA_WHIRLPOOL_PROGRAM: &str = "whirLbMiicVdio4qvUfM5KAg6Ct8VwpYzGff3uctyCc";
 pub const DEFAULT_SOLANA_PUBLICNODE_RPC_URL: &str = "https://solana-rpc.publicnode.com";
 
 /// Encodes arbitrary bytes into Bitcoin/Solana Base58 (`123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz`).
@@ -60,7 +59,8 @@ pub fn b58encode(raw_bytes: &[u8]) -> String {
 }
 
 /// Decodes a Base58 string into raw bytes.
-pub fn b58decode(input: &str) -> Result<Vec<u8>, String> {
+#[cfg(test)]
+fn b58decode(input: &str) -> Result<Vec<u8>, String> {
     let bytes = input.trim().as_bytes();
     if bytes.is_empty() {
         return Ok(Vec::new());
@@ -92,7 +92,8 @@ pub fn b58decode(input: &str) -> Result<Vec<u8>, String> {
 }
 
 /// Decodes a Base58-encoded 32-byte Solana public key into `[u8; 32]`.
-pub fn b58decode_32(input: &str) -> Result<[u8; 32], String> {
+#[cfg(test)]
+fn b58decode_32(input: &str) -> Result<[u8; 32], String> {
     let decoded = b58decode(input)?;
     if decoded.len() != 32 {
         return Err(format!(
@@ -153,12 +154,9 @@ impl<K: Eq + Hash + Clone, V> BoundedFifoCache<K, V> {
         removed
     }
 
-    pub fn len(&self) -> usize {
+    #[cfg(test)]
+    fn len(&self) -> usize {
         self.map.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.map.is_empty()
     }
 }
 
@@ -247,7 +245,7 @@ impl SolanaOnChainOracle {
     }
 
     #[inline]
-    pub fn pool_kind_from_owner(owner: &str) -> Option<i32> {
+    fn pool_kind_from_owner(owner: &str) -> Option<i32> {
         match owner {
             PUMPSWAP_PROGRAM => Some(1),
             RAYDIUM_CPMM_PROGRAM => Some(2),
@@ -257,7 +255,7 @@ impl SolanaOnChainOracle {
     }
 
     #[inline]
-    pub fn token_owner_code(owner: &str) -> i32 {
+    fn token_owner_code(owner: &str) -> i32 {
         match owner {
             SPL_TOKEN_PROGRAM => 1,
             TOKEN_2022_PROGRAM => 2,
@@ -295,11 +293,7 @@ impl SolanaOnChainOracle {
         Ok((owner, raw))
     }
 
-    pub fn rpc_snapshot(
-        &self,
-        pubkeys: &[String],
-        min_slot: u64,
-    ) -> Result<(u64, Vec<Value>), String> {
+    fn rpc_snapshot(&self, pubkeys: &[String], min_slot: u64) -> Result<(u64, Vec<Value>), String> {
         if pubkeys.is_empty() || pubkeys.len() > 100 {
             return Err("snapshot requires 1..=100 accounts".to_string());
         }
@@ -355,7 +349,7 @@ impl SolanaOnChainOracle {
         Ok((slot, values))
     }
 
-    pub fn discover_pool_vault_metadata(&self, items: &[DiscoveredTokenCandidate]) {
+    fn discover_pool_vault_metadata(&self, items: &[DiscoveredTokenCandidate]) {
         for chunk in items.chunks(24) {
             let pool_keys: Vec<String> = chunk.iter().map(|c| c.pool_address.clone()).collect();
             let (_, accounts) = match self.rpc_snapshot(&pool_keys, 0) {
@@ -451,7 +445,7 @@ impl SolanaOnChainOracle {
     }
 
     ///Evaluates a single pool + vault observation against the 5-minute (`300.0s`) rolling reserve & swap delta tape.
-    pub fn record_pool_observation(
+    fn record_pool_observation(
         &self,
         input: PoolObservationInput<'_>,
     ) -> Result<PoolTapeObservation, String> {

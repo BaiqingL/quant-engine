@@ -1,12 +1,2 @@
-import type { HftPosition, PortfolioSummary, TabName, TradeEvent, WsStreamTelemetry } from './types.js';
-export declare function showTab(name: TabName, btn?: HTMLElement | null): void;
-export declare function isHftEntry(action?: string | null): boolean;
-export declare function renderHftPositions(hfts: HftPosition[]): string;
-export declare function renderHftHistory(hftTrades: TradeEvent[]): string;
-export declare function formatLatencyTelemetry(telemetry?: WsStreamTelemetry, rttOverrideMs?: number | null): string;
+import type { PortfolioSummary } from './types.js';
 export declare function applySnapshot(d: PortfolioSummary): void;
-export declare function connectDashboard(): void;
-export declare function refresh(): Promise<void>;
-export declare function logout(): Promise<void>;
-export declare function doLogin(e: Event): Promise<void>;
-export declare function initDashboard(): void;

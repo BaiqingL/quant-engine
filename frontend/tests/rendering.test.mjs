@@ -5,8 +5,8 @@ import { renderChart, handleChartPointer } from '../dist/chart.js';
 import { applySnapshot } from '../dist/app.js';
 
 test('untrusted trade reasons and timestamps remain text in HTML and SVG', () => {
-  const malicious = '<img src=x onerror=alert(1)>';
-  assert.equal(escapeHtml(malicious), '&lt;img src=x onerror=alert(1)&gt;');
+  const malicious = '<svg/>';
+  assert.equal(escapeHtml(malicious), '&lt;svg/&gt;');
   const elements = new Map();
   for (const id of ['chart-box', 'chart-tooltip', 'chart-crosshair', 'chart-dot-eq',
     'chart-dot-benchmark', 'trades-tbody']) {
@@ -26,14 +26,15 @@ test('untrusted trade reasons and timestamps remain text in HTML and SVG', () =>
     }));
     renderChart(history);
     handleChartPointer(100);
-    assert(!elements.get('chart-box').innerHTML.includes('<img'));
-    assert(!elements.get('chart-tooltip').innerHTML.includes('<img'));
+    assert(elements.get('chart-box').innerHTML.includes('&lt;svg/&gt;'));
+    assert(!elements.get('chart-box').innerHTML.includes(malicious));
+    assert(!elements.get('chart-tooltip').innerHTML.includes(malicious));
     applySnapshot({
       trade_log: [{ engine: 'HFT_ENGINE', action: 'EXIT', reason: malicious }],
       equity_history: history,
     });
-    assert(elements.get('trades-tbody').innerHTML.includes('&lt;img'));
-    assert(!elements.get('trades-tbody').innerHTML.includes('<img'));
+    assert(elements.get('trades-tbody').innerHTML.includes('&lt;svg/&gt;'));
+    assert(!elements.get('trades-tbody').innerHTML.includes(malicious));
   } finally {
     delete globalThis.document;
   }

@@ -6,31 +6,26 @@
 //!   `freezeAuthority == None`, and RugCheck summary with a bounded 512-entry FIFO cache.
 
 use crate::config::AppConfig;
-use crate::engine::{format_utc_iso, load_dotenv_map, now_epoch_seconds, DiscoveredTokenCandidate};
+use crate::engine::DiscoveredTokenCandidate;
 use crate::oracle::{
     b58encode, BoundedFifoCache, DEFAULT_SOLANA_PUBLICNODE_RPC_URL, SPL_TOKEN_PROGRAM,
     TOKEN_2022_PROGRAM,
 };
+use crate::util::load_dotenv_map;
+use crate::util::parse_f64;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::sync::RwLock;
 use std::time::Duration;
 
-pub const GECKOTERMINAL_BASE: &str = "https://api.geckoterminal.com/api/v2";
-pub const RUGCHECK_SUMMARY_URL_TEMPLATE: &str =
+const GECKOTERMINAL_BASE: &str = "https://api.geckoterminal.com/api/v2";
+const RUGCHECK_SUMMARY_URL_TEMPLATE: &str =
     "https://api.rugcheck.xyz/v1/tokens/{mint}/report/summary";
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct DexMarketsDiscovery {
     pub solana_breakout_tokens: Vec<DiscoveredTokenCandidate>,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
-pub struct FullDiscoveryReport {
-    pub generated_at: String,
-    pub architecture: String,
-    pub dex_markets: DexMarketsDiscovery,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -64,7 +59,7 @@ impl AutoDiscoveryEngine {
         }
     }
 
-    pub fn build_solana_pool_urls(&self) -> Vec<String> {
+    fn build_solana_pool_urls(&self) -> Vec<String> {
         let root = format!("{}/networks/solana", self.base_url.trim_end_matches('/'));
         let mut urls = Vec::with_capacity(7);
         for window in ["5m", "1h", "6h"] {
@@ -100,7 +95,7 @@ impl AutoDiscoveryEngine {
     }
 
     /// Parses and filters GeckoTerminal pool JSON pages into sorted `DiscoveredTokenCandidate` items.
-    pub fn parse_pool_pages(&self, pages: &[Vec<Value>]) -> Vec<DiscoveredTokenCandidate> {
+    fn parse_pool_pages(&self, pages: &[Vec<Value>]) -> Vec<DiscoveredTokenCandidate> {
         let mut seen = HashSet::new();
         let mut pools = Vec::new();
         let min_liq = self.config.hft.min_pool_liquidity_usd;
@@ -203,14 +198,6 @@ impl AutoDiscoveryEngine {
             solana_breakout_tokens: self.parse_pool_pages(&pages),
         }
     }
-
-    pub fn run_full_discovery(&self) -> FullDiscoveryReport {
-        FullDiscoveryReport {
-            generated_at: format_utc_iso(now_epoch_seconds()),
-            architecture: self.config.architecture.clone(),
-            dex_markets: self.discover_dex_tokens_and_wallets(),
-        }
-    }
 }
 
 impl Default for AutoDiscoveryEngine {
@@ -261,7 +248,7 @@ impl ContractSecurityShield {
     /// Decodes binary SPL Token (`Tokenkeg...`) or Token-2022 (`TokenzQd...`) mint layout (82+ bytes)
     /// to extract `mintAuthority` (`COption<Pubkey>` at `0..36`), `freezeAuthority` (`COption<Pubkey>` at `46..82`),
     /// and verify Token-2022 TLV extensions (rejecting `TransferFeeConfig`).
-    pub fn decode_binary_mint_authorities(
+    fn decode_binary_mint_authorities(
         owner: &str,
         raw: &[u8],
     ) -> Result<(Option<String>, Option<String>), String> {
@@ -370,10 +357,7 @@ impl ContractSecurityShield {
         Self::parse_rugcheck_json(&rc, &mut danger_risks)
     }
 
-    pub fn parse_rugcheck_json(
-        rc: &Value,
-        danger_risks: &mut Vec<String>,
-    ) -> (i64, f64, Vec<String>) {
+    fn parse_rugcheck_json(rc: &Value, danger_risks: &mut Vec<String>) -> (i64, f64, Vec<String>) {
         if !rc.get("risks").is_some_and(Value::is_array) {
             danger_risks.push("Invalid RugCheck response".to_string());
         }
@@ -409,7 +393,7 @@ impl ContractSecurityShield {
         (score, lp_locked, danger_risks.clone())
     }
 
-    pub fn build_verdict(
+    fn build_verdict(
         mint_address: &str,
         mint_auth: Option<String>,
         freeze_auth: Option<String>,
@@ -500,36 +484,11 @@ impl ContractSecurityShield {
         }
         verdict
     }
-
-    pub fn verify_token(&self, chain: &str, token_address: &str) -> TokenSecurityVerdict {
-        if chain.eq_ignore_ascii_case("solana") {
-            self.verify_solana_token(token_address)
-        } else {
-            TokenSecurityVerdict {
-                chain: chain.to_string(),
-                token_address: token_address.to_string(),
-                is_safe: false,
-                mint_authority: None,
-                freeze_authority: None,
-                rugcheck_normalised_score: 999,
-                lp_locked_pct: 0.0,
-                verdict: "Only Solana is supported".to_string(),
-            }
-        }
-    }
 }
 
 impl Default for ContractSecurityShield {
     fn default() -> Self {
         Self::new(None)
-    }
-}
-
-fn parse_f64(v: Option<&Value>) -> f64 {
-    match v {
-        Some(Value::Number(n)) => n.as_f64().unwrap_or(0.0),
-        Some(Value::String(s)) => s.parse::<f64>().unwrap_or(0.0),
-        _ => 0.0,
     }
 }
 

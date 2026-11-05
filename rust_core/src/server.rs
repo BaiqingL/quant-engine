@@ -9,9 +9,9 @@
 //!     and `/metrics` & `/sleeves/api/metrics` (Prometheus metrics including
 //!     `q5_rust_tick_processing_ns` and `q5_io_uring_flush_ns`).
 
-use crate::engine::{
-    load_dotenv_map, now_epoch_seconds, HftExecutionEngine, PortfolioSummary, GLOBAL_TICK_TELEMETRY,
-};
+use crate::engine::HftExecutionEngine;
+use crate::schema::{PortfolioSummary, GLOBAL_TICK_TELEMETRY};
+use crate::util::{load_dotenv_map, now_epoch_seconds};
 use base64::{
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
     Engine,
@@ -30,11 +30,11 @@ use std::time::{Duration, Instant};
 
 type HmacSha256 = Hmac<Sha256>;
 
-pub const COOKIE_NAME: &str = "q5_session";
-pub const DEFAULT_CREDENTIALS_PATH: &str = "/opt/defi-copy-trader/.dashboard_credentials";
-pub const DEFAULT_SESSION_TTL_SECONDS: u64 = 86_400 * 7;
-pub const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
-pub const MAX_LOGIN_BYTES: usize = 8192;
+const COOKIE_NAME: &str = "q5_session";
+const DEFAULT_CREDENTIALS_PATH: &str = "/opt/defi-copy-trader/.dashboard_credentials";
+const DEFAULT_SESSION_TTL_SECONDS: u64 = 86_400 * 7;
+const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+const MAX_LOGIN_BYTES: usize = 8192;
 
 const FALLBACK_INDEX_HTML: &str = include_str!("../../frontend/index.html");
 const FALLBACK_LOGIN_HTML: &str = include_str!("../../frontend/login.html");
@@ -53,7 +53,7 @@ impl AuthManager {
         }
     }
 
-    pub fn load_credentials(&self) -> (String, String) {
+    fn load_credentials(&self) -> (String, String) {
         let env_map = load_dotenv_map();
         let mut username = std::env::var("DASHBOARD_USERNAME")
             .ok()
@@ -111,14 +111,14 @@ impl AuthManager {
         hasher.finalize().into()
     }
 
-    pub fn verify_credentials(&self, username: &str, password: &str) -> bool {
+    fn verify_credentials(&self, username: &str, password: &str) -> bool {
         let (expected_u, expected_p) = self.load_credentials();
         !expected_p.is_empty()
             && constant_time_eq(username.as_bytes(), expected_u.as_bytes())
             && constant_time_eq(password.as_bytes(), expected_p.as_bytes())
     }
 
-    pub fn create_session_token(&self, username: &str) -> String {
+    fn create_session_token(&self, username: &str) -> String {
         let iat = now_epoch_seconds() as u64;
         let exp = iat + self.session_ttl_seconds;
         let payload = serde_json::json!({
@@ -126,12 +126,12 @@ impl AuthManager {
             "iat": iat,
             "exp": exp,
         });
-        let payload_b64 = base64url_encode_nopad(payload.to_string().as_bytes());
+        let payload_b64 = URL_SAFE_NO_PAD.encode(payload.to_string().as_bytes());
         let sig_hex = self.sign_hex(payload_b64.as_bytes());
         format!("{payload_b64}.{sig_hex}")
     }
 
-    pub fn verify_session_token(&self, token: &str) -> bool {
+    fn verify_session_token(&self, token: &str) -> bool {
         if self.load_credentials().1.is_empty() {
             return false;
         }
@@ -145,7 +145,7 @@ impl AuthManager {
         ) {
             return false;
         }
-        let Ok(raw_json) = base64url_decode(payload_b64) else {
+        let Ok(raw_json) = URL_SAFE_NO_PAD.decode(payload_b64) else {
             return false;
         };
         let Ok(val) = serde_json::from_slice::<Value>(&raw_json) else {
@@ -163,7 +163,7 @@ impl AuthManager {
         hex_encode(&mac.finalize().into_bytes())
     }
 
-    pub fn is_authenticated(&self, headers: &HashMap<String, String>) -> bool {
+    fn is_authenticated(&self, headers: &HashMap<String, String>) -> bool {
         if let Some(cookie_hdr) = headers.get("cookie") {
             for part in cookie_hdr.split(';') {
                 if let Some((k, v)) = part.trim().split_once('=') {
@@ -179,7 +179,7 @@ impl AuthManager {
                 .get(..6)
                 .is_some_and(|prefix| prefix.eq_ignore_ascii_case("basic "))
             {
-                if let Ok(decoded) = base64_std_decode(trimmed[6..].trim()) {
+                if let Ok(decoded) = STANDARD.decode(trimmed[6..].trim()) {
                     if let Ok(creds) = String::from_utf8(decoded) {
                         if let Some((u, p)) = creds.split_once(':') {
                             if self.verify_credentials(u, p) {
@@ -193,14 +193,14 @@ impl AuthManager {
         false
     }
 
-    pub fn build_session_cookie(&self, token: &str) -> String {
+    fn build_session_cookie(&self, token: &str) -> String {
         format!(
             "{COOKIE_NAME}={token}; Path=/; Max-Age={}; HttpOnly; SameSite=Lax",
             self.session_ttl_seconds
         )
     }
 
-    pub fn build_clear_cookie(&self) -> String {
+    fn build_clear_cookie(&self) -> String {
         format!("{COOKIE_NAME}=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax")
     }
 }
@@ -212,7 +212,7 @@ impl Default for AuthManager {
 }
 
 /// Builds RFC 6455 server-to-client unmasked WebSocket frame.
-pub fn ws_frame(payload: &[u8], opcode: u8) -> Vec<u8> {
+fn ws_frame(payload: &[u8], opcode: u8) -> Vec<u8> {
     let size = payload.len();
     let mut out = Vec::with_capacity(size + 10);
     out.push(0x80 | (opcode & 0x0F));
@@ -233,7 +233,7 @@ pub fn ws_frame(payload: &[u8], opcode: u8) -> Vec<u8> {
 pub struct ProtocolError(pub &'static str);
 
 /// Incremental masked client control frame parser (RFC 6455 Ping/Pong/Close).
-pub fn pop_control(buffer: &mut Vec<u8>) -> Result<Option<(u8, Vec<u8>)>, ProtocolError> {
+fn pop_control(buffer: &mut Vec<u8>) -> Result<Option<(u8, Vec<u8>)>, ProtocolError> {
     if buffer.len() < 2 {
         return Ok(None);
     }
@@ -281,7 +281,7 @@ pub fn pop_control(buffer: &mut Vec<u8>) -> Result<Option<(u8, Vec<u8>)>, Protoc
 }
 
 /// Generates Prometheus metrics text including `q5_rust_tick_processing_ns` and `q5_io_uring_flush_ns`.
-pub fn generate_prometheus_metrics(summary: &PortfolioSummary) -> String {
+fn generate_prometheus_metrics(summary: &PortfolioSummary) -> String {
     let mut lines: Vec<String> = Vec::with_capacity(96);
     let mut add_metric = |name: &str, help: &str, mtype: &str, samples: Vec<String>| {
         if samples.is_empty() {
@@ -475,7 +475,7 @@ pub fn generate_prometheus_metrics(summary: &PortfolioSummary) -> String {
         .unwrap_or_else(|| GLOBAL_TICK_TELEMETRY.last_tick_processing_ns());
     let flush_ns = ws
         .io_uring_flush_ns
-        .unwrap_or_else(|| GLOBAL_TICK_TELEMETRY.last_io_uring_flush_ns());
+        .unwrap_or_else(|| GLOBAL_TICK_TELEMETRY.io_uring_flush_ns());
     add_metric(
         "q5_rust_tick_processing_ns",
         "Server-side Rust HFT tick decision processing latency in nanoseconds",
@@ -550,7 +550,7 @@ impl DashboardServer {
         self.serve_listener(listener)
     }
 
-    pub fn serve_listener(self: &Arc<Self>, listener: TcpListener) -> std::io::Result<()> {
+    fn serve_listener(self: &Arc<Self>, listener: TcpListener) -> std::io::Result<()> {
         for incoming in listener.incoming() {
             if self.stop_flag.load(Ordering::Relaxed) {
                 break;
@@ -904,7 +904,8 @@ impl DashboardServer {
             .get("sec-websocket-key")
             .cloned()
             .unwrap_or_default();
-        let valid_key = base64_std_decode(key.trim())
+        let valid_key = STANDARD
+            .decode(key.trim())
             .map(|b| b.len() == 16)
             .unwrap_or(false);
         let upgrade_ok = headers
@@ -947,7 +948,7 @@ impl DashboardServer {
         let mut sha1 = Sha1::new();
         sha1.update(key.trim().as_bytes());
         sha1.update(WS_GUID.as_bytes());
-        let accept = base64_std_encode(&sha1.finalize());
+        let accept = STANDARD.encode(sha1.finalize());
 
         let handshake = format!(
             "HTTP/1.1 101 Switching Protocols\r\n\
@@ -1165,22 +1166,6 @@ fn hex_encode(bytes: &[u8]) -> String {
         out.push(HEX[(b & 0x0F) as usize] as char);
     }
     out
-}
-
-fn base64_std_encode(data: &[u8]) -> String {
-    STANDARD.encode(data)
-}
-
-fn base64url_encode_nopad(data: &[u8]) -> String {
-    URL_SAFE_NO_PAD.encode(data)
-}
-
-fn base64_std_decode(input: &str) -> Result<Vec<u8>, base64::DecodeError> {
-    STANDARD.decode(input.trim())
-}
-
-fn base64url_decode(input: &str) -> Result<Vec<u8>, base64::DecodeError> {
-    URL_SAFE_NO_PAD.decode(input.trim())
 }
 
 #[cfg(test)]

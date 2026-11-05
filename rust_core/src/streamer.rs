@@ -8,10 +8,10 @@
 //!   3. Background 15-second Solana pool discovery & security pre-caching loop so the WebSocket push path
 //!      has zero discovery/security latency.
 
-use crate::engine::{
-    format_utc_iso, load_dotenv_map, now_epoch_seconds, DiscoveredTokenCandidate,
-    HftExecutionEngine, GLOBAL_TICK_TELEMETRY,
-};
+use crate::engine::{DiscoveredTokenCandidate, HftExecutionEngine};
+use crate::schema::GLOBAL_TICK_TELEMETRY;
+use crate::util::parse_f64;
+use crate::util::{format_utc_iso, load_dotenv_map, now_epoch_seconds};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::net::TcpStream;
@@ -21,11 +21,11 @@ use std::time::{Duration, Instant};
 use tungstenite::stream::MaybeTlsStream;
 use tungstenite::{connect, Message, WebSocket};
 
-pub const DEFAULT_HL_WS_URL: &str = "wss://api.hyperliquid.xyz/ws";
-pub const DEFAULT_SOLANA_PUBLICNODE_WS_URL: &str = "wss://solana-rpc.publicnode.com";
-pub const DEFAULT_SOLANA_FALLBACK_WS_URL: &str = "wss://api.mainnet-beta.solana.com";
+const DEFAULT_HL_WS_URL: &str = "wss://api.hyperliquid.xyz/ws";
+const DEFAULT_SOLANA_PUBLICNODE_WS_URL: &str = "wss://solana-rpc.publicnode.com";
+const DEFAULT_SOLANA_FALLBACK_WS_URL: &str = "wss://api.mainnet-beta.solana.com";
 
-pub const TRACKED_SOLANA_CABAL_AND_POOLS: &[&str] = &[
+const TRACKED_SOLANA_CABAL_AND_POOLS: &[&str] = &[
     "Jd97uyw9wb6PxV2jawAjS7aU6XUMHbcfn4En8xRP7Mg", // Top Cabal Rotator #1
     "F7p3dFrjRTbtRp8FRF6qHLomXbKRBzpvBLjtQcfcgmNe", // Top Cabal Rotator #2
     "MriyaNN8TMp6qRWjfr723PK7xgQK7yCt7Kg2v2PQu7X", // Top Cabal Rotator #3
@@ -54,8 +54,6 @@ pub struct MultiChainPushStreamer {
     pub latest_solana_slot: AtomicU64,
     pub last_cabal_slot: AtomicU64,
     pub sol_mid_usd: RwLock<f64>,
-    pub sol_perp_l2_obi: RwLock<f64>,
-    pub sol_perp_3s_impulse_pct: RwLock<f64>,
     pub sol_px_history: Mutex<Vec<(f64, f64)>>,
     pub started_at: Instant,
     pub stop_flag: Arc<AtomicBool>,
@@ -110,15 +108,13 @@ impl MultiChainPushStreamer {
             latest_solana_slot: AtomicU64::new(0),
             last_cabal_slot: AtomicU64::new(0),
             sol_mid_usd: RwLock::new(180.0),
-            sol_perp_l2_obi: RwLock::new(0.0),
-            sol_perp_3s_impulse_pct: RwLock::new(0.0),
             sol_px_history: Mutex::new(Vec::new()),
             started_at: Instant::now(),
             stop_flag: Arc::new(AtomicBool::new(false)),
         }
     }
 
-    pub fn set_tcp_nodelay(ws: &mut WebSocket<MaybeTlsStream<TcpStream>>) {
+    fn set_tcp_nodelay(ws: &mut WebSocket<MaybeTlsStream<TcpStream>>) {
         match ws.get_mut() {
             MaybeTlsStream::Plain(tcp) => {
                 let _ = tcp.set_nodelay(true);
@@ -132,7 +128,7 @@ impl MultiChainPushStreamer {
 
     /// Processes a Hyperliquid `l2Book` frame for `SOL`, updates `sol_perp_l2_obi` and
     /// `sol_perp_3s_impulse_pct` via `evaluate_sol_l2_sensor`, and triggers `sync_portfolio_on_tick`.
-    pub fn handle_hyperliquid_l2_msg(&self, raw_json: &str, now_epoch: f64) -> bool {
+    fn handle_hyperliquid_l2_msg(&self, raw_json: &str, now_epoch: f64) -> bool {
         let Ok(msg) = serde_json::from_str::<Value>(raw_json) else {
             return false;
         };
@@ -158,8 +154,8 @@ impl MultiChainPushStreamer {
         let mut bp = Vec::with_capacity(5);
         let mut bs = Vec::with_capacity(5);
         for b in bids_arr.iter().take(5) {
-            let px = parse_f64_field(b.get("px"));
-            let sz = parse_f64_field(b.get("sz"));
+            let px = parse_f64(b.get("px"));
+            let sz = parse_f64(b.get("sz"));
             if px > 0.0 && sz > 0.0 {
                 bp.push(px);
                 bs.push(sz);
@@ -168,8 +164,8 @@ impl MultiChainPushStreamer {
         let mut ap = Vec::with_capacity(5);
         let mut az = Vec::with_capacity(5);
         for a in asks_arr.iter().take(5) {
-            let px = parse_f64_field(a.get("px"));
-            let sz = parse_f64_field(a.get("sz"));
+            let px = parse_f64(a.get("px"));
+            let sz = parse_f64(a.get("sz"));
             if px > 0.0 && sz > 0.0 {
                 ap.push(px);
                 az.push(sz);
@@ -184,7 +180,7 @@ impl MultiChainPushStreamer {
             .and_then(Value::as_f64)
             .unwrap_or(now_epoch * 1000.0);
         let observed_epoch = observed_ms / 1000.0;
-        let sensor = crate::hft_engine::evaluate_sol_l2_sensor(&bp, &bs, &ap, &az, 0.0, 0);
+        let sensor = crate::hft_engine::evaluate_sol_l2_sensor(&bp, &bs, &ap, &az);
         if sensor.mid <= 0.0 {
             return false;
         }
@@ -192,9 +188,6 @@ impl MultiChainPushStreamer {
         self.l2_updates_received.fetch_add(1, Ordering::Relaxed);
         if let Ok(mut mid_guard) = self.sol_mid_usd.write() {
             *mid_guard = sensor.mid;
-        }
-        if let Ok(mut obi_guard) = self.sol_perp_l2_obi.write() {
-            *obi_guard = sensor.obi_5;
         }
 
         let mut impulse_3s = 0.0;
@@ -209,9 +202,6 @@ impl MultiChainPushStreamer {
                     impulse_3s = ((sensor.mid / prior.1 - 1.0) * 100.0 * 1000.0).round() / 1000.0;
                 }
             }
-        }
-        if let Ok(mut imp_guard) = self.sol_perp_3s_impulse_pct.write() {
-            *imp_guard = impulse_3s;
         }
 
         // Mirror `/dev/shm/q5_live_l2_books.json`
@@ -236,7 +226,7 @@ impl MultiChainPushStreamer {
 
     /// Processes a Helius Frankfurt / Solana `slotNotification` or `logsNotification` frame,
     /// immediately refreshing `SolanaOnChainOracle` and triggering `HftExecutionEngine::sync_portfolio_on_tick`.
-    pub fn handle_solana_ws_msg(&self, raw_json: &str, now_epoch: f64) -> bool {
+    fn handle_solana_ws_msg(&self, raw_json: &str, now_epoch: f64) -> bool {
         let Ok(msg) = serde_json::from_str::<Value>(raw_json) else {
             return false;
         };
@@ -277,7 +267,7 @@ impl MultiChainPushStreamer {
         }
     }
 
-    pub fn refresh_oracle_and_sync(&self, now_epoch: f64) {
+    fn refresh_oracle_and_sync(&self, now_epoch: f64) {
         let mut items: Vec<DiscoveredTokenCandidate> = self
             .engine
             .candidates
@@ -320,7 +310,7 @@ impl MultiChainPushStreamer {
         self.engine.sync_portfolio_on_tick(now_epoch);
     }
 
-    pub fn refresh_ws_telemetry(&self, now_epoch: f64) {
+    fn refresh_ws_telemetry(&self, now_epoch: f64) {
         let elapsed = self.started_at.elapsed().as_secs_f64().max(1.0);
         let l2_cnt = self.l2_updates_received.load(Ordering::Relaxed);
         let sol_cnt = self.solana_slot_events.load(Ordering::Relaxed);
@@ -352,14 +342,14 @@ impl MultiChainPushStreamer {
             st.ws_stream_telemetry.last_tick_processing_ns =
                 Some(GLOBAL_TICK_TELEMETRY.last_tick_processing_ns());
             st.ws_stream_telemetry.io_uring_flush_ns =
-                Some(GLOBAL_TICK_TELEMETRY.last_io_uring_flush_ns());
+                Some(GLOBAL_TICK_TELEMETRY.io_uring_flush_ns());
             st.ws_stream_telemetry.network_rtt_ms = Some(rtt_ms);
         }
     }
 
     /// Background 15-second Solana pool discovery & security pre-caching loop so the
     /// WebSocket push path has zero discovery/security latency.
-    pub fn run_discovery_and_security_once(&self) {
+    fn run_discovery_and_security_once(&self) {
         let dex_markets = self.discovery.discover_dex_tokens_and_wallets();
         let pools = dex_markets.solana_breakout_tokens;
 
@@ -497,15 +487,7 @@ impl MultiChainPushStreamer {
     }
 }
 
-fn parse_f64_field(v: Option<&Value>) -> f64 {
-    match v {
-        Some(Value::Number(n)) => n.as_f64().unwrap_or(0.0),
-        Some(Value::String(s)) => s.parse::<f64>().unwrap_or(0.0),
-        _ => 0.0,
-    }
-}
-
-pub fn mask_api_key(url: &str) -> String {
+fn mask_api_key(url: &str) -> String {
     if let Some((prefix, _)) = url.split_once("?api-key=") {
         format!("{prefix}?api-key=***")
     } else {

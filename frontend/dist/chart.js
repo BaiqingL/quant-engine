@@ -30,18 +30,18 @@ export function fmtUsd(v, signed = false) {
         return '$' + s;
     return (n >= 0 ? '+$' : '-$') + s;
 }
-export function fmtTimeShort(ts) {
+function fmtTimeShort(ts) {
     if (!ts)
         return '';
     const clean = String(ts).replace('T', ' ').replace('Z', '');
     return clean.length >= 19 ? clean.slice(11, 19) : clean;
 }
-export function fmtTimeFull(ts) {
+function fmtTimeFull(ts) {
     if (!ts)
         return 'Live UTC';
     return String(ts).replace('T', ' ').replace('Z', '') + ' UTC';
 }
-export function filterHistoryByRange(hist, range) {
+function filterHistoryByRange(hist, range) {
     if (!Array.isArray(hist) || hist.length <= 2 || range === 'ALL')
         return hist || [];
     const windowSec = range === '15M' ? 900 : range === '1H' ? 3600 : 21600;
@@ -53,7 +53,7 @@ export function filterHistoryByRange(hist, range) {
         return filtered;
     return hist.slice(-Math.min(hist.length, 2));
 }
-export function buildSmoothPath(pts) {
+function buildSmoothPath(pts) {
     if (!pts.length)
         return '';
     if (pts.length === 1)
@@ -114,9 +114,6 @@ export function renderChart(fullHist) {
     const legBenchmark = document.getElementById('leg-benchmark');
     if (legBenchmark)
         legBenchmark.textContent = fmtUsd(benchmarks[benchmarks.length - 1]);
-    const legBtc = document.getElementById('leg-btc');
-    if (legBtc)
-        legBtc.textContent = fmtUsd(benchmarks[benchmarks.length - 1]);
     const all = eqs.concat(benchmarks);
     const rawMin = Math.min(...all);
     const rawMax = Math.max(...all);
@@ -146,7 +143,7 @@ export function renderChart(fullHist) {
         gridSvg += `
       <line x1="${padL}" y1="${gy}" x2="${w - padR}" y2="${gy}" stroke="#27272a" stroke-width="1" stroke-dasharray="3 3" />
       <text x="${padL - 8}" y="${Number(gy) + 3.5}" text-anchor="end" fill="#71717a" font-size="10.5" font-family="JetBrains Mono, monospace">${escapeHtml(lbl)}</text>
-      <text x="${w - padR + 8}" y="${Number(gy) + 3.5}" text-anchor="start" fill="#71717a" font-size="10.5" font-family="JetBrains Mono, monospace">${lbl}</text>
+      <text x="${w - padR + 8}" y="${Number(gy) + 3.5}" text-anchor="start" fill="#71717a" font-size="10.5" font-family="JetBrains Mono, monospace">${escapeHtml(lbl)}</text>
     `;
     }
     const xTickIndices = [];
@@ -161,19 +158,11 @@ export function renderChart(fullHist) {
         const px = ptsEq[idx].x.toFixed(1);
         const anchor = k === 0 ? 'start' : k === xTickIndices.length - 1 ? 'end' : 'middle';
         const lbl = fmtTimeShort(hist[idx].timestamp) || `#${idx + 1}`;
-        return `<text x="${px}" y="${h - 8}" text-anchor="${anchor}" fill="#71717a" font-size="10.5" font-family="JetBrains Mono, monospace">${lbl}</text>`;
+        return `<text x="${px}" y="${h - 8}" text-anchor="${anchor}" fill="#71717a" font-size="10.5" font-family="JetBrains Mono, monospace">${escapeHtml(lbl)}</text>`;
     })
         .join('');
     activeChartGeom = {
         w,
-        h,
-        padL,
-        padR,
-        padT,
-        padB,
-        plotW,
-        plotH,
-        bottomY,
         hist,
         ptsEq,
         ptsBenchmark,
@@ -301,7 +290,7 @@ export function handleChartPointer(clientX) {
     }
     tt.style.left = `${leftPx}px`;
 }
-export function hideChartPointer() {
+function hideChartPointer() {
     lastHoverClientX = null;
     const cross = document.getElementById('chart-crosshair');
     const haloEq = document.getElementById('chart-halo-eq');

@@ -2,12 +2,13 @@
 //! LMAX-Disruptor 64-byte cache-line-aligned (`#[repr(C, align(64))]`) atomic tick telemetry (`schema.rs`).
 
 use crate::config::{DEFAULT_ARCHITECTURE, DEFAULT_JITO_BUNDLE_URL, DEFAULT_TOTAL_CAPITAL_USD};
+use crate::util::{parse_f64, round1, round2};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-pub const STATE_FIELDS: &[&str] = &[
+const STATE_FIELDS: &[&str] = &[
     "version",
     "architecture",
     "mode",
@@ -24,7 +25,7 @@ pub const STATE_FIELDS: &[&str] = &[
     "ws_stream_telemetry",
 ];
 
-pub const BALANCE_FIELDS: &[&str] = &[
+const BALANCE_FIELDS: &[&str] = &[
     "hft_cash_usd",
     "hft_invested_usd",
     "sweep_cash_usd",
@@ -35,7 +36,7 @@ pub const BALANCE_FIELDS: &[&str] = &[
     "last_yield_accrual_epoch",
 ];
 
-pub const RETIRED_STATE_KEYS: &[&str] = &[
+const RETIRED_STATE_KEYS: &[&str] = &[
     "perp_positions",
     "spot_positions",
     "polymarket_positions",
@@ -46,7 +47,7 @@ pub const RETIRED_STATE_KEYS: &[&str] = &[
     "sleeve5_spot_perp_carry_positions",
 ];
 
-pub const RETIRED_INVESTED_BALANCE_KEYS: &[&str] = &[
+const RETIRED_INVESTED_BALANCE_KEYS: &[&str] = &[
     "perp_margin_used_usd",
     "spot_invested_usd",
     "polymarket_invested_usd",
@@ -54,7 +55,7 @@ pub const RETIRED_INVESTED_BALANCE_KEYS: &[&str] = &[
     "sleeve5_core_allocated_usd",
 ];
 
-pub const ALLOWED_WS_TELEMETRY_KEYS: &[&str] = &[
+const ALLOWED_WS_TELEMETRY_KEYS: &[&str] = &[
     "status",
     "endpoints",
     "solana_failover_endpoints",
@@ -93,8 +94,6 @@ pub struct AtomicTickTelemetry {
     pub last_tick_processing_ns: CacheAlignedAtomicU64,
     pub ema_tick_processing_ns: CacheAlignedAtomicU64,
     pub io_uring_flush_ns: CacheAlignedAtomicU64,
-    pub min_tick_processing_ns: CacheAlignedAtomicU64,
-    pub max_tick_processing_ns: CacheAlignedAtomicU64,
     pub total_ticks_processed: CacheAlignedAtomicU64,
 }
 
@@ -104,8 +103,6 @@ impl AtomicTickTelemetry {
             last_tick_processing_ns: CacheAlignedAtomicU64::new(0),
             ema_tick_processing_ns: CacheAlignedAtomicU64::new(0),
             io_uring_flush_ns: CacheAlignedAtomicU64::new(0),
-            min_tick_processing_ns: CacheAlignedAtomicU64::new(u64::MAX),
-            max_tick_processing_ns: CacheAlignedAtomicU64::new(0),
             total_ticks_processed: CacheAlignedAtomicU64::new(0),
         }
     }
@@ -124,31 +121,6 @@ impl AtomicTickTelemetry {
         };
         self.ema_tick_processing_ns
             .store(next_ema, Ordering::Relaxed);
-
-        let mut cur_min = self.min_tick_processing_ns.load(Ordering::Relaxed);
-        while clamped < cur_min {
-            match self.min_tick_processing_ns.compare_exchange_weak(
-                cur_min,
-                clamped,
-                Ordering::Relaxed,
-                Ordering::Relaxed,
-            ) {
-                Ok(_) => break,
-                Err(actual) => cur_min = actual,
-            }
-        }
-        let mut cur_max = self.max_tick_processing_ns.load(Ordering::Relaxed);
-        while clamped > cur_max {
-            match self.max_tick_processing_ns.compare_exchange_weak(
-                cur_max,
-                clamped,
-                Ordering::Relaxed,
-                Ordering::Relaxed,
-            ) {
-                Ok(_) => break,
-                Err(actual) => cur_max = actual,
-            }
-        }
     }
 
     #[inline]
@@ -168,11 +140,6 @@ impl AtomicTickTelemetry {
 
     #[inline]
     pub fn io_uring_flush_ns(&self) -> u64 {
-        self.io_uring_flush_ns.load(Ordering::Relaxed)
-    }
-
-    #[inline]
-    pub fn last_io_uring_flush_ns(&self) -> u64 {
         self.io_uring_flush_ns.load(Ordering::Relaxed)
     }
 
@@ -253,7 +220,7 @@ pub struct HftPosition {
 impl Default for HftPosition {
     fn default() -> Self {
         Self {
-            execution_mode: "PAPER".to_string(),
+            execution_mode: crate::config::DEFAULT_MODE.to_string(),
             execution_endpoint: DEFAULT_JITO_BUNDLE_URL.to_string(),
             strategy_id: "SOLANA_JITO_SUBSLOT_HFT_ENGINE".to_string(),
             chain: "solana".to_string(),
@@ -274,7 +241,7 @@ impl Default for HftPosition {
             target_wave_tp_px_usd: 0.0,
             stop_loss_px_usd: 0.0,
             impulse_score: 0.0,
-            max_hold_seconds: 900.0,
+            max_hold_seconds: crate::config::MAX_HOLD_SECONDS,
             hold_seconds: 0.0,
             wave_tp_triggered: false,
             opened_at_epoch: 0.0,
@@ -418,11 +385,11 @@ pub struct PortfolioState {
 
 impl Default for PortfolioState {
     fn default() -> Self {
-        let now_str = crate::engine::format_utc_iso(crate::engine::now_epoch_seconds());
+        let now_str = crate::util::format_utc_iso(crate::util::now_epoch_seconds());
         Self {
-            version: "1.0".to_string(),
+            version: crate::config::DEFAULT_VERSION.to_string(),
             architecture: DEFAULT_ARCHITECTURE.to_string(),
-            mode: "PAPER".to_string(),
+            mode: crate::config::DEFAULT_MODE.to_string(),
             created_at: Some(now_str.clone()),
             updated_at: Some(now_str),
             balances: Balances::default(),
@@ -543,14 +510,6 @@ fn is_nonempty_json_value(v: &Value) -> bool {
     }
 }
 
-fn value_as_f64(v: Option<&Value>) -> f64 {
-    match v {
-        Some(Value::Number(n)) => n.as_f64().unwrap_or(0.0),
-        Some(Value::String(s)) => s.parse::<f64>().unwrap_or(0.0),
-        _ => 0.0,
-    }
-}
-
 /// Normalizes a raw JSON portfolio snapshot in place, migrating legacy cash fields while
 /// failing closed on retired strategy positions or retired invested capital.
 pub fn normalize_portfolio_value(state: &mut Value) -> Result<(), String> {
@@ -584,7 +543,7 @@ pub fn normalize_portfolio_value(state: &mut Value) -> Result<(), String> {
     // 2. Validate retired invested capital in balances before any mutation
     if let Some(b_obj) = obj.get("balances").and_then(Value::as_object) {
         for &k in RETIRED_INVESTED_BALANCE_KEYS {
-            if value_as_f64(b_obj.get(k)) != 0.0 {
+            if parse_f64(b_obj.get(k)) != 0.0 {
                 return Err(
                     "Portfolio contains retired invested capital; reconcile it before running Solana HFT"
                         .to_string(),
@@ -607,9 +566,9 @@ pub fn normalize_portfolio_value(state: &mut Value) -> Result<(), String> {
         ] {
             let added = b
                 .remove(legacy_cash)
-                .map(|v| value_as_f64(Some(&v)))
+                .map(|v| parse_f64(Some(&v)))
                 .unwrap_or(0.0);
-            let cur = value_as_f64(b.get("hft_cash_usd"));
+            let cur = parse_f64(b.get("hft_cash_usd"));
             b.insert("hft_cash_usd".to_string(), json!(round2(cur + added)));
         }
 
@@ -696,16 +655,6 @@ pub fn equity_history_points(history: &[EquityPoint]) -> Vec<EquityPoint> {
     history[start..].to_vec()
 }
 
-#[inline]
-fn round1(x: f64) -> f64 {
-    (x * 10.0).round() / 10.0
-}
-
-#[inline]
-fn round2(x: f64) -> f64 {
-    (x * 100.0).round() / 100.0
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -713,7 +662,7 @@ mod tests {
     #[test]
     fn atomic_tick_telemetry_is_64_byte_cache_line_aligned() {
         assert_eq!(std::mem::align_of::<AtomicTickTelemetry>(), 64);
-        assert_eq!(std::mem::size_of::<AtomicTickTelemetry>(), 6 * 64);
+        assert_eq!(std::mem::size_of::<AtomicTickTelemetry>(), 4 * 64);
         assert_eq!(std::mem::align_of::<CacheAlignedAtomicU64>(), 64);
         assert_eq!(std::mem::size_of::<CacheAlignedAtomicU64>(), 64);
         let tel = AtomicTickTelemetry::new();
