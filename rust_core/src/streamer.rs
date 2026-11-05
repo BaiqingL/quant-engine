@@ -506,7 +506,7 @@ impl MultiChainPushStreamer {
             .cloned()
             .collect();
         for token in open_tokens {
-            let verdict = self.security_shield.reverify_solana_token(&token);
+            let verdict = self.security_shield.verify_solana_token(&token);
             verdicts.insert(token, verdict.is_safe);
         }
 

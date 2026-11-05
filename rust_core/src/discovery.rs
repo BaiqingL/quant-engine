@@ -523,7 +523,10 @@ impl ContractSecurityShield {
     pub fn verify_solana_token(&self, mint_address: &str) -> TokenSecurityVerdict {
         if let Ok(cache) = self.cache.read() {
             if let Some(existing) = cache.get(&mint_address.to_string()) {
-                if existing.is_safe {
+                let is_transient_err = existing.verdict.contains("unavailable")
+                    || existing.verdict.contains("RPC_VERIFY_WARNING")
+                    || existing.verdict.contains("worker failed");
+                if existing.is_safe || !is_transient_err {
                     return existing.clone();
                 }
             }
