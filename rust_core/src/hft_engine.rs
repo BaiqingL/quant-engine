@@ -150,11 +150,11 @@ pub fn evaluate_hft_slot0_entry(input: HftEntryInput) -> HftSignalDecision {
     };
     // Local sizing policy, motivated by CFMM impact and execution-cost control.
     // Symmetric constant-product reserves: y=L/2; marginal impact=(1+q/y)^2-1.
-    // Allow 28 bps to 55 bps of one-way average fill impact (56 bps to 110 bps marginal impact),
-    // capped at MAX_SINGLE_BULLET_USD ($1,250) per pool across up to 8 concurrent scalps ($7,500 / 50% max deployed).
-    let depth_scale = (pool_liquidity_usd / 180_000.0).sqrt().clamp(0.75, 2.0);
-    let impulse_scale = (price_impulse_10s_pct / 1.5).sqrt().clamp(0.75, 1.5);
-    let impact_budget = (price_impulse_10s_pct / 100.0 * 0.45).clamp(0.0056, 0.0110);
+    // Cap marginal impact at 12% of the observed impulse (at most 32 bps = 16 bps fill impact),
+    // and cap per-pool bullet at MAX_SINGLE_BULLET_USD ($140) across up to 10 concurrent scalps.
+    let depth_scale = (pool_liquidity_usd / 180_000.0).sqrt().clamp(0.75, 1.5);
+    let impulse_scale = (price_impulse_10s_pct / 1.5).sqrt().clamp(0.75, 1.4);
+    let impact_budget = (price_impulse_10s_pct / 100.0 * 0.12).min(0.0032);
     let impact_cap = pool_liquidity_usd * 0.5 * ((1.0 + impact_budget).sqrt() - 1.0);
     let desired = (base_hft_bullet_usd * cross_chain_boost * depth_scale * impulse_scale)
         .min(MAX_SINGLE_BULLET_USD);
@@ -667,7 +667,7 @@ mod tests {
             assert_eq!(d.action_code, 1);
             assert!(d.bullet_usd <= MAX_SINGLE_BULLET_USD);
             let impact = (1.0 + d.bullet_usd / (liquidity / 2.0)).powi(2) - 1.0;
-            assert!(impact <= 0.0110);
+            assert!(impact <= 0.0032);
             assert!(d.hard_scalp_sl_px < 1.0 && d.target_scalp_tp_px > 1.0);
         }
         for (price, slots, safe, impulse, expected) in [
