@@ -609,10 +609,13 @@ impl SolanaOnChainOracle {
             .map(|(_, price)| *price)
             .fold(price_c.price, f64::max);
         let peak_60s_dd_pct = (price_c.price / peak_60s - 1.0) * 100.0;
+        let is_unindexed_geyser = cand.price_change_5m_pct == 0.0;
+        let geyser_flow_confirmed =
+            !is_unindexed_geyser || (rec.events.len() >= 3 && hawkes_buy >= hawkes_sell * 1.8);
         let micro_reversal = short_drift_pct < -0.45 || peak_60s_dd_pct < -1.20;
         let m5_chg = if micro_reversal {
             short_drift_pct.min(peak_60s_dd_pct)
-        } else if rec.samples.len() >= 2 && hawkes_buy > hawkes_sell {
+        } else if rec.samples.len() >= 2 && hawkes_buy > hawkes_sell && geyser_flow_confirmed {
             drift_pct.max(short_drift_pct)
         } else if rec.samples.len() == 1
             && hawkes_sell == 0.0
