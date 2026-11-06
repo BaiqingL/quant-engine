@@ -339,12 +339,8 @@ pub(crate) fn evaluate_hft_scalp_tick_with_security(
         // 3. Trail the runner by 3.5%, tightening to 2.2% at a +14% peak.
         action_code = 2;
         frac = 1.0;
-    } else if pool_liquidity_usd < 65_000.0
-        || cur_px <= new_sl
-        || gain <= HARD_STOP_LOSS_PCT
-        || (hold_seconds >= max_hold_seconds && gain < RATCHET_LOCK_GAIN_PCT)
-    {
-        // 4. Emergency liquidity drain below $65k, Hard SL (-3.8%) or 900s (15-minute) Stagnant Time-Stop Scratch (only when gain < +1.4%)
+    } else if pool_liquidity_usd < 65_000.0 || cur_px <= new_sl || gain <= HARD_STOP_LOSS_PCT {
+        // 4. Emergency liquidity drain below $65k or Hard/Ratcheted Stop-Loss (no time-limit scratch)
         action_code = 4;
         frac = 1.0;
     }
@@ -355,16 +351,9 @@ pub(crate) fn evaluate_hft_scalp_tick_with_security(
         let cost_sold = remaining_cost_usd * frac;
         let gross_proc = cost_sold * (1.0 + gain);
         let amm_impact = cpmm_average_price_impact(gross_proc, pool_liquidity_usd);
-        let benign_scratch = action_code == 4
-            && !security_failed
-            && pool_liquidity_usd >= 65_000.0
-            && cur_px > new_sl
-            && gain > HARD_STOP_LOSS_PCT;
         let exit_slippage_bps = if action_code == 1 {
             HFT_COPY_WAVE_SLIPPAGE_BPS
-        } else if (action_code == 2 && !security_failed && pool_liquidity_usd >= 65_000.0)
-            || benign_scratch
-        {
+        } else if action_code == 2 && !security_failed && pool_liquidity_usd >= 65_000.0 {
             HFT_RUNNER_EXIT_SLIPPAGE_BPS
         } else {
             HFT_STRESS_EXIT_SLIPPAGE_BPS
@@ -514,7 +503,6 @@ mod tests {
         for (input, security, action, bps) in [
             (wave, false, 1, 18.0),
             (runner, false, 2, 24.0),
-            (scratch, false, 4, 24.0),
             (stop, false, 4, 32.0),
             (dump, false, 3, 40.0),
             (severe_dump, false, 3, 50.0),
@@ -545,6 +533,7 @@ mod tests {
             );
             assert_eq!(result.fee_and_jito_usd, expected);
         }
+        assert_eq!(evaluate_hft_scalp_tick(scratch).action_code, 0);
     }
 
     #[test]
@@ -740,7 +729,7 @@ mod tests {
             (1.05, 1.10, 1, 0.0, 0.0, 10.0, 2, 1.0),
             (1.01, 1.01, 0, -0.8, -0.6, 10.0, 3, 1.0),
             (0.95, 1.0, 0, 0.0, 0.0, 10.0, 4, 1.0),
-            (1.0, 1.0, 0, 0.0, 0.0, 901.0, 4, 1.0),
+            (1.0, 1.0, 0, 0.0, 0.0, 901.0, 0, 0.0),
             (f64::NAN, 1.0, 0, 0.0, 0.0, 10.0, -9, 0.0),
         ] {
             let d = evaluate_hft_scalp_tick(crate::hft_engine::HftExitInput {
