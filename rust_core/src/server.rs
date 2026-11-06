@@ -1,12 +1,12 @@
 //! Multi-Threaded HTTP/1.1 + RFC 6455 WebSocket Push Server (`server.rs`):
 //!   - `AuthManager`: HMAC-SHA256 `q5_session` cookie + HTTP Basic Auth reading
 //!     `/opt/defi-copy-trader/.dashboard_credentials` or env `DASHBOARD_USERNAME`/`DASHBOARD_PASSWORD`.
-//!   - Serves `/`, `/sleeves` (`frontend/index.html`), `/dist/*` and `/sleeves/dist/*`
-//!     (`frontend/dist/*.js` with `application/javascript`), `/login` & `/sleeves/login`
-//!     (`frontend/login.html`), `/api/login` & `/sleeves/api/login`, `/api/logout` &
-//!     `/sleeves/api/logout`, `/api/v5/status` & `/sleeves/api/status`, `/ws` & `/sleeves/ws`
+//!   - Serves `/` (`frontend/index.html`), `/dist/*`
+//!     (`frontend/dist/*.js` with `application/javascript`), `/login`
+//!     (`frontend/login.html`), `/api/login`, `/api/logout`,
+//!     `/api/v5/status` & `/api/status`, `/ws`
 //!     (RFC 6455 WebSocket pushing JSON frames every 250ms on state change or 1.0s tick),
-//!     and `/metrics` & `/sleeves/api/metrics` (Prometheus metrics including
+//!     and `/metrics` & `/api/metrics` (Prometheus metrics including
 //!     `q5_rust_tick_processing_ns` and `q5_io_uring_flush_ns`).
 
 use crate::engine::HftExecutionEngine;
@@ -877,7 +877,7 @@ impl DashboardServer {
         path: &str,
         headers: &HashMap<String, String>,
     ) -> std::io::Result<()> {
-        if matches!(path, "/api/login" | "/sleeves/api/login") {
+        if path == "/api/login" {
             if headers.contains_key("transfer-encoding") {
                 return write_http_response(
                     stream,
@@ -960,7 +960,7 @@ impl DashboardServer {
             }
         }
 
-        if matches!(path, "/api/logout" | "/sleeves/api/logout") {
+        if path == "/api/logout" {
             let clear = self.auth.build_clear_cookie();
             return write_http_response(
                 stream,
@@ -988,15 +988,12 @@ impl DashboardServer {
         path: &str,
         headers: &HashMap<String, String>,
     ) -> std::io::Result<()> {
-        // Static compiled TypeScript modules in `/dist/*` and `/sleeves/dist/*`
-        if let Some(rel) = path
-            .strip_prefix("/sleeves/dist/")
-            .or_else(|| path.strip_prefix("/dist/"))
-        {
+        // Static compiled TypeScript modules in `/dist/*`
+        if let Some(rel) = path.strip_prefix("/dist/") {
             return self.serve_dist_asset(&mut stream, rel);
         }
 
-        if matches!(path, "/login" | "/sleeves/login") {
+        if path == "/login" {
             let html = self.read_frontend_file("login.html", FALLBACK_LOGIN_HTML);
             return write_http_response(
                 &mut stream,
@@ -1009,10 +1006,7 @@ impl DashboardServer {
         }
 
         if !self.auth.is_authenticated(headers) {
-            if path.contains("api")
-                || path.contains("metrics")
-                || matches!(path, "/ws" | "/sleeves/ws")
-            {
+            if path.contains("api") || path.contains("metrics") || path == "/ws" {
                 return write_http_response(
                     &mut stream,
                     401,
@@ -1033,11 +1027,11 @@ impl DashboardServer {
             );
         }
 
-        if matches!(path, "/ws" | "/sleeves/ws") {
+        if path == "/ws" {
             return self.stream_websocket(stream, headers);
         }
 
-        if matches!(path, "/metrics" | "/api/metrics" | "/sleeves/api/metrics") {
+        if matches!(path, "/metrics" | "/api/metrics") {
             let summary = self.get_current_summary();
             let body = generate_prometheus_metrics(&summary);
             return write_http_response(
@@ -1050,10 +1044,7 @@ impl DashboardServer {
             );
         }
 
-        if matches!(
-            path,
-            "/api/v5/status" | "/api/status" | "/sleeves/api/status" | "/sleeves/api/v5/status"
-        ) {
+        if matches!(path, "/api/v5/status" | "/api/status") {
             let summary = self.get_current_summary();
             match serde_json::to_vec(&summary) {
                 Ok(body) => {
@@ -1575,10 +1566,10 @@ mod tests {
         let tok = server.auth.create_session_token("admin");
         let cookie = format!("q5_session={tok}");
 
-        // 1. /dist/app.js & /sleeves/dist/app.js served with application/javascript
-        for dist_path in ["/dist/app.js", "/sleeves/dist/app.js"] {
+        // 1. /dist/app.js served with application/javascript
+        {
             let mut s = TcpStream::connect(addr).unwrap();
-            write!(s, "GET {dist_path} HTTP/1.1\r\nHost: localhost\r\n\r\n").unwrap();
+            write!(s, "GET /dist/app.js HTTP/1.1\r\nHost: localhost\r\n\r\n").unwrap();
             let mut resp = String::new();
             s.read_to_string(&mut resp).unwrap();
             assert!(resp.contains("200 OK"));
@@ -1587,7 +1578,7 @@ mod tests {
         }
 
         // 2. Authenticated status and metrics endpoints
-        for status_path in ["/api/v5/status", "/sleeves/api/status"] {
+        for status_path in ["/api/v5/status", "/api/status"] {
             let mut s = TcpStream::connect(addr).unwrap();
             write!(
                 s,
@@ -1600,7 +1591,7 @@ mod tests {
             assert!(resp.contains("\"total_equity_usd\""));
         }
 
-        for metrics_path in ["/metrics", "/sleeves/api/metrics"] {
+        for metrics_path in ["/metrics", "/api/metrics"] {
             let mut s = TcpStream::connect(addr).unwrap();
             write!(
                 s,
@@ -1614,8 +1605,9 @@ mod tests {
             assert!(resp.contains("q5_io_uring_flush_ns"));
         }
 
-        // 3. RFC 6455 WebSocket push + masked Ping/Pong + Close on /ws and /sleeves/ws
-        for ws_path in ["/ws", "/sleeves/ws"] {
+        // 3. RFC 6455 WebSocket push + masked Ping/Pong + Close on /ws
+        {
+            let ws_path = "/ws";
             let mut s = TcpStream::connect(addr).unwrap();
             s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
             write!(

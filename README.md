@@ -64,7 +64,7 @@ reserve. The modeled 70/30 Kamino/JitoSOL allocation describes existing idle HFT
 cash and is never added to equity a second time. Yield and reserve fields are
 `accrued_yield_usd` and `profit_reserve_usd`; breakdown keys do not embed APYs.
 
-HTTP status and `/ws` / `/sleeves/ws` share one summary: balances, HFT positions,
+HTTP status and `/ws` share one summary: balances, HFT positions,
 pod metrics, sensor/telemetry, sweep, one `trade_log` and `equity_history`.
 The Prometheus endpoints export pod PnL, ROI and retained trade counts, position
 PnL and gains, the quantitative scorecard, SOL sensor readings, network RTT and
@@ -105,13 +105,12 @@ silently replacing the portfolio with fresh capital.
 - `frontend/src/{app,chart,types}.ts`: dashboard, chart and API types.
 - `rust_core/tests/`: offline integration tests; module unit tests live beside Rust code.
 
-Both `/` and `/sleeves` serve the dashboard; login pages are `/login` and
-`/sleeves/login`. All three compiled modules (`app.js`, `chart.js`, `types.js`)
-are served at `/dist/*` and `/sleeves/dist/*` with
+`/` serves the dashboard; `/login` serves the login page. All compiled modules
+(`app.js`, `chart.js`, `types.js`, `html.js`) are served at `/dist/*` with
 `Content-Type: application/javascript; charset=utf-8`. Relative `./chart.js`
-imports resolve from either module directory. Compile TypeScript before testing
+imports resolve from `/dist/`. Compile TypeScript before testing
 or running the server; HTML is also embedded as a fallback, but JS is served from disk.
-Successful login navigates to the dashboard for the current URL prefix.
+Successful login navigates to `/`.
 
 `sync_portfolio_on_tick` measures elapsed nanoseconds after acquiring its state
 and cache locks, covering in-memory decisions, allocations and accounting.

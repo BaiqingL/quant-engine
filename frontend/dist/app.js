@@ -198,12 +198,11 @@ export function applySnapshot(d) {
 function connectDashboard() {
     if (typeof WebSocket === 'undefined' || !window.location || !window.location.host)
         return;
-    const path = (window.location.pathname || '').startsWith('/sleeves') ? '/sleeves/ws' : '/ws';
     const scheme = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
     const status = document.getElementById('ws-status');
     const connectStart = typeof performance !== 'undefined' ? performance.now() : Date.now();
     try {
-        dashboardSocket = new WebSocket(`${scheme}//${window.location.host}${path}`);
+        dashboardSocket = new WebSocket(`${scheme}//${window.location.host}/ws`);
     }
     catch {
         if (status)
@@ -262,10 +261,10 @@ async function refresh() {
     timeout?.unref?.();
     const t0 = typeof performance !== 'undefined' ? performance.now() : Date.now();
     try {
-        const url = (window.location.pathname || '').startsWith('/sleeves')
-            ? '/sleeves/api/status'
-            : '/api/v5/status';
-        const res = await fetch(url, { credentials: 'same-origin', signal: controller.signal });
+        const res = await fetch('/api/v5/status', {
+            credentials: 'same-origin',
+            signal: controller.signal,
+        });
         const t1 = typeof performance !== 'undefined' ? performance.now() : Date.now();
         lastMeasuredRttMs = Math.max(0.1, t1 - t0);
         if (res.status === 401) {
@@ -288,13 +287,11 @@ async function refresh() {
     }
 }
 async function logout() {
-    for (const url of ['/sleeves/api/logout', '/api/logout']) {
-        try {
-            await fetch(url, { method: 'POST', credentials: 'same-origin' });
-        }
-        catch {
-            // ignore network error on fallback endpoint
-        }
+    try {
+        await fetch('/api/logout', { method: 'POST', credentials: 'same-origin' });
+    }
+    catch {
+        // ignore network error
     }
     window.location.reload();
 }
@@ -305,22 +302,20 @@ async function doLogin(e) {
     const errEl = document.getElementById('err');
     const u = (uEl?.value || '').trim();
     const p = pEl?.value || '';
-    for (const url of ['/sleeves/api/login', '/api/login']) {
-        try {
-            const r = await fetch(url, {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ username: u, password: p }),
-                credentials: 'same-origin',
-            });
-            if (r.ok) {
-                window.location.assign(window.location.pathname.startsWith('/sleeves') ? '/sleeves' : '/');
-                return;
-            }
+    try {
+        const r = await fetch('/api/login', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ username: u, password: p }),
+            credentials: 'same-origin',
+        });
+        if (r.ok) {
+            window.location.assign('/');
+            return;
         }
-        catch {
-            // try next login endpoint
-        }
+    }
+    catch {
+        // ignore network error
     }
     if (errEl) {
         errEl.style.display = 'block';

@@ -50,83 +50,87 @@ fn actual_frontend_login_status_metrics_and_websocket() {
     .unwrap();
     server.auth = Arc::new(AuthManager::new(root.join("credentials")));
     let server = Arc::new(server);
-    let mut cookie = String::new();
-    for prefix in ["", "/sleeves"] {
-        let bad = request(
+    let bad = request(
+        &server,
+        "GET /api/v5/status HTTP/1.1\r\nHost: localhost\r\n\r\n",
+    );
+    assert!(bad.starts_with("HTTP/1.1 401"));
+    let body = r#"{"username":"audit","password":"offline-test-password"}"#;
+    let response = request(
+        &server,
+        &format!(
+            "POST /api/login HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        ),
+    );
+    assert!(response.starts_with("HTTP/1.1 200"));
+    let cookie = response
+        .lines()
+        .find_map(|line| line.strip_prefix("Set-Cookie: "))
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+    for name in ["app.js", "chart.js", "types.js"] {
+        let response = request(
             &server,
-            &format!("GET {prefix}/api/v5/status HTTP/1.1\r\nHost: localhost\r\n\r\n"),
+            &format!("GET /dist/{name} HTTP/1.1\r\nHost: localhost\r\n\r\n"),
         );
-        assert!(bad.starts_with("HTTP/1.1 401"));
-        let body = r#"{"username":"audit","password":"offline-test-password"}"#;
-        let response = request(&server, &format!("POST {prefix}/api/login HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{body}", body.len()));
         assert!(response.starts_with("HTTP/1.1 200"));
-        cookie = response
-            .lines()
-            .find_map(|line| line.strip_prefix("Set-Cookie: "))
-            .unwrap()
-            .split(';')
-            .next()
-            .unwrap()
-            .to_string();
-        for name in ["app.js", "chart.js", "types.js"] {
-            let response = request(
-                &server,
-                &format!("GET {prefix}/dist/{name} HTTP/1.1\r\nHost: localhost\r\n\r\n"),
-            );
-            assert!(response.starts_with("HTTP/1.1 200"));
-            assert!(response.contains("Content-Type: application/javascript; charset=utf-8\r\n"));
-            let body = response.split_once("\r\n\r\n").unwrap().1;
-            assert_eq!(
-                body,
-                fs::read_to_string(frontend.join("dist").join(name)).unwrap()
-            );
-            if name == "app.js" {
-                assert!(body.contains("from './chart.js'"));
-            }
+        assert!(response.contains("Content-Type: application/javascript; charset=utf-8\r\n"));
+        let body = response.split_once("\r\n\r\n").unwrap().1;
+        assert_eq!(
+            body,
+            fs::read_to_string(frontend.join("dist").join(name)).unwrap()
+        );
+        if name == "app.js" {
+            assert!(body.contains("from './chart.js'"));
         }
-        for path in [format!("{prefix}/"), format!("{prefix}/login")] {
-            let response = request(
-                &server,
-                &format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nCookie: {cookie}\r\n\r\n"),
-            );
-            assert!(response.contains("text/html; charset=utf-8"));
-            assert!(response.contains("src=\"./dist/app.js\""));
-        }
-        let response = request(&server, &format!("GET {prefix}/api/v5/status HTTP/1.1\r\nHost: localhost\r\nCookie: {cookie}\r\n\r\n"));
-        let value: serde_json::Value =
-            serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap();
-        assert_eq!(value["mode"], "PAPER");
-        // An independent RFC 6455 client validates the server handshake and push framing.
-        use tungstenite::client::IntoClientRequest;
-        let (client, thread) = connection(server.clone());
-        let mut req = format!("ws://localhost{prefix}/ws")
-            .into_client_request()
-            .unwrap();
-        req.headers_mut().insert("Cookie", cookie.parse().unwrap());
-        let (mut ws, response) = tungstenite::client(req, client).unwrap();
-        assert_eq!(response.status(), 101);
-        let push: serde_json::Value =
-            serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
-        assert_eq!(push["total_equity_usd"], value["total_equity_usd"]);
-        ws.send(tungstenite::Message::Ping(b"audit".to_vec()))
-            .unwrap();
-        loop {
-            if let tungstenite::Message::Pong(bytes) = ws.read().unwrap() {
-                assert_eq!(bytes, b"audit");
-                break;
-            }
-        }
-        ws.close(None).unwrap();
-        assert!(matches!(ws.read().unwrap(), tungstenite::Message::Close(_)));
-        thread.join().unwrap();
     }
+    for path in ["/", "/login"] {
+        let response = request(
+            &server,
+            &format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nCookie: {cookie}\r\n\r\n"),
+        );
+        assert!(response.contains("text/html; charset=utf-8"));
+        assert!(response.contains("src=\"./dist/app.js\""));
+    }
+    let response = request(
+        &server,
+        &format!("GET /api/v5/status HTTP/1.1\r\nHost: localhost\r\nCookie: {cookie}\r\n\r\n"),
+    );
+    let value: serde_json::Value =
+        serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap();
+    assert_eq!(value["mode"], "PAPER");
+    // An independent RFC 6455 client validates the server handshake and push framing.
+    use tungstenite::client::IntoClientRequest;
+    let (client, thread) = connection(server.clone());
+    let mut req = "ws://localhost/ws".into_client_request().unwrap();
+    req.headers_mut().insert("Cookie", cookie.parse().unwrap());
+    let (mut ws, response) = tungstenite::client(req, client).unwrap();
+    assert_eq!(response.status(), 101);
+    let push: serde_json::Value =
+        serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
+    assert_eq!(push["total_equity_usd"], value["total_equity_usd"]);
+    ws.send(tungstenite::Message::Ping(b"audit".to_vec()))
+        .unwrap();
+    loop {
+        if let tungstenite::Message::Pong(bytes) = ws.read().unwrap() {
+            assert_eq!(bytes, b"audit");
+            break;
+        }
+    }
+    ws.close(None).unwrap();
+    assert!(matches!(ws.read().unwrap(), tungstenite::Message::Close(_)));
+    thread.join().unwrap();
     let metrics = request(
         &server,
         &format!("GET /metrics HTTP/1.1\r\nHost: localhost\r\nCookie: {cookie}\r\n\r\n"),
     );
     assert!(metrics.contains("q5_rust_tick_processing_ns"));
     assert!(metrics.contains("q5_io_uring_flush_ns"));
-    for path in ["/dist/../Cargo.toml", "/sleeves/dist/missing.js"] {
+    for path in ["/dist/../Cargo.toml", "/dist/missing.js"] {
         assert!(request(
             &server,
             &format!("GET {path} HTTP/1.1\r\nHost: localhost\r\n\r\n")
