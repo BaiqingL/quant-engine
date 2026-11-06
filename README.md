@@ -4,13 +4,15 @@ The runtime and tests are Python-free. `rust_core/` implements the daemon,
 strategy decisions, account decoding, persistence, HTTP and WebSocket serving.
 `frontend/` contains strict TypeScript compiled to browser ES modules.
 
-Default base capital is $15,000, allocated entirely to Solana DEX HFT. Perp and
-Spot Swing allocations are $0. Hyperliquid SOL L2 remains a 3-second lead-lag
-crash sensor for Rust entry vetoes and exits. Stale sensors block new entries.
+Default base capital is $10,000, allocated entirely to Solana DEX HFT. Perp and
+Spot Swing allocations are $0. Active scalps may deploy at most $8,000 (80%),
+leaving a $2,000 minimum cash reserve, with at most 10 concurrent scalps. Hyperliquid SOL L2 remains a 3-second lead-lag
+crash sensor for Rust entry vetoes and exits. New entries also require SOL
+3-second impulse > -0.35% and L2 OBI >= -0.10. Stale sensors block new entries.
 
 | Pod | Allocation | Role |
 | --- | ---: | --- |
-| Solana DEX HFT | $15,000 (100%) | Pool observations, depth/impulse sizing, Jito Frankfurt fee model |
+| Solana DEX HFT | $10,000 (100%) | Pool observations, depth/impulse sizing, Jito Frankfurt fee model |
 | Hyperliquid | $0 | Sensor only |
 | Cash sweep | $0 additional | Idle HFT cash: 70% Kamino USDC / 30% JitoSOL |
 
@@ -52,9 +54,9 @@ prediction-market metadata is removed on reads/publication. Cash-only migration
 is idempotent; retired positions, resting orders and invested capital are rejected
 until reconciled.
 
-The checked-in PAPER snapshot is a fresh $15,000 baseline with no positions or
-history. It replaces the obsolete multi-strategy paper sample, not a migration of
-its performance. `watchlist.json` and the latest report are generated at runtime;
+Fresh PAPER portfolios start at $10,000 with no positions or history. Existing
+persisted snapshots retain their balances and history; changing defaults does not
+reset them. `watchlist.json` and the latest report are generated at runtime;
 old backtests, ablations and latency reports have been removed.
 
 Equity is HFT cash + invested cost + unrealized PnL + sweep earnings cash + profit
@@ -64,6 +66,11 @@ cash and is never added to equity a second time. Yield and reserve fields are
 
 HTTP status and `/ws` / `/sleeves/ws` share one summary: balances, HFT positions,
 pod metrics, sensor/telemetry, sweep, one `trade_log` and `equity_history`.
+The Prometheus endpoints export pod PnL, ROI and retained trade counts, position
+PnL and gains, the quantitative scorecard, SOL sensor readings, network RTT and
+retained event count. Retained trade counts are gauges, since log eviction can
+reduce them; they are not lifetime counters.
+
 The log retains 300 events; fees and trade statistics cover that retained window,
 not lifetime totals. History retains 1,440 points containing only `epoch`,
 `total_equity_usd` and `net_pnl_usd`. The interactive SVG chart uses actual samples,

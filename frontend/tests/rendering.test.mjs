@@ -22,7 +22,7 @@ test('untrusted trade reasons and timestamps remain text in HTML and SVG', () =>
   };
   try {
     const history = [0, 1].map(epoch => ({
-      epoch, total_equity_usd: 15000, net_pnl_usd: 0, timestamp: malicious,
+      epoch, total_equity_usd: 10000, net_pnl_usd: 0, timestamp: malicious,
     }));
     renderChart(history);
     handleChartPointer(100);

@@ -513,6 +513,257 @@ fn generate_prometheus_metrics(summary: &PortfolioSummary) -> String {
         ],
     );
 
+    add_metric(
+        "q5_strategy_pod_unrealized_pnl_usd",
+        "Unrealized pod PnL in USD",
+        "gauge",
+        summary
+            .strategy_pods
+            .iter()
+            .map(|p| {
+                format!(
+                    "q5_strategy_pod_unrealized_pnl_usd{{pod_id=\"{}\",strategy=\"{}\"}} {}",
+                    clean_label(&p.pod_id),
+                    clean_label(&p.short_name),
+                    p.unrealized_pnl_usd
+                )
+            })
+            .collect(),
+    );
+    add_metric(
+        "q5_strategy_pod_realized_pnl_usd",
+        "Realized pod PnL in USD",
+        "gauge",
+        summary
+            .strategy_pods
+            .iter()
+            .map(|p| {
+                format!(
+                    "q5_strategy_pod_realized_pnl_usd{{pod_id=\"{}\",strategy=\"{}\"}} {}",
+                    clean_label(&p.pod_id),
+                    clean_label(&p.short_name),
+                    p.realized_pnl_usd
+                )
+            })
+            .collect(),
+    );
+    add_metric(
+        "q5_strategy_pod_gross_pnl_usd",
+        "Gross pod PnL in USD",
+        "gauge",
+        summary
+            .strategy_pods
+            .iter()
+            .map(|p| {
+                format!(
+                    "q5_strategy_pod_gross_pnl_usd{{pod_id=\"{}\",strategy=\"{}\"}} {}",
+                    clean_label(&p.pod_id),
+                    clean_label(&p.short_name),
+                    p.gross_pnl_usd
+                )
+            })
+            .collect(),
+    );
+    add_metric(
+        "q5_strategy_pod_roi_pct",
+        "Pod return on initial allocation in percent",
+        "gauge",
+        summary
+            .strategy_pods
+            .iter()
+            .map(|p| {
+                format!(
+                    "q5_strategy_pod_roi_pct{{pod_id=\"{}\",strategy=\"{}\"}} {}",
+                    clean_label(&p.pod_id),
+                    clean_label(&p.short_name),
+                    p.roi_pct
+                )
+            })
+            .collect(),
+    );
+    add_metric(
+        "q5_strategy_pod_win_rate_pct",
+        "Pod win rate over retained trades in percent",
+        "gauge",
+        summary
+            .strategy_pods
+            .iter()
+            .map(|p| {
+                format!(
+                    "q5_strategy_pod_win_rate_pct{{pod_id=\"{}\",strategy=\"{}\"}} {}",
+                    clean_label(&p.pod_id),
+                    clean_label(&p.short_name),
+                    p.win_rate_pct
+                )
+            })
+            .collect(),
+    );
+    add_metric(
+        "q5_strategy_pod_trades_total",
+        "Pod trade events in the retained log; not a lifetime counter",
+        "gauge",
+        summary
+            .strategy_pods
+            .iter()
+            .map(|p| {
+                format!(
+                    "q5_strategy_pod_trades_total{{pod_id=\"{}\",strategy=\"{}\"}} {}",
+                    clean_label(&p.pod_id),
+                    clean_label(&p.short_name),
+                    p.trades_executed
+                )
+            })
+            .collect(),
+    );
+    add_metric(
+        "q5_hft_position_upnl_usd",
+        "HFT position unrealized_pnl_usd",
+        "gauge",
+        summary
+            .hft_positions
+            .iter()
+            .map(|p| {
+                format!(
+                    "q5_hft_position_upnl_usd{{symbol=\"{}\"}} {}",
+                    clean_label(&p.symbol),
+                    p.unrealized_pnl_usd
+                )
+            })
+            .collect(),
+    );
+    add_metric(
+        "q5_hft_position_gain_pct",
+        "HFT position gain_pct",
+        "gauge",
+        summary
+            .hft_positions
+            .iter()
+            .map(|p| {
+                format!(
+                    "q5_hft_position_gain_pct{{symbol=\"{}\"}} {}",
+                    clean_label(&p.symbol),
+                    p.gain_pct
+                )
+            })
+            .collect(),
+    );
+    let sc = &summary.quant_scorecard;
+    let sensor = &summary.cross_chain_sensor;
+    add_metric(
+        "q5_scorecard_profit_factor",
+        "Net profit factor",
+        "gauge",
+        vec![format!(
+            "q5_scorecard_profit_factor {}",
+            sc.net_profit_factor
+        )],
+    );
+    add_metric(
+        "q5_scorecard_win_rate_pct",
+        "Exit win rate in percent",
+        "gauge",
+        vec![format!("q5_scorecard_win_rate_pct {}", sc.win_rate_pct)],
+    );
+    add_metric(
+        "q5_scorecard_payoff_ratio",
+        "Average win to average loss ratio",
+        "gauge",
+        vec![format!("q5_scorecard_payoff_ratio {}", sc.payoff_ratio)],
+    );
+    add_metric(
+        "q5_scorecard_wave_tp_hit_rate_pct",
+        "Wave take profit hit rate in percent",
+        "gauge",
+        vec![format!(
+            "q5_scorecard_wave_tp_hit_rate_pct {}",
+            sc.wave_tp_hit_rate_pct
+        )],
+    );
+    add_metric(
+        "q5_scorecard_fee_drag_pct",
+        "Fee drag in percent",
+        "gauge",
+        vec![format!("q5_scorecard_fee_drag_pct {}", sc.fee_drag_pct)],
+    );
+    add_metric(
+        "q5_scorecard_max_drawdown_usd",
+        "Maximum drawdown in USD",
+        "gauge",
+        vec![format!(
+            "q5_scorecard_max_drawdown_usd {}",
+            sc.max_drawdown_usd
+        )],
+    );
+    add_metric(
+        "q5_scorecard_max_drawdown_pct",
+        "Maximum drawdown in percent",
+        "gauge",
+        vec![format!(
+            "q5_scorecard_max_drawdown_pct {}",
+            sc.max_drawdown_pct
+        )],
+    );
+    add_metric(
+        "q5_scorecard_ema_tick_latency_us",
+        "EMA tick processing latency in microseconds",
+        "gauge",
+        vec![format!(
+            "q5_scorecard_ema_tick_latency_us {}",
+            sc.ema_tick_latency_us
+        )],
+    );
+    add_metric(
+        "q5_sol_sensor_mid_usd",
+        "SOL sensor mid price in USD; zero when unavailable",
+        "gauge",
+        vec![format!(
+            "q5_sol_sensor_mid_usd {}",
+            sensor.sol_mid_px_usd.unwrap_or(0.0)
+        )],
+    );
+    add_metric(
+        "q5_sol_sensor_3s_impulse_pct",
+        "SOL sensor three second impulse in percent",
+        "gauge",
+        vec![format!(
+            "q5_sol_sensor_3s_impulse_pct {}",
+            sensor.sol_perp_3s_impulse_pct
+        )],
+    );
+    add_metric(
+        "q5_sol_sensor_l2_obi",
+        "SOL sensor L2 order book imbalance",
+        "gauge",
+        vec![format!("q5_sol_sensor_l2_obi {}", sensor.sol_perp_l2_obi)],
+    );
+    add_metric(
+        "q5_sol_sensor_veto_active",
+        "SOL crash veto active as 1 or 0",
+        "gauge",
+        vec![format!(
+            "q5_sol_sensor_veto_active {}",
+            u8::from(sensor.veto_active.unwrap_or(false))
+        )],
+    );
+    add_metric(
+        "q5_network_rtt_ms",
+        "Network round trip latency in milliseconds; zero when unavailable",
+        "gauge",
+        vec![format!(
+            "q5_network_rtt_ms {}",
+            ws.network_rtt_ms.unwrap_or(0.0)
+        )],
+    );
+    add_metric(
+        "q5_retained_trade_events",
+        "Number of trade events currently retained",
+        "gauge",
+        vec![format!(
+            "q5_retained_trade_events {}",
+            summary.trade_log.len()
+        )],
+    );
+
     let load1 = read_loadavg_1m();
     add_metric(
         "q5_server_cpu_load1",
@@ -1224,7 +1475,65 @@ mod tests {
             tmp_dir.join("mirror.json"),
         );
         std::fs::remove_file(&credential_path).unwrap();
-        let metrics = generate_prometheus_metrics(&engine.get_portfolio_summary());
+        let mut summary = engine.get_portfolio_summary();
+        summary.hft_positions.push(crate::schema::HftPosition {
+            symbol: "SOL".into(),
+            unrealized_pnl_usd: -12.5,
+            gain_pct: 3.25,
+            ..Default::default()
+        });
+        summary.quant_scorecard.net_profit_factor = 1.75;
+        summary.cross_chain_sensor.sol_mid_px_usd = Some(89.5);
+        summary.cross_chain_sensor.veto_active = Some(true);
+        summary.ws_stream_telemetry.network_rtt_ms = Some(35.15);
+        let metrics = generate_prometheus_metrics(&summary);
+        for sample in [
+            "q5_hft_position_upnl_usd{symbol=\"SOL\"} -12.5",
+            "q5_hft_position_gain_pct{symbol=\"SOL\"} 3.25",
+            "q5_scorecard_profit_factor 1.75",
+            "q5_sol_sensor_mid_usd 89.5",
+            "q5_sol_sensor_veto_active 1",
+            "q5_network_rtt_ms 35.15",
+        ] {
+            assert!(metrics.lines().any(|line| line == sample), "{sample}");
+        }
+        for name in [
+            "q5_strategy_pod_unrealized_pnl_usd",
+            "q5_strategy_pod_realized_pnl_usd",
+            "q5_strategy_pod_gross_pnl_usd",
+            "q5_strategy_pod_roi_pct",
+            "q5_strategy_pod_win_rate_pct",
+            "q5_strategy_pod_trades_total",
+            "q5_scorecard_profit_factor",
+            "q5_scorecard_win_rate_pct",
+            "q5_scorecard_payoff_ratio",
+            "q5_scorecard_wave_tp_hit_rate_pct",
+            "q5_scorecard_fee_drag_pct",
+            "q5_scorecard_max_drawdown_usd",
+            "q5_scorecard_max_drawdown_pct",
+            "q5_scorecard_ema_tick_latency_us",
+            "q5_sol_sensor_mid_usd",
+            "q5_sol_sensor_3s_impulse_pct",
+            "q5_sol_sensor_l2_obi",
+            "q5_sol_sensor_veto_active",
+            "q5_network_rtt_ms",
+            "q5_retained_trade_events",
+            "q5_hft_position_upnl_usd",
+            "q5_hft_position_gain_pct",
+        ] {
+            assert!(
+                metrics.contains(&format!("# TYPE {name} gauge\n")),
+                "{name}"
+            );
+            assert!(
+                metrics
+                    .lines()
+                    .any(|line| line.starts_with(&format!("{name} "))
+                        || line.starts_with(&format!("{name}{{"))),
+                "{name}"
+            );
+        }
+
         assert!(metrics.contains("q5_rust_tick_processing_ns"));
         assert!(metrics.contains("q5_io_uring_flush_ns"));
         assert!(metrics.contains("q5_portfolio_total_equity_usd"));

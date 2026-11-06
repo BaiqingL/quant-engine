@@ -1,7 +1,7 @@
 import { escapeHtml } from './html.js';
 import type { ChartGeometry, ChartPoint, ChartRange, EquityPoint } from './types.js';
 
-let initialCapital = 15000;
+let initialCapital = 10000;
 let latestUnrealizedPnl = 0;
 let latestRealizedPnl = 0;
 let currentChartRange: ChartRange = 'ALL';
@@ -286,7 +286,7 @@ export function handleChartPointer(clientX: number): void {
       <span class="mono"><b>${fmtUsd(eqVal)}</b></span>
     </div>
     <div class="tt-row">
-      <span class="tt-label"><span class="legend-dot" style="background:#a1a1aa;"></span>Hold $15k Benchmark</span>
+      <span class="tt-label"><span class="legend-dot" style="background:#a1a1aa;"></span>Hold $10k Benchmark</span>
       <span class="mono">${fmtUsd(benchmarkVal)}</span>
     </div>
     <div class="tt-divider"></div>

@@ -1,6 +1,6 @@
 //! Centralized configuration & academic research provenance (`config.rs`).
 //!
-//! Architecture ($15,000 base capital):
+//! Architecture ($10,000 base capital):
 //!   - 100% Solana DEX pool HFT (`SOLANA_JITO_SUBSLOT_HFT_ENGINE`); Hyperliquid L2 is a sensor only.
 //!   - Idle HFT cash: 70% Kamino USDC (`8.45% APY`) / 30% JitoSOL (`4.86% APY`) modeled sweep
 //!     plus 45% (`$450` per `+$1,000`) profit ratchet watermark overlay.
@@ -11,15 +11,15 @@ use std::collections::BTreeMap;
 
 pub const DEFAULT_VERSION: &str = "1.0";
 pub const DEFAULT_ARCHITECTURE: &str =
-    "Solana DEX Pools + Jito Frankfurt HFT ($15k); HL Sensor + Kamino/JitoSOL Cash Sweep";
+    "Solana DEX Pools + Jito Frankfurt HFT ($10k); HL Sensor + Kamino/JitoSOL Cash Sweep";
 pub const DEFAULT_MODE: &str = "PAPER";
-pub const DEFAULT_TOTAL_CAPITAL_USD: f64 = 15_000.0;
+pub const DEFAULT_TOTAL_CAPITAL_USD: f64 = 10_000.0;
 pub const DEFAULT_JITO_BUNDLE_URL: &str =
     "https://frankfurt.mainnet.block-engine.jito.wtf/api/v1/bundles";
 
 pub const DEFAULT_BASE_BULLET_USD: f64 = 125.0;
 pub const MAX_SINGLE_BULLET_USD: f64 = 140.0;
-pub const MIN_CASH_RESERVE_USD: f64 = 7_500.0;
+pub const MIN_CASH_RESERVE_USD: f64 = 2_000.0;
 pub const MAX_CONCURRENT_SCALPS: usize = 10;
 pub const MIN_POOL_LIQUIDITY_USD: f64 = 120_000.0;
 pub const MIN_1M_BUY_SELL_RATIO: f64 = 1.85;
@@ -52,7 +52,7 @@ pub const RATCHET_LOCK_GAIN_PCT: f64 = 0.014;
 pub const RUNNER_TRAIL_PCT: f64 = 0.035;
 pub const HARD_STOP_LOSS_PCT: f64 = -0.038;
 
-/// HFT Engine ($15,000 / 100%): Solana Sub-Slot (<400ms) Jito Frankfurt HFT Scalp Engine.
+/// HFT Engine ($10,000 / 100%): Solana Sub-Slot (<400ms) Jito Frankfurt HFT Scalp Engine.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct HftScalpConfig {
@@ -459,11 +459,11 @@ mod tests {
     #[test]
     fn default_configs_and_research_provenance_are_complete() {
         let app = AppConfig::default();
-        assert_eq!(app.total_capital_usd, 15_000.0);
-        assert_eq!(app.hft.allocated_capital_usd, 15_000.0);
+        assert_eq!(app.total_capital_usd, 10_000.0);
+        assert_eq!(app.hft.allocated_capital_usd, 10_000.0);
         assert_eq!(app.hft.min_pool_liquidity_usd, 120_000.0);
         assert_eq!(app.hft.base_bullet_usd, 125.0);
-        assert_eq!(app.hft.min_cash_reserve_usd, 7_500.0);
+        assert_eq!(app.hft.min_cash_reserve_usd, 2_000.0);
         assert_eq!(app.hft.max_concurrent_scalps, 10);
         assert_eq!(app.yield_sweep.kamino_usdc_apy_pct, 8.45);
         assert_eq!(app.yield_sweep.jitosol_apy_pct, 4.86);

@@ -724,7 +724,7 @@ mod tests {
         let pts: Vec<EquityPoint> = (0..1500)
             .map(|i| EquityPoint {
                 epoch: 1700000000.0 + (i as f64) * 60.0,
-                total_equity_usd: 15000.0 + (i as f64),
+                total_equity_usd: 10000.0 + (i as f64),
                 net_pnl_usd: i as f64,
             })
             .collect();

@@ -132,6 +132,11 @@ pub fn evaluate_hft_slot0_entry(input: HftEntryInput) -> HftSignalDecision {
         };
     }
 
+    // Require macro SOL orderflow alignment before opening a new long scalp.
+    if sol_perp_3s_impulse_pct <= -0.35 || sol_perp_l2_obi < -0.10 {
+        return zero;
+    }
+
     // Cont, Kukanov & Stoikov (2014, J. Financial Econometrics 12(1), 47-88):
     // Require Slot-0..8 Cabal trigger + strong Order Flow Imbalance (B/S >= 1.85x)
     // + early breakout velocity (+0.60% to +6.50% in $120k-$400k AMM pools) before exhaustion.
@@ -647,6 +652,38 @@ mod tests {
             });
             assert_eq!(decision.action_code, expected);
             assert!(decision.bullet_usd <= MAX_SINGLE_BULLET_USD);
+        }
+    }
+
+    #[test]
+    fn macro_alignment_boundaries_preserve_crash_veto() {
+        for (impulse, obi, expected) in [
+            (-0.60, 0.3, 2),
+            (0.4, -0.451, 2),
+            (0.4, -0.45, 0),
+            (-0.35, 0.3, 0),
+            (-0.349, -0.10, 1),
+            (0.4, -0.101, 0),
+            (0.4, 0.0, 1),
+        ] {
+            let decision = evaluate_hft_slot0_entry(HftEntryInput {
+                spot_px_usd: 1.0,
+                pool_liquidity_usd: 220_000.0,
+                cabal_slots_delta: 2,
+                buy_sell_ratio_1m: 3.0,
+                price_impulse_10s_pct: 2.4,
+                sol_perp_3s_impulse_pct: impulse,
+                sol_perp_l2_obi: obi,
+                is_pre_cached_safe: 1,
+                base_hft_bullet_usd: 140.0,
+            });
+            assert_eq!(
+                decision.action_code, expected,
+                "impulse={impulse}, obi={obi}"
+            );
+            if expected != 1 {
+                assert_eq!(decision.bullet_usd, 0.0);
+            }
         }
     }
 

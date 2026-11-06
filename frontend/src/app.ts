@@ -128,7 +128,7 @@ export function applySnapshot(d: PortfolioSummary): void {
   if (!d || typeof d !== 'object' || d.error) {
     throw new Error('Snapshot unavailable');
   }
-  const initialCapital = Number(d.initial_capital_usd ?? 15000);
+  const initialCapital = Number(d.initial_capital_usd ?? 10000);
   const eq = Number(d.total_equity_usd ?? initialCapital);
   const pnl = Number(d.net_pnl_usd || 0);
   const alpha = eq - initialCapital;

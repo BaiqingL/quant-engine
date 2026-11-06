@@ -1104,13 +1104,13 @@ mod tests {
                 ..Default::default()
             });
         }
-        let history = [16000.0, 15200.0]
+        let history = [11000.0, 10200.0]
             .into_iter()
             .enumerate()
             .map(|(i, equity)| EquityPoint {
                 epoch: i as f64,
                 total_equity_usd: equity,
-                net_pnl_usd: equity - 15000.0,
+                net_pnl_usd: equity - 10000.0,
             })
             .collect();
         let sc = build_portfolio_summary(&state, history).quant_scorecard;
@@ -1124,7 +1124,7 @@ mod tests {
         assert_eq!((sc.wave_tp_hits, sc.completed_round_trips), (1, 3));
         assert_eq!(sc.wave_tp_hit_rate_pct, 100.0 / 3.0);
         assert_eq!(sc.max_drawdown_usd, 1000.0);
-        assert_eq!(sc.max_drawdown_pct, 6.25);
+        assert_eq!(sc.max_drawdown_pct, 100.0 * 1000.0 / 11000.0);
         assert_eq!(sc.ema_tick_latency_us, 1.25);
         state
             .trade_log
