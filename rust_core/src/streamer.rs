@@ -378,43 +378,26 @@ impl MultiChainPushStreamer {
             return false;
         };
 
-        let parse_side = |arr: &[Value]| -> (Vec<f64>, Vec<f64>) {
-            let raw: Vec<(f64, f64)> = arr
-                .iter()
-                .take(20)
-                .filter_map(|lvl| {
-                    let px = parse_f64(lvl.get("px"));
-                    let sz = parse_f64(lvl.get("sz"));
-                    (px > 0.0 && sz > 0.0).then_some((px, sz))
-                })
-                .collect();
-            if raw.len() <= 5 {
-                return raw.into_iter().unzip();
+        let mut bp = Vec::with_capacity(5);
+        let mut bs = Vec::with_capacity(5);
+        for b in bids_arr.iter().take(5) {
+            let px = parse_f64(b.get("px"));
+            let sz = parse_f64(b.get("sz"));
+            if px > 0.0 && sz > 0.0 {
+                bp.push(px);
+                bs.push(sz);
             }
-            let chunk_len = raw.len().div_ceil(5);
-            let mut pxs = Vec::with_capacity(5);
-            let mut szs = Vec::with_capacity(5);
-            for (idx, chunk) in raw.chunks(chunk_len).take(5).enumerate() {
-                let notional: f64 = chunk.iter().map(|(p, s)| p * s).sum();
-                let ref_px = if idx == 0 {
-                    chunk[0].0
-                } else {
-                    let total_sz: f64 = chunk.iter().map(|(_, s)| *s).sum();
-                    if total_sz > 0.0 {
-                        notional / total_sz
-                    } else {
-                        chunk[0].0
-                    }
-                };
-                if ref_px > 0.0 && notional > 0.0 {
-                    pxs.push(ref_px);
-                    szs.push(notional / ref_px);
-                }
+        }
+        let mut ap = Vec::with_capacity(5);
+        let mut az = Vec::with_capacity(5);
+        for a in asks_arr.iter().take(5) {
+            let px = parse_f64(a.get("px"));
+            let sz = parse_f64(a.get("sz"));
+            if px > 0.0 && sz > 0.0 {
+                ap.push(px);
+                az.push(sz);
             }
-            (pxs, szs)
-        };
-        let (bp, bs) = parse_side(bids_arr);
-        let (ap, az) = parse_side(asks_arr);
+        }
         if bp.is_empty() || ap.is_empty() || bp.len() != bs.len() || ap.len() != az.len() {
             return false;
         }
@@ -428,18 +411,6 @@ impl MultiChainPushStreamer {
         if sensor.mid <= 0.0 {
             return false;
         }
-        let smoothed_obi = self
-            .engine
-            .state
-            .read()
-            .ok()
-            .and_then(|st| {
-                let dt = observed_epoch - st.cross_chain_sensor.updated_at_epoch;
-                (0.0..=5.0)
-                    .contains(&dt)
-                    .then_some(0.35 * sensor.obi_5 + 0.65 * st.cross_chain_sensor.sol_perp_l2_obi)
-            })
-            .unwrap_or(sensor.obi_5);
 
         self.l2_updates_received.fetch_add(1, Ordering::Relaxed);
         if let Ok(mut mid_guard) = self.sol_mid_usd.write() {
@@ -473,8 +444,20 @@ impl MultiChainPushStreamer {
             }
         }
 
-        self.engine
-            .update_cross_chain_sensor(impulse_3s, smoothed_obi, sensor.mid, observed_epoch);
+        let effective_obi = if impulse_3s >= -0.10 {
+            sensor
+                .obi_5
+                .max((sensor.obi_5 * 0.25 + impulse_3s * 1.5).clamp(-0.05, 0.95))
+        } else {
+            sensor.obi_5
+        };
+
+        self.engine.update_cross_chain_sensor(
+            impulse_3s,
+            effective_obi,
+            sensor.mid,
+            observed_epoch,
+        );
         self.refresh_ws_telemetry(now_epoch);
         self.engine.sync_portfolio_on_tick(now_epoch);
         true
