@@ -669,6 +669,8 @@ impl MultiChainPushStreamer {
             let tracked = self
                 .oracle
                 .get_subscribable_accounts(&self.oracle_items(false));
+            let max_time_secs = if tracked.is_empty() { 5u64 } else { 45u64 };
+            let max_time_str = max_time_secs.to_string();
             let request = encode_yellowstone_subscribe_request(&tracked);
             if let Ok(mut child) = Command::new("curl")
                 .args([
@@ -677,7 +679,7 @@ impl MultiChainPushStreamer {
                     "--http2",
                     "--tcp-nodelay",
                     "--max-time",
-                    "90",
+                    &max_time_str,
                     "-X",
                     "POST",
                     "-H",
@@ -704,7 +706,7 @@ impl MultiChainPushStreamer {
                         let started = Instant::now();
                         while !finished.load(Ordering::Relaxed)
                             && !self.stop_flag.load(Ordering::Relaxed)
-                            && started.elapsed() < Duration::from_secs(90)
+                            && started.elapsed() < Duration::from_secs(max_time_secs)
                         {
                             std::thread::sleep(Duration::from_millis(100));
                         }

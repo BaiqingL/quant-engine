@@ -613,7 +613,15 @@ impl SolanaOnChainOracle {
         let m5_chg = if micro_reversal {
             short_drift_pct.min(peak_60s_dd_pct)
         } else if rec.samples.len() >= 2 && hawkes_buy > hawkes_sell {
-            drift_pct
+            drift_pct.max(short_drift_pct)
+        } else if rec.samples.len() == 1
+            && hawkes_sell == 0.0
+            && cand.buys_5m >= 25
+            && cand.buys_5m >= cand.sells_5m.saturating_mul(2)
+            && (0.80..=5.50).contains(&cand.price_change_5m_pct)
+            && cand.price_change_1h_pct >= 3.0
+        {
+            cand.price_change_5m_pct
         } else {
             0.0
         };
@@ -832,7 +840,7 @@ impl SolanaOnChainOracle {
             })
             .filter(|key| seen.insert(key.clone()))
             .collect();
-        let min_slot = self
+        let max_known_slot = self
             .rolling_tape
             .lock()
             .expect("tape lock")
@@ -842,11 +850,20 @@ impl SolanaOnChainOracle {
             .unwrap_or(0);
         let mut fetched = HashSet::new();
         for batch in pubkeys.chunks(100) {
-            let Ok((slot, accounts)) = self.rpc_snapshot(batch, min_slot) else {
+            let Ok((slot, accounts)) = self.rpc_snapshot(batch, 0) else {
                 continue;
             };
+            let max_cached_slot = {
+                let cache = self.account_raw_cache.read().expect("account cache lock");
+                batch
+                    .iter()
+                    .filter_map(|k| cache.get(k).map(|a| a.slot))
+                    .max()
+                    .unwrap_or(0)
+            };
+            let eff_slot = slot.max(max_known_slot).max(max_cached_slot);
             for (key, account) in batch.iter().zip(&accounts) {
-                if self.cache_raw_account(key, account, slot) {
+                if self.cache_raw_account(key, account, eff_slot) {
                     fetched.insert(key.clone());
                 }
             }
