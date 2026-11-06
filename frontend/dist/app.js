@@ -23,17 +23,27 @@ function isHftEntry(action) {
     const a = String(action || '').toUpperCase();
     return a.includes('BUY') || a.endsWith('_LONG') || a.endsWith('_SHORT') || a.endsWith('_ENTRY');
 }
+function fmtDuration(sec) {
+    const s = Math.max(0, Math.round(sec));
+    if (s < 60)
+        return `${s}s`;
+    const m = Math.floor(s / 60);
+    const rem = s % 60;
+    if (m < 60)
+        return `${m}m ${rem}s`;
+    const h = Math.floor(m / 60);
+    return `${h}h ${m % 60}m`;
+}
 function renderHftPositions(hfts) {
     return hfts.length
         ? hfts
             .map((h) => {
             const up = Number(h.unrealized_pnl_usd || 0);
-            const holdSec = Math.round(Number(h.hold_seconds || 0));
-            const maxHold = Number(h.max_hold_seconds || 900);
-            const holdPct = Math.max(2, Math.min(100, Math.round((holdSec / maxHold) * 100)));
-            const barCol = holdPct > 80 ? 'var(--amber)' : 'var(--green)';
+            const holdSec = Number(h.hold_seconds || 0);
             const imp = Number(h.impulse_score ?? 0);
             const impClass = imp >= 80 ? 'badge-green' : 'badge-blue';
+            const gain = Number(h.gain_pct || 0);
+            const peak = Number(h.peak_gain_pct || 0);
             return `<tr>
       <td class="mono"><b>${escapeHtml(h.symbol || h.coin || '-')}</b></td>
       <td class="mono">${fmtUsd(h.remaining_cost_usd)}</td>
@@ -41,58 +51,14 @@ function renderHftPositions(hfts) {
       <td class="mono">$${escapeHtml(h.current_px_usd)}</td>
       <td class="mono pos">$${escapeHtml(h.target_wave_tp_px_usd)}</td>
       <td class="mono neg">$${escapeHtml(h.stop_loss_px_usd)}</td>
-      <td class="mono ${Number(h.gain_pct || 0) >= 0 ? 'pos' : 'neg'}">${escapeHtml(h.gain_pct)}%</td>
-      <td class="mono">
-        <div class="prog-cell">
-          <span>${holdSec}s / ${maxHold}s</span>
-          <div class="prog-track"><div class="prog-fill" style="width:${holdPct}%;background:${barCol};"></div></div>
-        </div>
-      </td>
+      <td class="mono ${gain >= 0 ? 'pos' : 'neg'}">${gain >= 0 ? '+' : ''}${escapeHtml(h.gain_pct)}% <span style="color:var(--muted);">(${peak >= 0 ? '+' : ''}${escapeHtml(h.peak_gain_pct)}%)</span></td>
+      <td class="mono">${fmtDuration(holdSec)}</td>
       <td><span class="badge ${impClass} mono">${imp.toFixed(1)}</span></td>
       <td class="mono ${up >= 0 ? 'pos' : 'neg'}"><b>${fmtUsd(up, true)}</b></td>
     </tr>`;
         })
             .join('')
-        : '<tr><td colspan="10" style="color:#a1a1aa;text-align:center;">No open HFT trades — scanning live Solana DEX pools (Processed Vault Oracle + Jito Frankfurt 4.31ms)</td></tr>';
-}
-function renderHftHistory(hftTrades) {
-    return hftTrades.length
-        ? hftTrades
-            .map((t) => {
-            const isBuy = isHftEntry(t.action);
-            const actBadge = isBuy
-                ? 'badge-blue'
-                : Number(t.realized_pnl_usd || 0) >= 0
-                    ? 'badge-green'
-                    : 'badge-red';
-            const bulletOrEntry = isBuy
-                ? `${fmtUsd(t.bullet_usd ?? 0)} @ $${escapeHtml(t.entry_px_usd || '-')} (Score ${escapeHtml(t.impulse_score ?? '-')})`
-                : t.proceeds_usd != null
-                    ? `Proceeds: ${fmtUsd(t.proceeds_usd)}`
-                    : 'Wave / Runner Exit';
-            const holdStr = t.hold_seconds != null ? `${Number(t.hold_seconds).toFixed(1)}s` : isBuy ? 'Entry' : '-';
-            const fp = t.fee_paid_usd != null ? '-' + fmtUsd(t.fee_paid_usd) : '-';
-            const rp = isBuy ? 'Entry' : t.realized_pnl_usd != null ? fmtUsd(t.realized_pnl_usd, true) : '-';
-            const rpClass = isBuy || t.realized_pnl_usd == null ? '' : Number(t.realized_pnl_usd) >= 0 ? 'pos' : 'neg';
-            return `<tr>
-      <td class="mono">${escapeHtml((t.timestamp || '').replace('T', ' ').replace('Z', ''))}</td>
-      <td class="mono"><b>${escapeHtml(t.symbol || t.coin || '-')}</b></td>
-      <td><span class="badge ${actBadge} mono">${escapeHtml(t.action)}</span></td>
-      <td class="mono">${bulletOrEntry}</td>
-      <td class="mono">${holdStr}</td>
-      <td class="mono neg">${fp}</td>
-      <td class="mono ${rpClass}"><b>${rp}</b></td>
-    </tr>`;
-        })
-            .join('')
-        : '<tr><td colspan="7" style="color:#a1a1aa;text-align:center;">No HFT scalps executed yet in this session</td></tr>';
-}
-function formatLatencyTelemetry(telemetry, rttOverrideMs) {
-    const procNs = Number(telemetry?.last_tick_processing_ns ?? 0);
-    const procUs = (procNs / 1000).toFixed(2);
-    const flushNs = Number(telemetry?.io_uring_flush_ns ?? 0);
-    const rttMs = Number(telemetry?.http_keepalive_latency_ms ?? telemetry?.network_rtt_ms ?? rttOverrideMs ?? 0);
-    return `Rust: ${procNs}ns (${procUs}µs) · io_uring: ${flushNs}ns vs. RTT: ${rttMs.toFixed(2)}ms`;
+        : '<tr><td colspan="10" style="color:#a1a1aa;text-align:center;">No open positions — scanning live Solana pools</td></tr>';
 }
 export function applySnapshot(d) {
     if (!d || typeof d !== 'object' || d.error) {
@@ -128,53 +94,47 @@ export function applySnapshot(d) {
             setText(`sc-${id}`, '—');
     }
     setText('kpi-equity', fmtUsd(eq));
-    const pnlEl = document.getElementById('kpi-pnl');
-    if (pnlEl) {
-        const pct = initialCapital ? (pnl / initialCapital) * 100 : 0;
-        pnlEl.textContent = `Net: ${fmtUsd(pnl, true)} (${pct.toFixed(2)}%) · uPnL: ${fmtUsd(combUpnl, true)} · Fees: -${fmtUsd(d.total_fees_paid_usd || 0)}`;
-        pnlEl.className = 'kpi-sub mono ' + (pnl >= 0 ? 'pos' : 'neg');
-    }
+    const cashUsd = Number(b.hft_cash_usd ?? initialCapital);
+    setText('kpi-pnl', `Cash: ${fmtUsd(cashUsd)} · Base: ${fmtUsd(benchmarkEq)}`);
     const alphaEl = document.getElementById('kpi-alpha');
     if (alphaEl) {
-        alphaEl.textContent = fmtUsd(alpha, true);
+        const pct = initialCapital ? (pnl / initialCapital) * 100 : 0;
+        alphaEl.textContent = `${fmtUsd(alpha, true)} (${pct >= 0 ? '+' : ''}${pct.toFixed(2)}%)`;
         alphaEl.className = 'kpi-val mono ' + (alpha >= 0 ? 'pos' : 'neg');
     }
-    setText('kpi-benchmark', `Hold Benchmark: ${fmtUsd(benchmarkEq)}`);
-    const pods = d.strategy_pods || [];
-    const hftPod = pods.find((p) => p.pod_id === 'HFT_ENGINE') || {};
+    const grossPnl = Number(d.gross_pnl_before_fees_usd ?? (pnl + Number(d.total_fees_paid_usd || 0)));
+    setText('kpi-benchmark', `Gross: ${fmtUsd(grossPnl, true)} · Fees: -${fmtUsd(d.total_fees_paid_usd || 0)}`);
     const hfts = d.hft_positions || [];
     const sensor = d.cross_chain_sensor || {};
     const solImp = Number(sensor.sol_perp_3s_impulse_pct || 0);
     const solObi = Number(sensor.sol_perp_l2_obi || 0);
+    const solMid = Number(sensor.sol_mid_px_usd || 0);
     for (const badgeId of ['sensor-status-badge', 'duality-regime-badge']) {
         const regBadge = document.getElementById(badgeId);
         if (!regBadge)
             continue;
         if (solImp <= -0.6 || solObi < -0.45) {
-            regBadge.textContent = `SOL Sensor Veto (3s: ${solImp.toFixed(2)}% · OBI: ${solObi.toFixed(2)})`;
+            regBadge.textContent = `SOL Veto (${solImp.toFixed(2)}% · OBI ${solObi.toFixed(2)})`;
             regBadge.className = 'badge badge-red';
         }
         else {
-            regBadge.textContent = `Solana Jito HFT Active (SOL 3s: ${solImp >= 0 ? '+' : ''}${solImp.toFixed(2)}% · OBI: ${solObi >= 0 ? '+' : ''}${solObi.toFixed(2)})`;
+            regBadge.textContent = `SOL $${solMid > 0 ? solMid.toFixed(2) : '—'} · OBI ${solObi >= 0 ? '+' : ''}${solObi.toFixed(2)}`;
             regBadge.className = 'badge badge-green';
         }
     }
-    const hftEq = Number(b.hft_cash_usd ?? 0) +
-        Number(b.hft_invested_usd || 0) +
-        Number(hftPod.unrealized_pnl_usd || 0);
-    setText('kpi-hft-eq', fmtUsd(hftEq));
-    const hftSubText = `${hfts.length} Open Scalps · ${fmtUsd(b.hft_cash_usd ?? 0)} Cash`;
-    setText('kpi-hft-sub', hftSubText);
-    const swept = Number(d.yield_sweep_state?.total_idle_cash_swept_usd ?? b.idle_cash_swept_total_usd ?? 0);
-    const accruedYield = Number(b.accrued_yield_usd ?? b.accrued_funding_and_carry_usd ?? 0);
-    const latencyStr = formatLatencyTelemetry(d.ws_stream_telemetry, lastMeasuredRttMs);
-    setText('kpi-sweep-eq', fmtUsd(swept));
-    setText('kpi-spot-eq', fmtUsd(swept));
-    setText('kpi-sweep-sub', `Modeled sweep (70% Kamino · 30% JitoSOL) · Yield: +${fmtUsd(accruedYield)}`);
-    setText('kpi-spot-sub', latencyStr);
+    const investedUsd = Number(b.hft_invested_usd || 0);
+    setText('kpi-hft-eq', `${hfts.length} Open (${fmtUsd(investedUsd)})`);
+    setText('kpi-hft-sub', `Open uPnL: ${fmtUsd(combUpnl, true)} · Cap: $8,000 (80%)`);
+    const eps = Number(d.ws_stream_telemetry?.events_per_second || 0);
+    const procUs = (Number(d.ws_stream_telemetry?.last_tick_processing_ns || 0) / 1000).toFixed(2);
+    const rttMs = Number(d.ws_stream_telemetry?.http_keepalive_latency_ms ??
+        d.ws_stream_telemetry?.network_rtt_ms ??
+        lastMeasuredRttMs ??
+        0).toFixed(1);
+    setText('kpi-sweep-eq', `${eps.toFixed(1)} ticks/s`);
+    setText('kpi-spot-sub', `Rust: ${procUs} µs · RTT: ${rttMs} ms`);
     const allTrades = (d.trade_log || []).slice().reverse();
-    const hftTrades = allTrades.filter((t) => t.engine === 'HFT_ENGINE');
-    setText('tab-hft-cnt', hfts.length > 0 ? `${hfts.length} Open` : hftTrades.length > 0 ? `${hftTrades.length} Fills` : '0');
+    setText('tab-hft-cnt', String(hfts.length));
     setText('tab-trade-cnt', String(allTrades.length));
     const chartSnapshot = JSON.stringify(d.equity_history || []);
     if (chartSnapshot !== lastChartSnapshot) {
@@ -183,66 +143,55 @@ export function applySnapshot(d) {
         renderChart(hist);
         lastChartSnapshot = chartSnapshot;
     }
-    const podsTbody = document.getElementById('pods-tbody');
-    if (podsTbody) {
-        podsTbody.innerHTML = pods
-            .map((p) => {
-            const np = Number(p.net_pnl_usd || 0);
-            const rp = Number(p.realized_pnl_usd || 0);
-            const up = Number(p.unrealized_pnl_usd || 0);
-            return `<tr>
-      <td><b>${escapeHtml(p.short_name)}</b></td>
-      <td>${escapeHtml(p.market)}</td>
-      <td class="mono">${fmtUsd(p.allocated_capital_usd)}</td>
-      <td class="mono">${fmtUsd(p.current_equity_usd)}</td>
-      <td class="mono ${rp >= 0 ? 'pos' : 'neg'}">${fmtUsd(rp, true)}</td>
-      <td class="mono ${up >= 0 ? 'pos' : 'neg'}">${fmtUsd(up, true)}</td>
-      <td class="mono neg">-${fmtUsd(p.fees_paid_usd)}</td>
-      <td class="mono ${np >= 0 ? 'pos' : 'neg'}"><b>${fmtUsd(np, true)}</b></td>
-      <td class="mono">${escapeHtml(p.open_positions_count)}</td>
-    </tr>`;
-        })
-            .join('');
-    }
     const posHtml = renderHftPositions(hfts);
     for (const id of ['hft-tbody', 'overview-hft-tbody']) {
         const el = document.getElementById(id);
         if (el)
             el.innerHTML = posHtml;
     }
-    const histHtml = renderHftHistory(hftTrades);
-    for (const id of ['hft-history-tbody', 'overview-hft-history-tbody']) {
-        const el = document.getElementById(id);
-        if (el)
-            el.innerHTML = histHtml;
-    }
-    const trades = allTrades.slice(0, 25);
+    const trades = allTrades.slice(0, 30);
     const tradesTbody = document.getElementById('trades-tbody');
     if (tradesTbody) {
         tradesTbody.innerHTML = trades.length
             ? trades
                 .map((t) => {
-                const rp = t.realized_pnl_usd != null ? fmtUsd(t.realized_pnl_usd, true) : '-';
+                const isBuy = isHftEntry(t.action);
+                const actBadge = isBuy
+                    ? 'badge-blue'
+                    : Number(t.realized_pnl_usd || 0) >= 0
+                        ? 'badge-green'
+                        : 'badge-red';
+                const rp = isBuy
+                    ? '—'
+                    : t.realized_pnl_usd != null
+                        ? fmtUsd(t.realized_pnl_usd, true)
+                        : '-';
+                const rpClass = isBuy || t.realized_pnl_usd == null
+                    ? ''
+                    : Number(t.realized_pnl_usd) >= 0
+                        ? 'pos'
+                        : 'neg';
                 const fp = t.fee_paid_usd != null ? '-' + fmtUsd(t.fee_paid_usd) : '-';
                 const asset = t.symbol || t.coin || '-';
+                const holdStr = t.hold_seconds != null ? fmtDuration(Number(t.hold_seconds)) : isBuy ? 'Entry' : '—';
                 const detailStr = (t.reason ? escapeHtml(t.reason) : '') ||
-                    (t.hold_seconds != null
-                        ? `Hold: ${escapeHtml(t.hold_seconds)}s`
-                        : t.impulse_score != null
-                            ? `Bullet: ${fmtUsd(t.bullet_usd || 140)} · Score: ${escapeHtml(t.impulse_score)}`
+                    (isBuy
+                        ? `${fmtUsd(t.bullet_usd || 0)} @ $${escapeHtml(t.entry_px_usd || '-')} (Score ${escapeHtml(t.impulse_score ?? '-')})`
+                        : t.proceeds_usd != null
+                            ? `Proceeds: ${fmtUsd(t.proceeds_usd)}`
                             : '');
                 return `<tr>
       <td class="mono">${escapeHtml((t.timestamp || '').replace('T', ' ').replace('Z', ''))}</td>
-      <td><span class="badge">${escapeHtml(t.engine || '')}</span></td>
-      <td class="mono">${escapeHtml(t.action || '')}</td>
       <td class="mono"><b>${escapeHtml(asset)}</b></td>
+      <td><span class="badge ${actBadge} mono">${escapeHtml(t.action || '')}</span></td>
+      <td class="mono">${detailStr}</td>
+      <td class="mono">${holdStr}</td>
       <td class="mono neg">${fp}</td>
-      <td class="mono ${Number(t.realized_pnl_usd || 0) >= 0 ? 'pos' : 'neg'}">${rp}</td>
-      <td>${detailStr}</td>
+      <td class="mono ${rpClass}"><b>${rp}</b></td>
     </tr>`;
             })
                 .join('')
-            : '<tr><td colspan="7" style="color:#a1a1aa;text-align:center;">Clean slate — waiting for next Solana DEX + Jito Frankfurt HFT execution</td></tr>';
+            : '<tr><td colspan="7" style="color:#a1a1aa;text-align:center;">No trades executed yet in this session</td></tr>';
     }
     setText('hft-refresh-status', `Updated ${new Date().toLocaleTimeString()}`);
 }

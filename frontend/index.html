@@ -346,11 +346,13 @@
 <body>
   <header class="nav">
     <div class="nav-title">
-      <span>Solana DEX + Jito Frankfurt HFT</span>
+      <span>Solana DEX + Jito HFT</span>
       <span class="badge badge-green" id="mode-badge">PAPER</span>
       <span class="badge" id="sensor-status-badge">Connecting...</span>
+      <span id="ws-status" role="status" class="badge badge-green">Live</span>
     </div>
     <div class="nav-links">
+      <span id="hft-refresh-status" role="status" style="font-size:12px;color:var(--muted);margin-right:4px;">Syncing...</span>
       <a class="btn" href="https://grafana.autolycus.media/d/web3-quant-v6-cmd/" target="_blank">Grafana</a>
       <button class="btn" onclick="logout()">Sign Out</button>
     </div>
@@ -360,38 +362,36 @@
     <!-- Top 4 KPI Cards -->
     <div class="kpi-grid">
       <div class="card">
-        <div class="kpi-label">Portfolio Equity ($10k Base)</div>
+        <div class="kpi-label">Portfolio Equity</div>
         <div class="kpi-val mono" id="kpi-equity">$10,000.00</div>
-        <div class="kpi-sub mono" id="kpi-pnl">Net: +$0.00 (0.00%)</div>
+        <div class="kpi-sub mono" id="kpi-pnl">Cash: $10,000.00 · Base: $10,000.00</div>
       </div>
       <div class="card">
-        <div class="kpi-label">Return vs. Initial Capital</div>
+        <div class="kpi-label">Net Profit / Loss</div>
         <div class="kpi-val mono" id="kpi-alpha">+$0.00</div>
-        <div class="kpi-sub mono" id="kpi-benchmark">Hold Benchmark: $10,000.00</div>
+        <div class="kpi-sub mono" id="kpi-benchmark">Gross: +$0.00 · Fees: -$0.00</div>
       </div>
       <div class="card">
-        <div class="kpi-label">Solana DEX HFT Engine ($10,000)</div>
-        <div class="kpi-val mono" id="kpi-hft-eq">$10,000.00</div>
-        <div class="kpi-sub mono" id="kpi-hft-sub">0 Open Scalps · $10,000.00 Cash</div>
+        <div class="kpi-label">Active Deployment</div>
+        <div class="kpi-val mono" id="kpi-hft-eq">0 Open ($0.00)</div>
+        <div class="kpi-sub mono" id="kpi-hft-sub">Open uPnL: +$0.00 · Cap: $8,000 (80%)</div>
       </div>
       <div class="card">
-        <div class="kpi-label">SOL Crash Sensor &amp; Cash Sweep</div>
-        <div class="kpi-val mono" id="kpi-sweep-eq">$10,000.00</div>
-        <div class="kpi-val mono" id="kpi-spot-eq" style="display:none;">$10,000.00</div>
-        <div class="kpi-sub mono" id="kpi-sweep-sub">Modeled Kamino USDC + JitoSOL</div>
-        <div class="kpi-sub mono" id="kpi-spot-sub" style="margin-top:4px;font-size:11.5px;color:var(--muted-dim);">Awaiting measured latency telemetry</div>
+        <div class="kpi-label">Stream &amp; Tick Latency</div>
+        <div class="kpi-val mono" id="kpi-sweep-eq">0.0 ticks/s</div>
+        <div class="kpi-sub mono" id="kpi-spot-sub">Awaiting telemetry</div>
       </div>
     </div>
 
     <section class="card" aria-labelledby="scorecard-title" style="margin-bottom: 20px;">
       <div class="section-title" id="scorecard-title">Quant Algorithm Scorecard</div>
       <div class="scorecard-grid">
-        <div><div class="kpi-label">Net Profit Factor</div><div class="scorecard-value mono" id="sc-pf">—</div><div class="kpi-sub">Target ≥ 1.45x</div></div>
+        <div><div class="kpi-label">Net Profit Factor</div><div class="scorecard-value mono" id="sc-pf">—</div></div>
         <div><div class="kpi-label">Win Rate (Exits)</div><div class="scorecard-value mono" id="sc-wr">—</div></div>
         <div><div class="kpi-label">Avg Win / Avg Loss</div><div class="scorecard-value mono" id="sc-payoff">—</div></div>
-        <div><div class="kpi-label">Wave TP (+8.5%) Hit Rate</div><div class="scorecard-value mono" id="sc-wavetp">—</div></div>
-        <div><div class="kpi-label">Friction Drag (Fees / Gross)</div><div class="scorecard-value mono" id="sc-feedrag">—</div></div>
-        <div><div class="kpi-label">Max Drawdown &amp; Tick Latency</div><div class="scorecard-value mono" id="sc-dd">—</div></div>
+        <div><div class="kpi-label">Wave TP Hit Rate</div><div class="scorecard-value mono" id="sc-wavetp">—</div></div>
+        <div><div class="kpi-label">Friction Drag</div><div class="scorecard-value mono" id="sc-feedrag">—</div></div>
+        <div><div class="kpi-label">Max DD &amp; Compute</div><div class="scorecard-value mono" id="sc-dd">—</div></div>
       </div>
     </section>
 
@@ -399,15 +399,15 @@
     <div class="card" style="margin-bottom: 20px;">
       <div class="chart-header">
         <div class="chart-title-wrap">
-          <div class="section-title" style="margin:0;">Solana HFT Equity vs. Hold $10,000 Benchmark</div>
+          <div class="section-title" style="margin:0;">Equity Curve vs. $10,000 Benchmark</div>
           <div class="chart-legend">
             <span class="legend-item">
               <span class="legend-dot" style="background:var(--green);"></span>
-              <span>Portfolio Equity (<span class="mono" id="leg-eq">$10,000.00</span>)</span>
+              <span>Equity (<span class="mono" id="leg-eq">$10,000.00</span>)</span>
             </span>
             <span class="legend-item">
               <span class="legend-dash"></span>
-              <span>Initial Capital Benchmark (<span class="mono" id="leg-benchmark">$10,000.00</span>)</span>
+              <span>Benchmark (<span class="mono" id="leg-benchmark">$10,000.00</span>)</span>
             </span>
           </div>
         </div>
@@ -421,156 +421,56 @@
       <div id="chart-box"></div>
     </div>
 
-    <!-- Clean 3-Tab Workspace -->
-    <div class="tabs-bar">
-      <div class="tabs" role="tablist">
-        <button class="tab-btn active" onclick="showTab('overview', this)">Overview</button>
-        <button class="tab-btn" onclick="showTab('hft', this)">Solana HFT <span class="tab-cnt" id="tab-hft-cnt">0</span></button>
-        <button class="tab-btn" onclick="showTab('trades', this)">Trade Log <span class="tab-cnt" id="tab-trade-cnt">0</span></button>
+    <!-- Open Positions -->
+    <div class="card" style="margin-bottom:16px;">
+      <div class="section-title">
+        <span>Open Positions</span>
+        <span class="tab-cnt mono" id="tab-hft-cnt">0</span>
       </div>
-      <div>
-        <span id="ws-status" role="status" class="badge badge-green">Connecting</span>
-        <span id="hft-refresh-status" role="status" style="font-size:12px;color:var(--muted);margin-left:8px;">Syncing...</span>
+      <div style="overflow-x:auto;">
+        <table>
+          <thead>
+            <tr>
+              <th>Symbol</th>
+              <th>Size</th>
+              <th>Entry Price</th>
+              <th>Current Price</th>
+              <th>Wave TP</th>
+              <th>Stop Loss</th>
+              <th>Gain (Peak)</th>
+              <th>Hold Time</th>
+              <th>Score</th>
+              <th>Net uPnL</th>
+            </tr>
+          </thead>
+          <tbody id="overview-hft-tbody"></tbody>
+        </table>
       </div>
     </div>
 
-    <!-- Tab 1: Overview -->
-    <section id="tab-overview" class="tab-panel active">
-      <div class="card" style="margin-bottom:16px;">
-        <div class="section-title">Engine Performance &amp; Fee Summary</div>
-        <div style="overflow-x:auto;">
-          <table>
-            <thead>
-              <tr>
-                <th>Engine</th>
-                <th>Market</th>
-                <th>Allocated</th>
-                <th>Current Equity</th>
-                <th>Realized PnL</th>
-                <th>Unrealized PnL</th>
-                <th>Fees Paid</th>
-                <th>Net PnL</th>
-                <th>Open Positions</th>
-              </tr>
-            </thead>
-            <tbody id="pods-tbody"></tbody>
-          </table>
-        </div>
+    <!-- Trade History -->
+    <div class="card">
+      <div class="section-title">
+        <span>Trade History</span>
+        <span class="tab-cnt mono" id="tab-trade-cnt">0</span>
       </div>
-
-      <div class="card" style="margin-bottom:16px;">
-        <div class="section-title">
-          <span>Live Open Solana DEX HFT Scalps (Jito Frankfurt 4.31ms · Processed Pool Vault Oracle)</span>
-        </div>
-        <div style="overflow-x:auto;">
-          <table>
-            <thead>
-              <tr>
-                <th>Symbol</th>
-                <th>Bullet Cost</th>
-                <th>Entry Price</th>
-                <th>Current Price</th>
-                <th>Dynamic Wave TP</th>
-                <th>Dynamic Stop Loss</th>
-                <th>Gain %</th>
-                <th>Hold Progress</th>
-                <th>Impulse Score</th>
-                <th>Unrealized PnL</th>
-              </tr>
-            </thead>
-            <tbody id="overview-hft-tbody"></tbody>
-          </table>
-        </div>
+      <div style="overflow-x:auto;">
+        <table>
+          <thead>
+            <tr>
+              <th>Time (UTC)</th>
+              <th>Symbol</th>
+              <th>Action</th>
+              <th>Details</th>
+              <th>Hold Time</th>
+              <th>Fee</th>
+              <th>Net PnL</th>
+            </tr>
+          </thead>
+          <tbody id="trades-tbody"></tbody>
+        </table>
       </div>
-
-      <div class="card">
-        <div class="section-title">Completed Solana HFT Scalp Executions</div>
-        <div style="overflow-x:auto;">
-          <table>
-            <thead>
-              <tr>
-                <th>Time (UTC)</th>
-                <th>Symbol</th>
-                <th>Execution Action</th>
-                <th>Bullet / Entry</th>
-                <th>Hold Time</th>
-                <th>LP + Jito Fee</th>
-                <th>Net Realized PnL</th>
-              </tr>
-            </thead>
-            <tbody id="overview-hft-history-tbody"></tbody>
-          </table>
-        </div>
-      </div>
-    </section>
-
-    <!-- Tab 2: Solana HFT Engine -->
-    <section id="tab-hft" class="tab-panel">
-      <div class="card" style="margin-bottom:16px;">
-        <div class="section-title">Open Solana Sub-Slot HFT Scalps (Jito Frankfurt 4.31ms · Dynamic Wave TP · 900s Max Hold)</div>
-        <div style="overflow-x:auto;">
-          <table>
-            <thead>
-              <tr>
-                <th>Symbol</th>
-                <th>Bullet Cost</th>
-                <th>Entry Price</th>
-                <th>Current Price</th>
-                <th>Dynamic Wave TP</th>
-                <th>Dynamic Stop Loss</th>
-                <th>Gain %</th>
-                <th>Hold Progress</th>
-                <th>Impulse Score</th>
-                <th>Unrealized PnL</th>
-              </tr>
-            </thead>
-            <tbody id="hft-tbody"></tbody>
-          </table>
-        </div>
-      </div>
-      <div class="card">
-        <div class="section-title">Completed Solana HFT Scalp Executions (Entries, Wave TPs &amp; Runner Exits)</div>
-        <div style="overflow-x:auto;">
-          <table>
-            <thead>
-              <tr>
-                <th>Time (UTC)</th>
-                <th>Symbol</th>
-                <th>Execution Action</th>
-                <th>Bullet / Entry</th>
-                <th>Hold Time</th>
-                <th>LP + Jito Fee</th>
-                <th>Net Realized PnL</th>
-              </tr>
-            </thead>
-            <tbody id="hft-history-tbody"></tbody>
-          </table>
-        </div>
-      </div>
-    </section>
-
-    <!-- Tab 3: Trade Log -->
-    <section id="tab-trades" class="tab-panel">
-      <div class="card">
-        <div class="section-title">Recent Trade Activity</div>
-        <div style="overflow-x:auto;">
-          <table>
-            <thead>
-              <tr>
-                <th>Time (UTC)</th>
-                <th>Engine</th>
-                <th>Action</th>
-                <th>Asset</th>
-                <th>Fee Paid</th>
-                <th>Net Realized PnL</th>
-                <th>Details</th>
-              </tr>
-            </thead>
-            <tbody id="trades-tbody"></tbody>
-          </table>
-        </div>
-      </div>
-    </section>
+    </div>
   </main>
 
   <script type="module" src="./dist/app.js"></script>
