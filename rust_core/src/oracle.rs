@@ -593,8 +593,13 @@ impl SolanaOnChainOracle {
                 hawkes_sell += w;
             }
         }
+        let is_unindexed_geyser = cand.price_change_5m_pct == 0.0;
         let hawkes_ratio = (hawkes_buy + 1.0) / (hawkes_sell + 1.0);
-        let w_chain = (rec.events.len() as f64 * 0.15).min(0.60);
+        let w_chain = if is_unindexed_geyser {
+            1.0
+        } else {
+            (rec.events.len() as f64 * 0.15).min(0.60)
+        };
         let bs5 = dex_bs5 * (1.0 - w_chain) + hawkes_ratio * w_chain;
         let short_drift_pct = rec
             .samples
@@ -609,9 +614,15 @@ impl SolanaOnChainOracle {
             .map(|(_, price)| *price)
             .fold(price_c.price, f64::max);
         let peak_60s_dd_pct = (price_c.price / peak_60s - 1.0) * 100.0;
-        let is_unindexed_geyser = cand.price_change_5m_pct == 0.0;
-        let geyser_flow_confirmed =
-            !is_unindexed_geyser || (rec.events.len() >= 3 && hawkes_buy >= hawkes_sell * 1.8);
+        let sample_span_secs = rec
+            .samples
+            .first()
+            .map(|(t, _)| (now - *t).max(0.0))
+            .unwrap_or(0.0);
+        let geyser_flow_confirmed = !is_unindexed_geyser
+            || (rec.events.len() >= 3
+                && sample_span_secs >= 12.0
+                && hawkes_buy >= hawkes_sell * 1.8);
         let micro_reversal = short_drift_pct < -0.45 || peak_60s_dd_pct < -1.20;
         let m5_chg = if micro_reversal {
             short_drift_pct.min(peak_60s_dd_pct)

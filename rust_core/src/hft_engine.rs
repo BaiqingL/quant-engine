@@ -286,6 +286,11 @@ pub(crate) fn evaluate_hft_scalp_tick_with_security(
         if lock_sl > new_sl {
             new_sl = lock_sl;
         }
+    } else if new_peak >= safe_entry * 1.026 {
+        let breakeven_sl = safe_entry * 1.011;
+        if breakeven_sl > new_sl {
+            new_sl = breakeven_sl;
+        }
     }
     // If vertical barrier (900s) is reached while trade is profitable (gain >= +1.4%),
     // ratchet stop-loss to +1.2% net profit floor instead of force-dumping into AMM spread
@@ -598,6 +603,7 @@ mod tests {
     fn convex_ratchet_and_runner_floor_are_monotonic() {
         let mut input = exit_input();
         for (peak, floor) in [
+            (1.026, 1.011),
             (1.035, 1.020),
             (1.048, 1.030),
             (1.060, 1.042),

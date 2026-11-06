@@ -378,26 +378,43 @@ impl MultiChainPushStreamer {
             return false;
         };
 
-        let mut bp = Vec::with_capacity(5);
-        let mut bs = Vec::with_capacity(5);
-        for b in bids_arr.iter().take(5) {
-            let px = parse_f64(b.get("px"));
-            let sz = parse_f64(b.get("sz"));
-            if px > 0.0 && sz > 0.0 {
-                bp.push(px);
-                bs.push(sz);
+        let parse_side = |arr: &[Value]| -> (Vec<f64>, Vec<f64>) {
+            let raw: Vec<(f64, f64)> = arr
+                .iter()
+                .take(20)
+                .filter_map(|lvl| {
+                    let px = parse_f64(lvl.get("px"));
+                    let sz = parse_f64(lvl.get("sz"));
+                    (px > 0.0 && sz > 0.0).then_some((px, sz))
+                })
+                .collect();
+            if raw.len() <= 5 {
+                return raw.into_iter().unzip();
             }
-        }
-        let mut ap = Vec::with_capacity(5);
-        let mut az = Vec::with_capacity(5);
-        for a in asks_arr.iter().take(5) {
-            let px = parse_f64(a.get("px"));
-            let sz = parse_f64(a.get("sz"));
-            if px > 0.0 && sz > 0.0 {
-                ap.push(px);
-                az.push(sz);
+            let chunk_len = raw.len().div_ceil(5);
+            let mut pxs = Vec::with_capacity(5);
+            let mut szs = Vec::with_capacity(5);
+            for (idx, chunk) in raw.chunks(chunk_len).take(5).enumerate() {
+                let notional: f64 = chunk.iter().map(|(p, s)| p * s).sum();
+                let ref_px = if idx == 0 {
+                    chunk[0].0
+                } else {
+                    let total_sz: f64 = chunk.iter().map(|(_, s)| *s).sum();
+                    if total_sz > 0.0 {
+                        notional / total_sz
+                    } else {
+                        chunk[0].0
+                    }
+                };
+                if ref_px > 0.0 && notional > 0.0 {
+                    pxs.push(ref_px);
+                    szs.push(notional / ref_px);
+                }
             }
-        }
+            (pxs, szs)
+        };
+        let (bp, bs) = parse_side(bids_arr);
+        let (ap, az) = parse_side(asks_arr);
         if bp.is_empty() || ap.is_empty() || bp.len() != bs.len() || ap.len() != az.len() {
             return false;
         }
@@ -411,6 +428,18 @@ impl MultiChainPushStreamer {
         if sensor.mid <= 0.0 {
             return false;
         }
+        let smoothed_obi = self
+            .engine
+            .state
+            .read()
+            .ok()
+            .and_then(|st| {
+                let dt = observed_epoch - st.cross_chain_sensor.updated_at_epoch;
+                (0.0..=5.0)
+                    .contains(&dt)
+                    .then_some(0.35 * sensor.obi_5 + 0.65 * st.cross_chain_sensor.sol_perp_l2_obi)
+            })
+            .unwrap_or(sensor.obi_5);
 
         self.l2_updates_received.fetch_add(1, Ordering::Relaxed);
         if let Ok(mut mid_guard) = self.sol_mid_usd.write() {
@@ -445,7 +474,7 @@ impl MultiChainPushStreamer {
         }
 
         self.engine
-            .update_cross_chain_sensor(impulse_3s, sensor.obi_5, sensor.mid, observed_epoch);
+            .update_cross_chain_sensor(impulse_3s, smoothed_obi, sensor.mid, observed_epoch);
         self.refresh_ws_telemetry(now_epoch);
         self.engine.sync_portfolio_on_tick(now_epoch);
         true
@@ -864,13 +893,18 @@ impl MultiChainPushStreamer {
         let dex_markets = self.discovery.discover_dex_tokens_and_wallets();
         let mut pools = dex_markets.solana_breakout_tokens;
 
-        // Merge full-chain Yellowstone Geyser hot pools discovered directly from on-chain swaps
+        // Merge full-chain Yellowstone Geyser hot pools discovered directly from on-chain swaps,
+        // decaying counts gradually across 15s cycles so multi-slot flow can accumulate.
         if let Ok(mut hot) = self.geyser_hot_pools.lock() {
             let mut geyser_list: Vec<(String, String, u32)> = hot
-                .drain()
+                .iter()
                 .filter(|(_, (_, hits))| *hits >= 2)
-                .map(|(pool, (tok, hits))| (pool, tok, hits))
+                .map(|(pool, (tok, hits))| (pool.clone(), tok.clone(), *hits))
                 .collect();
+            hot.retain(|_, (_, hits)| {
+                *hits = (*hits * 3) / 4;
+                *hits >= 1
+            });
             geyser_list.sort_by_key(|a| std::cmp::Reverse(a.2));
             for (pool_addr, tok_addr, hits) in geyser_list.into_iter().take(16) {
                 if !pools.iter().any(|p| p.token_address == tok_addr) {
@@ -891,14 +925,11 @@ impl MultiChainPushStreamer {
             }
         }
 
-        let mut verdicts = HashMap::new();
-        for cand in pools.iter().take(48) {
-            let verdict = self
-                .security_shield
-                .verify_solana_token(&cand.token_address);
-            verdicts.insert(cand.token_address.clone(), verdict.is_safe);
-        }
-
+        let mut tokens_to_verify: Vec<String> = pools
+            .iter()
+            .take(48)
+            .map(|c| c.token_address.clone())
+            .collect();
         let open_tokens: Vec<String> = self
             .engine
             .state
@@ -909,8 +940,29 @@ impl MultiChainPushStreamer {
             .cloned()
             .collect();
         for token in open_tokens {
-            let verdict = self.security_shield.verify_solana_token(&token);
-            verdicts.insert(token, verdict.is_safe);
+            if !tokens_to_verify.contains(&token) {
+                tokens_to_verify.push(token);
+            }
+        }
+
+        let mut verdicts = HashMap::with_capacity(tokens_to_verify.len());
+        for chunk in tokens_to_verify.chunks(4) {
+            std::thread::scope(|s| {
+                let handles: Vec<_> = chunk
+                    .iter()
+                    .map(|tok| {
+                        s.spawn(move || {
+                            let v = self.security_shield.verify_solana_token(tok);
+                            (tok.clone(), v.is_safe)
+                        })
+                    })
+                    .collect();
+                for h in handles {
+                    if let Ok((tok, is_safe)) = h.join() {
+                        verdicts.insert(tok, is_safe);
+                    }
+                }
+            });
         }
 
         let safe_pools: Vec<DiscoveredTokenCandidate> = pools
