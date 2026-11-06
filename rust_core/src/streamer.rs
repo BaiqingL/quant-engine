@@ -880,7 +880,7 @@ impl MultiChainPushStreamer {
                         symbol: short_sym,
                         price_usd: 0.001,
                         liquidity_usd: 150_000.0,
-                        price_change_5m_pct: 2.0,
+                        price_change_5m_pct: 0.0,
                         price_change_1h_pct: 4.0,
                         buys_5m: (hits * 5).max(20),
                         sells_5m: (hits * 2).max(8),

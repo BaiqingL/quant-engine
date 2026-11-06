@@ -353,7 +353,10 @@ pub(crate) fn evaluate_hft_scalp_tick_with_security(
         let amm_impact = cpmm_average_price_impact(gross_proc, pool_liquidity_usd);
         let exit_slippage_bps = if action_code == 1 {
             HFT_COPY_WAVE_SLIPPAGE_BPS
-        } else if action_code == 2 && !security_failed && pool_liquidity_usd >= 65_000.0 {
+        } else if (action_code == 2 || (action_code == 4 && cur_px > safe_entry))
+            && !security_failed
+            && pool_liquidity_usd >= 65_000.0
+        {
             HFT_RUNNER_EXIT_SLIPPAGE_BPS
         } else {
             HFT_STRESS_EXIT_SLIPPAGE_BPS
