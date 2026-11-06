@@ -382,7 +382,7 @@ impl MultiChainPushStreamer {
                 if open_only {
                     Vec::new()
                 } else {
-                    c.iter().take(24).cloned().collect()
+                    c.iter().take(40).cloned().collect()
                 }
             })
             .unwrap_or_default();
@@ -489,7 +489,7 @@ impl MultiChainPushStreamer {
         let pools = dex_markets.solana_breakout_tokens;
 
         let mut verdicts = HashMap::new();
-        for cand in pools.iter().take(32) {
+        for cand in pools.iter().take(48) {
             let verdict = self
                 .security_shield
                 .verify_solana_token(&cand.token_address);
@@ -626,57 +626,77 @@ impl MultiChainPushStreamer {
                     .lock()
                     .expect("subscriptions lock")
                     .clear();
+                let mut subscribed_logs: std::collections::HashSet<String> =
+                    targets.into_iter().collect();
                 let mut next_id = 10_000u64;
+                let mut last_sub_sync: Option<Instant> = None;
                 while !self.stop_flag.load(Ordering::Relaxed) {
-                    let desired = self
-                        .oracle
-                        .get_subscribable_accounts(&self.oracle_items(false));
-                    let stale: Vec<_> = self
-                        .account_subscriptions
-                        .lock()
-                        .expect("subscriptions lock")
-                        .iter()
-                        .filter(|(_, key)| !desired.contains(key))
-                        .map(|(id, _)| *id)
-                        .collect();
-                    for id in stale {
-                        self.account_subscriptions
-                            .lock()
-                            .expect("subscriptions lock")
-                            .remove(&id);
-                        let _ = ws.send(Message::Text(
-                            json!({"jsonrpc":"2.0", "id":next_id,
-                            "method":"accountUnsubscribe", "params":[id]})
-                            .to_string(),
-                        ));
-                        next_id += 1;
-                    }
-                    for key in desired {
-                        let subscribed = self
+                    if last_sub_sync.is_none_or(|t| t.elapsed() >= Duration::from_secs(1)) {
+                        last_sub_sync = Some(Instant::now());
+                        if let Ok(cands) = self.engine.candidates.read() {
+                            for c in cands.iter().take(16) {
+                                if subscribed_logs.insert(c.pool_address.clone()) {
+                                    let sub = json!({
+                                        "jsonrpc": "2.0",
+                                        "id": next_id,
+                                        "method": "logsSubscribe",
+                                        "params": [{ "mentions": [c.pool_address] }, { "commitment": "processed" }]
+                                    });
+                                    let _ = ws.send(Message::Text(sub.to_string()));
+                                    next_id += 1;
+                                }
+                            }
+                        }
+                        let desired = self
+                            .oracle
+                            .get_subscribable_accounts(&self.oracle_items(false));
+                        let stale: Vec<_> = self
                             .account_subscriptions
                             .lock()
                             .expect("subscriptions lock")
-                            .values()
-                            .any(|v| v == &key);
-                        let pending = self
-                            .pending_accounts
-                            .lock()
-                            .expect("pending lock")
-                            .values()
-                            .any(|v| v == &key);
-                        if subscribed || pending {
-                            continue;
+                            .iter()
+                            .filter(|(_, key)| !desired.contains(key))
+                            .map(|(id, _)| *id)
+                            .collect();
+                        for id in stale {
+                            self.account_subscriptions
+                                .lock()
+                                .expect("subscriptions lock")
+                                .remove(&id);
+                            let _ = ws.send(Message::Text(
+                                json!({"jsonrpc":"2.0", "id":next_id,
+                                "method":"accountUnsubscribe", "params":[id]})
+                                .to_string(),
+                            ));
+                            next_id += 1;
                         }
-                        let request = json!({"jsonrpc":"2.0", "id":next_id, "method":"accountSubscribe",
-                            "params":[key, {"encoding":"base64", "commitment":"processed"}]});
-                        if ws.send(Message::Text(request.to_string())).is_err() {
-                            break;
+                        for key in desired {
+                            let subscribed = self
+                                .account_subscriptions
+                                .lock()
+                                .expect("subscriptions lock")
+                                .values()
+                                .any(|v| v == &key);
+                            let pending = self
+                                .pending_accounts
+                                .lock()
+                                .expect("pending lock")
+                                .values()
+                                .any(|v| v == &key);
+                            if subscribed || pending {
+                                continue;
+                            }
+                            let request = json!({"jsonrpc":"2.0", "id":next_id, "method":"accountSubscribe",
+                                "params":[key, {"encoding":"base64", "commitment":"processed"}]});
+                            if ws.send(Message::Text(request.to_string())).is_err() {
+                                break;
+                            }
+                            self.pending_accounts
+                                .lock()
+                                .expect("pending lock")
+                                .insert(next_id, key);
+                            next_id += 1;
                         }
-                        self.pending_accounts
-                            .lock()
-                            .expect("pending lock")
-                            .insert(next_id, key);
-                        next_id += 1;
                     }
                     match ws.read() {
                         Ok(Message::Text(txt)) => {
