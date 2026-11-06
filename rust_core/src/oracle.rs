@@ -612,7 +612,7 @@ impl SolanaOnChainOracle {
         let micro_reversal = short_drift_pct < -0.45 || peak_60s_dd_pct < -1.20;
         let m5_chg = if micro_reversal {
             short_drift_pct.min(peak_60s_dd_pct)
-        } else if rec.samples.len() >= 2 {
+        } else if rec.samples.len() >= 2 && hawkes_buy > hawkes_sell {
             drift_pct
         } else {
             0.0
