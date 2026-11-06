@@ -24,8 +24,8 @@ pub const USDC_MINT: &str = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
 pub const SPL_TOKEN_PROGRAM: &str = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA";
 pub const TOKEN_2022_PROGRAM: &str = "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb";
 
-const PUMPSWAP_PROGRAM: &str = "pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA";
-const RAYDIUM_CPMM_PROGRAM: &str = "CPMMoo8L3F4NbTegBCKVNunggL7H1ZpdTHKxQB5qKP1C";
+pub const PUMPSWAP_PROGRAM: &str = "pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA";
+pub const RAYDIUM_CPMM_PROGRAM: &str = "CPMMoo8L3F4NbTegBCKVNunggL7H1ZpdTHKxQB5qKP1C";
 const ORCA_WHIRLPOOL_PROGRAM: &str = "whirLbMiicVdio4qvUfM5KAg6Ct8VwpYzGff3uctyCc";
 pub const DEFAULT_SOLANA_PUBLICNODE_RPC_URL: &str = "https://solana-rpc.publicnode.com";
 
@@ -641,6 +641,17 @@ impl SolanaOnChainOracle {
         let Ok((owner, raw)) = Self::decode_account_base64(account) else {
             return false;
         };
+        self.cache_raw_account_bytes(key, owner, raw, slot)
+    }
+
+    /// Cache native account data without JSON or Base64 conversion.
+    pub fn cache_raw_account_bytes(
+        &self,
+        key: &str,
+        owner: String,
+        raw: Vec<u8>,
+        slot: u64,
+    ) -> bool {
         let mut cache = self.account_raw_cache.write().expect("account cache lock");
         let key = key.to_string();
         if cache.get(&key).is_some_and(|prev| prev.slot > slot) {
@@ -724,11 +735,39 @@ impl SolanaOnChainOracle {
         cabal_slots_delta: i32,
         now: f64,
     ) -> HashMap<String, PoolTapeObservation> {
-        let mut out = HashMap::new();
         let Some(slot) = result.pointer("/context/slot").and_then(Value::as_u64) else {
-            return out;
+            return HashMap::new();
         };
-        if !now.is_finite() || !self.cache_raw_account(pubkey, &result["value"], slot) {
+        let Ok((owner, raw)) = Self::decode_account_base64(&result["value"]) else {
+            return HashMap::new();
+        };
+        self.ingest_raw_account_update(
+            pubkey,
+            owner,
+            raw,
+            slot,
+            items,
+            sol_price_usd,
+            cabal_slots_delta,
+            now,
+        )
+    }
+
+    /// Observe matching pools directly from native Geyser account bytes, without RPC.
+    #[allow(clippy::too_many_arguments)]
+    pub fn ingest_raw_account_update(
+        &self,
+        pubkey: &str,
+        owner: String,
+        raw: Vec<u8>,
+        slot: u64,
+        items: &[DiscoveredTokenCandidate],
+        sol_price_usd: f64,
+        cabal_slots_delta: i32,
+        now: f64,
+    ) -> HashMap<String, PoolTapeObservation> {
+        let mut out = HashMap::new();
+        if !now.is_finite() || !self.cache_raw_account_bytes(pubkey, owner, raw, slot) {
             return out;
         }
         let cached: Vec<_> = {
@@ -887,6 +926,29 @@ pub(crate) mod tests {
     pub(crate) fn push_fixture(
         oracle: &SolanaOnChainOracle,
     ) -> (DiscoveredTokenCandidate, Vec<(String, Value)>) {
+        let (cand, frames) = binary_push_fixture(oracle);
+        let frames = frames
+            .into_iter()
+            .map(|(key, raw)| {
+                (
+                    b58encode(&key),
+                    json!({"context":{"slot":100}, "value":{
+                "owner":SPL_TOKEN_PROGRAM, "data":[BASE64_STD.encode(raw),"base64"]}}),
+                )
+            })
+            .collect();
+        (cand, frames)
+    }
+
+    pub(crate) fn token_program_bytes() -> [u8; 32] {
+        b58decode_32(SPL_TOKEN_PROGRAM).unwrap()
+    }
+
+    type BinaryAccountFixture = ([u8; 32], Vec<u8>);
+
+    pub(crate) fn binary_push_fixture(
+        oracle: &SolanaOnChainOracle,
+    ) -> (DiscoveredTokenCandidate, Vec<BinaryAccountFixture>) {
         let mint = [42u8; 32];
         let quote = b58decode_32(WSOL_MINT).unwrap();
         let keys = [mint, quote, [43u8; 32], [44u8; 32]];
@@ -909,16 +971,8 @@ pub(crate) mod tests {
             sells_5m: 9,
         };
         let frames = vec![
-            (
-                meta.keys[2].clone(),
-                json!({"context":{"slot":100}, "value":{
-                "owner":SPL_TOKEN_PROGRAM, "data":[BASE64_STD.encode(synthetic_vault_raw(mint, 1_000_000_000_000)),"base64"]}}),
-            ),
-            (
-                meta.keys[3].clone(),
-                json!({"context":{"slot":100}, "value":{
-                "owner":SPL_TOKEN_PROGRAM, "data":[BASE64_STD.encode(synthetic_vault_raw(quote, 1_000_000_000_000)),"base64"]}}),
-            ),
+            (keys[2], synthetic_vault_raw(mint, 1_000_000_000_000)),
+            (keys[3], synthetic_vault_raw(quote, 1_000_000_000_000)),
         ];
         oracle
             .pool_meta_cache

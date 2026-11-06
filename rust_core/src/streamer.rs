@@ -14,7 +14,9 @@ use crate::util::parse_f64;
 use crate::util::{format_utc_iso, load_dotenv_map, now_epoch_seconds};
 use serde_json::{json, Value};
 use std::collections::HashMap;
+use std::io::{Read, Write};
 use std::net::TcpStream;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
@@ -41,12 +43,189 @@ pub use crate::oracle::{
     TOKEN_2022_PROGRAM, USDC_MINT, WSOL_MINT,
 };
 
+const DEFAULT_YELLOWSTONE_GRPC_URL: &str =
+    "https://solana-yellowstone-grpc.publicnode.com:443/geyser.Geyser/Subscribe";
+
+fn proto_varint(out: &mut Vec<u8>, mut value: u64) {
+    while value >= 128 {
+        out.push((value as u8 & 0x7f) | 0x80);
+        value >>= 7;
+    }
+    out.push(value as u8);
+}
+
+fn proto_bytes(out: &mut Vec<u8>, field: u64, bytes: &[u8]) {
+    proto_varint(out, (field << 3) | 2);
+    proto_varint(out, bytes.len() as u64);
+    out.extend_from_slice(bytes);
+}
+
+/// Encode the subscription and its uncompressed, big-endian gRPC frame header.
+pub fn encode_yellowstone_subscribe_request(tracked_accounts: &[String]) -> Vec<u8> {
+    let mut body = Vec::new();
+    let mut entry = Vec::new();
+    if !tracked_accounts.is_empty() {
+        let mut vault_filter = Vec::new();
+        for key in tracked_accounts {
+            proto_bytes(&mut vault_filter, 2, key.as_bytes());
+        }
+        vault_filter.extend_from_slice(&[0x28, 1]);
+        proto_bytes(&mut entry, 1, b"vaults");
+        proto_bytes(&mut entry, 2, &vault_filter);
+        proto_bytes(&mut body, 1, &entry);
+        entry.clear();
+    }
+    let mut dex_filter = Vec::new();
+    for owner in [
+        crate::oracle::PUMPSWAP_PROGRAM,
+        crate::oracle::RAYDIUM_CPMM_PROGRAM,
+    ] {
+        proto_bytes(&mut dex_filter, 3, owner.as_bytes());
+    }
+    dex_filter.extend_from_slice(&[0x28, 1]);
+    proto_bytes(&mut entry, 1, b"dex");
+    proto_bytes(&mut entry, 2, &dex_filter);
+    proto_bytes(&mut body, 1, &entry);
+    entry.clear();
+    proto_bytes(&mut entry, 1, b"s");
+    proto_bytes(&mut entry, 2, &[0x08, 1]);
+    proto_bytes(&mut body, 2, &entry);
+    body.extend_from_slice(&[0x30, 0]);
+    let mut frame = vec![0];
+    frame.extend_from_slice(
+        &u32::try_from(body.len())
+            .expect("gRPC request too large")
+            .to_be_bytes(),
+    );
+    frame.extend_from_slice(&body);
+    frame
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum YellowstoneUpdate {
+    Account {
+        pubkey: String,
+        owner: String,
+        data: Vec<u8>,
+        slot: u64,
+    },
+    Slot {
+        slot: u64,
+    },
+}
+
+enum ProtoValue<'a> {
+    Varint(u64),
+    Bytes(&'a [u8]),
+    Fixed,
+}
+
+fn take_proto<'a>(input: &mut &'a [u8], len: usize) -> Option<&'a [u8]> {
+    let value = input.get(..len)?;
+    *input = &input[len..];
+    Some(value)
+}
+
+fn read_proto_varint(input: &mut &[u8]) -> Option<u64> {
+    let mut value = 0u64;
+    for shift in (0..70).step_by(7) {
+        let byte = take_proto(input, 1)?[0];
+        if shift == 63 && byte > 1 {
+            return None;
+        }
+        value |= u64::from(byte & 0x7f) << shift;
+        if byte & 0x80 == 0 {
+            return Some(value);
+        }
+    }
+    None
+}
+
+fn proto_field<'a>(input: &mut &'a [u8]) -> Option<(u64, ProtoValue<'a>)> {
+    let tag = read_proto_varint(input)?;
+    let field = tag >> 3;
+    if field == 0 || field > 0x1fff_ffff {
+        return None;
+    }
+    let value = match tag & 7 {
+        0 => ProtoValue::Varint(read_proto_varint(input)?),
+        1 => {
+            take_proto(input, 8)?;
+            ProtoValue::Fixed
+        }
+        2 => {
+            let len = usize::try_from(read_proto_varint(input)?).ok()?;
+            ProtoValue::Bytes(take_proto(input, len)?)
+        }
+        5 => {
+            take_proto(input, 4)?;
+            ProtoValue::Fixed
+        }
+        _ => return None,
+    };
+    Some((field, value))
+}
+
+/// Decode an uncompressed SubscribeUpdate payload (without the gRPC header).
+/// Unknown fields are skipped; truncated and invalid wire data is rejected.
+pub fn decode_yellowstone_frame(mut payload: &[u8]) -> Option<YellowstoneUpdate> {
+    let mut update = None;
+    while !payload.is_empty() {
+        match proto_field(&mut payload)? {
+            (2, ProtoValue::Bytes(mut account)) => {
+                let mut info = None;
+                let mut slot = 0;
+                while !account.is_empty() {
+                    match proto_field(&mut account)? {
+                        (1, ProtoValue::Bytes(bytes)) => info = Some(bytes),
+                        (2, ProtoValue::Varint(value)) => slot = value,
+                        _ => {}
+                    }
+                }
+                let mut info = info?;
+                let (mut pubkey, mut owner, mut data) = (None, None, &[][..]);
+                while !info.is_empty() {
+                    match proto_field(&mut info)? {
+                        (1, ProtoValue::Bytes(bytes)) => pubkey = Some(bytes),
+                        (3, ProtoValue::Bytes(bytes)) => owner = Some(bytes),
+                        (6, ProtoValue::Bytes(bytes)) => data = bytes,
+                        _ => {}
+                    }
+                }
+                let (pubkey, owner) = (pubkey?, owner?);
+                if pubkey.len() != 32 || owner.len() != 32 {
+                    return None;
+                }
+                update = Some(YellowstoneUpdate::Account {
+                    pubkey: crate::oracle::b58encode(pubkey),
+                    owner: crate::oracle::b58encode(owner),
+                    data: data.to_vec(),
+                    slot,
+                });
+            }
+            (3, ProtoValue::Bytes(mut bytes)) => {
+                let mut slot = 0;
+                while !bytes.is_empty() {
+                    if let (1, ProtoValue::Varint(value)) = proto_field(&mut bytes)? {
+                        slot = value;
+                    }
+                }
+                update = Some(YellowstoneUpdate::Slot { slot });
+            }
+            _ => {}
+        }
+    }
+    update
+}
+
 pub struct MultiChainPushStreamer {
     pub engine: Arc<HftExecutionEngine>,
     pub oracle: Arc<SolanaOnChainOracle>,
     pub discovery: Arc<crate::discovery::AutoDiscoveryEngine>,
     pub security_shield: Arc<crate::discovery::ContractSecurityShield>,
     pub hl_ws_url: String,
+    pub yellowstone_grpc_url: String,
+    pub yellowstone_grpc_token: String,
     pub solana_ws_endpoints: Vec<String>,
     pub active_solana_ws_url: RwLock<String>,
     pub l2_updates_received: AtomicU64,
@@ -69,6 +248,21 @@ impl MultiChainPushStreamer {
             .ok()
             .or_else(|| env_map.get("HL_WS_URL").cloned())
             .unwrap_or_else(|| DEFAULT_HL_WS_URL.to_string());
+        let yellowstone_grpc_url = std::env::var("YELLOWSTONE_GRPC_URL")
+            .ok()
+            .or_else(|| env_map.get("YELLOWSTONE_GRPC_URL").cloned())
+            .unwrap_or_else(|| DEFAULT_YELLOWSTONE_GRPC_URL.to_string());
+        let yellowstone_grpc_token = ["YELLOWSTONE_GRPC_TOKEN", "PUBLICNODE_GRPC_TOKEN"]
+            .iter()
+            .filter_map(|key| std::env::var(key).ok())
+            .chain(
+                ["YELLOWSTONE_GRPC_TOKEN", "PUBLICNODE_GRPC_TOKEN"]
+                    .iter()
+                    .filter_map(|key| env_map.get(*key).cloned()),
+            )
+            .map(|value| value.trim().to_string())
+            .find(|value| !value.is_empty())
+            .unwrap_or_default();
         let helius_key = std::env::var("HELIUS_API_KEY")
             .ok()
             .or_else(|| env_map.get("HELIUS_API_KEY").cloned())
@@ -111,6 +305,8 @@ impl MultiChainPushStreamer {
             discovery: Arc::new(crate::discovery::AutoDiscoveryEngine::new(None)),
             security_shield,
             hl_ws_url,
+            yellowstone_grpc_url,
+            yellowstone_grpc_token,
             solana_ws_endpoints,
             active_solana_ws_url: RwLock::new(primary_sol_ws),
             l2_updates_received: AtomicU64::new(0),
@@ -373,6 +569,147 @@ impl MultiChainPushStreamer {
         }
     }
 
+    pub fn handle_yellowstone_grpc_frame(&self, payload: &[u8], now_epoch: f64) -> bool {
+        let Some(update) = decode_yellowstone_frame(payload) else {
+            return false;
+        };
+        self.solana_slot_events.fetch_add(1, Ordering::Relaxed);
+        match update {
+            YellowstoneUpdate::Slot { slot } => {
+                self.latest_solana_slot.store(slot, Ordering::Relaxed);
+                let sol_px = self.sol_mid_usd.read().map(|v| *v).unwrap_or(0.0);
+                let refresh = if sol_px > 0.0 {
+                    let mut last = self.last_open_refresh.lock().expect("refresh lock");
+                    if last.is_none_or(|time| time.elapsed() >= Duration::from_millis(400)) {
+                        *last = Some(Instant::now());
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                if refresh {
+                    let observations = self.oracle.fetch_live_onchain_tape(
+                        &self.oracle_items(true),
+                        sol_px,
+                        self.cabal_slots_delta(),
+                    );
+                    if !observations.is_empty() {
+                        self.engine.update_live_tape(observations);
+                    }
+                }
+                self.refresh_ws_telemetry(now_epoch);
+                self.engine.sync_portfolio_on_tick(now_epoch);
+            }
+            YellowstoneUpdate::Account {
+                pubkey,
+                owner,
+                data,
+                slot,
+            } => {
+                self.latest_solana_slot.store(slot, Ordering::Relaxed);
+                self.last_cabal_slot.store(slot, Ordering::Relaxed);
+                let sol_px = self.sol_mid_usd.read().map(|v| *v).unwrap_or(0.0);
+                let observations = self.oracle.ingest_raw_account_update(
+                    &pubkey,
+                    owner,
+                    data,
+                    slot,
+                    &self.oracle_items(false),
+                    sol_px,
+                    self.cabal_slots_delta(),
+                    now_epoch,
+                );
+                if !observations.is_empty() {
+                    self.engine.update_live_tape(observations);
+                    self.refresh_ws_telemetry(now_epoch);
+                    self.engine.sync_portfolio_on_tick(now_epoch);
+                }
+            }
+        }
+        true
+    }
+
+    fn run_yellowstone_grpc_loop(&self) {
+        while !self.stop_flag.load(Ordering::Relaxed) {
+            let tracked = self
+                .oracle
+                .get_subscribable_accounts(&self.oracle_items(false));
+            let request = encode_yellowstone_subscribe_request(&tracked);
+            if let Ok(mut child) = Command::new("curl")
+                .args([
+                    "-s",
+                    "-N",
+                    "--http2",
+                    "--tcp-nodelay",
+                    "--max-time",
+                    "90",
+                    "-X",
+                    "POST",
+                    "-H",
+                    "Content-Type: application/grpc",
+                    "-H",
+                    "te: trailers",
+                    "-H",
+                    &format!("x-token: {}", self.yellowstone_grpc_token),
+                    &self.yellowstone_grpc_url,
+                    "--data-binary",
+                    "@-",
+                ])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+            {
+                let mut stdin = child.stdin.take().expect("piped stdin");
+                let mut stdout = child.stdout.take().expect("piped stdout");
+                let finished = AtomicBool::new(false);
+                std::thread::scope(|scope| {
+                    // Kill the child on shutdown or expiry, including blocked/partial reads.
+                    scope.spawn(|| {
+                        let started = Instant::now();
+                        while !finished.load(Ordering::Relaxed)
+                            && !self.stop_flag.load(Ordering::Relaxed)
+                            && started.elapsed() < Duration::from_secs(90)
+                        {
+                            std::thread::sleep(Duration::from_millis(100));
+                        }
+                        let _ = child.kill();
+                        let _ = child.wait();
+                    });
+                    let written = stdin.write_all(&request).is_ok();
+                    drop(stdin); // curl reads @- until EOF before sending the request.
+                    if written {
+                        while !self.stop_flag.load(Ordering::Relaxed) {
+                            let mut header = [0u8; 5];
+                            if stdout.read_exact(&mut header).is_err() {
+                                break;
+                            }
+                            let len = u32::from_be_bytes(header[1..].try_into().unwrap()) as usize;
+                            // Account updates fit well below this cap; reject compression and huge frames.
+                            if header[0] != 0 || len > 16 * 1024 * 1024 {
+                                break;
+                            }
+                            let mut payload = vec![0; len];
+                            if stdout.read_exact(&mut payload).is_err() {
+                                break;
+                            }
+                            self.handle_yellowstone_grpc_frame(&payload, now_epoch_seconds());
+                        }
+                    }
+                    finished.store(true, Ordering::Relaxed);
+                });
+            }
+            for _ in 0..15 {
+                if self.stop_flag.load(Ordering::Relaxed) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
+    }
+
     fn oracle_items(&self, open_only: bool) -> Vec<DiscoveredTokenCandidate> {
         let mut items: Vec<DiscoveredTokenCandidate> = self
             .engine
@@ -464,7 +801,11 @@ impl MultiChainPushStreamer {
 
         if let Ok(mut st) = self.engine.state.write() {
             st.ws_stream_telemetry.status = Some("CONNECTED_SUBSECOND_PUSH".to_string());
-            st.ws_stream_telemetry.endpoints = Some(vec![self.hl_ws_url.clone(), active_sol]);
+            let mut endpoints = vec![self.hl_ws_url.clone(), active_sol];
+            if !self.yellowstone_grpc_token.is_empty() {
+                endpoints.push("grpc://solana-yellowstone-grpc.publicnode.com:443 (Geyser)".into());
+            }
+            st.ws_stream_telemetry.endpoints = Some(endpoints);
             st.ws_stream_telemetry.solana_failover_endpoints = Some(failovers);
             st.ws_stream_telemetry.tcp_nodelay_enabled = Some(true);
             st.ws_stream_telemetry.mids_ticks_received = Some(l2_cnt);
@@ -521,7 +862,7 @@ impl MultiChainPushStreamer {
     }
 
     pub fn start_background_threads(self: &Arc<Self>) -> Vec<std::thread::JoinHandle<()>> {
-        let mut handles = Vec::with_capacity(3);
+        let mut handles = Vec::with_capacity(4);
 
         // 1. Hyperliquid SOL l2Book WebSocket thread
         let s_hl = Arc::clone(self);
@@ -560,6 +901,15 @@ impl MultiChainPushStreamer {
                 .expect("spawn q5-solana-discovery"),
         );
 
+        if !self.yellowstone_grpc_token.is_empty() {
+            let streamer = Arc::clone(self);
+            handles.push(
+                std::thread::Builder::new()
+                    .name("q5-yellowstone-grpc".into())
+                    .spawn(move || streamer.run_yellowstone_grpc_loop())
+                    .expect("spawn q5-yellowstone-grpc"),
+            );
+        }
         handles
     }
 
@@ -727,6 +1077,179 @@ fn mask_api_key(url: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn account_payload(key: &[u8], owner: &[u8], raw: &[u8], slot: u64) -> Vec<u8> {
+        let mut info = Vec::new();
+        proto_bytes(&mut info, 1, key);
+        proto_bytes(&mut info, 3, owner);
+        proto_bytes(&mut info, 6, raw);
+        let mut account = Vec::new();
+        proto_bytes(&mut account, 1, &info);
+        account.push(0x10);
+        proto_varint(&mut account, slot);
+        let mut payload = Vec::new();
+        proto_bytes(&mut payload, 2, &account);
+        payload
+    }
+
+    #[test]
+    fn yellowstone_request_matches_wire_schema() {
+        let key = "a".repeat(32);
+        let frame = encode_yellowstone_subscribe_request(&[key.clone(), "b".repeat(32)]);
+        let mut vault_filter = vec![0x12, 32];
+        vault_filter.extend_from_slice(key.as_bytes());
+        vault_filter.extend_from_slice(&[0x12, 32]);
+        vault_filter.extend_from_slice("b".repeat(32).as_bytes());
+        vault_filter.extend_from_slice(&[0x28, 1]);
+        let mut vault_entry = Vec::new();
+        proto_bytes(&mut vault_entry, 1, b"vaults");
+        proto_bytes(&mut vault_entry, 2, &vault_filter);
+
+        let mut dex_filter = Vec::new();
+        for owner in [
+            "pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA",
+            "CPMMoo8L3F4NbTegBCKVNunggL7H1ZpdTHKxQB5qKP1C",
+        ] {
+            dex_filter.extend_from_slice(&[0x1a, owner.len() as u8]);
+            dex_filter.extend_from_slice(owner.as_bytes());
+        }
+        dex_filter.extend_from_slice(&[0x28, 1]);
+        let mut dex_entry = Vec::new();
+        proto_bytes(&mut dex_entry, 1, b"dex");
+        proto_bytes(&mut dex_entry, 2, &dex_filter);
+
+        let mut expected = Vec::new();
+        proto_bytes(&mut expected, 1, &vault_entry);
+        proto_bytes(&mut expected, 1, &dex_entry);
+        expected.extend_from_slice(&[0x12, 7, 0x0a, 1, b's', 0x12, 2, 0x08, 1, 0x30, 0]);
+        assert_eq!(frame[0], 0);
+        assert_eq!(
+            u32::from_be_bytes(frame[1..5].try_into().unwrap()) as usize,
+            expected.len()
+        );
+        assert_eq!(&frame[5..], expected);
+        assert!(!encode_yellowstone_subscribe_request(&[]).is_empty());
+    }
+
+    #[test]
+    fn yellowstone_decodes_accounts_slots_and_unknown_fields() {
+        let raw = [0, 255, 128, 1];
+        let mut payload = account_payload(&[42; 32], &[43; 32], &raw, u64::MAX);
+        // Unknown fixed64, fixed32, varint and length-delimited fields.
+        payload.extend_from_slice(&[
+            0x79, 0, 0, 0, 0, 0, 0, 0, 0, 0x7d, 0, 0, 0, 0, 0x78, 1, 0x7a, 2, 0, 255,
+        ]);
+        assert_eq!(
+            decode_yellowstone_frame(&payload),
+            Some(YellowstoneUpdate::Account {
+                pubkey: crate::oracle::b58encode(&[42; 32]),
+                owner: crate::oracle::b58encode(&[43; 32]),
+                data: raw.to_vec(),
+                slot: u64::MAX,
+            })
+        );
+        assert_eq!(
+            decode_yellowstone_frame(&[0x1a, 3, 0x08, 0xac, 2]),
+            Some(YellowstoneUpdate::Slot { slot: 300 })
+        );
+        assert_eq!(
+            decode_yellowstone_frame(&[0x1a, 0]),
+            Some(YellowstoneUpdate::Slot { slot: 0 })
+        );
+        assert_eq!(
+            decode_yellowstone_frame(&account_payload(&[1; 32], &[2; 32], &[], 0)),
+            Some(YellowstoneUpdate::Account {
+                pubkey: crate::oracle::b58encode(&[1; 32]),
+                owner: crate::oracle::b58encode(&[2; 32]),
+                data: vec![],
+                slot: 0
+            })
+        );
+    }
+
+    #[test]
+    fn yellowstone_rejects_invalid_wire_data() {
+        for payload in [
+            vec![],
+            vec![0],
+            vec![0x1a, 5, 0x08, 1],
+            vec![0x1a, 1, 0x08],
+            vec![0x0f],
+            vec![
+                0x78, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 2,
+            ],
+            account_payload(&[1; 31], &[2; 32], &[], 100),
+            account_payload(&[1; 32], &[2; 33], &[], 100),
+        ] {
+            assert_eq!(decode_yellowstone_frame(&payload), None);
+        }
+        let payload = account_payload(&[1; 32], &[2; 32], &[255; 165], 300);
+        for len in 0..payload.len() {
+            assert_eq!(decode_yellowstone_frame(&payload[..len]), None);
+        }
+    }
+
+    #[test]
+    fn yellowstone_binary_vault_push_updates_live_tape() {
+        let dir = std::env::temp_dir().join(format!("q5_grpc_push_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let engine = Arc::new(HftExecutionEngine::new_with_mirror(
+            dir.join("state.json"),
+            dir.join("mirror.json"),
+        ));
+        let mut streamer = MultiChainPushStreamer::new(Arc::clone(&engine));
+        streamer.oracle = Arc::new(SolanaOnChainOracle::new(Some("http://127.0.0.1:9".into())));
+        streamer.yellowstone_grpc_token = "test-token".into();
+        let (cand, frames) = crate::oracle::tests::binary_push_fixture(&streamer.oracle);
+        let owner = crate::oracle::tests::token_program_bytes();
+        engine.candidates.write().unwrap().push(cand.clone());
+        *streamer.sol_mid_usd.write().unwrap() = 200.0;
+        streamer.oracle.last_rtt_ms.store(431, Ordering::Relaxed);
+        for (index, (key, raw)) in frames.iter().enumerate() {
+            assert!(streamer
+                .handle_yellowstone_grpc_frame(&account_payload(key, &owner, raw, 100), 1000.0));
+            assert_eq!(
+                engine
+                    .live_tape
+                    .read()
+                    .unwrap()
+                    .contains_key(&cand.token_address),
+                index == 1
+            );
+        }
+        let observation = engine.live_tape.read().unwrap()[&cand.token_address].clone();
+        assert_eq!(observation.slot, 100);
+        assert!((observation.price_usd - 0.2).abs() < 1e-9);
+        assert_eq!(streamer.latest_solana_slot.load(Ordering::Relaxed), 100);
+        assert_eq!(streamer.last_cabal_slot.load(Ordering::Relaxed), 100);
+        assert_eq!(streamer.solana_slot_events.load(Ordering::Relaxed), 2);
+        assert_eq!(streamer.oracle.last_rtt_ms.load(Ordering::Relaxed), 431);
+        // Older binary updates cannot replace the complete snapshot.
+        assert!(streamer.handle_yellowstone_grpc_frame(
+            &account_payload(&frames[0].0, &owner, &frames[0].1, 99),
+            1001.0
+        ));
+        assert_eq!(
+            engine.live_tape.read().unwrap()[&cand.token_address].updated_at_epoch,
+            1000.0
+        );
+        assert!(!streamer.handle_yellowstone_grpc_frame(&[0xff], 1001.0));
+        let refresh = Instant::now();
+        *streamer.last_open_refresh.lock().unwrap() = Some(refresh);
+        assert!(streamer.handle_yellowstone_grpc_frame(&[0x1a, 2, 0x08, 101], 1001.0));
+        assert_eq!(*streamer.last_open_refresh.lock().unwrap(), Some(refresh));
+        assert_eq!(streamer.latest_solana_slot.load(Ordering::Relaxed), 101);
+        assert!(engine
+            .state
+            .read()
+            .unwrap()
+            .ws_stream_telemetry
+            .endpoints
+            .as_ref()
+            .unwrap()
+            .iter()
+            .any(|endpoint| endpoint.ends_with("(Geyser)")));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn account_confirmation_and_notification_update_live_tape() {
