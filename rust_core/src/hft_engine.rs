@@ -158,8 +158,8 @@ pub fn evaluate_hft_slot0_entry(input: HftEntryInput) -> HftSignalDecision {
     // Cap marginal impact at 12% of the observed impulse (at most 32 bps = 16 bps fill impact),
     // and cap per-pool bullet at MAX_SINGLE_BULLET_USD ($140) across up to 10 concurrent scalps.
     let depth_scale = (pool_liquidity_usd / 180_000.0).sqrt().clamp(0.75, 1.5);
-    let impulse_scale = (price_impulse_10s_pct / 1.5).sqrt().clamp(0.75, 1.4);
-    let impact_budget = (price_impulse_10s_pct / 100.0 * 0.12).min(0.0032);
+    let impulse_scale = (price_impulse_10s_pct / 1.5).sqrt().clamp(0.85, 1.4);
+    let impact_budget = (price_impulse_10s_pct / 100.0 * 0.18).clamp(0.0028, 0.0032);
     let impact_cap = pool_liquidity_usd * 0.5 * ((1.0 + impact_budget).sqrt() - 1.0);
     let desired = (base_hft_bullet_usd * cross_chain_boost * depth_scale * impulse_scale)
         .min(MAX_SINGLE_BULLET_USD);
@@ -598,7 +598,7 @@ mod tests {
     fn convex_ratchet_and_runner_floor_are_monotonic() {
         let mut input = exit_input();
         for (peak, floor) in [
-            (1.032, 1.014),
+            (1.035, 1.020),
             (1.048, 1.030),
             (1.060, 1.042),
             (1.065, 1.049),

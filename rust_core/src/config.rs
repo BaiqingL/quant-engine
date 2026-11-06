@@ -47,8 +47,8 @@ pub const WATERMARK_SKIM_USD: f64 = 450.0;
 pub const MAX_CABAL_SLOTS_DELTA: i32 = 8;
 pub const WAVE_TP_GAIN_PCT: f64 = 0.085;
 pub const WAVE_TP_SELL_FRACTION: f64 = 0.60;
-pub const RATCHET_TRIGGER_GAIN_PCT: f64 = 0.032;
-pub const RATCHET_LOCK_GAIN_PCT: f64 = 0.014;
+pub const RATCHET_TRIGGER_GAIN_PCT: f64 = 0.035;
+pub const RATCHET_LOCK_GAIN_PCT: f64 = 0.020;
 pub const RUNNER_TRAIL_PCT: f64 = 0.035;
 pub const HARD_STOP_LOSS_PCT: f64 = -0.038;
 
