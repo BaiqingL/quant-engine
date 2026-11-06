@@ -177,6 +177,12 @@ pub fn evaluate_hft_slot0_entry(input: HftEntryInput) -> HftSignalDecision {
     //     DexScreener copy-wave (Wave TP scales up to +11.5%, SL scales to -4.4%).
     //   - Deeper pools ($350k-$600k) move more smoothly (Wave TP scales to +6.2%, tight SL at -2.7%),
     //     always preserving a >= 2.25x Reward-to-Risk ratio after the 0.96% RT LP + Jito fee.
+    if (1_200_000.0..=2_500_000.0).contains(&pool_liquidity_usd)
+        && (price_impulse_10s_pct < 1.15 || buy_sell_ratio_1m < 2.05)
+    {
+        return zero;
+    }
+
     let liq_factor = (180_000.0 / pool_liquidity_usd.clamp(110_000.0, 600_000.0)).sqrt();
     let impulse_factor = (buy_sell_ratio_1m / 2.0).clamp(0.85, 1.25);
     let dyn_wave_tp_pct = (WAVE_TP_GAIN_PCT * liq_factor * impulse_factor).clamp(0.060, 0.125);
