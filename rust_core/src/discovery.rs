@@ -373,30 +373,49 @@ impl ContractSecurityShield {
             "method": "getAccountInfo",
             "params": [mint_address, { "encoding": "base64" }]
         });
-        let resp = match self
-            .agent
-            .post(&self.rpc_url)
-            .set("Content-Type", "application/json")
-            .send_string(&payload.to_string())
-        {
-            Ok(r) => r,
-            Err(e) => {
-                let msg = e.to_string();
-                let short: String = msg.chars().take(40).collect();
-                return (None, None, Some(format!("RPC_VERIFY_WARNING ({short})")));
+        let payload_str = payload.to_string();
+        let mut endpoints: Vec<&str> = vec![self.rpc_url.as_str()];
+        if self.rpc_url.starts_with("https://") {
+            for fallback in [
+                DEFAULT_SOLANA_PUBLICNODE_RPC_URL,
+                "https://api.mainnet-beta.solana.com",
+            ] {
+                if !endpoints.contains(&fallback) {
+                    endpoints.push(fallback);
+                }
             }
-        };
-        let Ok(val) = resp.into_json::<Value>() else {
-            return (
-                None,
-                None,
-                Some("RPC_VERIFY_WARNING (invalid json)".to_string()),
-            );
-        };
-        match Self::decode_rpc_mint(&val) {
-            Ok((mint_auth, freeze_auth)) => (mint_auth, freeze_auth, None),
-            Err(err) => (None, None, Some(format!("RPC_VERIFY_WARNING ({err})"))),
         }
+        let mut last_warning = "RPC_VERIFY_WARNING (unavailable)".to_string();
+        for url in endpoints {
+            let resp = match self
+                .agent
+                .post(url)
+                .set("Content-Type", "application/json")
+                .send_string(&payload_str)
+            {
+                Ok(r) => r,
+                Err(e) => {
+                    let msg = e.to_string();
+                    let short: String = msg.chars().take(40).collect();
+                    last_warning = format!("RPC_VERIFY_WARNING ({short})");
+                    continue;
+                }
+            };
+            let Ok(val) = resp.into_json::<Value>() else {
+                last_warning = "RPC_VERIFY_WARNING (invalid json)".to_string();
+                continue;
+            };
+            match Self::decode_rpc_mint(&val) {
+                Ok((mint_auth, freeze_auth)) => return (mint_auth, freeze_auth, None),
+                Err(err) => {
+                    last_warning = format!("RPC_VERIFY_WARNING ({err})");
+                    if err.contains("TransferFeeConfig") || err.contains("mint layout") {
+                        break;
+                    }
+                }
+            }
+        }
+        (None, None, Some(last_warning))
     }
 
     fn decode_rpc_mint(val: &Value) -> Result<(Option<String>, Option<String>), String> {
@@ -446,7 +465,28 @@ impl ContractSecurityShield {
             .and_then(Value::as_i64)
             .unwrap_or(1)
             .max(1);
-        let lp_locked = parse_f64(rc.get("lpLockedPct"));
+        let raw_lp = parse_f64(rc.get("lpLockedPct"));
+        let has_token_program = rc
+            .get("tokenProgram")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.is_empty());
+        let has_lp_risk = rc
+            .get("risks")
+            .and_then(Value::as_array)
+            .is_some_and(|arr| {
+                arr.iter().any(|r| {
+                    r.get("name")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_ascii_lowercase()
+                        .contains("lp unlocked")
+                })
+            });
+        let lp_locked = if raw_lp >= 25.0 || !has_token_program || has_lp_risk || score > 25 {
+            raw_lp
+        } else {
+            100.0
+        };
         if let Some(risks) = rc.get("risks").and_then(Value::as_array) {
             for r in risks {
                 let lvl = r

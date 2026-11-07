@@ -69,8 +69,33 @@ fn main() {
                 let outcome = engine_hb.sync_portfolio_on_tick(now);
                 write_live_status_markdown(&engine_hb, &report_path);
                 let summary = engine_hb.get_portfolio_summary();
+                let (cands_cnt, tape_cnt, top_diag) = {
+                    let cands = engine_hb.candidates.read().unwrap();
+                    let tape = engine_hb.live_tape.read().unwrap();
+                    let mut best_str = "none".to_string();
+                    let mut best_m5 = f64::NEG_INFINITY;
+                    for c in cands.iter() {
+                        if let Some(obs) = tape.get(&c.token_address) {
+                            if obs.liquidity_usd >= 120_000.0 && obs.m5_chg_pct > best_m5 {
+                                best_m5 = obs.m5_chg_pct;
+                                best_str = format!(
+                                    "{}(m5={:+.2}%,h1={:+.2}%,bs={:.2}x,b5={:.0},liq=${:.0}k,age={:.1}s,dSlot={})",
+                                    c.symbol,
+                                    obs.m5_chg_pct,
+                                    obs.h1_chg_pct,
+                                    obs.m5_bs_ratio,
+                                    obs.m5_buys,
+                                    obs.liquidity_usd / 1000.0,
+                                    now - obs.updated_at_epoch,
+                                    obs.cabal_slots_delta
+                                );
+                            }
+                        }
+                    }
+                    (cands.len(), tape.len(), best_str)
+                };
                 println!(
-                    "[{}] Equity=${:.2} (Net=${:+.2} | uPnL=${:+.2} | rPnL=${:+.2} | Fees=-${:.2}) | HftPos={} | RustTick={}ns | Flush={}ns",
+                    "[{}] Equity=${:.2} (Net=${:+.2} | uPnL=${:+.2} | rPnL=${:+.2} | Fees=-${:.2}) | HftPos={} | Cands={}/{} | Top={} | RustTick={}ns | Flush={}ns",
                     format_utc_iso(now),
                     summary.total_equity_usd,
                     summary.net_pnl_usd,
@@ -78,6 +103,9 @@ fn main() {
                     summary.balances.realized_pnl_usd,
                     summary.total_fees_paid_usd,
                     summary.open_hft_positions_count,
+                    tape_cnt,
+                    cands_cnt,
+                    top_diag,
                     outcome.tick_processing_ns.max(GLOBAL_TICK_TELEMETRY.last_tick_processing_ns()),
                     outcome.flush_ns.max(GLOBAL_TICK_TELEMETRY.io_uring_flush_ns()),
                 );

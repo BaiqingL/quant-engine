@@ -768,35 +768,40 @@ impl MultiChainPushStreamer {
     }
 
     fn oracle_items(&self, open_only: bool) -> Vec<DiscoveredTokenCandidate> {
-        let mut items: Vec<DiscoveredTokenCandidate> = self
+        let all_cands = self
             .engine
             .candidates
             .read()
-            .map(|c| {
-                if open_only {
-                    Vec::new()
-                } else {
-                    c.iter().take(40).cloned().collect()
-                }
-            })
+            .map(|c| c.clone())
             .unwrap_or_default();
+        let mut items: Vec<DiscoveredTokenCandidate> = if open_only {
+            Vec::new()
+        } else {
+            all_cands.iter().take(40).cloned().collect()
+        };
         if let Ok(st) = self.engine.state.read() {
             for pos in st.hft_positions.values() {
                 if !items.iter().any(|i| {
                     i.token_address == pos.token_address && i.pool_address == pos.pool_address
                 }) {
-                    items.push(DiscoveredTokenCandidate {
-                        chain: "solana".to_string(),
-                        pool_address: pos.pool_address.clone(),
-                        token_address: pos.token_address.clone(),
-                        symbol: pos.symbol.clone(),
-                        price_usd: pos.current_px_usd,
-                        liquidity_usd: pos.liquidity_usd,
-                        price_change_5m_pct: 1.5,
-                        price_change_1h_pct: 3.0,
-                        buys_5m: 25,
-                        sells_5m: 10,
-                    });
+                    if let Some(existing) = all_cands.iter().find(|c| {
+                        c.token_address == pos.token_address && c.pool_address == pos.pool_address
+                    }) {
+                        items.push(existing.clone());
+                    } else {
+                        items.push(DiscoveredTokenCandidate {
+                            chain: "solana".to_string(),
+                            pool_address: pos.pool_address.clone(),
+                            token_address: pos.token_address.clone(),
+                            symbol: pos.symbol.clone(),
+                            price_usd: pos.current_px_usd,
+                            liquidity_usd: pos.liquidity_usd,
+                            price_change_5m_pct: 1.5,
+                            price_change_1h_pct: 3.0,
+                            buys_5m: 25,
+                            sells_5m: 10,
+                        });
+                    }
                 }
             }
         }
@@ -887,8 +892,20 @@ impl MultiChainPushStreamer {
         let mut pools = dex_markets.solana_breakout_tokens;
 
         // Merge full-chain Yellowstone Geyser hot pools discovered directly from on-chain swaps,
-        // decaying counts gradually across 15s cycles so multi-slot flow can accumulate.
+        // decaying counts gradually across 15s cycles and evicting pools measured < $100k liquidity.
+        let shallow_tokens: std::collections::HashSet<String> = self
+            .engine
+            .live_tape
+            .read()
+            .map(|tape| {
+                tape.values()
+                    .filter(|obs| obs.liquidity_usd > 0.0 && obs.liquidity_usd < 100_000.0)
+                    .map(|obs| obs.token_address.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
         if let Ok(mut hot) = self.geyser_hot_pools.lock() {
+            hot.retain(|_, (tok, _)| !shallow_tokens.contains(tok));
             let mut geyser_list: Vec<(String, String, u32)> = hot
                 .iter()
                 .filter(|(_, (_, hits))| *hits >= 2)

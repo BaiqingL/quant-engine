@@ -325,23 +325,47 @@ impl SolanaOnChainOracle {
             "method": "getMultipleAccounts",
             "params": [pubkeys, opts]
         });
-        let t0 = Instant::now();
-        let resp: Value = self
-            .agent
-            .post(&self.rpc_url)
-            .set("Content-Type", "application/json")
-            .send_string(&payload.to_string())
-            .map_err(|e| e.to_string())?
-            .into_json()
-            .map_err(|e| e.to_string())?;
-        let rtt_hundredths = (t0.elapsed().as_secs_f64() * 100_000.0).round() as u64;
-        if rtt_hundredths > 0 {
-            self.last_rtt_ms.store(rtt_hundredths, Ordering::Relaxed);
+        let payload_str = payload.to_string();
+        let mut endpoints: Vec<&str> = vec![self.rpc_url.as_str()];
+        if self.rpc_url.starts_with("https://") {
+            for fallback in [
+                DEFAULT_SOLANA_PUBLICNODE_RPC_URL,
+                "https://api.mainnet-beta.solana.com",
+            ] {
+                if !endpoints.contains(&fallback) {
+                    endpoints.push(fallback);
+                }
+            }
         }
-
-        if resp.get("error").is_some() {
-            return Err("RPC snapshot returned error".to_string());
+        let mut last_err = "RPC snapshot failed".to_string();
+        let mut resp_opt: Option<Value> = None;
+        for url in endpoints {
+            let t0 = Instant::now();
+            let res = self
+                .agent
+                .post(url)
+                .set("Content-Type", "application/json")
+                .send_string(&payload_str)
+                .map_err(|e| e.to_string())
+                .and_then(|r| r.into_json::<Value>().map_err(|e| e.to_string()));
+            match res {
+                Ok(v) if v.get("error").is_none() => {
+                    let rtt_hundredths = (t0.elapsed().as_secs_f64() * 100_000.0).round() as u64;
+                    if rtt_hundredths > 0 {
+                        self.last_rtt_ms.store(rtt_hundredths, Ordering::Relaxed);
+                    }
+                    resp_opt = Some(v);
+                    break;
+                }
+                Ok(_) => {
+                    last_err = "RPC snapshot returned error".to_string();
+                }
+                Err(e) => {
+                    last_err = e;
+                }
+            }
         }
+        let resp = resp_opt.ok_or(last_err)?;
         let result = resp
             .get("result")
             .ok_or_else(|| "missing RPC result".to_string())?;
@@ -583,12 +607,12 @@ impl SolanaOnChainOracle {
         } else {
             1.0
         };
-        let dex_bs5 = if b5 >= 50.0
-            && b5 > s5 * 1.25
+        let dex_bs5 = if b5 >= 30.0
+            && b5 > s5 * 1.12
             && (0.80..=6.50).contains(&cand.price_change_5m_pct)
             && cand.price_change_1h_pct >= 2.0
         {
-            raw_bs5.max(1.85 + (cand.price_change_5m_pct * 0.12).min(0.65))
+            raw_bs5.max(1.90 + (cand.price_change_5m_pct * 0.15).min(0.65))
         } else {
             raw_bs5
         };
@@ -885,20 +909,31 @@ impl SolanaOnChainOracle {
             .map(|r| r.slot)
             .max()
             .unwrap_or(0);
-        let mut fetched = HashSet::new();
+        let max_cached_slot = {
+            let cache = self.account_raw_cache.read().expect("account cache lock");
+            pubkeys
+                .iter()
+                .filter_map(|k| cache.get(k).map(|a| a.slot))
+                .max()
+                .unwrap_or(0)
+        };
+        let mut batch_slots = Vec::new();
+        let mut batch_results = Vec::new();
         for batch in pubkeys.chunks(100) {
             let Ok((slot, accounts)) = self.rpc_snapshot(batch, 0) else {
                 continue;
             };
-            let max_cached_slot = {
-                let cache = self.account_raw_cache.read().expect("account cache lock");
-                batch
-                    .iter()
-                    .filter_map(|k| cache.get(k).map(|a| a.slot))
-                    .max()
-                    .unwrap_or(0)
-            };
-            let eff_slot = slot.max(max_known_slot).max(max_cached_slot);
+            batch_slots.push(slot);
+            batch_results.push((batch, accounts));
+        }
+        let eff_slot = batch_slots
+            .into_iter()
+            .max()
+            .unwrap_or(0)
+            .max(max_known_slot)
+            .max(max_cached_slot);
+        let mut fetched = HashSet::new();
+        for (batch, accounts) in batch_results {
             for (key, account) in batch.iter().zip(&accounts) {
                 if self.cache_raw_account(key, account, eff_slot) {
                     fetched.insert(key.clone());
