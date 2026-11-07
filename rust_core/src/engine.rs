@@ -340,11 +340,13 @@ impl HftExecutionEngine {
                     None => continue,
                 };
                 if let Some(obs) = tape.get(&t_addr) {
-                    if obs.price_usd > 0.0 && obs.price_usd.is_finite() {
-                        pos.current_px_usd = obs.price_usd;
-                    }
-                    if obs.liquidity_usd > 0.0 && obs.liquidity_usd.is_finite() {
-                        pos.liquidity_usd = obs.liquidity_usd;
+                    if obs.pool_address == pos.pool_address || pos.pool_address.is_empty() {
+                        if obs.price_usd > 0.0 && obs.price_usd.is_finite() {
+                            pos.current_px_usd = obs.price_usd;
+                        }
+                        if obs.liquidity_usd > 0.0 && obs.liquidity_usd.is_finite() {
+                            pos.liquidity_usd = obs.liquidity_usd;
+                        }
                     }
                 }
                 let cur_px = pos.current_px_usd;

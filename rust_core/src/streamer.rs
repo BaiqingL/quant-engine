@@ -935,11 +935,6 @@ impl MultiChainPushStreamer {
             }
         }
 
-        let mut tokens_to_verify: Vec<String> = pools
-            .iter()
-            .take(48)
-            .map(|c| c.token_address.clone())
-            .collect();
         let open_tokens: Vec<String> = self
             .engine
             .state
@@ -949,9 +944,24 @@ impl MultiChainPushStreamer {
             .keys()
             .cloned()
             .collect();
-        for token in open_tokens {
-            if !tokens_to_verify.contains(&token) {
-                tokens_to_verify.push(token);
+        let open_set: std::collections::HashSet<String> = open_tokens.iter().cloned().collect();
+        let mut tokens_to_verify: Vec<String> = open_tokens;
+        let mut uncached_budget = 20usize;
+        for cand in pools.iter().take(48) {
+            if tokens_to_verify.contains(&cand.token_address) {
+                continue;
+            }
+            let is_cached = self
+                .security_shield
+                .cache
+                .read()
+                .map(|c| c.contains_key(&cand.token_address))
+                .unwrap_or(false);
+            if is_cached {
+                tokens_to_verify.push(cand.token_address.clone());
+            } else if uncached_budget > 0 {
+                uncached_budget -= 1;
+                tokens_to_verify.push(cand.token_address.clone());
             }
         }
 
@@ -961,9 +971,14 @@ impl MultiChainPushStreamer {
                 let handles: Vec<_> = chunk
                     .iter()
                     .map(|tok| {
+                        let is_open = open_set.contains(tok);
                         s.spawn(move || {
                             let v = self.security_shield.verify_solana_token(tok);
-                            (tok.clone(), v.is_safe)
+                            let is_transient = v.verdict.contains("unavailable")
+                                || v.verdict.contains("RPC_VERIFY_WARNING")
+                                || v.verdict.contains("worker failed");
+                            let eff_safe = v.is_safe || (is_open && is_transient);
+                            (tok.clone(), eff_safe)
                         })
                     })
                     .collect();
