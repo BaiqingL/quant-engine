@@ -18,7 +18,6 @@ pub const DEFAULT_JITO_BUNDLE_URL: &str =
     "https://frankfurt.mainnet.block-engine.jito.wtf/api/v1/bundles";
 
 pub const DEFAULT_BASE_BULLET_USD: f64 = 420.0;
-pub const MAX_SINGLE_BULLET_USD: f64 = 600.0;
 pub const MIN_CASH_RESERVE_USD: f64 = 2_000.0;
 pub const MAX_CONCURRENT_SCALPS: usize = 10;
 pub const MIN_POOL_LIQUIDITY_USD: f64 = 120_000.0;
