@@ -157,9 +157,9 @@ pub fn evaluate_hft_slot0_entry(input: HftEntryInput) -> HftSignalDecision {
     // Symmetric constant-product reserves: y=L/2; marginal impact=(1+q/y)^2-1.
     // Cap marginal impact at 12% of the observed impulse (at most 32 bps = 16 bps fill impact),
     // and cap per-pool bullet at MAX_SINGLE_BULLET_USD ($140) across up to 10 concurrent scalps.
-    let depth_scale = (pool_liquidity_usd / 180_000.0).sqrt().clamp(0.75, 1.5);
-    let impulse_scale = (price_impulse_10s_pct / 1.5).sqrt().clamp(0.85, 1.4);
-    let impact_budget = (price_impulse_10s_pct / 100.0 * 0.22).clamp(0.0036, 0.0048);
+    let depth_scale = (pool_liquidity_usd / 180_000.0).sqrt().clamp(0.80, 1.60);
+    let impulse_scale = (price_impulse_10s_pct / 1.4).sqrt().clamp(0.90, 1.50);
+    let impact_budget = (price_impulse_10s_pct / 100.0 * 0.45).clamp(0.0080, 0.0110);
     let impact_cap = pool_liquidity_usd * 0.5 * ((1.0 + impact_budget).sqrt() - 1.0);
     let desired = (base_hft_bullet_usd * cross_chain_boost * depth_scale * impulse_scale)
         .min(MAX_SINGLE_BULLET_USD);
@@ -174,8 +174,8 @@ pub fn evaluate_hft_slot0_entry(input: HftEntryInput) -> HftSignalDecision {
 
     // Dynamic Pool-Depth & Orderflow-Impulse Scaling for Wave TP and Stop-Loss:
     //   - Shallower pools ($120k-$180k) with high 1m B/S ratio (>=2.2x) get pushed further by the retail
-    //     DexScreener copy-wave (Wave TP scales up to +11.5%, SL scales to -4.4%).
-    //   - Deeper pools ($350k-$600k) move more smoothly (Wave TP scales to +6.2%, tight SL at -2.7%),
+    //     DexScreener copy-wave (Wave TP scales up to +14.5%, SL scales to -4.4%).
+    //   - Deeper pools ($350k-$600k) move more smoothly (Wave TP scales to +6.5%, tight SL at -2.7%),
     //     always preserving a >= 2.25x Reward-to-Risk ratio after the 0.96% RT LP + Jito fee.
     if (1_200_000.0..=2_500_000.0).contains(&pool_liquidity_usd)
         && (price_impulse_10s_pct < 1.15 || buy_sell_ratio_1m < 2.05)
@@ -708,7 +708,7 @@ mod tests {
             assert_eq!(d.action_code, 1);
             assert!(d.bullet_usd <= MAX_SINGLE_BULLET_USD);
             let impact = (1.0 + d.bullet_usd / (liquidity / 2.0)).powi(2) - 1.0;
-            assert!(impact <= 0.0048);
+            assert!(impact <= 0.0110);
             assert!(d.hard_scalp_sl_px < 1.0 && d.target_scalp_tp_px > 1.0);
         }
         for (price, slots, safe, impulse, expected) in [
