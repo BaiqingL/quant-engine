@@ -18,7 +18,7 @@ pub const DEFAULT_JITO_BUNDLE_URL: &str =
     "https://frankfurt.mainnet.block-engine.jito.wtf/api/v1/bundles";
 
 pub const DEFAULT_BASE_BULLET_USD: f64 = 420.0;
-pub const MIN_CASH_RESERVE_USD: f64 = 2_000.0;
+pub const MIN_CASH_RESERVE_USD: f64 = 0.0;
 pub const MAX_CONCURRENT_SCALPS: usize = 10;
 pub const MIN_POOL_LIQUIDITY_USD: f64 = 120_000.0;
 pub const MIN_1M_BUY_SELL_RATIO: f64 = 1.85;
@@ -462,7 +462,7 @@ mod tests {
         assert_eq!(app.hft.allocated_capital_usd, 10_000.0);
         assert_eq!(app.hft.min_pool_liquidity_usd, 120_000.0);
         assert_eq!(app.hft.base_bullet_usd, 420.0);
-        assert_eq!(app.hft.min_cash_reserve_usd, 2_000.0);
+        assert_eq!(app.hft.min_cash_reserve_usd, 0.0);
         assert_eq!(app.hft.max_concurrent_scalps, 10);
         assert_eq!(app.yield_sweep.kamino_usdc_apy_pct, 8.45);
         assert_eq!(app.yield_sweep.jitosol_apy_pct, 4.86);

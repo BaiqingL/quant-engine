@@ -124,7 +124,7 @@ export function applySnapshot(d) {
     }
     const investedUsd = Number(b.hft_invested_usd || 0);
     setText('kpi-hft-eq', `${hfts.length} Open (${fmtUsd(investedUsd)})`);
-    setText('kpi-hft-sub', `Open uPnL: ${fmtUsd(combUpnl, true)} · Cap: $8,000 (80%)`);
+    setText('kpi-hft-sub', `Open uPnL: ${fmtUsd(combUpnl, true)} · Cap: 100% (No Reserve)`);
     const eps = Number(d.ws_stream_telemetry?.events_per_second || 0);
     const procUs = (Number(d.ws_stream_telemetry?.last_tick_processing_ns || 0) / 1000).toFixed(2);
     const rttMs = Number(d.ws_stream_telemetry?.http_keepalive_latency_ms ??

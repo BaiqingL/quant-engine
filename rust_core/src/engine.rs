@@ -566,7 +566,18 @@ impl HftExecutionEngine {
                     continue;
                 }
 
-                let bullet_u = round2(decision.bullet_usd);
+                let max_affordable = round2(
+                    ((state.balances.hft_cash_usd
+                        - MIN_CASH_RESERVE_USD
+                        - JITO_FRANKFURT_TIP_USD
+                        - SOLANA_BASE_AND_CU_FEE_USD)
+                        / (1.0 + DEX_LP_FEE_BPS / 10_000.0))
+                        .max(0.0),
+                );
+                let bullet_u = round2(decision.bullet_usd).min(max_affordable);
+                if bullet_u < 25.0 {
+                    continue;
+                }
                 let entry_fee_u = round2(
                     bullet_u * (DEX_LP_FEE_BPS / 10_000.0)
                         + JITO_FRANKFURT_TIP_USD
