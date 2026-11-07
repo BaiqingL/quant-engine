@@ -155,10 +155,10 @@ pub fn evaluate_hft_slot0_entry(input: HftEntryInput) -> HftSignalDecision {
     };
     // Local sizing policy, motivated by CFMM impact and execution-cost control.
     // Symmetric constant-product reserves: y=L/2; marginal impact=(1+q/y)^2-1.
-    // Uncapped by any static dollar ceiling; bounded dynamically by pool AMM impact_cap.
-    let depth_scale = (pool_liquidity_usd / 180_000.0).sqrt().clamp(0.80, 1.60);
-    let impulse_scale = (price_impulse_10s_pct / 1.4).sqrt().clamp(0.90, 1.50);
-    let impact_budget = (price_impulse_10s_pct / 100.0 * 0.45).clamp(0.0080, 0.0110);
+    // Uncapped by any static dollar ceiling; bounded dynamically by pool AMM impact_cap (20-28 bps fill impact).
+    let depth_scale = (pool_liquidity_usd / 180_000.0).sqrt().clamp(0.75, 1.50);
+    let impulse_scale = (price_impulse_10s_pct / 1.5).sqrt().clamp(0.85, 1.40);
+    let impact_budget = (price_impulse_10s_pct / 100.0 * 0.25).clamp(0.0040, 0.0056);
     let impact_cap = pool_liquidity_usd * 0.5 * ((1.0 + impact_budget).sqrt() - 1.0);
     let desired = base_hft_bullet_usd * cross_chain_boost * depth_scale * impulse_scale;
     let bullet = round2(desired.min(impact_cap)).min((impact_cap * 100.0).floor() / 100.0);
@@ -289,11 +289,6 @@ pub(crate) fn evaluate_hft_scalp_tick_with_security(
         let lock_sl = safe_entry * (1.0 + RATCHET_LOCK_GAIN_PCT);
         if lock_sl > new_sl {
             new_sl = lock_sl;
-        }
-    } else if new_peak >= safe_entry * 1.026 {
-        let breakeven_sl = safe_entry * 1.011;
-        if breakeven_sl > new_sl {
-            new_sl = breakeven_sl;
         }
     }
     // If vertical barrier (900s) is reached while trade is profitable (gain >= +1.4%),
@@ -613,7 +608,6 @@ mod tests {
     fn convex_ratchet_and_runner_floor_are_monotonic() {
         let mut input = exit_input();
         for (peak, floor) in [
-            (1.026, 1.011),
             (1.035, 1.020),
             (1.048, 1.030),
             (1.060, 1.042),
@@ -714,7 +708,7 @@ mod tests {
             assert_eq!(d.action_code, 1);
             assert!(d.bullet_usd > 0.0);
             let impact = (1.0 + d.bullet_usd / (liquidity / 2.0)).powi(2) - 1.0;
-            assert!(impact <= 0.0110);
+            assert!(impact <= 0.0056);
             assert!(d.hard_scalp_sl_px < 1.0 && d.target_scalp_tp_px > 1.0);
         }
         for (price, slots, safe, impulse, expected) in [

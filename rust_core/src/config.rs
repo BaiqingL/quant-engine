@@ -17,7 +17,7 @@ pub const DEFAULT_TOTAL_CAPITAL_USD: f64 = 10_000.0;
 pub const DEFAULT_JITO_BUNDLE_URL: &str =
     "https://frankfurt.mainnet.block-engine.jito.wtf/api/v1/bundles";
 
-pub const DEFAULT_BASE_BULLET_USD: f64 = 420.0;
+pub const DEFAULT_BASE_BULLET_USD: f64 = 260.0;
 pub const MIN_CASH_RESERVE_USD: f64 = 0.0;
 pub const MAX_CONCURRENT_SCALPS: usize = 10;
 pub const MIN_POOL_LIQUIDITY_USD: f64 = 120_000.0;
@@ -26,8 +26,8 @@ pub const MIN_5M_BUYS_COUNT: u32 = 15;
 pub const MIN_10S_IMPULSE_PCT: f64 = 0.60;
 pub const MAX_10S_IMPULSE_PCT: f64 = 6.50;
 pub const MIN_1H_TREND_CHG_PCT: f64 = 2.00;
-pub const TOKEN_COOLDOWN_SECONDS: f64 = 900.0;
-pub const LOSS_QUARANTINE_SECONDS: f64 = 3_600.0;
+pub const TOKEN_COOLDOWN_SECONDS: f64 = 1_800.0;
+pub const LOSS_QUARANTINE_SECONDS: f64 = 7_200.0;
 pub const MAX_HOLD_SECONDS: f64 = 900.0;
 pub const JITO_FRANKFURT_TIP_USD: f64 = 0.18;
 pub const SOLANA_BASE_AND_CU_FEE_USD: f64 = 0.02;
@@ -461,7 +461,7 @@ mod tests {
         assert_eq!(app.total_capital_usd, 10_000.0);
         assert_eq!(app.hft.allocated_capital_usd, 10_000.0);
         assert_eq!(app.hft.min_pool_liquidity_usd, 120_000.0);
-        assert_eq!(app.hft.base_bullet_usd, 420.0);
+        assert_eq!(app.hft.base_bullet_usd, 260.0);
         assert_eq!(app.hft.min_cash_reserve_usd, 0.0);
         assert_eq!(app.hft.max_concurrent_scalps, 10);
         assert_eq!(app.yield_sweep.kamino_usdc_apy_pct, 8.45);

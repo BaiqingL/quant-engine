@@ -463,8 +463,8 @@ impl HftExecutionEngine {
                     state.hft_positions.remove(&t_addr);
                 }
 
-                // VPIN 1-Strike Quarantine on meaningful loss or security failure
-                if pnl < -3.50 || sec_cache.get(&t_addr) == Some(&false) {
+                // VPIN 1-Strike Quarantine on meaningful loss or security failure, plus post-exit cooldown on winners/scratches
+                if pnl < -2.50 || sec_cache.get(&t_addr) == Some(&false) {
                     state
                         .hft_token_cooldowns
                         .insert(t_addr.clone(), now_epoch + LOSS_QUARANTINE_SECONDS);
@@ -474,6 +474,10 @@ impl HftExecutionEngine {
                         state.tokens_bought_once.push(t_addr.clone());
                     }
                 } else if pnl <= 0.0 {
+                    state
+                        .hft_token_cooldowns
+                        .insert(t_addr.clone(), now_epoch + 900.0);
+                } else {
                     state
                         .hft_token_cooldowns
                         .insert(t_addr.clone(), now_epoch + TOKEN_COOLDOWN_SECONDS);
@@ -568,7 +572,7 @@ impl HftExecutionEngine {
                         is_pre_cached_safe: 1,
                         base_hft_bullet_usd: DEFAULT_BASE_BULLET_USD,
                     });
-                if decision.action_code != 1 {
+                if decision.action_code != 1 || decision.impulse_score < 65.0 {
                     continue;
                 }
 
