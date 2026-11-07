@@ -329,6 +329,12 @@ pub(crate) fn evaluate_hft_scalp_tick_with_security(
     let mut action_code = 0;
     let mut frac = 0.0;
 
+    let profit_ratchet_hit =
+        new_sl > safe_entry && cur_px <= new_sl && cur_px >= safe_entry * 1.008;
+    let hard_stop_hit = (new_sl <= safe_entry && cur_px <= new_sl)
+        || (new_sl > safe_entry && cur_px <= safe_entry * 0.973)
+        || gain <= HARD_STOP_LOSS_PCT;
+
     // 1. Cross-Chain SOL Perp Dump Eject: If SOL Perp dumps <= -0.8% in 3s with toxic OBI < -0.55,
     //    front-run the on-chain Solana AMM repricing and eject immediately via Jito Frankfurt!
     if security_failed {
@@ -348,8 +354,8 @@ pub(crate) fn evaluate_hft_scalp_tick_with_security(
         // 3. Trail the runner by 3.5%, tightening to 2.2% at a +14% peak.
         action_code = 2;
         frac = 1.0;
-    } else if pool_liquidity_usd < 65_000.0 || cur_px <= new_sl || gain <= HARD_STOP_LOSS_PCT {
-        // 4. Emergency liquidity drain below $65k or Hard/Ratcheted Stop-Loss (no time-limit scratch)
+    } else if pool_liquidity_usd < 65_000.0 || profit_ratchet_hit || hard_stop_hit {
+        // 4. Emergency liquidity drain below $65k, Profit-Ratchet Floor, or Hard Stop-Loss
         action_code = 4;
         frac = 1.0;
     }
