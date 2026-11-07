@@ -540,7 +540,17 @@ impl MultiChainPushStreamer {
                     self.latest_solana_slot.store(slot, Ordering::Relaxed);
                     self.last_cabal_slot.store(slot, Ordering::Relaxed);
                 }
-                self.refresh_oracle_and_sync(now_epoch);
+                let should_poll = self
+                    .last_open_refresh
+                    .lock()
+                    .map(|last| last.is_none_or(|t| t.elapsed() >= Duration::from_millis(1500)))
+                    .unwrap_or(false);
+                if should_poll {
+                    self.refresh_oracle_and_sync(now_epoch);
+                } else {
+                    self.refresh_ws_telemetry(now_epoch);
+                    self.engine.sync_portfolio_on_tick(now_epoch);
+                }
                 true
             }
             "slotNotification" => {

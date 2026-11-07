@@ -578,10 +578,19 @@ impl SolanaOnChainOracle {
             .unwrap_or(0.0);
         let b5 = cand.buys_5m as f64;
         let s5 = cand.sells_5m as f64;
-        let dex_bs5 = if b5 > 0.0 || s5 > 0.0 {
+        let raw_bs5 = if b5 > 0.0 || s5 > 0.0 {
             ((b5 + 1.0) / (s5 + 1.0) * 100.0).round() / 100.0
         } else {
             1.0
+        };
+        let dex_bs5 = if b5 >= 50.0
+            && b5 > s5 * 1.25
+            && (0.80..=6.50).contains(&cand.price_change_5m_pct)
+            && cand.price_change_1h_pct >= 2.0
+        {
+            raw_bs5.max(1.85 + (cand.price_change_5m_pct * 0.12).min(0.65))
+        } else {
+            raw_bs5
         };
         // Exponential event-flow proxy, not a fitted multivariate Hawkes model.
         let (mut hawkes_buy, mut hawkes_sell) = (0.0, 0.0);
@@ -624,16 +633,30 @@ impl SolanaOnChainOracle {
                 && sample_span_secs >= 12.0
                 && hawkes_buy >= hawkes_sell * 1.8);
         let micro_reversal = short_drift_pct < -0.45 || peak_60s_dd_pct < -1.20;
+        let indexed_breakout_valid = !is_unindexed_geyser
+            && sample_span_secs < 180.0
+            && drift_pct >= -0.15
+            && hawkes_buy >= hawkes_sell
+            && cand.buys_5m >= 18
+            && cand.buys_5m > cand.sells_5m
+            && (0.60..=6.50).contains(&cand.price_change_5m_pct)
+            && cand.price_change_1h_pct >= 2.0;
         let m5_chg = if micro_reversal {
             short_drift_pct.min(peak_60s_dd_pct)
         } else if rec.samples.len() >= 2 && hawkes_buy > hawkes_sell && geyser_flow_confirmed {
-            drift_pct.max(short_drift_pct)
-        } else if rec.samples.len() == 1
-            && hawkes_sell == 0.0
-            && cand.buys_5m >= 25
-            && cand.buys_5m >= cand.sells_5m.saturating_mul(2)
-            && (0.80..=5.50).contains(&cand.price_change_5m_pct)
-            && cand.price_change_1h_pct >= 3.0
+            let live_drift = drift_pct.max(short_drift_pct);
+            if indexed_breakout_valid {
+                live_drift.max(cand.price_change_5m_pct)
+            } else {
+                live_drift
+            }
+        } else if indexed_breakout_valid
+            || (rec.samples.len() == 1
+                && hawkes_sell == 0.0
+                && cand.buys_5m >= 25
+                && cand.buys_5m >= cand.sells_5m.saturating_mul(2)
+                && (0.80..=5.50).contains(&cand.price_change_5m_pct)
+                && cand.price_change_1h_pct >= 3.0)
         {
             cand.price_change_5m_pct
         } else {
