@@ -183,17 +183,18 @@ function renderEntryBarrierSvg(
   curPx: number,
   tpPx: number,
   slPx: number,
-  candles: Array<[number, number, number, number, number]>,
+  candles: Array<[number, number, number, number, number, number?]>,
   markers: ExecutionMarker[]
 ): string {
-  const w = 1040;
-  const h = 290;
-  const padL = 86;
-  const padR = 225;
-  const padT = 30;
-  const padB = 32;
+  const w = 1050;
+  const h = 500;
+  const padL = 18;
+  const padR = 235;
+  const padT = 82;
+  const padB = 36;
   const plotW = w - padL - padR;
   const plotH = h - padT - padB;
+  const volH = Math.round(plotH * 0.18);
 
   const prices: number[] = [];
   if (entryPx > 0) prices.push(entryPx);
@@ -208,21 +209,45 @@ function renderEntryBarrierSvg(
     if (c[3] > 0) prices.push(c[3]);
   }
   if (!prices.length) {
-    return '<div style="color:#a1a1aa;padding:110px 0;text-align:center;">No price levels available</div>';
+    return '<div style="color:#a1a1aa;padding:210px 0;text-align:center;">Loading live market candles...</div>';
   }
   const minP = Math.min(...prices);
   const maxP = Math.max(...prices);
-  const span = Math.max((maxP - minP) * 1.35, (entryPx || minP) * 0.045, 1e-9);
+  const span = Math.max((maxP - minP) * 1.32, (entryPx || minP) * 0.045, 1e-9);
   const midP = (minP + maxP) * 0.5;
   const lo = Math.max(0, midP - span * 0.5);
   const hi = midP + span * 0.5;
   const toY = (p: number): number => padT + plotH - ((p - lo) / Math.max(hi - lo, 1e-12)) * plotH;
 
+  let gridHtml = '';
+  for (let g = 0; g <= 5; g++) {
+    const frac = g / 5;
+    const gy = padT + frac * plotH;
+    const gPrice = hi - frac * (hi - lo);
+    gridHtml += `
+      <line x1="${padL}" y1="${gy.toFixed(1)}" x2="${w - padR}" y2="${gy.toFixed(1)}" stroke="#18181b" stroke-width="1" />
+      <text x="${w - padR + 8}" y="${(gy + 3.5).toFixed(1)}" fill="#52525b" font-size="10.5" font-family="JetBrains Mono, monospace">${escapeHtml(fmtPx(gPrice))}</text>`;
+  }
+
   let candlesHtml = '';
+  let emaHtml = '';
+  let xAxisHtml = '';
   let markersHtml = '';
   if (candles.length >= 2) {
     const xStep = plotW / (candles.length - 1);
-    const bodyW = Math.max(3, Math.min(10, xStep * 0.58));
+    const bodyW = Math.max(3.5, Math.min(11, xStep * 0.62));
+    const maxVol = Math.max(...candles.map((c) => Number(c[5] || 0)), 1);
+
+    // Compute EMA-9 technical indicator line across candles
+    const emaPts: string[] = [];
+    let emaVal = candles[0][4];
+    const kEma = 2 / (9 + 1);
+    candles.forEach((c, i) => {
+      emaVal = i === 0 ? c[4] : c[4] * kEma + emaVal * (1 - kEma);
+      emaPts.push(`${(padL + i * xStep).toFixed(1)},${toY(emaVal).toFixed(1)}`);
+    });
+    emaHtml = `<polyline fill="none" stroke="#f59e0b" stroke-width="1.5" opacity="0.75" points="${emaPts.join(' ')}" />`;
+
     candlesHtml = candles
       .map((c, i) => {
         const cx = padL + i * xStep;
@@ -233,11 +258,24 @@ function renderEntryBarrierSvg(
         const isUp = c[4] >= c[1];
         const col = isUp ? '#10b981' : '#f43f5e';
         const topY = Math.min(oY, cY);
-        const bh = Math.max(1.8, Math.abs(cY - oY));
-        return `<line x1="${cx.toFixed(1)}" y1="${hY.toFixed(1)}" x2="${cx.toFixed(1)}" y2="${lY.toFixed(1)}" stroke="${col}" stroke-width="1.2" opacity="0.85" />
+        const bh = Math.max(2, Math.abs(cY - oY));
+        const vol = Number(c[5] || 0);
+        const vh = Math.max(1, (vol / maxVol) * volH);
+        const vy = padT + plotH - vh;
+        return `<rect x="${(cx - bodyW * 0.5).toFixed(1)}" y="${vy.toFixed(1)}" width="${bodyW.toFixed(1)}" height="${vh.toFixed(1)}" fill="${col}" opacity="0.16" />
+          <line x1="${cx.toFixed(1)}" y1="${hY.toFixed(1)}" x2="${cx.toFixed(1)}" y2="${lY.toFixed(1)}" stroke="${col}" stroke-width="1.3" opacity="0.9" />
           <rect x="${(cx - bodyW * 0.5).toFixed(1)}" y="${topY.toFixed(1)}" width="${bodyW.toFixed(1)}" height="${bh.toFixed(1)}" fill="${col}" rx="1" />`;
       })
       .join('');
+
+    const tickCount = Math.min(candles.length, 6);
+    for (let t = 0; t < tickCount; t++) {
+      const idx = Math.round((t / Math.max(tickCount - 1, 1)) * (candles.length - 1));
+      const tx = padL + idx * xStep;
+      const anchor = t === 0 ? 'start' : t === tickCount - 1 ? 'end' : 'middle';
+      const tsStr = new Date(candles[idx][0] * 1000).toISOString().slice(11, 16) + ' UTC';
+      xAxisHtml += `<text x="${tx.toFixed(1)}" y="${h - 10}" text-anchor="${anchor}" fill="#71717a" font-size="11" font-family="JetBrains Mono, monospace">${escapeHtml(tsStr)}</text>`;
+    }
 
     const placedCallouts: Array<{ x: number; y: number }> = [];
     markers.forEach((m, mIdx) => {
@@ -253,25 +291,33 @@ function renderEntryBarrierSvg(
           }
         });
       } else {
-        bestIdx = Math.max(0, Math.min(candles.length - 1, Math.round((mIdx + 1) * (candles.length / (markers.length + 1)))));
+        bestIdx = Math.max(
+          0,
+          Math.min(
+            candles.length - 1,
+            Math.round((mIdx + 1) * (candles.length / (markers.length + 1)))
+          )
+        );
         bestDiff = 0;
       }
-      if (bestDiff <= 14400) {
+      if (bestDiff <= 28800) {
         const mx = padL + bestIdx * xStep;
         const my = toY(m.price);
-        let badgeY = m.isBuy ? Math.min(padT + plotH - 6, my + 24) : Math.max(padT + 14, my - 18);
+        let badgeY = m.isBuy ? Math.min(padT + plotH - 12, my + 28) : Math.max(padT + 18, my - 22);
         for (const prev of placedCallouts) {
-          if (Math.abs(prev.x - mx) < 140 && Math.abs(prev.y - badgeY) < 20) {
-            badgeY = m.isBuy ? Math.min(h - 8, prev.y + 20) : Math.max(14, prev.y - 20);
+          if (Math.abs(prev.x - mx) < 165 && Math.abs(prev.y - badgeY) < 24) {
+            badgeY = m.isBuy ? Math.min(padT + plotH - 8, prev.y + 24) : Math.max(padT + 14, prev.y - 24);
           }
         }
         placedCallouts.push({ x: mx, y: badgeY });
-        const textX = Math.min(w - padR - 175, Math.max(padL + 6, mx - 75));
+        const boxW = Math.max(150, m.label.length * 7.2 + 22);
+        const boxX = Math.min(w - padR - boxW - 6, Math.max(padL + 6, mx - boxW * 0.5));
         const arrow = m.isBuy ? '▲' : '▼';
         markersHtml += `
-          <line x1="${mx.toFixed(1)}" y1="${padT}" x2="${mx.toFixed(1)}" y2="${padT + plotH}" stroke="${m.color}" stroke-width="1.2" stroke-dasharray="3,3" opacity="0.75" />
-          <circle cx="${mx.toFixed(1)}" cy="${my.toFixed(1)}" r="5.5" fill="${m.color}" stroke="#09090b" stroke-width="2" />
-          <text x="${textX.toFixed(1)}" y="${badgeY.toFixed(1)}" fill="${m.color}" font-size="11" font-family="JetBrains Mono, monospace" font-weight="600">${arrow} ${escapeHtml(m.label)}</text>`;
+          <line x1="${mx.toFixed(1)}" y1="${padT}" x2="${mx.toFixed(1)}" y2="${padT + plotH}" stroke="${m.color}" stroke-width="1.3" stroke-dasharray="3,3" opacity="0.75" />
+          <circle cx="${mx.toFixed(1)}" cy="${my.toFixed(1)}" r="6" fill="${m.color}" stroke="#09090b" stroke-width="2" />
+          <rect x="${boxX.toFixed(1)}" y="${(badgeY - 14).toFixed(1)}" width="${boxW.toFixed(1)}" height="20" rx="4" fill="rgba(9,9,11,0.92)" stroke="${m.color}" stroke-width="1.2" />
+          <text x="${(boxX + 8).toFixed(1)}" y="${badgeY.toFixed(1)}" fill="${m.color}" font-size="11" font-family="JetBrains Mono, monospace" font-weight="600">${arrow} ${escapeHtml(m.label)}</text>`;
       }
     });
   } else if (entryPx > 0 && curPx > 0) {
@@ -281,49 +327,53 @@ function renderEntryBarrierSvg(
     candlesHtml = `
       <line x1="${padL + 80}" y1="${y0.toFixed(1)}" x2="${padL + plotW - 80}" y2="${y1.toFixed(1)}" stroke="${col}" stroke-width="2.5" />
       <circle cx="${padL + 80}" cy="${y0.toFixed(1)}" r="6" fill="#3b82f6" stroke="#09090b" stroke-width="2" />
-      <text x="${padL + 35}" y="${(y0 + 22).toFixed(1)}" fill="#60a5fa" font-size="11.5" font-family="JetBrains Mono, monospace" font-weight="600">▲ BUY IN @ ${escapeHtml(fmtPx(entryPx))}</text>
+      <text x="${padL + 35}" y="${(y0 + 24).toFixed(1)}" fill="#60a5fa" font-size="12" font-family="JetBrains Mono, monospace" font-weight="600">▲ BUY IN @ ${escapeHtml(fmtPx(entryPx))}</text>
       <circle cx="${padL + plotW - 80}" cy="${y1.toFixed(1)}" r="6" fill="${col}" stroke="#09090b" stroke-width="2" />
-      <text x="${padL + plotW - 155}" y="${(y1 - 12).toFixed(1)}" fill="${col}" font-size="11.5" font-family="JetBrains Mono, monospace" font-weight="600">● MARK / SELL @ ${escapeHtml(fmtPx(curPx))}</text>`;
+      <text x="${padL + plotW - 175}" y="${(y1 - 14).toFixed(1)}" fill="${col}" font-size="12" font-family="JetBrains Mono, monospace" font-weight="600">● MARK / SELL @ ${escapeHtml(fmtPx(curPx))}</text>`;
   }
 
-  // De-collide right-hand barrier labels so closely spaced levels never overlap
+  // Technical-indicator style right-axis barrier lines & tags
   const rawLevels = [
-    { px: tpPx, label: 'SELL TARGET (TP)', color: '#10b981', dash: '5,4' },
-    { px: entryPx, label: 'BUY IN PRICE', color: '#60a5fa', dash: '6,3' },
-    { px: curPx, label: 'CURRENT / SELL', color: '#fafafa', dash: '2,3' },
-    { px: slPx, label: 'STOP-LOSS SELL', color: '#f43f5e', dash: '5,4' },
+    { px: tpPx, label: 'SELL TARGET (TP)', color: '#10b981', bg: 'rgba(16,185,129,0.16)', dash: '6,4' },
+    { px: entryPx, label: 'BUY IN PRICE', color: '#60a5fa', bg: 'rgba(59,130,246,0.18)', dash: '6,3' },
+    { px: curPx, label: 'CURRENT / SELL', color: '#fafafa', bg: 'rgba(255,255,255,0.12)', dash: '2,3' },
+    { px: slPx, label: 'STOP-LOSS SELL', color: '#f43f5e', bg: 'rgba(244,63,94,0.16)', dash: '6,4' },
   ]
     .filter((l) => l.px > 0)
     .map((l) => ({ ...l, lineY: toY(l.px), labelY: toY(l.px) }))
     .sort((a, b) => a.lineY - b.lineY);
 
-  const minGap = 22;
+  const minGap = 24;
   for (let i = 1; i < rawLevels.length; i++) {
     if (rawLevels[i].labelY - rawLevels[i - 1].labelY < minGap) {
       rawLevels[i].labelY = rawLevels[i - 1].labelY + minGap;
     }
   }
-  if (rawLevels.length > 0 && rawLevels[rawLevels.length - 1].labelY > h - 12) {
-    const overflow = rawLevels[rawLevels.length - 1].labelY - (h - 12);
+  if (rawLevels.length > 0 && rawLevels[rawLevels.length - 1].labelY > h - 16) {
+    const overflow = rawLevels[rawLevels.length - 1].labelY - (h - 16);
     for (let i = 0; i < rawLevels.length; i++) {
-      rawLevels[i].labelY = Math.max(16 + i * minGap, rawLevels[i].labelY - overflow);
+      rawLevels[i].labelY = Math.max(18 + i * minGap, rawLevels[i].labelY - overflow);
     }
   }
 
   const levelsSvg = rawLevels
     .map(
       (l) => `
-      <line x1="${padL}" y1="${l.lineY.toFixed(1)}" x2="${w - padR}" y2="${l.lineY.toFixed(1)}" stroke="${l.color}" stroke-width="1.4" stroke-dasharray="${l.dash}" opacity="0.85" />
-      <polyline fill="none" stroke="${l.color}" stroke-width="1" opacity="0.65" points="${w - padR},${l.lineY.toFixed(1)} ${w - padR + 8},${l.labelY.toFixed(1)} ${w - padR + 14},${l.labelY.toFixed(1)}" />
-      <text x="${w - padR + 17}" y="${(l.labelY + 4).toFixed(1)}" fill="${l.color}" font-size="11.5" letter-spacing="0.2" font-family="JetBrains Mono, monospace" font-weight="600">${escapeHtml(l.label)} ${escapeHtml(fmtPx(l.px))}</text>`
+      <line x1="${padL}" y1="${l.lineY.toFixed(1)}" x2="${w - padR}" y2="${l.lineY.toFixed(1)}" stroke="${l.color}" stroke-width="1.5" stroke-dasharray="${l.dash}" opacity="0.9" />
+      <polyline fill="none" stroke="${l.color}" stroke-width="1.1" opacity="0.75" points="${w - padR},${l.lineY.toFixed(1)} ${w - padR + 8},${l.labelY.toFixed(1)} ${w - padR + 14},${l.labelY.toFixed(1)}" />
+      <rect x="${w - padR + 14}" y="${(l.labelY - 10).toFixed(1)}" width="${padR - 20}" height="20" rx="4" fill="${l.bg}" stroke="${l.color}" stroke-width="1" />
+      <text x="${w - padR + 20}" y="${(l.labelY + 4).toFixed(1)}" fill="${l.color}" font-size="11" letter-spacing="0.2" font-family="JetBrains Mono, monospace" font-weight="600">${escapeHtml(l.label)} ${escapeHtml(fmtPx(l.px))}</text>`
     )
     .join('');
 
   return `<svg viewBox="0 0 ${w} ${h}" width="100%" height="100%">
-    <rect x="${padL}" y="${padT}" width="${plotW}" height="${plotH}" fill="rgba(255,255,255,0.015)" rx="4" />
+    <rect x="${padL}" y="${padT}" width="${plotW}" height="${plotH}" fill="rgba(255,255,255,0.012)" rx="4" />
+    ${gridHtml}
     ${levelsSvg}
+    ${emaHtml}
     ${candlesHtml}
     ${markersHtml}
+    ${xAxisHtml}
   </svg>`;
 }
 
@@ -357,12 +407,28 @@ function renderEmbedHud(
   hud.innerHTML = `<div style="font-size:11px;color:var(--muted);font-weight:600;margin-bottom:2px;">${escapeHtml(sym)} EXECUTION LEVELS ON CHART</div>${rows.join('')}`;
 }
 
+let activeModalDataset: DOMStringMap | null = null;
+let activeModalTimeframe = '5m';
+
+function setModalTimeframe(tf: string, btn?: HTMLElement | null): void {
+  activeModalTimeframe = tf;
+  const modal = document.getElementById('ticker-modal');
+  if (modal) {
+    modal.querySelectorAll('.range-pill').forEach((el) => el.classList.remove('active'));
+  }
+  if (btn) btn.classList.add('active');
+  if (activeModalDataset) {
+    void openTickerModal(activeModalDataset);
+  }
+}
+
 async function openTickerModal(dataset: DOMStringMap): Promise<void> {
+  activeModalDataset = dataset;
   const modal = document.getElementById('ticker-modal');
   if (!modal) return;
   const sym = dataset.sym || 'TOKEN';
   let pool = dataset.pool || '';
-  let token = dataset.token || KNOWN_TOKEN_TARGETS[sym] || '';
+  const token = dataset.token || KNOWN_TOKEN_TARGETS[sym] || '';
   const entryPx = Number(dataset.entry || 0);
   let curPx = Number(dataset.cur || 0);
   const tpPx = Number(dataset.tp || (entryPx > 0 ? entryPx * 1.085 : 0));
@@ -376,12 +442,11 @@ async function openTickerModal(dataset: DOMStringMap): Promise<void> {
     curPx = lastSellMarker.price;
   }
 
-  setText('modal-sym-title', `${sym} / SOL`);
+  setText('modal-sym-title', `${sym} / SOL · ${activeModalTimeframe}`);
   setText('modal-entry-pill', `Buy In: ${fmtPx(entryPx)}`);
   setText('modal-cur-pill', `Sell / Mark: ${fmtPx(curPx || entryPx)}`);
   setText('modal-tp-pill', `Sell Target (TP): ${fmtPx(tpPx)}`);
   setText('modal-sl-pill', `Stop-Loss Sell: ${fmtPx(slPx)}`);
-  setText('modal-entry-time', ts ? `Buy In Time: ${ts.replace('T', ' ').replace('Z', ' UTC')}` : '');
 
   renderEmbedHud(sym, entryPx, curPx, tpPx, slPx, markers);
 
@@ -396,10 +461,6 @@ async function openTickerModal(dataset: DOMStringMap): Promise<void> {
     extLink.href = target
       ? `https://dexscreener.com/solana/${encodeURIComponent(target)}`
       : `https://dexscreener.com/solana?q=${encodeURIComponent(sym)}`;
-  }
-  const iframe = document.getElementById('modal-dex-iframe') as HTMLIFrameElement | null;
-  if (iframe && target) {
-    iframe.src = `https://dexscreener.com/solana/${encodeURIComponent(target)}?embed=1&theme=dark&trades=0&info=0`;
   }
 
   modal.classList.add('open');
@@ -433,19 +494,26 @@ async function openTickerModal(dataset: DOMStringMap): Promise<void> {
           if (extLink) {
             extLink.href = `https://dexscreener.com/solana/${encodeURIComponent(pool)}`;
           }
-          if (iframe && !target) {
-            iframe.src = `https://dexscreener.com/solana/${encodeURIComponent(pool)}?embed=1&theme=dark&trades=0&info=0`;
-          }
         }
       }
     }
     if (pool && chartBox) {
+      const tfEndpoint =
+        activeModalTimeframe === '1h'
+          ? 'hour?aggregate=1&limit=60'
+          : activeModalTimeframe === '15m'
+            ? 'minute?aggregate=15&limit=60'
+            : activeModalTimeframe === '1m'
+              ? 'minute?aggregate=1&limit=60'
+              : 'minute?aggregate=5&limit=60';
       const ohlcRes = await fetch(
-        `https://api.geckoterminal.com/api/v2/networks/solana/pools/${encodeURIComponent(pool)}/ohlcv/minute?aggregate=5&limit=60`
+        `https://api.geckoterminal.com/api/v2/networks/solana/pools/${encodeURIComponent(pool)}/ohlcv/${tfEndpoint}`
       );
       if (ohlcRes.ok) {
         const ohlcJson = (await ohlcRes.json()) as {
-          data?: { attributes?: { ohlcv_list?: Array<[number, number, number, number, number]> } };
+          data?: {
+            attributes?: { ohlcv_list?: Array<[number, number, number, number, number, number?]> };
+          };
         };
         const rawList = ohlcJson.data?.attributes?.ohlcv_list || [];
         const candles = rawList.slice().reverse();
@@ -472,8 +540,6 @@ async function openTickerModal(dataset: DOMStringMap): Promise<void> {
 function closeTickerModal(): void {
   const modal = document.getElementById('ticker-modal');
   if (modal) modal.classList.remove('open');
-  const iframe = document.getElementById('modal-dex-iframe') as HTMLIFrameElement | null;
-  if (iframe) iframe.src = 'about:blank';
 }
 
 function renderHftPositions(hfts: HftPosition[]): string {
@@ -832,6 +898,7 @@ function initDashboard(): void {
     window.doLogin = doLogin;
     window.openTickerModal = openTickerModal;
     window.closeTickerModal = closeTickerModal;
+    window.setModalTimeframe = setModalTimeframe;
   }
 
   if (typeof document !== 'undefined' && document.getElementById('chart-box')) {

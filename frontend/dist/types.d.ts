@@ -183,5 +183,6 @@ declare global {
         doLogin: (e: Event) => Promise<void>;
         openTickerModal: (dataset: DOMStringMap) => void;
         closeTickerModal: () => void;
+        setModalTimeframe: (tf: string, btn?: HTMLElement | null) => void;
     }
 }
