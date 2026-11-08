@@ -549,7 +549,14 @@
           <span class="badge badge-green mono" id="modal-tp-pill">Wave TP: —</span>
           <span class="badge badge-red mono" id="modal-sl-pill">Stop: —</span>
         </div>
-        <div style="display:flex;align-items:center;gap:8px;">
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+          <div class="range-pills" role="group" aria-label="Chart Zoom and Pan">
+            <button class="range-pill" title="Pan Left (Earlier)" onclick="panModalChart(-12)">←</button>
+            <button class="range-pill" title="Zoom In" onclick="zoomModalChart(0.7)">＋</button>
+            <button class="range-pill" title="Zoom Out" onclick="zoomModalChart(1.4)">－</button>
+            <button class="range-pill" title="Pan Right (Later)" onclick="panModalChart(12)">→</button>
+            <button class="range-pill" title="Center on Trade Timestamp" onclick="resetModalZoom()">⌖ Trade</button>
+          </div>
           <div class="range-pills" role="group" aria-label="Candle Timeframe">
             <button class="range-pill" onclick="setModalTimeframe('1m', this)">1m</button>
             <button class="range-pill active" id="modal-tf-default" onclick="setModalTimeframe('5m', this)">5m</button>

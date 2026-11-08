@@ -53,6 +53,7 @@ export interface TradeEvent {
     coin?: string;
     token_address?: string;
     pool_address?: string;
+    entry_timestamp?: string;
     bullet_usd?: number;
     entry_px_usd?: number;
     impulse_score?: number;
@@ -184,5 +185,8 @@ declare global {
         openTickerModal: (dataset: DOMStringMap) => void;
         closeTickerModal: () => void;
         setModalTimeframe: (tf: string, btn?: HTMLElement | null) => void;
+        zoomModalChart: (factor: number) => void;
+        panModalChart: (deltaBars: number) => void;
+        resetModalZoom: () => void;
     }
 }

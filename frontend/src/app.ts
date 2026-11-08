@@ -113,6 +113,12 @@ interface ExecutionMarker {
   color: string;
 }
 
+function fmtShortUtc(ts?: string | null): string {
+  if (!ts) return '';
+  const clean = String(ts).replace('T', ' ').replace('Z', '');
+  return clean.length >= 19 ? `${clean.slice(5, 19)} UTC` : `${clean} UTC`;
+}
+
 function getExecutionMarkersForSymbol(
   sym: string,
   fallbackEntryPx: number,
@@ -125,6 +131,7 @@ function getExecutionMarkersForSymbol(
     const tSym = (t.symbol || t.coin || '').trim();
     if (tSym.toUpperCase() !== sym.toUpperCase()) continue;
     const ep = t.timestamp ? Date.parse(t.timestamp) / 1000 : 0;
+    const timeTag = fmtShortUtc(t.timestamp);
     const isBuy = isHftEntry(t.action);
     if (isBuy) {
       const bPx = Number(t.entry_px_usd || fallbackEntryPx || 0);
@@ -135,8 +142,8 @@ function getExecutionMarkersForSymbol(
           epochSec: ep,
           price: bPx,
           isBuy: true,
-          label: `BUY IN ${fmtUsd(lastBullet)} @ ${fmtPx(bPx)}`,
-          subLabel: (t.timestamp || '').slice(11, 19) + ' UTC',
+          label: `BUY IN ${fmtUsd(lastBullet)} @ ${fmtPx(bPx)} (${timeTag})`,
+          subLabel: timeTag,
           color: '#3b82f6',
         });
       }
@@ -156,22 +163,23 @@ function getExecutionMarkersForSymbol(
           epochSec: ep,
           price: sellPx,
           isBuy: false,
-          label: `${isWave ? 'SELL 60% TP' : 'SELL EXIT'} (${fmtUsd(pnl, true)}) @ ${fmtPx(sellPx)}`,
-          subLabel: (t.timestamp || '').slice(11, 19) + ' UTC',
+          label: `${isWave ? 'SELL 60% TP' : 'SELL EXIT'} (${fmtUsd(pnl, true)}) @ ${fmtPx(sellPx)} (${timeTag})`,
+          subLabel: timeTag,
           color: pnl >= 0 ? '#10b981' : '#f43f5e',
         });
       }
     }
   }
   if (!markers.length && fallbackEntryPx > 0) {
+    const fallbackTag = fallbackEntryEpoch
+      ? fmtShortUtc(new Date(fallbackEntryEpoch * 1000).toISOString())
+      : 'Open';
     markers.push({
       epochSec: fallbackEntryEpoch,
       price: fallbackEntryPx,
       isBuy: true,
-      label: `BUY IN @ ${fmtPx(fallbackEntryPx)}`,
-      subLabel: fallbackEntryEpoch
-        ? new Date(fallbackEntryEpoch * 1000).toISOString().slice(11, 19) + ' UTC'
-        : 'Open Position',
+      label: `BUY IN @ ${fmtPx(fallbackEntryPx)} (${fallbackTag})`,
+      subLabel: fallbackTag,
       color: '#3b82f6',
     });
   }
@@ -273,9 +281,15 @@ function renderEntryBarrierSvg(
       const idx = Math.round((t / Math.max(tickCount - 1, 1)) * (candles.length - 1));
       const tx = padL + idx * xStep;
       const anchor = t === 0 ? 'start' : t === tickCount - 1 ? 'end' : 'middle';
-      const tsStr = new Date(candles[idx][0] * 1000).toISOString().slice(11, 16) + ' UTC';
-      xAxisHtml += `<text x="${tx.toFixed(1)}" y="${h - 10}" text-anchor="${anchor}" fill="#71717a" font-size="11" font-family="JetBrains Mono, monospace">${escapeHtml(tsStr)}</text>`;
+      const iso = new Date(candles[idx][0] * 1000).toISOString();
+      const tsStr = `${iso.slice(5, 10)} ${iso.slice(11, 16)} UTC`;
+      xAxisHtml += `<text x="${tx.toFixed(1)}" y="${h - 10}" text-anchor="${anchor}" fill="#a1a1aa" font-size="11" font-family="JetBrains Mono, monospace">${escapeHtml(tsStr)}</text>`;
     }
+
+    const barStepSec =
+      candles.length >= 2 ? Math.max(60, Math.abs(candles[1][0] - candles[0][0])) : 300;
+    const firstEp = candles[0][0] - barStepSec * 2;
+    const lastEp = candles[candles.length - 1][0] + barStepSec * 2;
 
     const placedCallouts: Array<{ x: number; y: number }> = [];
     markers.forEach((m, mIdx) => {
@@ -283,6 +297,7 @@ function renderEntryBarrierSvg(
       let bestIdx = candles.length - 1;
       let bestDiff = Infinity;
       if (m.epochSec > 0) {
+        if (m.epochSec < firstEp || m.epochSec > lastEp) return;
         candles.forEach((c, idx) => {
           const d = Math.abs(c[0] - m.epochSec);
           if (d < bestDiff) {
@@ -300,24 +315,24 @@ function renderEntryBarrierSvg(
         );
         bestDiff = 0;
       }
-      if (bestDiff <= 28800) {
+      if (bestDiff <= barStepSec * 8) {
         const mx = padL + bestIdx * xStep;
         const my = toY(m.price);
         let badgeY = m.isBuy ? Math.min(padT + plotH - 12, my + 28) : Math.max(padT + 18, my - 22);
         for (const prev of placedCallouts) {
-          if (Math.abs(prev.x - mx) < 165 && Math.abs(prev.y - badgeY) < 24) {
+          if (Math.abs(prev.x - mx) < 220 && Math.abs(prev.y - badgeY) < 24) {
             badgeY = m.isBuy ? Math.min(padT + plotH - 8, prev.y + 24) : Math.max(padT + 14, prev.y - 24);
           }
         }
         placedCallouts.push({ x: mx, y: badgeY });
-        const boxW = Math.max(150, m.label.length * 7.2 + 22);
+        const boxW = Math.max(185, m.label.length * 6.8 + 22);
         const boxX = Math.min(w - padR - boxW - 6, Math.max(padL + 6, mx - boxW * 0.5));
         const arrow = m.isBuy ? '▲' : '▼';
         markersHtml += `
           <line x1="${mx.toFixed(1)}" y1="${padT}" x2="${mx.toFixed(1)}" y2="${padT + plotH}" stroke="${m.color}" stroke-width="1.3" stroke-dasharray="3,3" opacity="0.75" />
           <circle cx="${mx.toFixed(1)}" cy="${my.toFixed(1)}" r="6" fill="${m.color}" stroke="#09090b" stroke-width="2" />
           <rect x="${boxX.toFixed(1)}" y="${(badgeY - 14).toFixed(1)}" width="${boxW.toFixed(1)}" height="20" rx="4" fill="rgba(9,9,11,0.92)" stroke="${m.color}" stroke-width="1.2" />
-          <text x="${(boxX + 8).toFixed(1)}" y="${badgeY.toFixed(1)}" fill="${m.color}" font-size="11" font-family="JetBrains Mono, monospace" font-weight="600">${arrow} ${escapeHtml(m.label)}</text>`;
+          <text x="${(boxX + 8).toFixed(1)}" y="${badgeY.toFixed(1)}" fill="${m.color}" font-size="10.8" font-family="JetBrains Mono, monospace" font-weight="600">${arrow} ${escapeHtml(m.label)}</text>`;
       }
     });
   } else if (entryPx > 0 && curPx > 0) {
@@ -379,12 +394,149 @@ function renderEntryBarrierSvg(
 
 let activeModalDataset: DOMStringMap | null = null;
 let activeModalTimeframe = '5m';
+let modalAllCandles: Array<[number, number, number, number, number, number?]> = [];
+let modalViewStart = 0;
+let modalViewEnd = 0;
+let modalState = {
+  entryPx: 0,
+  curPx: 0,
+  tpPx: 0,
+  slPx: 0,
+  focusEpoch: 0,
+  markers: [] as ExecutionMarker[],
+};
+let modalControlsBound = false;
+
+function redrawModalViewport(): void {
+  const chartBox = document.getElementById('modal-entry-chart');
+  if (!chartBox) return;
+  const visible =
+    modalAllCandles.length >= 2
+      ? modalAllCandles.slice(modalViewStart, modalViewEnd)
+      : modalAllCandles;
+  chartBox.innerHTML = renderEntryBarrierSvg(
+    modalState.entryPx,
+    modalState.curPx,
+    modalState.tpPx,
+    modalState.slPx,
+    visible,
+    modalState.markers
+  );
+}
+
+function centerViewportOnEpoch(
+  candles: Array<[number, number, number, number, number, number?]>,
+  targetEpoch: number,
+  windowBars = 56
+): void {
+  if (candles.length <= windowBars) {
+    modalViewStart = 0;
+    modalViewEnd = candles.length;
+    return;
+  }
+  if (!(targetEpoch > 0)) {
+    modalViewEnd = candles.length;
+    modalViewStart = Math.max(0, candles.length - windowBars);
+    return;
+  }
+  let bestIdx = candles.length - 1;
+  let bestDiff = Infinity;
+  candles.forEach((c, idx) => {
+    const d = Math.abs(c[0] - targetEpoch);
+    if (d < bestDiff) {
+      bestDiff = d;
+      bestIdx = idx;
+    }
+  });
+  const half = Math.floor(windowBars * 0.5);
+  let start = Math.max(0, bestIdx - half);
+  let end = start + windowBars;
+  if (end > candles.length) {
+    end = candles.length;
+    start = Math.max(0, end - windowBars);
+  }
+  modalViewStart = start;
+  modalViewEnd = end;
+}
+
+function zoomModalChart(factor: number): void {
+  if (modalAllCandles.length <= 8) return;
+  const curLen = Math.max(8, modalViewEnd - modalViewStart);
+  const newLen = Math.max(10, Math.min(modalAllCandles.length, Math.round(curLen * factor)));
+  const center = Math.round((modalViewStart + modalViewEnd) * 0.5);
+  let start = Math.max(0, center - Math.floor(newLen * 0.5));
+  let end = start + newLen;
+  if (end > modalAllCandles.length) {
+    end = modalAllCandles.length;
+    start = Math.max(0, end - newLen);
+  }
+  modalViewStart = start;
+  modalViewEnd = end;
+  redrawModalViewport();
+}
+
+function panModalChart(deltaBars: number): void {
+  if (modalAllCandles.length <= 2) return;
+  const curLen = Math.max(2, modalViewEnd - modalViewStart);
+  let start = modalViewStart + deltaBars;
+  if (start < 0) start = 0;
+  if (start + curLen > modalAllCandles.length) {
+    start = Math.max(0, modalAllCandles.length - curLen);
+  }
+  modalViewStart = start;
+  modalViewEnd = Math.min(modalAllCandles.length, start + curLen);
+  redrawModalViewport();
+}
+
+function resetModalZoom(): void {
+  centerViewportOnEpoch(modalAllCandles, modalState.focusEpoch, 56);
+  redrawModalViewport();
+}
+
+function bindModalChartInteractions(): void {
+  if (modalControlsBound || typeof document === 'undefined') return;
+  const chartBox = document.getElementById('modal-entry-chart');
+  if (!chartBox || !chartBox.addEventListener) return;
+  modalControlsBound = true;
+
+  chartBox.addEventListener(
+    'wheel',
+    (e: WheelEvent) => {
+      e.preventDefault();
+      zoomModalChart(e.deltaY < 0 ? 0.8 : 1.25);
+    },
+    { passive: false }
+  );
+
+  let dragging = false;
+  let lastX = 0;
+  chartBox.addEventListener('mousedown', (e: MouseEvent) => {
+    dragging = true;
+    lastX = e.clientX;
+  });
+  window.addEventListener('mousemove', (e: MouseEvent) => {
+    if (!dragging || modalAllCandles.length <= 2) return;
+    const dx = e.clientX - lastX;
+    if (Math.abs(dx) >= 14) {
+      const bars = Math.round(-dx / 14);
+      if (bars !== 0) {
+        panModalChart(bars);
+        lastX = e.clientX;
+      }
+    }
+  });
+  window.addEventListener('mouseup', () => {
+    dragging = false;
+  });
+}
 
 function setModalTimeframe(tf: string, btn?: HTMLElement | null): void {
   activeModalTimeframe = tf;
   const modal = document.getElementById('ticker-modal');
   if (modal) {
-    modal.querySelectorAll('.range-pill').forEach((el) => el.classList.remove('active'));
+    modal
+      .querySelectorAll('[aria-label="Candle Timeframe"] .range-pill')
+      .forEach((el) => el.classList.remove('active'));
   }
   if (btn) btn.classList.add('active');
   if (activeModalDataset) {
@@ -394,6 +546,7 @@ function setModalTimeframe(tf: string, btn?: HTMLElement | null): void {
 
 async function openTickerModal(dataset: DOMStringMap): Promise<void> {
   activeModalDataset = dataset;
+  bindModalChartInteractions();
   const modal = document.getElementById('ticker-modal');
   if (!modal) return;
   const sym = dataset.sym || 'TOKEN';
@@ -404,24 +557,30 @@ async function openTickerModal(dataset: DOMStringMap): Promise<void> {
   const tpPx = Number(dataset.tp || (entryPx > 0 ? entryPx * 1.085 : 0));
   const slPx = Number(dataset.sl || (entryPx > 0 ? entryPx * 0.962 : 0));
   const ts = dataset.ts || '';
-  const entryEpoch = ts ? Date.parse(ts) / 1000 : 0;
+  const clickedEpoch = ts ? Date.parse(ts) / 1000 : 0;
 
-  const markers = getExecutionMarkersForSymbol(sym, entryPx, entryEpoch);
+  const markers = getExecutionMarkersForSymbol(sym, entryPx, clickedEpoch);
   const lastSellMarker = markers.slice().reverse().find((m) => !m.isBuy);
   if (!curPx && lastSellMarker) {
     curPx = lastSellMarker.price;
   }
+  const focusEpoch =
+    clickedEpoch ||
+    (markers.length > 0 ? markers[markers.length - 1].epochSec : 0);
 
-  setText('modal-sym-title', `${sym} / SOL · ${activeModalTimeframe}`);
+  modalState = { entryPx, curPx, tpPx, slPx, focusEpoch, markers };
+  modalAllCandles = [];
+  modalViewStart = 0;
+  modalViewEnd = 0;
+
+  const timeDesc = ts ? ` · ${fmtShortUtc(ts)}` : '';
+  setText('modal-sym-title', `${sym} / SOL · ${activeModalTimeframe}${timeDesc}`);
   setText('modal-entry-pill', `Buy In: ${fmtPx(entryPx)}`);
   setText('modal-cur-pill', `Sell / Mark: ${fmtPx(curPx || entryPx)}`);
   setText('modal-tp-pill', `Sell Target (TP): ${fmtPx(tpPx)}`);
   setText('modal-sl-pill', `Stop-Loss Sell: ${fmtPx(slPx)}`);
 
-  const chartBox = document.getElementById('modal-entry-chart');
-  if (chartBox) {
-    chartBox.innerHTML = renderEntryBarrierSvg(entryPx, curPx, tpPx, slPx, [], markers);
-  }
+  redrawModalViewport();
 
   const target = pool || token;
   const extLink = document.getElementById('modal-dex-ext') as HTMLAnchorElement | null;
@@ -457,6 +616,7 @@ async function openTickerModal(dataset: DOMStringMap): Promise<void> {
         if (pair?.pairAddress) {
           pool = pair.pairAddress;
           if (!curPx && pair.priceUsd) curPx = Number(pair.priceUsd);
+          modalState.curPx = curPx;
           setText('modal-cur-pill', `Sell / Mark: ${fmtPx(curPx || entryPx)}`);
           if (extLink) {
             extLink.href = `https://dexscreener.com/solana/${encodeURIComponent(pool)}`;
@@ -464,15 +624,28 @@ async function openTickerModal(dataset: DOMStringMap): Promise<void> {
         }
       }
     }
-    if (pool && chartBox) {
+    if (pool) {
+      const barSec =
+        activeModalTimeframe === '1h'
+          ? 3600
+          : activeModalTimeframe === '15m'
+            ? 900
+            : activeModalTimeframe === '1m'
+              ? 60
+              : 300;
+      const nowSec = Math.floor(Date.now() / 1000);
+      const beforeTs =
+        focusEpoch > 0
+          ? Math.min(nowSec + 60, Math.floor(focusEpoch + 55 * barSec))
+          : nowSec + 60;
       const tfEndpoint =
         activeModalTimeframe === '1h'
-          ? 'hour?aggregate=1&limit=60'
+          ? `hour?aggregate=1&limit=160&before_timestamp=${beforeTs}`
           : activeModalTimeframe === '15m'
-            ? 'minute?aggregate=15&limit=60'
+            ? `minute?aggregate=15&limit=160&before_timestamp=${beforeTs}`
             : activeModalTimeframe === '1m'
-              ? 'minute?aggregate=1&limit=60'
-              : 'minute?aggregate=5&limit=60';
+              ? `minute?aggregate=1&limit=160&before_timestamp=${beforeTs}`
+              : `minute?aggregate=5&limit=160&before_timestamp=${beforeTs}`;
       const ohlcRes = await fetch(
         `https://api.geckoterminal.com/api/v2/networks/solana/pools/${encodeURIComponent(pool)}/ohlcv/${tfEndpoint}`
       );
@@ -486,15 +659,11 @@ async function openTickerModal(dataset: DOMStringMap): Promise<void> {
         const candles = rawList.slice().reverse();
         if (candles.length >= 2) {
           if (!curPx) curPx = candles[candles.length - 1][4];
+          modalState.curPx = curPx;
+          modalAllCandles = candles;
           setText('modal-cur-pill', `Sell / Mark: ${fmtPx(curPx || entryPx)}`);
-          chartBox.innerHTML = renderEntryBarrierSvg(
-            entryPx,
-            curPx,
-            tpPx,
-            slPx,
-            candles,
-            markers
-          );
+          centerViewportOnEpoch(candles, focusEpoch, 56);
+          redrawModalViewport();
         }
       }
     }
@@ -656,6 +825,7 @@ export function applySnapshot(d: PortfolioSummary): void {
     return {
       ...t,
       entry_px_usd: t.entry_px_usd ?? priorBuy.entry_px_usd,
+      entry_timestamp: priorBuy.timestamp,
       pool_address: t.pool_address ?? priorBuy.pool_address,
       token_address: t.token_address ?? priorBuy.token_address,
     };
@@ -712,14 +882,17 @@ export function applySnapshot(d: PortfolioSummary): void {
             const holdStr =
               t.hold_seconds != null ? fmtDuration(Number(t.hold_seconds)) : isBuy ? 'Entry' : '—';
             const actLabel = formatActionLabel(t.action, t.realized_pnl_usd);
+            const entryTimeTag = t.entry_timestamp ? ` (${fmtShortUtc(t.entry_timestamp)})` : '';
             const entryRef =
-              !isBuy && t.entry_px_usd != null ? `Buy In: ${escapeHtml(fmtPx(t.entry_px_usd))} → ` : '';
+              !isBuy && t.entry_px_usd != null
+                ? `Buy In: ${escapeHtml(fmtPx(t.entry_px_usd))}${escapeHtml(entryTimeTag)} → `
+                : '';
             const detailStr =
               (t.reason ? escapeHtml(t.reason) : '') ||
               (isBuy
                 ? `Bought ${fmtUsd(t.bullet_usd || 0)} @ ${escapeHtml(fmtPx(t.entry_px_usd))} · Score ${escapeHtml(t.impulse_score ?? '-')}`
                 : t.proceeds_usd != null
-                  ? `${entryRef}Sold for ${fmtUsd(t.proceeds_usd)}`
+                  ? `${entryRef}Sold for ${fmtUsd(t.proceeds_usd)} (${escapeHtml(fmtShortUtc(t.timestamp))})`
                   : '');
             return `<tr>
       <td class="mono">${escapeHtml((t.timestamp || '').replace('T', ' ').replace('Z', ''))}</td>
@@ -865,6 +1038,9 @@ function initDashboard(): void {
     window.openTickerModal = openTickerModal;
     window.closeTickerModal = closeTickerModal;
     window.setModalTimeframe = setModalTimeframe;
+    window.zoomModalChart = zoomModalChart;
+    window.panModalChart = panModalChart;
+    window.resetModalZoom = resetModalZoom;
   }
 
   if (typeof document !== 'undefined' && document.getElementById('chart-box')) {
