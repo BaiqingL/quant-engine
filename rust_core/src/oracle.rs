@@ -651,9 +651,16 @@ impl SolanaOnChainOracle {
                 && sample_span_secs >= 12.0
                 && hawkes_buy >= hawkes_sell * 1.8);
         let micro_reversal = short_drift_pct < -0.45 || peak_60s_dd_pct < -1.20;
+        let last_event_is_buy = rec.events.last().is_none_or(|&(_, side)| side > 0);
+        let near_recent_high = short_drift_pct >= 0.0 && peak_60s_dd_pct >= -0.35;
         let m5_chg = if micro_reversal {
             short_drift_pct.min(peak_60s_dd_pct)
-        } else if rec.samples.len() >= 2 && hawkes_buy > hawkes_sell && geyser_flow_confirmed {
+        } else if rec.samples.len() >= 2
+            && hawkes_buy > hawkes_sell
+            && last_event_is_buy
+            && near_recent_high
+            && geyser_flow_confirmed
+        {
             drift_pct.max(short_drift_pct)
         } else if rec.samples.len() == 1
             && hawkes_sell == 0.0

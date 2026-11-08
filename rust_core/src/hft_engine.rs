@@ -286,9 +286,9 @@ pub(crate) fn evaluate_hft_scalp_tick_with_security(
         new_sl = new_sl.max(safe_entry * (1.0 + RATCHET_LOCK_GAIN_PCT));
     }
     // If vertical barrier (900s) is reached while trade is profitable (gain >= +2.0%),
-    // ratchet stop-loss to +1.2% net profit floor instead of force-dumping into AMM spread
+    // ratchet stop-loss to +1.7% gross (+0.6% net profit floor after exit LP + Jito friction)
     if hold_seconds >= max_hold_seconds && gain >= RATCHET_LOCK_GAIN_PCT {
-        new_sl = new_sl.max(safe_entry * 1.012);
+        new_sl = new_sl.max(safe_entry * 1.017);
     }
 
     // Local convex ratchet / runner policy, motivated by transaction-cost control

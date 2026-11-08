@@ -497,8 +497,8 @@ impl HftExecutionEngine {
                     state.hft_positions.remove(&t_addr);
                 }
 
-                // VPIN 1-Strike Quarantine on meaningful loss or security failure, plus post-exit cooldown on winners/scratches
-                if pnl < -2.50 || sec_cache.get(&t_addr) == Some(&false) {
+                // VPIN 1-Strike 24h Quarantine (permanent on 2 strikes), plus 4h post-exit cooldown on winners
+                if pnl <= 0.0 || sec_cache.get(&t_addr) == Some(&false) {
                     state
                         .hft_token_cooldowns
                         .insert(t_addr.clone(), now_epoch + LOSS_QUARANTINE_SECONDS);
@@ -507,10 +507,6 @@ impl HftExecutionEngine {
                     if *strikes >= 2 && !state.tokens_bought_once.contains(&t_addr) {
                         state.tokens_bought_once.push(t_addr.clone());
                     }
-                } else if pnl <= 0.0 {
-                    state
-                        .hft_token_cooldowns
-                        .insert(t_addr.clone(), now_epoch + 900.0);
                 } else {
                     state
                         .hft_token_cooldowns
