@@ -20,6 +20,17 @@ let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
 let refreshInFlight = false;
 let lastChartSnapshot: string | null = null;
 let lastMeasuredRttMs: number | null = null;
+let latestEnrichedTrades: TradeEvent[] = [];
+
+function formatActionLabel(action?: string | null, pnl?: number | null): string {
+  const a = String(action || '').toUpperCase();
+  if (isHftEntry(a)) return 'BUY IN';
+  if (a.includes('WAVE_TP')) return 'SELL 60% (WAVE TP)';
+  if (a.includes('DUMP_EJECT')) return 'SELL (SOL CRASH EJECT)';
+  if (pnl != null && Number(pnl) >= 0) return 'SELL (PROFIT EXIT)';
+  if (pnl != null && Number(pnl) < 0) return 'SELL (STOP EXIT)';
+  return a || 'EXIT';
+}
 
 function setText(id: string, text: string): void {
   const el = document.getElementById(id);
@@ -93,20 +104,94 @@ function renderTokenLink(meta: TokenLinkMeta): string {
   return `<a class="token-link" href="${escapeHtml(href)}" target="_blank" rel="noopener noreferrer" title="${escapeHtml(titleHint)}" data-sym="${escapeHtml(sym)}" data-pool="${escapeHtml(meta.poolAddress || '')}" data-token="${escapeHtml(meta.tokenAddress || KNOWN_TOKEN_TARGETS[sym] || '')}" data-entry="${escapeHtml(entryStr)}" data-cur="${escapeHtml(curStr)}" data-tp="${escapeHtml(tpStr)}" data-sl="${escapeHtml(slStr)}" data-ts="${escapeHtml(meta.timestamp || '')}" onclick="if(!event.metaKey&&!event.ctrlKey){event.preventDefault();openTickerModal(this.dataset);}"><b>${escapeHtml(sym)}</b><span class="token-link-arrow">↗</span></a>`;
 }
 
+interface ExecutionMarker {
+  epochSec: number;
+  price: number;
+  isBuy: boolean;
+  label: string;
+  subLabel: string;
+  color: string;
+}
+
+function getExecutionMarkersForSymbol(
+  sym: string,
+  fallbackEntryPx: number,
+  fallbackEntryEpoch: number
+): ExecutionMarker[] {
+  const markers: ExecutionMarker[] = [];
+  let lastBullet = 260;
+  let hadWaveTp = false;
+  for (const t of latestEnrichedTrades) {
+    const tSym = (t.symbol || t.coin || '').trim();
+    if (tSym.toUpperCase() !== sym.toUpperCase()) continue;
+    const ep = t.timestamp ? Date.parse(t.timestamp) / 1000 : 0;
+    const isBuy = isHftEntry(t.action);
+    if (isBuy) {
+      const bPx = Number(t.entry_px_usd || fallbackEntryPx || 0);
+      lastBullet = Number(t.bullet_usd || 260);
+      hadWaveTp = false;
+      if (bPx > 0) {
+        markers.push({
+          epochSec: ep,
+          price: bPx,
+          isBuy: true,
+          label: `BUY IN ${fmtUsd(lastBullet)} @ ${fmtPx(bPx)}`,
+          subLabel: (t.timestamp || '').slice(11, 19) + ' UTC',
+          color: '#3b82f6',
+        });
+      }
+    } else {
+      const baseEntry = Number(t.entry_px_usd || fallbackEntryPx || 0);
+      const isWave = String(t.action || '').includes('WAVE_TP');
+      const costSold = isWave ? lastBullet * 0.6 : hadWaveTp ? lastBullet * 0.4 : lastBullet;
+      if (isWave) hadWaveTp = true;
+      const grossProc = Number(t.proceeds_usd || 0) + Number(t.fee_paid_usd || 0);
+      const sellPx =
+        baseEntry > 0 && costSold > 0 && grossProc > 0
+          ? baseEntry * (grossProc / costSold)
+          : baseEntry;
+      const pnl = Number(t.realized_pnl_usd || 0);
+      if (sellPx > 0) {
+        markers.push({
+          epochSec: ep,
+          price: sellPx,
+          isBuy: false,
+          label: `${isWave ? 'SELL 60% TP' : 'SELL EXIT'} (${fmtUsd(pnl, true)}) @ ${fmtPx(sellPx)}`,
+          subLabel: (t.timestamp || '').slice(11, 19) + ' UTC',
+          color: pnl >= 0 ? '#10b981' : '#f43f5e',
+        });
+      }
+    }
+  }
+  if (!markers.length && fallbackEntryPx > 0) {
+    markers.push({
+      epochSec: fallbackEntryEpoch,
+      price: fallbackEntryPx,
+      isBuy: true,
+      label: `BUY IN @ ${fmtPx(fallbackEntryPx)}`,
+      subLabel: fallbackEntryEpoch
+        ? new Date(fallbackEntryEpoch * 1000).toISOString().slice(11, 19) + ' UTC'
+        : 'Open Position',
+      color: '#3b82f6',
+    });
+  }
+  return markers.slice(-6);
+}
+
 function renderEntryBarrierSvg(
   entryPx: number,
   curPx: number,
   tpPx: number,
   slPx: number,
   candles: Array<[number, number, number, number, number]>,
-  entryEpochSec: number
+  markers: ExecutionMarker[]
 ): string {
-  const w = 1020;
-  const h = 260;
+  const w = 1040;
+  const h = 290;
   const padL = 86;
-  const padR = 195;
-  const padT = 24;
-  const padB = 30;
+  const padR = 225;
+  const padT = 30;
+  const padB = 32;
   const plotW = w - padL - padR;
   const plotH = h - padT - padB;
 
@@ -115,95 +200,161 @@ function renderEntryBarrierSvg(
   if (curPx > 0) prices.push(curPx);
   if (tpPx > 0) prices.push(tpPx);
   if (slPx > 0) prices.push(slPx);
+  for (const m of markers) {
+    if (m.price > 0) prices.push(m.price);
+  }
   for (const c of candles) {
     if (c[2] > 0) prices.push(c[2]);
     if (c[3] > 0) prices.push(c[3]);
   }
   if (!prices.length) {
-    return '<div style="color:#a1a1aa;padding:95px 0;text-align:center;">No price levels available</div>';
+    return '<div style="color:#a1a1aa;padding:110px 0;text-align:center;">No price levels available</div>';
   }
   const minP = Math.min(...prices);
   const maxP = Math.max(...prices);
-  const span = Math.max((maxP - minP) * 1.32, (entryPx || minP) * 0.045, 1e-9);
+  const span = Math.max((maxP - minP) * 1.35, (entryPx || minP) * 0.045, 1e-9);
   const midP = (minP + maxP) * 0.5;
   const lo = Math.max(0, midP - span * 0.5);
   const hi = midP + span * 0.5;
   const toY = (p: number): number => padT + plotH - ((p - lo) / Math.max(hi - lo, 1e-12)) * plotH;
 
-  let pathHtml = '';
-  let entryMarkerHtml = '';
+  let candlesHtml = '';
+  let markersHtml = '';
   if (candles.length >= 2) {
     const xStep = plotW / (candles.length - 1);
-    const pts = candles.map((c, i) => `${(padL + i * xStep).toFixed(1)},${toY(c[4]).toFixed(1)}`);
-    pathHtml = `<polyline fill="none" stroke="#a1a1aa" stroke-width="2" points="${pts.join(' ')}" />`;
-    if (entryEpochSec > 0) {
-      let bestIdx = -1;
+    const bodyW = Math.max(3, Math.min(10, xStep * 0.58));
+    candlesHtml = candles
+      .map((c, i) => {
+        const cx = padL + i * xStep;
+        const oY = toY(c[1]);
+        const hY = toY(c[2]);
+        const lY = toY(c[3]);
+        const cY = toY(c[4]);
+        const isUp = c[4] >= c[1];
+        const col = isUp ? '#10b981' : '#f43f5e';
+        const topY = Math.min(oY, cY);
+        const bh = Math.max(1.8, Math.abs(cY - oY));
+        return `<line x1="${cx.toFixed(1)}" y1="${hY.toFixed(1)}" x2="${cx.toFixed(1)}" y2="${lY.toFixed(1)}" stroke="${col}" stroke-width="1.2" opacity="0.85" />
+          <rect x="${(cx - bodyW * 0.5).toFixed(1)}" y="${topY.toFixed(1)}" width="${bodyW.toFixed(1)}" height="${bh.toFixed(1)}" fill="${col}" rx="1" />`;
+      })
+      .join('');
+
+    const placedCallouts: Array<{ x: number; y: number }> = [];
+    markers.forEach((m, mIdx) => {
+      if (!(m.price > 0)) return;
+      let bestIdx = candles.length - 1;
       let bestDiff = Infinity;
-      candles.forEach((c, idx) => {
-        const d = Math.abs(c[0] - entryEpochSec);
-        if (d < bestDiff) {
-          bestDiff = d;
-          bestIdx = idx;
-        }
-      });
-      if (bestIdx >= 0 && bestDiff <= 7200) {
-        const ex = padL + bestIdx * xStep;
-        const ey = entryPx > 0 ? toY(entryPx) : toY(candles[bestIdx][4]);
-        entryMarkerHtml = `
-          <line x1="${ex.toFixed(1)}" y1="${padT}" x2="${ex.toFixed(1)}" y2="${padT + plotH}" stroke="#3b82f6" stroke-width="1.2" stroke-dasharray="3,3" />
-          <circle cx="${ex.toFixed(1)}" cy="${ey.toFixed(1)}" r="5" fill="#3b82f6" stroke="#09090b" stroke-width="2" />
-          <text x="${Math.min(w - padR - 64, Math.max(padL + 6, ex - 32)).toFixed(1)}" y="${(padT - 6).toFixed(1)}" fill="#60a5fa" font-size="11" font-family="JetBrains Mono, monospace" font-weight="600">ENTRY FILL</text>`;
+      if (m.epochSec > 0) {
+        candles.forEach((c, idx) => {
+          const d = Math.abs(c[0] - m.epochSec);
+          if (d < bestDiff) {
+            bestDiff = d;
+            bestIdx = idx;
+          }
+        });
+      } else {
+        bestIdx = Math.max(0, Math.min(candles.length - 1, Math.round((mIdx + 1) * (candles.length / (markers.length + 1)))));
+        bestDiff = 0;
       }
-    }
+      if (bestDiff <= 14400) {
+        const mx = padL + bestIdx * xStep;
+        const my = toY(m.price);
+        let badgeY = m.isBuy ? Math.min(padT + plotH - 6, my + 24) : Math.max(padT + 14, my - 18);
+        for (const prev of placedCallouts) {
+          if (Math.abs(prev.x - mx) < 140 && Math.abs(prev.y - badgeY) < 20) {
+            badgeY = m.isBuy ? Math.min(h - 8, prev.y + 20) : Math.max(14, prev.y - 20);
+          }
+        }
+        placedCallouts.push({ x: mx, y: badgeY });
+        const textX = Math.min(w - padR - 175, Math.max(padL + 6, mx - 75));
+        const arrow = m.isBuy ? '▲' : '▼';
+        markersHtml += `
+          <line x1="${mx.toFixed(1)}" y1="${padT}" x2="${mx.toFixed(1)}" y2="${padT + plotH}" stroke="${m.color}" stroke-width="1.2" stroke-dasharray="3,3" opacity="0.75" />
+          <circle cx="${mx.toFixed(1)}" cy="${my.toFixed(1)}" r="5.5" fill="${m.color}" stroke="#09090b" stroke-width="2" />
+          <text x="${textX.toFixed(1)}" y="${badgeY.toFixed(1)}" fill="${m.color}" font-size="11" font-family="JetBrains Mono, monospace" font-weight="600">${arrow} ${escapeHtml(m.label)}</text>`;
+      }
+    });
   } else if (entryPx > 0 && curPx > 0) {
     const y0 = toY(entryPx);
     const y1 = toY(curPx);
-    const col = curPx >= entryPx ? '#22c55e' : '#ef4444';
-    pathHtml = `
-      <line x1="${padL + 60}" y1="${y0.toFixed(1)}" x2="${padL + plotW - 60}" y2="${y1.toFixed(1)}" stroke="${col}" stroke-width="2.5" />
-      <circle cx="${padL + 60}" cy="${y0.toFixed(1)}" r="5" fill="#3b82f6" />
-      <circle cx="${padL + plotW - 60}" cy="${y1.toFixed(1)}" r="5" fill="${col}" />`;
+    const col = curPx >= entryPx ? '#10b981' : '#f43f5e';
+    candlesHtml = `
+      <line x1="${padL + 80}" y1="${y0.toFixed(1)}" x2="${padL + plotW - 80}" y2="${y1.toFixed(1)}" stroke="${col}" stroke-width="2.5" />
+      <circle cx="${padL + 80}" cy="${y0.toFixed(1)}" r="6" fill="#3b82f6" stroke="#09090b" stroke-width="2" />
+      <text x="${padL + 35}" y="${(y0 + 22).toFixed(1)}" fill="#60a5fa" font-size="11.5" font-family="JetBrains Mono, monospace" font-weight="600">▲ BUY IN @ ${escapeHtml(fmtPx(entryPx))}</text>
+      <circle cx="${padL + plotW - 80}" cy="${y1.toFixed(1)}" r="6" fill="${col}" stroke="#09090b" stroke-width="2" />
+      <text x="${padL + plotW - 155}" y="${(y1 - 12).toFixed(1)}" fill="${col}" font-size="11.5" font-family="JetBrains Mono, monospace" font-weight="600">● MARK / SELL @ ${escapeHtml(fmtPx(curPx))}</text>`;
   }
 
   // De-collide right-hand barrier labels so closely spaced levels never overlap
   const rawLevels = [
-    { px: tpPx, label: 'WAVE TP', color: '#22c55e', dash: '5,4' },
-    { px: entryPx, label: 'ENTRY', color: '#60a5fa', dash: '6,3' },
-    { px: curPx, label: 'MARK', color: '#fafafa', dash: '2,3' },
-    { px: slPx, label: 'STOP', color: '#f43f5e', dash: '5,4' },
+    { px: tpPx, label: 'SELL TARGET (TP)', color: '#10b981', dash: '5,4' },
+    { px: entryPx, label: 'BUY IN PRICE', color: '#60a5fa', dash: '6,3' },
+    { px: curPx, label: 'CURRENT / SELL', color: '#fafafa', dash: '2,3' },
+    { px: slPx, label: 'STOP-LOSS SELL', color: '#f43f5e', dash: '5,4' },
   ]
     .filter((l) => l.px > 0)
     .map((l) => ({ ...l, lineY: toY(l.px), labelY: toY(l.px) }))
     .sort((a, b) => a.lineY - b.lineY);
 
-  const minGap = 20;
+  const minGap = 22;
   for (let i = 1; i < rawLevels.length; i++) {
     if (rawLevels[i].labelY - rawLevels[i - 1].labelY < minGap) {
       rawLevels[i].labelY = rawLevels[i - 1].labelY + minGap;
     }
   }
-  if (rawLevels.length > 0 && rawLevels[rawLevels.length - 1].labelY > h - 10) {
-    const overflow = rawLevels[rawLevels.length - 1].labelY - (h - 10);
+  if (rawLevels.length > 0 && rawLevels[rawLevels.length - 1].labelY > h - 12) {
+    const overflow = rawLevels[rawLevels.length - 1].labelY - (h - 12);
     for (let i = 0; i < rawLevels.length; i++) {
-      rawLevels[i].labelY = Math.max(14 + i * minGap, rawLevels[i].labelY - overflow);
+      rawLevels[i].labelY = Math.max(16 + i * minGap, rawLevels[i].labelY - overflow);
     }
   }
 
   const levelsSvg = rawLevels
     .map(
       (l) => `
-      <line x1="${padL}" y1="${l.lineY.toFixed(1)}" x2="${w - padR}" y2="${l.lineY.toFixed(1)}" stroke="${l.color}" stroke-width="1.5" stroke-dasharray="${l.dash}" />
-      <polyline fill="none" stroke="${l.color}" stroke-width="1" opacity="0.65" points="${w - padR},${l.lineY.toFixed(1)} ${w - padR + 8},${l.labelY.toFixed(1)} ${w - padR + 13},${l.labelY.toFixed(1)}" />
-      <text x="${w - padR + 16}" y="${(l.labelY + 4).toFixed(1)}" fill="${l.color}" font-size="11.5" letter-spacing="0.2" font-family="JetBrains Mono, monospace" font-weight="600">${escapeHtml(l.label)} ${escapeHtml(fmtPx(l.px))}</text>`
+      <line x1="${padL}" y1="${l.lineY.toFixed(1)}" x2="${w - padR}" y2="${l.lineY.toFixed(1)}" stroke="${l.color}" stroke-width="1.4" stroke-dasharray="${l.dash}" opacity="0.85" />
+      <polyline fill="none" stroke="${l.color}" stroke-width="1" opacity="0.65" points="${w - padR},${l.lineY.toFixed(1)} ${w - padR + 8},${l.labelY.toFixed(1)} ${w - padR + 14},${l.labelY.toFixed(1)}" />
+      <text x="${w - padR + 17}" y="${(l.labelY + 4).toFixed(1)}" fill="${l.color}" font-size="11.5" letter-spacing="0.2" font-family="JetBrains Mono, monospace" font-weight="600">${escapeHtml(l.label)} ${escapeHtml(fmtPx(l.px))}</text>`
     )
     .join('');
 
   return `<svg viewBox="0 0 ${w} ${h}" width="100%" height="100%">
     <rect x="${padL}" y="${padT}" width="${plotW}" height="${plotH}" fill="rgba(255,255,255,0.015)" rx="4" />
     ${levelsSvg}
-    ${pathHtml}
-    ${entryMarkerHtml}
+    ${candlesHtml}
+    ${markersHtml}
   </svg>`;
+}
+
+function renderEmbedHud(
+  sym: string,
+  entryPx: number,
+  curPx: number,
+  tpPx: number,
+  slPx: number,
+  markers: ExecutionMarker[]
+): void {
+  const hud = document.getElementById('modal-embed-hud');
+  if (!hud) return;
+  const rows = markers.map(
+    (m) => `<div class="embed-hud-row">
+      <span style="color:${m.color};font-weight:600;">${m.isBuy ? '🟢' : '🎯'} ${escapeHtml(m.label)}</span>
+      <span style="color:var(--muted);">(${escapeHtml(m.subLabel)})</span>
+    </div>`
+  );
+  rows.push(
+    `<div class="embed-hud-row" style="border-top:1px solid rgba(255,255,255,0.1);padding-top:4px;margin-top:2px;">
+      <span style="color:#60a5fa;">Buy In: <b>${escapeHtml(fmtPx(entryPx))}</b></span>
+      <span>·</span>
+      <span style="color:#10b981;">Sell TP: <b>${escapeHtml(fmtPx(tpPx))}</b></span>
+      <span>·</span>
+      <span style="color:#f43f5e;">Stop Sell: <b>${escapeHtml(fmtPx(slPx))}</b></span>
+      <span>·</span>
+      <span style="color:#fafafa;">Mark: <b>${escapeHtml(fmtPx(curPx || entryPx))}</b></span>
+    </div>`
+  );
+  hud.innerHTML = `<div style="font-size:11px;color:var(--muted);font-weight:600;margin-bottom:2px;">${escapeHtml(sym)} EXECUTION LEVELS ON CHART</div>${rows.join('')}`;
 }
 
 async function openTickerModal(dataset: DOMStringMap): Promise<void> {
@@ -219,16 +370,24 @@ async function openTickerModal(dataset: DOMStringMap): Promise<void> {
   const ts = dataset.ts || '';
   const entryEpoch = ts ? Date.parse(ts) / 1000 : 0;
 
+  const markers = getExecutionMarkersForSymbol(sym, entryPx, entryEpoch);
+  const lastSellMarker = markers.slice().reverse().find((m) => !m.isBuy);
+  if (!curPx && lastSellMarker) {
+    curPx = lastSellMarker.price;
+  }
+
   setText('modal-sym-title', `${sym} / SOL`);
-  setText('modal-entry-pill', `Entry: ${fmtPx(entryPx)}`);
-  setText('modal-cur-pill', `Mark: ${fmtPx(curPx || entryPx)}`);
-  setText('modal-tp-pill', `Wave TP: ${fmtPx(tpPx)}`);
-  setText('modal-sl-pill', `Stop: ${fmtPx(slPx)}`);
-  setText('modal-entry-time', ts ? `Entered ${ts.replace('T', ' ').replace('Z', ' UTC')}` : '');
+  setText('modal-entry-pill', `Buy In: ${fmtPx(entryPx)}`);
+  setText('modal-cur-pill', `Sell / Mark: ${fmtPx(curPx || entryPx)}`);
+  setText('modal-tp-pill', `Sell Target (TP): ${fmtPx(tpPx)}`);
+  setText('modal-sl-pill', `Stop-Loss Sell: ${fmtPx(slPx)}`);
+  setText('modal-entry-time', ts ? `Buy In Time: ${ts.replace('T', ' ').replace('Z', ' UTC')}` : '');
+
+  renderEmbedHud(sym, entryPx, curPx, tpPx, slPx, markers);
 
   const chartBox = document.getElementById('modal-entry-chart');
   if (chartBox) {
-    chartBox.innerHTML = renderEntryBarrierSvg(entryPx, curPx, tpPx, slPx, [], entryEpoch);
+    chartBox.innerHTML = renderEntryBarrierSvg(entryPx, curPx, tpPx, slPx, [], markers);
   }
 
   const target = pool || token;
@@ -269,7 +428,8 @@ async function openTickerModal(dataset: DOMStringMap): Promise<void> {
         if (pair?.pairAddress) {
           pool = pair.pairAddress;
           if (!curPx && pair.priceUsd) curPx = Number(pair.priceUsd);
-          setText('modal-cur-pill', `Mark: ${fmtPx(curPx || entryPx)}`);
+          setText('modal-cur-pill', `Sell / Mark: ${fmtPx(curPx || entryPx)}`);
+          renderEmbedHud(sym, entryPx, curPx, tpPx, slPx, markers);
           if (extLink) {
             extLink.href = `https://dexscreener.com/solana/${encodeURIComponent(pool)}`;
           }
@@ -291,14 +451,15 @@ async function openTickerModal(dataset: DOMStringMap): Promise<void> {
         const candles = rawList.slice().reverse();
         if (candles.length >= 2) {
           if (!curPx) curPx = candles[candles.length - 1][4];
-          setText('modal-cur-pill', `Mark: ${fmtPx(curPx || entryPx)}`);
+          setText('modal-cur-pill', `Sell / Mark: ${fmtPx(curPx || entryPx)}`);
+          renderEmbedHud(sym, entryPx, curPx, tpPx, slPx, markers);
           chartBox.innerHTML = renderEntryBarrierSvg(
             entryPx,
             curPx,
             tpPx,
             slPx,
             candles,
-            entryEpoch
+            markers
           );
         }
       }
@@ -467,6 +628,7 @@ export function applySnapshot(d: PortfolioSummary): void {
       token_address: t.token_address ?? priorBuy.token_address,
     };
   });
+  latestEnrichedTrades = enrichedTrades;
   const allTrades: TradeEvent[] = enrichedTrades.slice().reverse();
 
   setText('tab-hft-cnt', String(hfts.length));
@@ -517,19 +679,20 @@ export function applySnapshot(d: PortfolioSummary): void {
             });
             const holdStr =
               t.hold_seconds != null ? fmtDuration(Number(t.hold_seconds)) : isBuy ? 'Entry' : '—';
+            const actLabel = formatActionLabel(t.action, t.realized_pnl_usd);
             const entryRef =
-              !isBuy && t.entry_px_usd != null ? `Entry: ${escapeHtml(fmtPx(t.entry_px_usd))} · ` : '';
+              !isBuy && t.entry_px_usd != null ? `Buy In: ${escapeHtml(fmtPx(t.entry_px_usd))} → ` : '';
             const detailStr =
               (t.reason ? escapeHtml(t.reason) : '') ||
               (isBuy
-                ? `${fmtUsd(t.bullet_usd || 0)} @ ${escapeHtml(fmtPx(t.entry_px_usd))} (Score ${escapeHtml(t.impulse_score ?? '-')})`
+                ? `Bought ${fmtUsd(t.bullet_usd || 0)} @ ${escapeHtml(fmtPx(t.entry_px_usd))} · Score ${escapeHtml(t.impulse_score ?? '-')}`
                 : t.proceeds_usd != null
-                  ? `${entryRef}Proceeds: ${fmtUsd(t.proceeds_usd)}`
+                  ? `${entryRef}Sold for ${fmtUsd(t.proceeds_usd)}`
                   : '');
             return `<tr>
       <td class="mono">${escapeHtml((t.timestamp || '').replace('T', ' ').replace('Z', ''))}</td>
       <td class="mono">${assetHtml}</td>
-      <td><span class="badge ${actBadge} mono">${escapeHtml(t.action || '')}</span></td>
+      <td><span class="badge ${actBadge} mono">${escapeHtml(actLabel)}</span></td>
       <td class="mono">${detailStr}</td>
       <td class="mono">${holdStr}</td>
       <td class="mono neg">${fp}</td>
