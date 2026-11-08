@@ -179,9 +179,22 @@ pub struct HftExecutionEngine {
     pub telegram: Arc<TelegramNotifier>,
 }
 
+fn default_mirror_path(state_path: &Path, shared_memory_dir: &Path) -> PathBuf {
+    if shared_memory_dir.is_dir() {
+        shared_memory_dir.join("q5_portfolio_state.json")
+    } else {
+        // Append rather than replace an extension so the mirror never aliases the state.
+        let mut sibling = state_path.as_os_str().to_os_string();
+        sibling.push(".mirror");
+        PathBuf::from(sibling)
+    }
+}
+
 impl HftExecutionEngine {
     pub fn new(state_path: impl Into<PathBuf>) -> Self {
-        Self::new_with_mirror(state_path, crate::io_uring_writer::SHM_STATE_PATH)
+        let state_path = state_path.into();
+        let mirror_path = default_mirror_path(&state_path, Path::new("/dev/shm"));
+        Self::new_with_mirror(state_path, mirror_path)
     }
 
     pub fn new_with_mirror(
@@ -234,6 +247,11 @@ impl HftExecutionEngine {
                 }
                 if parsed.balances.last_ratchet_watermark_usd <= 0.0 {
                     parsed.balances.last_ratchet_watermark_usd = DEFAULT_INITIAL_CAPITAL_USD;
+                }
+                for pos in parsed.hft_positions.values_mut() {
+                    if pos.realized_pnl_usd.is_none() {
+                        pos.realized_pnl_usd = recover_position_pnl(pos, &parsed.trade_log);
+                    }
                 }
                 parsed.refresh_position_marks(now_epoch_seconds());
                 return parsed;
@@ -359,6 +377,8 @@ impl HftExecutionEngine {
                 should_remove,
                 cost_sold,
                 proceeds,
+                exit_reason,
+                position_net_pnl,
             ) = {
                 let pos = match state.hft_positions.get_mut(&t_addr) {
                     Some(p) => p,
@@ -429,18 +449,11 @@ impl HftExecutionEngine {
                 pos.stop_loss_px_usd = res.new_stop_loss_px;
 
                 if res.action_code != 0 && res.fraction_to_sell > 0.0 {
-                    let frac = res.fraction_to_sell;
-                    let raw_sold = round2(pos.remaining_cost_usd * frac);
-                    let should_remove = res.action_code != 1
-                        || frac >= 0.99
-                        || pos.remaining_cost_usd - raw_sold <= 1.0;
-                    let cost_sold = if should_remove {
-                        pos.remaining_cost_usd
-                    } else {
-                        raw_sold
-                    };
+                    let cost_sold = res.cost_sold_usd;
+                    let should_remove = cost_sold >= pos.remaining_cost_usd;
                     let fee_u = round2(res.fee_and_jito_usd);
                     let pnl = round2(res.net_realized_pnl_usd);
+                    pos.realized_pnl_usd = pos.realized_pnl_usd.map(|prev| round2(prev + pnl));
                     let proceeds = round2((cost_sold + pnl).max(0.0));
                     pos.remaining_cost_usd = round2((pos.remaining_cost_usd - cost_sold).max(0.0));
                     pos.fees_paid_usd = round2(pos.fees_paid_usd + fee_u);
@@ -465,6 +478,8 @@ impl HftExecutionEngine {
                         should_remove,
                         cost_sold,
                         proceeds,
+                        res.reason,
+                        pos.realized_pnl_usd,
                     )
                 } else {
                     (
@@ -478,6 +493,8 @@ impl HftExecutionEngine {
                         false,
                         0.0,
                         0.0,
+                        "",
+                        None,
                     )
                 }
             };
@@ -489,7 +506,7 @@ impl HftExecutionEngine {
                 state.balances.realized_pnl_usd = round2(state.balances.realized_pnl_usd + pnl);
 
                 let act_str = match action_code {
-                    1 => "HFT_WAVE_TP_60PCT_AT_8_5PCT",
+                    1 if !should_remove => "HFT_WAVE_TP_60PCT_AT_8_5PCT",
                     3 => "WS_HFT_CROSS_CHAIN_SOL_DUMP_EJECT",
                     _ => "HFT_SCALP_EXIT",
                 };
@@ -497,17 +514,23 @@ impl HftExecutionEngine {
                     state.hft_positions.remove(&t_addr);
                 }
 
-                // VPIN 1-Strike 24h Quarantine (permanent on 2 strikes), plus 4h post-exit cooldown on winners
-                if pnl <= 0.0 || sec_cache.get(&t_addr) == Some(&false) {
+                // Apply outcome-based cooldown once, on the completed position's net P&L.
+                // Unknown legacy outcomes get the longer cooldown without an invented loss strike.
+                if should_remove
+                    && (position_net_pnl.is_none_or(|pnl| pnl <= 0.0)
+                        || sec_cache.get(&t_addr) == Some(&false))
+                {
                     state
                         .hft_token_cooldowns
                         .insert(t_addr.clone(), now_epoch + LOSS_QUARANTINE_SECONDS);
-                    let strikes = state.hft_token_strikes.entry(t_addr.clone()).or_insert(0);
-                    *strikes += 1;
-                    if *strikes >= 2 && !state.tokens_bought_once.contains(&t_addr) {
-                        state.tokens_bought_once.push(t_addr.clone());
+                    if position_net_pnl.is_some() || sec_cache.get(&t_addr) == Some(&false) {
+                        let strikes = state.hft_token_strikes.entry(t_addr.clone()).or_insert(0);
+                        *strikes = strikes.saturating_add(1);
+                        if *strikes >= 2 && !state.tokens_bought_once.contains(&t_addr) {
+                            state.tokens_bought_once.push(t_addr.clone());
+                        }
                     }
-                } else {
+                } else if should_remove {
                     state
                         .hft_token_cooldowns
                         .insert(t_addr.clone(), now_epoch + TOKEN_COOLDOWN_SECONDS);
@@ -531,6 +554,7 @@ impl HftExecutionEngine {
                     fee_paid_usd: Some(fee_u),
                     realized_pnl_usd: Some(pnl),
                     hold_seconds: Some(hold_secs),
+                    reason: Some(exit_reason.to_string()),
                     ..Default::default()
                 });
                 closed_or_trimmed.push(t_addr);
@@ -565,8 +589,9 @@ impl HftExecutionEngine {
                     Some(o) => o,
                     None => continue,
                 };
-                if obs.updated_at_epoch > 0.0
-                    && !(-0.5..=MAX_TAPE_STALENESS_SECONDS)
+                if !obs.updated_at_epoch.is_finite()
+                    || obs.updated_at_epoch <= 0.0
+                    || !(-0.5..=MAX_TAPE_STALENESS_SECONDS)
                         .contains(&(now_epoch - obs.updated_at_epoch))
                 {
                     continue;
@@ -669,6 +694,7 @@ impl HftExecutionEngine {
                     remaining_cost_usd: bullet_u,
                     current_value_usd,
                     fees_paid_usd: entry_fee_u,
+                    realized_pnl_usd: Some(-entry_fee_u),
                     unrealized_pnl_usd,
                     gain_pct: 0.0,
                     peak_gain_pct: 0.0,
@@ -749,8 +775,10 @@ impl HftExecutionEngine {
             DEFAULT_INITIAL_CAPITAL_USD
         };
 
-        if total_equity >= watermark + WATERMARK_STEP_USD && idle_before >= WATERMARK_SKIM_USD {
-            state.balances.hft_cash_usd = round2(idle_before - WATERMARK_SKIM_USD);
+        if total_equity >= watermark + WATERMARK_STEP_USD
+            && state.balances.hft_cash_usd >= WATERMARK_SKIM_USD
+        {
+            state.balances.hft_cash_usd = round2(state.balances.hft_cash_usd - WATERMARK_SKIM_USD);
             state.balances.profit_reserve_usd =
                 round2(state.balances.profit_reserve_usd + WATERMARK_SKIM_USD);
             state.balances.last_ratchet_watermark_usd = watermark + WATERMARK_STEP_USD;
@@ -858,12 +886,17 @@ impl HftExecutionEngine {
             let drop_n = hist.len() - 1440;
             hist.drain(0..drop_n);
         }
-        if let Ok(raw) = serde_json::to_vec(&*hist) {
+        let publish = || -> Result<(), String> {
+            let raw = serde_json::to_vec(&*hist).map_err(|err| err.to_string())?;
             if let Some(parent) = self.equity_history_path.parent() {
-                let _ = std::fs::create_dir_all(parent);
+                std::fs::create_dir_all(parent).map_err(|err| err.to_string())?;
             }
-            let p_str = self.equity_history_path.to_string_lossy();
-            let _ = crate::io_uring_writer::write_path_atomic(&p_str, &raw);
+            crate::io_uring_writer::write_path_atomic(&self.equity_history_path, &raw)
+                .map_err(|err| format!("atomic write failed ({err})"))?;
+            Ok(())
+        };
+        if let Err(err) = publish() {
+            eprintln!("equity history publication failed: {err}");
         }
     }
 
@@ -923,6 +956,133 @@ impl HftExecutionEngine {
     }
 }
 
+/// Recover only a complete, unambiguous legacy history with explicit token identity.
+/// The retained log may have evicted the entry; a missing history is not zero P&L.
+fn recover_position_pnl(pos: &HftPosition, log: &[TradeEvent]) -> Option<f64> {
+    if pos.token_address.is_empty() || pos.opened_at.is_empty() {
+        return None;
+    }
+    let mut events: Vec<_> = log
+        .iter()
+        .filter(|event| {
+            event.engine == "HFT_ENGINE"
+                && event.token_address.as_deref() == Some(&pos.token_address)
+                && event.timestamp >= pos.opened_at
+                && event
+                    .pool_address
+                    .as_deref()
+                    .is_none_or(|pool| pool == pos.pool_address)
+        })
+        .collect();
+    events.sort_by(|a, b| a.timestamp.cmp(&b.timestamp));
+    let entry = events.first()?;
+    if entry.action != "HFT_SLOT0_JITO_BUY"
+        || entry.timestamp != pos.opened_at
+        || entry.bullet_usd != Some(pos.initial_cost_usd)
+    {
+        return None;
+    }
+    let mut pnl = -entry
+        .fee_paid_usd
+        .filter(|fee| fee.is_finite() && *fee >= 0.0)?;
+    let mut sold = 0.0;
+    for event in events.into_iter().skip(1) {
+        if event.action != "HFT_WAVE_TP_60PCT_AT_8_5PCT" {
+            return None;
+        }
+        let realized = event.realized_pnl_usd.filter(|v| v.is_finite())?;
+        let proceeds = event.proceeds_usd.filter(|v| v.is_finite() && *v >= 0.0)?;
+        sold += proceeds - realized;
+        pnl += realized;
+    }
+    if (round2(pos.initial_cost_usd - sold) - pos.remaining_cost_usd).abs() > 0.001 {
+        return None;
+    }
+    Some(round2(pnl))
+}
+
+#[derive(Default)]
+struct CompletedHftTrade {
+    net_pnl_usd: f64,
+    wave_tp_hit: bool,
+}
+
+/// Only fully retained entry-to-final-exit histories contribute to trade statistics.
+/// Older events sometimes have only symbols; accept those only with a unique match.
+fn completed_hft_trades(log: &[TradeEvent]) -> Vec<CompletedHftTrade> {
+    let mut events: Vec<_> = log.iter().filter(|t| t.engine == "HFT_ENGINE").collect();
+    events.sort_by(|a, b| a.timestamp.cmp(&b.timestamp));
+    let mut open: Vec<(&TradeEvent, CompletedHftTrade)> = Vec::new();
+    let mut completed = Vec::new();
+    for event in events {
+        if event.action == "HFT_SLOT0_JITO_BUY" {
+            if let Some(fee) = event.fee_paid_usd.filter(|v| v.is_finite() && *v >= 0.0) {
+                open.push((
+                    event,
+                    CompletedHftTrade {
+                        net_pnl_usd: -fee,
+                        wave_tp_hit: false,
+                    },
+                ));
+            }
+            continue;
+        }
+        let partial = event.action == "HFT_WAVE_TP_60PCT_AT_8_5PCT";
+        if !partial
+            && !matches!(
+                event.action.as_str(),
+                "HFT_SCALP_EXIT" | "WS_HFT_CROSS_CHAIN_SOL_DUMP_EJECT"
+            )
+        {
+            continue;
+        }
+        let matches: Vec<_> = open
+            .iter()
+            .enumerate()
+            .filter(|(_, (entry, _))| {
+                if entry.chain.is_some() && event.chain.is_some() && entry.chain != event.chain {
+                    return false;
+                }
+                if entry.pool_address.is_some()
+                    && event.pool_address.is_some()
+                    && entry.pool_address != event.pool_address
+                {
+                    return false;
+                }
+                match (&entry.token_address, &event.token_address) {
+                    (Some(a), Some(b)) if !a.is_empty() && !b.is_empty() => a == b,
+                    _ => {
+                        entry.symbol.as_ref().is_some_and(|s| !s.is_empty())
+                            && entry.symbol == event.symbol
+                    }
+                }
+            })
+            .map(|(i, _)| i)
+            .collect();
+        if matches.len() != 1 {
+            // Never guess between same-symbol tokens or count an orphaned exit.
+            for i in matches.into_iter().rev() {
+                open.remove(i);
+            }
+            continue;
+        }
+        let i = matches[0];
+        let Some(pnl) = event.realized_pnl_usd.filter(|v| v.is_finite()) else {
+            open.remove(i);
+            continue;
+        };
+        open[i].1.net_pnl_usd += pnl;
+        open[i].1.wave_tp_hit |=
+            partial || event.reason.as_deref() == Some("Wave take-profit (full close)");
+        if !partial {
+            let (_, mut trade) = open.remove(i);
+            trade.net_pnl_usd = round2(trade.net_pnl_usd);
+            completed.push(trade);
+        }
+    }
+    completed
+}
+
 fn build_portfolio_summary(
     state: &PortfolioState,
     equity_history: Vec<EquityPoint>,
@@ -933,7 +1093,8 @@ fn build_portfolio_summary(
     let total_equity = round2(
         b.hft_cash_usd + b.hft_invested_usd + upnl + b.sweep_cash_usd + b.profit_reserve_usd,
     );
-    let pods = compute_all_pod_metrics(state, &positions, upnl);
+    let completed = completed_hft_trades(&state.trade_log);
+    let pods = compute_all_pod_metrics(state, &positions, upnl, &completed);
     let total_fees = round2(pods.iter().map(|p| p.fees_paid_usd).sum());
     let net_pnl = round2(total_equity - DEFAULT_INITIAL_CAPITAL_USD);
 
@@ -951,24 +1112,18 @@ fn build_portfolio_summary(
     let mut scorecard = QuantScorecard::default();
     let mut gross_wins = 0.0;
     let mut gross_losses = 0.0;
-    for trade in &state.trade_log {
-        if trade.action == "HFT_WAVE_TP_60PCT_AT_8_5PCT" {
+    for trade in &completed {
+        if trade.wave_tp_hit {
             scorecard.wave_tp_hits += 1;
         }
-        if matches!(
-            trade.action.as_str(),
-            "HFT_SCALP_EXIT" | "WS_HFT_CROSS_CHAIN_SOL_DUMP_EJECT"
-        ) {
-            scorecard.completed_round_trips += 1;
-        }
-        if let Some(pnl) = trade.realized_pnl_usd {
-            if pnl > 0.0 {
-                gross_wins += pnl;
-                scorecard.winning_exits += 1;
-            } else if pnl < 0.0 {
-                gross_losses += pnl;
-                scorecard.losing_exits += 1;
-            }
+        scorecard.completed_round_trips += 1;
+        let pnl = trade.net_pnl_usd;
+        if pnl > 0.0 {
+            gross_wins += pnl;
+            scorecard.winning_exits += 1;
+        } else if pnl < 0.0 {
+            gross_losses += pnl;
+            scorecard.losing_exits += 1;
         }
     }
     scorecard.net_profit_factor = if gross_losses < 0.0 {
@@ -1039,6 +1194,7 @@ fn compute_all_pod_metrics(
     state: &PortfolioState,
     positions: &[HftPosition],
     hft_upnl: f64,
+    completed: &[CompletedHftTrade],
 ) -> Vec<PodMetrics> {
     let b = &state.balances;
     let mut pods = Vec::with_capacity(2);
@@ -1054,14 +1210,8 @@ fn compute_all_pod_metrics(
     let hft_net = round2(hft_realized + hft_upnl);
     let hft_gross = round2(hft_net + hft_fees);
     let hft_eq = round2(b.hft_cash_usd + b.hft_invested_usd + hft_upnl);
-    let hft_wins = hft_trades
-        .iter()
-        .filter(|t| t.realized_pnl_usd.unwrap_or(0.0) > 0.0)
-        .count();
-    let hft_losses = hft_trades
-        .iter()
-        .filter(|t| t.realized_pnl_usd.unwrap_or(0.0) < 0.0)
-        .count();
+    let hft_wins = completed.iter().filter(|t| t.net_pnl_usd > 0.0).count();
+    let hft_losses = completed.iter().filter(|t| t.net_pnl_usd < 0.0).count();
     let hft_win_rate = if hft_wins + hft_losses > 0 {
         round1(100.0 * (hft_wins as f64) / ((hft_wins + hft_losses) as f64))
     } else {
@@ -1161,6 +1311,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn default_mirror_falls_back_to_a_distinct_sibling_without_shared_memory() {
+        let root = std::env::temp_dir().join(format!("default-mirror-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let state_path = root.join("portfolio.mirror.json");
+        let mirror = default_mirror_path(&state_path, &root.join("missing-shm"));
+        assert_eq!(mirror, root.join("portfolio.mirror.json.mirror"));
+        assert_ne!(mirror, state_path);
+        let engine = HftExecutionEngine::new_with_mirror(&state_path, &mirror);
+        assert_eq!(
+            std::fs::read(&state_path).unwrap(),
+            std::fs::read(&mirror).unwrap()
+        );
+        drop(engine);
+
+        let shared_memory = root.join("shm");
+        std::fs::create_dir(&shared_memory).unwrap();
+        assert_eq!(
+            default_mirror_path(&state_path, &shared_memory),
+            shared_memory.join("q5_portfolio_state.json")
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn quantitative_scorecard_metrics_and_empty_history() {
         let mut state = PortfolioState::default();
         state.ws_stream_telemetry.ema_tick_processing_ns = Some(1250);
@@ -1169,15 +1343,21 @@ mod tests {
         assert_eq!(empty.payoff_ratio, 0.0);
         assert_eq!(empty.win_rate_pct, 0.0);
         assert_eq!(empty.wave_tp_hit_rate_pct, 0.0);
-        for (action, pnl) in [
-            ("HFT_WAVE_TP_60PCT_AT_8_5PCT", 30.0),
-            ("HFT_SCALP_EXIT", 10.0),
-            ("WS_HFT_CROSS_CHAIN_SOL_DUMP_EJECT", -20.0),
-            ("HFT_SCALP_EXIT", 0.0),
+        for (symbol, action, pnl, fee) in [
+            ("A", "HFT_SLOT0_JITO_BUY", None, 2.0),
+            ("A", "HFT_WAVE_TP_60PCT_AT_8_5PCT", Some(30.0), 1.0),
+            ("A", "HFT_SCALP_EXIT", Some(10.0), 1.0),
+            ("B", "HFT_SLOT0_JITO_BUY", None, 1.0),
+            ("B", "WS_HFT_CROSS_CHAIN_SOL_DUMP_EJECT", Some(-20.0), 1.0),
+            ("C", "HFT_SLOT0_JITO_BUY", None, 1.0),
+            ("C", "HFT_SCALP_EXIT", Some(0.0), 1.0),
         ] {
             state.trade_log.push(TradeEvent {
+                engine: "HFT_ENGINE".into(),
+                symbol: Some(symbol.into()),
                 action: action.into(),
-                realized_pnl_usd: Some(pnl),
+                realized_pnl_usd: pnl,
+                fee_paid_usd: Some(fee),
                 ..Default::default()
             });
         }
@@ -1191,26 +1371,231 @@ mod tests {
             })
             .collect();
         let sc = build_portfolio_summary(&state, history).quant_scorecard;
-        assert_eq!(sc.net_profit_factor, 2.0);
-        assert_eq!((sc.winning_exits, sc.losing_exits), (2, 1));
-        assert_eq!(sc.win_rate_pct, 200.0 / 3.0);
+        assert_eq!(sc.net_profit_factor, 38.0 / 22.0);
+        assert_eq!((sc.winning_exits, sc.losing_exits), (1, 2));
+        assert_eq!(sc.win_rate_pct, 100.0 / 3.0);
         assert_eq!(
             (sc.avg_win_usd, sc.avg_loss_usd, sc.payoff_ratio),
-            (20.0, -20.0, 1.0)
+            (38.0, -11.0, 38.0 / 11.0)
         );
         assert_eq!((sc.wave_tp_hits, sc.completed_round_trips), (1, 3));
         assert_eq!(sc.wave_tp_hit_rate_pct, 100.0 / 3.0);
         assert_eq!(sc.max_drawdown_usd, 1000.0);
         assert_eq!(sc.max_drawdown_pct, 100.0 * 1000.0 / 11000.0);
         assert_eq!(sc.ema_tick_latency_us, 1.25);
-        state
-            .trade_log
-            .retain(|t| t.realized_pnl_usd.unwrap_or(0.0) > 0.0);
+        state.trade_log.retain(|t| t.symbol.as_deref() == Some("A"));
         assert_eq!(
             build_portfolio_summary(&state, vec![])
                 .quant_scorecard
                 .net_profit_factor,
             99.9
+        );
+    }
+
+    #[test]
+    fn trade_metrics_match_legacy_entries_and_exclude_incomplete_or_ambiguous_trades() {
+        let event = |time: &str, action: &str, token: Option<&str>, pnl: Option<f64>| TradeEvent {
+            timestamp: time.into(),
+            engine: "HFT_ENGINE".into(),
+            symbol: Some("SAME".into()),
+            token_address: token.map(str::to_owned),
+            action: action.into(),
+            fee_paid_usd: Some(1.0),
+            realized_pnl_usd: pnl,
+            ..Default::default()
+        };
+        let mut log = vec![
+            event("01", "HFT_SCALP_EXIT", Some("orphan"), Some(99.0)),
+            event("02", "HFT_SLOT0_JITO_BUY", None, None),
+            event("03", "HFT_SCALP_EXIT", Some("legacy"), Some(0.5)),
+            event("04", "HFT_SLOT0_JITO_BUY", Some("open"), None),
+            event(
+                "05",
+                "HFT_WAVE_TP_60PCT_AT_8_5PCT",
+                Some("open"),
+                Some(10.0),
+            ),
+            event("06", "HFT_SLOT0_JITO_BUY", Some("other"), None),
+            // Same ticker, different token: must close only the second position.
+            event("07", "HFT_SCALP_EXIT", Some("other"), Some(4.0)),
+        ];
+        log.reverse(); // Older snapshots are not necessarily stored chronologically.
+        let trades = completed_hft_trades(&log);
+        assert_eq!(trades.len(), 2);
+        assert_eq!(trades[0].net_pnl_usd, -0.5);
+        assert_eq!(trades[1].net_pnl_usd, 3.0);
+        assert!(!trades.iter().any(|t| t.wave_tp_hit));
+        let ambiguous = vec![
+            event("01", "HFT_SLOT0_JITO_BUY", Some("a"), None),
+            event("02", "HFT_SLOT0_JITO_BUY", Some("b"), None),
+            event("03", "HFT_SCALP_EXIT", None, Some(99.0)),
+            event("04", "HFT_SCALP_EXIT", Some("a"), Some(10.0)),
+        ];
+        assert!(completed_hft_trades(&ambiguous).is_empty());
+    }
+
+    #[test]
+    fn exit_accounting_and_cooldowns_use_completed_net_position_outcomes() {
+        for (label, cost, entry_fee, price, peak, expected_net_win) in [
+            ("dust", 2.49, 0.21, 1.20, 1.20, true),
+            ("fee_loss", 100.0, 1.0, 1.01, 1.04, false),
+            ("runner", 100.0, 0.50, 1.10, 1.10, true),
+        ] {
+            let dir = std::env::temp_dir()
+                .join(format!("exit-accounting-{label}-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let mut engine = HftExecutionEngine::new_with_mirror(
+                dir.join("state.json"),
+                dir.join("mirror.json"),
+            );
+            engine.telegram = Arc::new(TelegramNotifier::disabled());
+            let now = 1_760_000_000.0;
+            {
+                let mut state = engine.state.write().unwrap();
+                state.balances.hft_cash_usd = round2(10_000.0 - cost - entry_fee);
+                state.balances.hft_invested_usd = cost;
+                state.balances.realized_pnl_usd = -entry_fee;
+                state.trade_log.push(TradeEvent {
+                    timestamp: format_utc_iso(now),
+                    engine: "HFT_ENGINE".into(),
+                    action: "HFT_SLOT0_JITO_BUY".into(),
+                    token_address: Some("mint".into()),
+                    pool_address: Some("pool".into()),
+                    symbol: Some("TEST".into()),
+                    bullet_usd: Some(cost),
+                    fee_paid_usd: Some(entry_fee),
+                    ..Default::default()
+                });
+                state.hft_positions.insert(
+                    "mint".into(),
+                    HftPosition {
+                        token_address: "mint".into(),
+                        pool_address: "pool".into(),
+                        symbol: "TEST".into(),
+                        entry_px_usd: 1.0,
+                        current_px_usd: price,
+                        peak_px_usd: peak,
+                        initial_cost_usd: cost,
+                        remaining_cost_usd: cost,
+                        fees_paid_usd: entry_fee,
+                        realized_pnl_usd: Some(-entry_fee),
+                        liquidity_usd: 500_000.0,
+                        target_wave_tp_px_usd: 1.085,
+                        stop_loss_px_usd: 0.962,
+                        opened_at_epoch: now,
+                        ..Default::default()
+                    },
+                );
+            }
+            engine.sync_portfolio_on_tick(now + 1.0);
+            if label == "runner" {
+                let mut state = engine.state.write().unwrap();
+                assert!(
+                    state.hft_token_cooldowns.is_empty(),
+                    "partial exits must not start final cooldowns"
+                );
+                assert!(state.hft_token_strikes.is_empty());
+                let pos = state.hft_positions.get_mut("mint").unwrap();
+                assert!(pos.realized_pnl_usd.unwrap() > 0.0);
+                pos.current_px_usd = 0.99;
+                drop(state);
+                engine.sync_portfolio_on_tick(now + 2.0);
+            }
+            let state = engine.state.read().unwrap();
+            assert!(state.hft_positions.is_empty());
+            assert_eq!(state.balances.hft_invested_usd, 0.0);
+            assert_eq!(
+                round2(state.balances.hft_cash_usd - 10_000.0),
+                state.balances.realized_pnl_usd
+            );
+            assert_eq!(state.balances.realized_pnl_usd > 0.0, expected_net_win);
+            let exit = state.trade_log.last().unwrap();
+            assert_eq!(exit.action, "HFT_SCALP_EXIT");
+            if label == "runner" {
+                assert!(exit.realized_pnl_usd.unwrap() < 0.0);
+            }
+            if label == "fee_loss" {
+                assert!(exit.realized_pnl_usd.unwrap() > 0.0);
+            }
+            if label == "dust" {
+                assert_eq!(exit.proceeds_usd, Some(2.78));
+                let summary = build_portfolio_summary(&state, vec![]);
+                assert_eq!(summary.quant_scorecard.completed_round_trips, 1);
+                assert_eq!(summary.quant_scorecard.wave_tp_hits, 1);
+                assert_eq!(summary.quant_scorecard.wave_tp_hit_rate_pct, 100.0);
+            }
+            assert_eq!(
+                state.hft_token_strikes.get("mint").copied().unwrap_or(0),
+                if expected_net_win { 0 } else { 1 }
+            );
+            let final_epoch = now + if label == "runner" { 2.0 } else { 1.0 };
+            assert_eq!(
+                state.hft_token_cooldowns["mint"],
+                final_epoch
+                    + if expected_net_win {
+                        TOKEN_COOLDOWN_SECONDS
+                    } else {
+                        LOSS_QUARANTINE_SECONDS
+                    }
+            );
+            drop(state);
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn legacy_position_pnl_recovery_requires_complete_identified_history() {
+        let pos = HftPosition {
+            token_address: "mint".into(),
+            pool_address: "pool".into(),
+            initial_cost_usd: 100.0,
+            remaining_cost_usd: 40.0,
+            opened_at: "2026-11-08T10:00:00Z".into(),
+            ..Default::default()
+        };
+        let entry = TradeEvent {
+            engine: "HFT_ENGINE".into(),
+            token_address: Some("mint".into()),
+            pool_address: Some("pool".into()),
+            timestamp: pos.opened_at.clone(),
+            action: "HFT_SLOT0_JITO_BUY".into(),
+            bullet_usd: Some(100.0),
+            fee_paid_usd: Some(0.50),
+            ..Default::default()
+        };
+        let trim = TradeEvent {
+            engine: "HFT_ENGINE".into(),
+            token_address: Some("mint".into()),
+            pool_address: Some("pool".into()),
+            timestamp: "2026-11-08T10:01:00Z".into(),
+            action: "HFT_WAVE_TP_60PCT_AT_8_5PCT".into(),
+            proceeds_usd: Some(65.0),
+            realized_pnl_usd: Some(5.0),
+            ..Default::default()
+        };
+        assert_eq!(
+            recover_position_pnl(&pos, &[trim.clone(), entry.clone()]),
+            Some(4.5)
+        );
+        assert_eq!(recover_position_pnl(&pos, &[trim]), None);
+        assert_eq!(
+            recover_position_pnl(&pos, std::slice::from_ref(&entry)),
+            None
+        );
+        let mut unidentified = entry;
+        unidentified.token_address = None;
+        assert_eq!(recover_position_pnl(&pos, &[unidentified]), None);
+        // New snapshots preserve an outcome even after the log's entry is evicted.
+        let serialized = serde_json::to_string(&HftPosition {
+            realized_pnl_usd: Some(4.5),
+            ..pos
+        })
+        .unwrap();
+        assert_eq!(
+            serde_json::from_str::<HftPosition>(&serialized)
+                .unwrap()
+                .realized_pnl_usd,
+            Some(4.5)
         );
     }
 
@@ -1275,6 +1660,16 @@ mod tests {
             assert!(engine.sync_portfolio_on_tick(now + 1.0).opened.is_empty());
             assert!(engine.state.read().unwrap().hft_positions.is_empty());
         }
+        for timestamp in [0.0, -1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            engine
+                .live_tape
+                .write()
+                .unwrap()
+                .get_mut(&cand.token_address)
+                .unwrap()
+                .updated_at_epoch = timestamp;
+            assert!(engine.sync_portfolio_on_tick(now + 1.0).opened.is_empty());
+        }
         engine
             .live_tape
             .write()
@@ -1283,6 +1678,8 @@ mod tests {
             .unwrap()
             .updated_at_epoch = now + 1.0 - 3.5;
 
+        // Cross the reserve watermark on a tick that also opens a position.
+        engine.state.write().unwrap().balances.hft_cash_usd = 11_200.0;
         // 1. Trigger Slot-0 Entry on tick
         let out_entry = engine.sync_portfolio_on_tick(now + 1.0);
         assert_eq!(out_entry.opened, vec![cand.token_address.clone()]);
@@ -1290,6 +1687,19 @@ mod tests {
         assert_eq!(engine.get_portfolio_summary().open_hft_positions_count, 1);
 
         let initial = engine.state.read().unwrap().hft_positions[&cand.token_address].clone();
+        {
+            let state = engine.state.read().unwrap();
+            assert_eq!(state.balances.profit_reserve_usd, WATERMARK_SKIM_USD);
+            assert_eq!(
+                state.balances.hft_cash_usd,
+                round2(
+                    11_200.0
+                        - initial.initial_cost_usd
+                        - initial.fees_paid_usd
+                        - WATERMARK_SKIM_USD
+                )
+            );
+        }
         assert_eq!(
             initial.fees_paid_usd,
             round2(initial.initial_cost_usd * 0.003 + 0.20)
@@ -1332,12 +1742,30 @@ mod tests {
             },
         );
         engine.update_live_tape(tape2);
+        // A reserve transfer on an exit tick must retain that tick's sale proceeds.
+        let cash_before_tp = {
+            let mut state = engine.state.write().unwrap();
+            state.balances.last_ratchet_watermark_usd = 10_000.0;
+            state.balances.hft_cash_usd
+        };
         let out_tp = engine.sync_portfolio_on_tick(now + 15.0);
         assert_eq!(out_tp.closed_or_trimmed, vec![cand.token_address.clone()]);
         // Inspect raw tick state before summary refresh can repair incorrect marks.
         {
             let state = engine.state.read().unwrap();
             let pos = &state.hft_positions[&cand.token_address];
+            let exit = state
+                .trade_log
+                .iter()
+                .rev()
+                .find(|t| t.action == "HFT_WAVE_TP_60PCT_AT_8_5PCT")
+                .unwrap();
+            assert_eq!(exit.reason.as_deref(), Some("Wave take-profit"));
+            assert_eq!(state.balances.profit_reserve_usd, 2.0 * WATERMARK_SKIM_USD);
+            assert_eq!(
+                state.balances.hft_cash_usd,
+                round2(cash_before_tp + exit.proceeds_usd.unwrap() - WATERMARK_SKIM_USD)
+            );
             assert_eq!(
                 pos.remaining_cost_usd,
                 round2(initial.remaining_cost_usd - round2(initial.remaining_cost_usd * 0.60))
@@ -1351,9 +1779,7 @@ mod tests {
             assert_eq!((pos.current_value_usd, pos.unrealized_pnl_usd), expected);
             assert_eq!(
                 pos.fees_paid_usd,
-                round2(
-                    initial.fees_paid_usd + state.trade_log.last().unwrap().fee_paid_usd.unwrap()
-                )
+                round2(initial.fees_paid_usd + exit.fee_paid_usd.unwrap())
             );
             let mut reloaded = state.clone();
             reloaded.refresh_position_marks(now + 15.0);
@@ -1380,6 +1806,10 @@ mod tests {
             now + 16.0 + LOSS_QUARANTINE_SECONDS
         );
         assert!(state.trade_log.last().unwrap().realized_pnl_usd.unwrap() > 0.0);
+        assert_eq!(
+            state.trade_log.last().unwrap().reason.as_deref(),
+            Some("Security verification failed")
+        );
         drop(state);
 
         let _ = std::fs::remove_dir_all(&tmp_dir);

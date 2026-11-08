@@ -402,12 +402,14 @@ impl MultiChainPushStreamer {
             return false;
         }
 
-        let observed_ms = data
-            .get("time")
-            .and_then(Value::as_f64)
-            .unwrap_or(now_epoch * 1000.0);
+        let Some(observed_ms) = data.get("time").and_then(Value::as_f64) else {
+            return false;
+        };
         let observed_epoch = observed_ms / 1000.0;
-        if !observed_epoch.is_finite() || !(-2.0..=5.0).contains(&(now_epoch - observed_epoch)) {
+        if !observed_epoch.is_finite()
+            || observed_epoch <= 0.0
+            || !(-2.0..=5.0).contains(&(now_epoch - observed_epoch))
+        {
             return false;
         }
         let sensor = crate::hft_engine::evaluate_sol_l2_sensor(&bp, &bs, &ap, &az);
@@ -516,8 +518,8 @@ impl MultiChainPushStreamer {
                     .pointer("/params/result/context/slot")
                     .and_then(Value::as_u64)
                 {
-                    self.latest_solana_slot.store(slot, Ordering::Relaxed);
-                    self.last_cabal_slot.store(slot, Ordering::Relaxed);
+                    self.latest_solana_slot.fetch_max(slot, Ordering::Relaxed);
+                    self.last_cabal_slot.fetch_max(slot, Ordering::Relaxed);
                 }
                 let observations = self.oracle.ingest_ws_account_notification(
                     &key,
@@ -543,8 +545,8 @@ impl MultiChainPushStreamer {
                     .and_then(|c| c.get("slot"))
                     .and_then(Value::as_u64)
                 {
-                    self.latest_solana_slot.store(slot, Ordering::Relaxed);
-                    self.last_cabal_slot.store(slot, Ordering::Relaxed);
+                    self.latest_solana_slot.fetch_max(slot, Ordering::Relaxed);
+                    self.last_cabal_slot.fetch_max(slot, Ordering::Relaxed);
                 }
                 let should_poll = self
                     .last_open_refresh
@@ -567,7 +569,7 @@ impl MultiChainPushStreamer {
                     .and_then(|r| r.get("slot"))
                     .and_then(Value::as_u64)
                 {
-                    self.latest_solana_slot.store(slot, Ordering::Relaxed);
+                    self.latest_solana_slot.fetch_max(slot, Ordering::Relaxed);
                 }
                 let sol_px = self.sol_mid_usd.read().map(|v| *v).unwrap_or(0.0);
                 let refresh = if sol_px > 0.0 {
@@ -606,7 +608,7 @@ impl MultiChainPushStreamer {
         self.solana_slot_events.fetch_add(1, Ordering::Relaxed);
         match update {
             YellowstoneUpdate::Slot { slot } => {
-                self.latest_solana_slot.store(slot, Ordering::Relaxed);
+                self.latest_solana_slot.fetch_max(slot, Ordering::Relaxed);
                 let sol_px = self.sol_mid_usd.read().map(|v| *v).unwrap_or(0.0);
                 let refresh = if sol_px > 0.0 {
                     let mut last = self.last_open_refresh.lock().expect("refresh lock");
@@ -638,8 +640,8 @@ impl MultiChainPushStreamer {
                 data,
                 slot,
             } => {
-                self.latest_solana_slot.store(slot, Ordering::Relaxed);
-                self.last_cabal_slot.store(slot, Ordering::Relaxed);
+                self.latest_solana_slot.fetch_max(slot, Ordering::Relaxed);
+                self.last_cabal_slot.fetch_max(slot, Ordering::Relaxed);
                 // Full-chain Geyser Pool Auto-Discovery: if this is a PumpSwap (301B) or Raydium CPMM (637B)
                 // pool account, decode its mints in 50ns and record active swap hits across all of Solana.
                 let kind = if owner == crate::oracle::PUMPSWAP_PROGRAM {
@@ -984,14 +986,7 @@ impl MultiChainPushStreamer {
                             } else {
                                 self.security_shield.verify_solana_token(tok)
                             };
-                            let is_transient = (v.verdict.contains("unavailable")
-                                || v.verdict.contains("RPC_VERIFY_WARNING")
-                                || v.verdict.contains("worker failed"))
-                                && !v.verdict.contains("ACTIVE_")
-                                && !v.verdict.contains("HIGH_RUGCHECK_SCORE")
-                                && !v.verdict.contains("UNLOCKED_LP")
-                                && !v.verdict.contains("RPC_MINT_HARD_FAIL");
-                            let eff_safe = v.is_safe || (is_open && is_transient);
+                            let eff_safe = v.is_safe || (is_open && v.is_transient_failure());
                             (tok.clone(), eff_safe)
                         })
                     })
@@ -1464,6 +1459,37 @@ mod tests {
     }
 
     #[test]
+    fn cross_provider_slot_watermarks_never_regress() {
+        let dir = std::env::temp_dir().join(format!("stream-slot-order-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let engine = Arc::new(HftExecutionEngine::new_with_mirror(
+            dir.join("state.json"),
+            dir.join("mirror.json"),
+        ));
+        let streamer = MultiChainPushStreamer::new(engine);
+        streamer.latest_solana_slot.store(200, Ordering::Relaxed);
+        streamer.last_cabal_slot.store(200, Ordering::Relaxed);
+        *streamer.sol_mid_usd.write().unwrap() = 180.0;
+        *streamer.last_open_refresh.lock().unwrap() = Some(Instant::now());
+        let slot = json!({"method":"slotNotification", "params":{"result":{"slot":100}}});
+        let logs =
+            json!({"method":"logsNotification", "params":{"result":{"context":{"slot":150}}}});
+        assert!(streamer.handle_solana_ws_msg(&slot.to_string(), 1000.0));
+        assert!(streamer.handle_solana_ws_msg(&logs.to_string(), 1000.0));
+        let mut nested = Vec::new();
+        proto_varint(&mut nested, 1 << 3);
+        proto_varint(&mut nested, 175);
+        let mut frame = Vec::new();
+        proto_bytes(&mut frame, 3, &nested);
+        assert!(streamer.handle_yellowstone_grpc_frame(&frame, 1000.0));
+        let frame = account_payload(&[42; 32], &[43; 32], &[], 180);
+        assert!(streamer.handle_yellowstone_grpc_frame(&frame, 1000.0));
+        assert_eq!(streamer.latest_solana_slot.load(Ordering::Relaxed), 200);
+        assert_eq!(streamer.last_cabal_slot.load(Ordering::Relaxed), 200);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn hyperliquid_l2_and_solana_slot_push_update_sensor_and_engine() {
         let tmp_dir = std::env::temp_dir().join(format!("q5_streamer_test_{}", std::process::id()));
         let _ = std::fs::create_dir_all(&tmp_dir);
@@ -1497,6 +1523,10 @@ mod tests {
                 ]
             }
         });
+        let mut missing_time = hl_frame_t0.clone();
+        missing_time["data"].as_object_mut().unwrap().remove("time");
+        assert!(!streamer.handle_hyperliquid_l2_msg(&missing_time.to_string(), 1_760_000_000.0));
+        assert!(streamer.sol_px_history.lock().unwrap().is_empty());
         assert!(streamer.handle_hyperliquid_l2_msg(&hl_frame_t0.to_string(), 1_760_000_000.0));
 
         let hl_frame_t3 = json!({

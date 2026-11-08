@@ -5,8 +5,8 @@ strategy decisions, account decoding, persistence, HTTP and WebSocket serving.
 `frontend/` contains strict TypeScript compiled to browser ES modules.
 
 Default base capital is $10,000, allocated entirely to Solana DEX HFT. Perp and
-Spot Swing allocations are $0. Active scalps may deploy at most $8,000 (80%),
-leaving a $2,000 minimum cash reserve, with at most 10 concurrent scalps. Hyperliquid SOL L2 remains a 3-second lead-lag
+Spot Swing allocations are $0. Active scalps may use all available HFT cash,
+with no mandatory cash reserve and at most 10 concurrent scalps. Hyperliquid SOL L2 remains a 3-second lead-lag
 crash sensor for Rust entry vetoes and exits. New entries also require SOL
 3-second impulse > -0.35% and L2 OBI >= -0.10. Stale sensors block new entries.
 
@@ -30,11 +30,18 @@ Existing portfolios support cash-only migration to HFT. Retired exposure must
 be reconciled before startup. The sweep is an overlay on idle cash, not additional equity.
 
 Sizing uses symmetric constant-product reserves `y = liquidity / 2` and
-`impact = (1 + size/y)^2 - 1`. The local impact budget is 10% of impulse,
-capped at 30 bps; cent rounding cannot exceed that bound. CFMM and
+`impact = (1 + size/y)^2 - 1`. The local marginal impact budget is 25% of impulse,
+clamped to 40–56 bps (approximately 20–28 bps average fill impact).
+The base position size is $260, scaled by depth and impulse with no fixed dollar
+ceiling; cent rounding cannot exceed the impact bound. CFMM and
 Almgren–Chriss motivate impact/cost control, but this is not a fitted optimal
 execution model. The existing five-minute indexed momentum remains a proxy for
 short-window pool flow; it is not a measured ten-second impulse.
+
+Security checks require valid score and LP evidence. A low risk score and token
+program ID do not prove LP was burned; pools without verified lock/burn evidence
+remain excluded. Provider outages block entries but do not alone revoke an open
+position's prior approval. Observed hazards always override transient errors.
 
 Build and verify:
 
@@ -52,7 +59,9 @@ positions, token cooldowns/strikes, a bounded trade log, modeled sweep state, th
 SOL crash sensor and stream telemetry. Retired wallet, vault, perp, spot and
 prediction-market metadata is removed on reads/publication. Cash-only migration
 is idempotent; retired positions, resting orders and invested capital are rejected
-until reconciled.
+until reconciled. Existing snapshots with missing cash balances or malformed
+legacy amounts are rejected before mutation; only a missing state file starts a
+fresh portfolio.
 
 Fresh PAPER portfolios start at $10,000 with no positions or history. Existing
 persisted snapshots retain their balances and history; changing defaults does not
@@ -71,8 +80,17 @@ PnL and gains, the quantitative scorecard, SOL sensor readings, network RTT and
 retained event count. Retained trade counts are gauges, since log eviction can
 reduce them; they are not lifetime counters.
 
-The log retains 300 events; fees and trade statistics cover that retained window,
-not lifetime totals. History retains 1,440 points containing only `epoch`,
+The log retains 300 events; fees cover that retained window, not lifetime totals.
+Win rate, profit factor, payoff and Wave TP rate use only complete entry-to-final-exit
+histories in that window. Partial exits are combined and entry fees deducted;
+orphaned exits, ambiguous legacy symbol matches and still-open trades are excluded.
+The legacy API fields `winning_exits` and `losing_exits` now count completed trades.
+New exit events include the specific trigger in `reason` alongside their proceeds.
+Position `realized_pnl_usd` accumulates entry fees and partial exits. Cooldowns and
+loss strikes use the completed position's net result, once at final closure.
+Legacy positions recover this value only from a complete identified history;
+unknown outcomes receive a 24-hour cooldown without an invented loss strike.
+History retains 1,440 points containing only `epoch`,
 `total_equity_usd` and `net_pnl_usd`. The interactive SVG chart uses actual samples,
 UTC timestamps derived from epoch and initial capital as its flat benchmark.
 Overview and HFT tabs share the live position and fill renderers. WebSocket
@@ -106,7 +124,7 @@ silently replacing the portfolio with fresh capital.
 - `rust_core/tests/`: offline integration tests; module unit tests live beside Rust code.
 
 `/` serves the dashboard; `/login` serves the login page. All compiled modules
-(`app.js`, `chart.js`, `types.js`, `html.js`) are served at `/dist/*` with
+(`app.js`, `chart.js`, `types.js`, `html.js`, `trades.js`) are served at `/dist/*` with
 `Content-Type: application/javascript; charset=utf-8`. Relative `./chart.js`
 imports resolve from `/dist/`. Compile TypeScript before testing
 or running the server; HTML is also embedded as a fallback, but JS is served from disk.
@@ -120,9 +138,18 @@ Each `CacheAlignedAtomicU64` occupies a separate 64-byte cache line. This uses
 Disruptor-style padding; it is not an implementation of a Disruptor queue.
 Initial telemetry is zero until measured, with no fabricated latency defaults.
 
+Entry confirmation requires observed on-chain buy flow; indexed momentum alone
+cannot authorize the first observation of a pool. Missing, non-positive or
+non-finite quote timestamps fail the entry freshness check. Profit-reserve skims
+transfer from the post-trade cash balance so simultaneous entries or exits cannot
+be overwritten by the pre-trade balance.
+
 `io_uring_flush_ns` measures publication of both the disk snapshot and mirror,
 including sync and rename; it may describe the fallback writer when io_uring is
-unavailable. Each file replacement is atomic and its parent directory is synced.
+unavailable. The default mirror is `/dev/shm/q5_portfolio_state.json` when
+`/dev/shm` exists; otherwise it is a sibling of the state file with `.mirror`
+appended to its name. Explicit mirror destinations remain mandatory and report
+write failures. Each file replacement is atomic and its parent directory is synced.
 The pair is not a cross-filesystem transaction. Mirror failures are reported,
 and engine publication is serialized to prevent older serialized snapshots from
 replacing newer ones. Persisted telemetry contains the previous completed flush

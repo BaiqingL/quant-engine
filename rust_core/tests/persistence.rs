@@ -41,6 +41,9 @@ fn startup_rejects_corrupt_or_retired_exposure_without_overwriting() {
     let path = std::env::temp_dir().join(format!("invalid-state-{}.json", std::process::id()));
     for bytes in [
         "{",
+        "{}",
+        r#"{"balances":{}}"#,
+        r#"{"balances":{"hft_cash_usd":10,"spot_cash_usd":"bad"}}"#,
         r#"{"spot_positions":{"SOL":{}}}"#,
         r#"{"balances":"bad" , "hft_positions":42}"#,
     ] {

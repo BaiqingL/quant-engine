@@ -826,9 +826,22 @@ impl DashboardServer {
         if (&mut reader).take(8192).read_line(&mut request_line)? == 0 {
             return Ok(());
         }
+        let reject = |stream: &mut TcpStream| {
+            write_http_response(
+                stream,
+                400,
+                "Bad Request",
+                "application/json",
+                b"{\"error\":\"Invalid request headers\"}",
+                &[],
+            )
+        };
         let parts: Vec<&str> = request_line.split_whitespace().collect();
-        if parts.len() < 2 {
-            return Ok(());
+        if !request_line.ends_with("\r\n")
+            || parts.len() != 3
+            || !matches!(parts[2], "HTTP/1.0" | "HTTP/1.1")
+        {
+            return reject(&mut stream);
         }
         let method = parts[0].to_uppercase();
         let raw_target = parts[1];
@@ -840,18 +853,47 @@ impl DashboardServer {
         };
 
         let mut headers = HashMap::new();
-        for _ in 0..64 {
+        let mut headers_complete = false;
+        for count in 0..=64 {
             let mut line = String::new();
             if (&mut reader).take(8192).read_line(&mut line)? == 0 {
                 break;
             }
+            if !line.ends_with("\r\n") {
+                return reject(&mut stream);
+            }
             let trimmed = line.trim_end_matches(['\r', '\n']);
             if trimmed.is_empty() {
+                headers_complete = true;
                 break;
             }
-            if let Some((k, v)) = trimmed.split_once(':') {
-                headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+            if count == 64 {
+                return reject(&mut stream);
             }
+            let Some((k, v)) = trimmed.split_once(':') else {
+                return reject(&mut stream);
+            };
+            if k.is_empty()
+                || !k
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
+            {
+                return reject(&mut stream);
+            }
+            let key = k.to_ascii_lowercase();
+            // Ambiguous framing/authentication must not silently take the last value.
+            if headers.contains_key(&key)
+                && matches!(
+                    key.as_str(),
+                    "content-length" | "transfer-encoding" | "authorization" | "host"
+                )
+            {
+                return reject(&mut stream);
+            }
+            headers.insert(key, v.trim().to_string());
+        }
+        if !headers_complete {
+            return reject(&mut stream);
         }
 
         if method == "POST" {
@@ -1565,6 +1607,30 @@ mod tests {
 
         let tok = server.auth.create_session_token("admin");
         let cookie = format!("q5_session={tok}");
+
+        // Never accept a truncated/oversized header block or conflicting framing.
+        for request in [
+            "GET /api/status HTTP/1.1\r\nHost: localhost\r\n".to_string(),
+            format!("GET /{} HTTP/1.1\r\n\r\n", "x".repeat(8192)),
+            format!(
+                "GET /login HTTP/1.1\r\nX-Long: {}\r\n\r\n",
+                "x".repeat(8192)
+            ),
+            format!(
+                "GET /login HTTP/1.1\r\n{}\r\n",
+                "X-Test: value\r\n".repeat(65)
+            ),
+            "POST /api/login HTTP/1.1\r\nContent-Length: 0\r\nContent-Length: 2\r\n\r\n{}".into(),
+            "GET /login HTTP/1.1\r\nMalformed header\r\n\r\n".into(),
+        ] {
+            let mut s = TcpStream::connect(addr).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            s.write_all(request.as_bytes()).unwrap();
+            s.shutdown(std::net::Shutdown::Write).unwrap();
+            let mut response = String::new();
+            let _ = s.read_to_string(&mut response);
+            assert!(response.starts_with("HTTP/1.1 400"), "{response}");
+        }
 
         // 1. /dist/app.js served with application/javascript
         {

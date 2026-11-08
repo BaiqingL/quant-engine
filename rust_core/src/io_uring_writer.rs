@@ -267,13 +267,13 @@ pub mod linux_uring {
     }
 }
 
-fn write_single_file_atomic(path: &str, data: &[u8]) -> std::io::Result<()> {
-    let tmp = format!(
-        "{}.{}.{}.tmp",
-        path,
+fn write_single_file_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    let mut tmp = path.as_os_str().to_os_string();
+    tmp.push(format!(
+        ".{}.{}.tmp",
         std::process::id(),
         NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
-    );
+    ));
     let mut created_tmp = false;
     let result = (|| -> std::io::Result<()> {
         let mut file = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
@@ -303,7 +303,7 @@ fn write_single_file_atomic(path: &str, data: &[u8]) -> std::io::Result<()> {
         drop(file);
         std::fs::rename(&tmp, path)?;
         // Persist the directory entry as well as the file contents.
-        let parent = Path::new(path)
+        let parent = path
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or(Path::new("."));
@@ -317,15 +317,16 @@ fn write_single_file_atomic(path: &str, data: &[u8]) -> std::io::Result<()> {
     result
 }
 
-fn is_default_portfolio_path(path: &str) -> bool {
-    path == DEFAULT_DISK_STATE_PATH || path.ends_with("/data/portfolio_state.json")
+fn is_default_portfolio_path(path: &Path) -> bool {
+    path.ends_with(DEFAULT_DISK_STATE_PATH)
 }
 
 /// Writes `data` atomically to `path` via `io_uring` (`IORING_OP_WRITEV`) with safe `std::fs`
 /// fallback, mirrors `data/portfolio_state.json` to `/dev/shm/q5_portfolio_state.json`, and
 /// records `io_uring_flush_ns` in `GLOBAL_TICK_TELEMETRY`.
-pub fn write_path_atomic(path: &str, data: &[u8]) -> Result<u64, i64> {
-    if path.is_empty() {
+pub fn write_path_atomic(path: impl AsRef<Path>, data: &[u8]) -> Result<u64, i64> {
+    let path = path.as_ref();
+    if path.as_os_str().is_empty() {
         return Err(-1);
     }
     let start = Instant::now();
@@ -333,7 +334,7 @@ pub fn write_path_atomic(path: &str, data: &[u8]) -> Result<u64, i64> {
         return Err(-3);
     }
     if is_default_portfolio_path(path) && Path::new("/dev/shm").is_dir() {
-        write_single_file_atomic(SHM_STATE_PATH, data).map_err(|_| -4i64)?;
+        write_single_file_atomic(Path::new(SHM_STATE_PATH), data).map_err(|_| -4i64)?;
     }
     let flush_ns = start.elapsed().as_nanos().min(i64::MAX as u128).max(1) as u64;
     GLOBAL_TICK_TELEMETRY.record_io_uring_flush_ns(flush_ns);
@@ -344,10 +345,8 @@ pub fn write_path_atomic(path: &str, data: &[u8]) -> Result<u64, i64> {
 /// the two files are not a cross-filesystem transaction. Time includes both writes.
 pub fn write_state_pair_atomic(path: &Path, mirror: &Path, data: &[u8]) -> Result<u64, String> {
     let start = Instant::now();
-    write_single_file_atomic(&path.to_string_lossy(), data).map_err(|e| e.to_string())?;
-    if Path::new("/dev/shm").is_dir() {
-        write_single_file_atomic(&mirror.to_string_lossy(), data).map_err(|e| e.to_string())?;
-    }
+    write_single_file_atomic(path, data).map_err(|e| e.to_string())?;
+    write_single_file_atomic(mirror, data).map_err(|e| e.to_string())?;
     let ns = start.elapsed().as_nanos().min(u64::MAX as u128).max(1) as u64;
     GLOBAL_TICK_TELEMETRY.record_io_uring_flush_ns(ns);
     Ok(ns)
@@ -369,13 +368,40 @@ mod tests {
     }
 
     #[test]
+    fn explicit_mirror_failure_is_reported_after_disk_publication() {
+        let root = std::env::temp_dir().join(format!("mirror-error-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let disk = root.join("state.json");
+        let mirror = root.join("missing/mirror.json");
+        assert!(write_state_pair_atomic(&disk, &mirror, b"{} replacement").is_err());
+        assert_eq!(std::fs::read(&disk).unwrap(), b"{} replacement");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn explicit_paths_preserve_non_utf8_filenames() {
+        use std::os::unix::ffi::OsStringExt;
+        let root = std::env::temp_dir().join(format!("atomic-path-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let disk = root.join(std::ffi::OsString::from_vec(b"state-\xff.json".to_vec()));
+        let mirror = root.join(std::ffi::OsString::from_vec(b"mirror-\xfe.json".to_vec()));
+        write_state_pair_atomic(&disk, &mirror, b"exact paths").unwrap();
+        assert_eq!(std::fs::read(&disk).unwrap(), b"exact paths");
+        assert_eq!(std::fs::read(&mirror).unwrap(), b"exact paths");
+        write_path_atomic(&disk, b"single exact path").unwrap();
+        assert_eq!(std::fs::read(&disk).unwrap(), b"single exact path");
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 2);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn writes_atomically_and_updates_global_tick_telemetry() {
         let tmp_dir = std::env::temp_dir().join(format!("q5_uring_test_{}", std::process::id()));
         let _ = std::fs::create_dir_all(&tmp_dir);
         let file_path = tmp_dir.join("portfolio_state.json");
-        let p_str = file_path.to_string_lossy();
         let payload = br#"{"version":"1.0","mode":"PAPER"}"#;
-        let ns = write_path_atomic(&p_str, payload).unwrap();
+        let ns = write_path_atomic(&file_path, payload).unwrap();
         assert!(ns > 0);
         assert_eq!(std::fs::read(&file_path).unwrap(), payload);
         assert!(GLOBAL_TICK_TELEMETRY.io_uring_flush_ns() > 0);

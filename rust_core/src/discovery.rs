@@ -40,6 +40,17 @@ pub struct TokenSecurityVerdict {
     pub verdict: String,
 }
 
+impl TokenSecurityVerdict {
+    /// Only transport/availability failures may retain an already-open position.
+    /// Any observed danger or malformed verification data remains a hard failure.
+    pub fn is_transient_failure(&self) -> bool {
+        !self.is_safe
+            && self.verdict.split("; ").all(|reason| {
+                reason.starts_with("RPC_VERIFY_WARNING (") || reason == "RUGCHECK_UNAVAILABLE"
+            })
+    }
+}
+
 /// Concurrent Solana DEX pool discovery engine (`AutoDiscoveryEngine`).
 pub struct AutoDiscoveryEngine {
     pub config: AppConfig,
@@ -469,36 +480,24 @@ impl ContractSecurityShield {
             .get("score_normalised")
             .or_else(|| rc.get("score"))
             .and_then(Value::as_i64);
+        if score_opt.is_none_or(|score| score < 0) {
+            danger_risks.push("Invalid RugCheck score".to_string());
+        }
         let score = score_opt.unwrap_or(1).max(1);
-        let raw_lp = parse_f64(rc.get("lpLockedPct"));
-        let has_token_program = rc
-            .get("tokenProgram")
-            .and_then(Value::as_str)
-            .is_some_and(|s| !s.is_empty());
-        let has_lp_risk = rc
-            .get("risks")
-            .and_then(Value::as_array)
-            .is_some_and(|arr| {
-                arr.iter().any(|r| {
-                    !r.is_object()
-                        || r.get("name")
-                            .and_then(Value::as_str)
-                            .unwrap_or_default()
-                            .to_ascii_lowercase()
-                            .contains("lp unlocked")
-                })
-            });
-        let lp_locked = if raw_lp >= 25.0
-            || !has_token_program
-            || score_opt.is_none()
-            || has_lp_risk
-            || score > 25
-            || !(0.0..=0.10).contains(&raw_lp)
-        {
-            raw_lp
-        } else {
-            100.0
-        };
+        let lp_opt = rc
+            .get("lpLockedPct")
+            .and_then(|value| {
+                value
+                    .as_f64()
+                    .or_else(|| value.as_str().and_then(|s| s.parse::<f64>().ok()))
+            })
+            .filter(|v| v.is_finite() && (0.0..=100.0).contains(v));
+        if lp_opt.is_none() {
+            danger_risks.push("Invalid RugCheck LP percentage".to_string());
+        }
+        // A low risk score and token program ID are not proof that LP was burned.
+        // Preserve observed zero/low values until explicit burn evidence is supported.
+        let lp_locked = lp_opt.unwrap_or(0.0);
         if let Some(risks) = rc.get("risks").and_then(Value::as_array) {
             for r in risks {
                 if !r.is_object() {
@@ -516,11 +515,15 @@ impl ContractSecurityShield {
                     .unwrap_or_default()
                     .to_string();
                 if lvl == "danger" {
-                    danger_risks.push(if name.is_empty() {
-                        "unspecified danger".to_string()
-                    } else {
-                        name
-                    });
+                    // Keep provider-reported names distinct from our availability markers.
+                    danger_risks.push(format!(
+                        "Reported danger: {}",
+                        if name.is_empty() {
+                            "unspecified danger"
+                        } else {
+                            &name
+                        }
+                    ));
                 }
             }
         }
@@ -548,14 +551,25 @@ impl ContractSecurityShield {
         if let Some(err) = rpc_err {
             reasons.push(err);
         }
-        if !danger_risks.is_empty() {
+        let report_unavailable = !danger_risks.is_empty()
+            && danger_risks.iter().all(|risk| {
+                matches!(
+                    risk.as_str(),
+                    "RugCheck verification unavailable" | "RugCheck worker failed"
+                )
+            });
+        if report_unavailable {
+            reasons.push("RUGCHECK_UNAVAILABLE".to_string());
+        } else if !danger_risks.is_empty() {
             reasons.push(format!("RUGCHECK_DANGER ({})", danger_risks.join(", ")));
         }
 
         if rugcheck_score > 35 {
             reasons.push(format!("HIGH_RUGCHECK_SCORE ({rugcheck_score})"));
         }
-        if !lp_locked_pct.is_finite() || !(25.0..=100.0).contains(&lp_locked_pct) {
+        if !report_unavailable
+            && (!lp_locked_pct.is_finite() || !(25.0..=100.0).contains(&lp_locked_pct))
+        {
             reasons.push(format!("UNLOCKED_LP ({lp_locked_pct:.1}%)"));
         }
         let hard_fail = !reasons.is_empty();
@@ -579,10 +593,7 @@ impl ContractSecurityShield {
     pub fn verify_solana_token(&self, mint_address: &str) -> TokenSecurityVerdict {
         if let Ok(cache) = self.cache.read() {
             if let Some(existing) = cache.get(&mint_address.to_string()) {
-                let is_transient_err = existing.verdict.contains("unavailable")
-                    || existing.verdict.contains("RPC_VERIFY_WARNING")
-                    || existing.verdict.contains("worker failed");
-                if existing.is_safe || !is_transient_err {
+                if existing.is_safe || !existing.is_transient_failure() {
                     return existing.clone();
                 }
             }
@@ -652,6 +663,7 @@ mod tests {
             "Single holder ownership",
             "Top 10 holders high ownership",
             "High ownership",
+            "RugCheck verification unavailable",
             "",
         ] {
             let verdict = verdict_from_report(json!({
@@ -660,6 +672,7 @@ mod tests {
             }));
             assert!(!verdict.is_safe, "{name}");
             assert!(verdict.verdict.contains("RUGCHECK_DANGER"));
+            assert!(!verdict.is_transient_failure());
             if name.is_empty() {
                 assert!(verdict.verdict.contains("unspecified danger"));
             }
@@ -691,6 +704,95 @@ mod tests {
             &[],
         );
         assert!(!verdict.is_safe);
+    }
+
+    #[test]
+    fn malformed_rugcheck_numbers_cannot_become_safe_defaults() {
+        let valid = json!({"score_normalised": 1, "lpLockedPct": 85.0,
+            "tokenProgram": SPL_TOKEN_PROGRAM, "risks": []});
+        for bad in [
+            Value::Null,
+            json!("NaN"),
+            json!("inf"),
+            json!(-1),
+            json!({}),
+        ] {
+            let mut report = valid.clone();
+            report["score_normalised"] = bad.clone();
+            assert!(!verdict_from_report(report).is_safe, "score: {bad}");
+            let mut report = valid.clone();
+            report["lpLockedPct"] = bad.clone();
+            assert!(!verdict_from_report(report).is_safe, "LP: {bad}");
+        }
+        for missing in ["score_normalised", "lpLockedPct"] {
+            let mut report = valid.clone();
+            report.as_object_mut().unwrap().remove(missing);
+            let verdict = verdict_from_report(report);
+            assert!(!verdict.is_safe);
+            assert!(!verdict.is_transient_failure());
+        }
+        assert!(verdict_from_report(valid).is_safe);
+        for lp in [0.0, 0.01, 0.10] {
+            let verdict = verdict_from_report(json!({
+                "score_normalised": 1, "lpLockedPct": lp,
+                "tokenProgram": SPL_TOKEN_PROGRAM, "risks": []
+            }));
+            assert!(
+                !verdict.is_safe,
+                "LP {lp} cannot be fabricated as 100% locked"
+            );
+            assert_eq!(verdict.lp_locked_pct, lp);
+        }
+    }
+
+    #[test]
+    fn only_unavailable_verification_is_transient_not_observed_dangers() {
+        let warning = Some("RPC_VERIFY_WARNING (timeout)".into());
+        let unavailable = vec!["RugCheck verification unavailable".into()];
+        let verdict = ContractSecurityShield::build_verdict(
+            "mint",
+            None,
+            None,
+            warning.clone(),
+            1,
+            0.0,
+            &unavailable,
+        );
+        assert!(!verdict.is_safe, "new entries must still fail closed");
+        assert!(verdict.is_transient_failure());
+        assert!(
+            !verdict.verdict.contains("UNLOCKED_LP"),
+            "unknown is not observed unlocked LP"
+        );
+
+        for (auth, score, lp, risks) in [
+            (None, 1, 85.0, vec!["Top holders high ownership".into()]),
+            (None, 1, 0.0, vec![]),
+            (Some("authority".into()), 1, 0.0, unavailable.clone()),
+            (None, 36, 0.0, unavailable.clone()),
+            (None, 1, 0.0, vec!["Invalid RugCheck response".into()]),
+        ] {
+            let verdict = ContractSecurityShield::build_verdict(
+                "mint",
+                auth,
+                None,
+                warning.clone(),
+                score,
+                lp,
+                &risks,
+            );
+            assert!(!verdict.is_transient_failure(), "{}", verdict.verdict);
+        }
+        let hard_mint = ContractSecurityShield::build_verdict(
+            "mint",
+            None,
+            None,
+            Some("RPC_MINT_HARD_FAIL (invalid mint layout)".into()),
+            1,
+            0.0,
+            &unavailable,
+        );
+        assert!(!hard_mint.is_transient_failure());
     }
 
     #[test]

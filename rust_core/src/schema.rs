@@ -55,6 +55,19 @@ const RETIRED_INVESTED_BALANCE_KEYS: &[&str] = &[
     "sleeve5_core_allocated_usd",
 ];
 
+const LEGACY_HFT_CASH_FIELDS: &[&str] = &[
+    "perp_cash_usd",
+    "spot_cash_usd",
+    "polymarket_cash_usd",
+    "vault_cash_usd",
+];
+const LEGACY_BALANCE_ALIASES: &[(&str, &str)] = &[
+    ("sleeve5_core_cash_usd", "sweep_cash_usd"),
+    ("accrued_funding_and_carry_usd", "accrued_yield_usd"),
+    ("skimmed_profit_vault_usd", "profit_reserve_usd"),
+    ("skimmed_profit_hlp_vault_usd", "profit_reserve_usd"),
+];
+
 const ALLOWED_WS_TELEMETRY_KEYS: &[&str] = &[
     "status",
     "endpoints",
@@ -203,6 +216,10 @@ pub struct HftPosition {
     pub remaining_cost_usd: f64,
     pub current_value_usd: f64,
     pub fees_paid_usd: f64,
+    /// Net realized P&L for this position, including entry fees and all prior trims.
+    /// None identifies legacy positions whose complete history is unavailable.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub realized_pnl_usd: Option<f64>,
     pub unrealized_pnl_usd: f64,
     pub gain_pct: f64,
     pub peak_gain_pct: f64,
@@ -234,6 +251,7 @@ impl Default for HftPosition {
             remaining_cost_usd: 0.0,
             current_value_usd: 0.0,
             fees_paid_usd: 0.0,
+            realized_pnl_usd: None,
             unrealized_pnl_usd: 0.0,
             gain_pct: 0.0,
             peak_gain_pct: 0.0,
@@ -471,6 +489,7 @@ pub struct PodMetrics {
 pub struct QuantScorecard {
     pub net_profit_factor: f64,
     pub win_rate_pct: f64,
+    /// Completed trades after entry fees and all partial exits; legacy API field name.
     pub winning_exits: usize,
     pub losing_exits: usize,
     pub avg_win_usd: f64,
@@ -550,14 +569,25 @@ pub fn normalize_portfolio_value(state: &mut Value) -> Result<(), String> {
     }
 
     // 2. Validate retired invested capital and balance types before any mutation
-    if let Some(b_val) = obj.get("balances") {
-        let Some(b_obj) = b_val.as_object() else {
-            return Err("Portfolio balances must be a JSON object".to_string());
+    {
+        let Some(b_obj) = obj.get("balances").and_then(Value::as_object) else {
+            return Err(
+                "Portfolio balances must be a JSON object; refusing to reset capital".to_string(),
+            );
         };
+        if !b_obj.contains_key("hft_cash_usd")
+            && !LEGACY_HFT_CASH_FIELDS
+                .iter()
+                .any(|k| b_obj.contains_key(*k))
+        {
+            return Err("Portfolio cash balance missing; refusing to reset capital".to_string());
+        }
         for (k, v) in b_obj {
             if (BALANCE_FIELDS.contains(&k.as_str())
-                || RETIRED_INVESTED_BALANCE_KEYS.contains(&k.as_str()))
-                && !v.is_null()
+                || RETIRED_INVESTED_BALANCE_KEYS.contains(&k.as_str())
+                || LEGACY_HFT_CASH_FIELDS.contains(&k.as_str())
+                || LEGACY_BALANCE_ALIASES.iter().any(|(old, _)| *old == k))
+                && !(k == "last_yield_accrual_epoch" && v.is_null())
                 && v.as_f64().filter(|x| x.is_finite()).is_none()
             {
                 return Err(format!("Invalid numeric balance field: {k}"));
@@ -571,20 +601,21 @@ pub fn normalize_portfolio_value(state: &mut Value) -> Result<(), String> {
                 );
             }
         }
+        let mut cash = parse_f64(b_obj.get("hft_cash_usd"));
+        for &key in LEGACY_HFT_CASH_FIELDS {
+            if let Some(value) = b_obj.get(key) {
+                cash = round2(cash + value.as_f64().expect("validated cash"));
+                if !cash.is_finite() {
+                    return Err("Portfolio cash migration overflow".to_string());
+                }
+            }
+        }
     }
 
     let obj = state.as_object_mut().expect("verified object");
-    if !obj.contains_key("balances") || !obj["balances"].is_object() {
-        obj.insert("balances".to_string(), json!({}));
-    }
 
     if let Some(b) = obj.get_mut("balances").and_then(Value::as_object_mut) {
-        for legacy_cash in [
-            "perp_cash_usd",
-            "spot_cash_usd",
-            "polymarket_cash_usd",
-            "vault_cash_usd",
-        ] {
+        for &legacy_cash in LEGACY_HFT_CASH_FIELDS {
             if let Some(removed) = b.remove(legacy_cash) {
                 let added = parse_f64(Some(&removed));
                 let cur = parse_f64(b.get("hft_cash_usd"));
@@ -592,12 +623,7 @@ pub fn normalize_portfolio_value(state: &mut Value) -> Result<(), String> {
             }
         }
 
-        for (old_k, new_k) in [
-            ("sleeve5_core_cash_usd", "sweep_cash_usd"),
-            ("accrued_funding_and_carry_usd", "accrued_yield_usd"),
-            ("skimmed_profit_vault_usd", "profit_reserve_usd"),
-            ("skimmed_profit_hlp_vault_usd", "profit_reserve_usd"),
-        ] {
+        for &(old_k, new_k) in LEGACY_BALANCE_ALIASES {
             if let Some(old_val) = b.remove(old_k) {
                 b.entry(new_k.to_string()).or_insert(old_val);
             }
@@ -732,6 +758,30 @@ mod tests {
         let before = bad.clone();
         assert!(normalize_portfolio_value(&mut bad).is_err());
         assert_eq!(bad, before);
+    }
+
+    #[test]
+    fn migration_rejects_missing_or_invalid_cash_without_mutation() {
+        for mut value in [
+            json!({}),
+            json!({"balances": {}}),
+            json!({"balances": {"hft_cash_usd": null}}),
+            json!({"balances": {"hft_cash_usd": 10, "spot_cash_usd": "bad"}}),
+            json!({"balances": {"spot_cash_usd": null}}),
+            json!({"balances": {"hft_cash_usd": 10, "skimmed_profit_vault_usd": "NaN"}}),
+            json!({"balances": {"hft_cash_usd": 1e308, "spot_cash_usd": 1e308}}),
+        ] {
+            let before = value.clone();
+            assert!(normalize_portfolio_value(&mut value).is_err());
+            assert_eq!(value, before);
+        }
+        let mut legacy = json!({"balances": {"spot_cash_usd": 25.0}});
+        normalize_portfolio_value(&mut legacy).unwrap();
+        let parsed: PortfolioState = serde_json::from_value(legacy.clone()).unwrap();
+        assert_eq!(parsed.balances.hft_cash_usd, 25.0);
+        let before = legacy.clone();
+        normalize_portfolio_value(&mut legacy).unwrap();
+        assert_eq!(legacy, before);
     }
 
     #[test]

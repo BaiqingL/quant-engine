@@ -1,4 +1,5 @@
 import { escapeHtml } from './html.js';
+import { enrichTradeHistory, matchesMarket, exitMarkPrice } from './trades.js';
 import { bindChartEvents, fmtUsd, renderChart, setChartContext, setChartRange, setRawEquityHistory, } from './chart.js';
 let dashboardSocket = null;
 let reconnectTimer = null;
@@ -40,21 +41,6 @@ function fmtDuration(sec) {
     const h = Math.floor(m / 60);
     return `${h}h ${m % 60}m`;
 }
-const KNOWN_TOKEN_TARGETS = {
-    COGE: '8UQdy5sHMVWUWSHeA5B3ZuuAVNumjSLPXdf19MXcpump',
-    three: 'FeMbDoX7R1Psc4GEcvJdsbNbZA3bfztcyDCatJVJpump',
-    GATO: 'HsprHxBRgiVaQdRf3TnKNuZZtaX9JUSPgMFdAkk6pump',
-    oCZHH8: 'oCZHH8HnEBCPipEGdEcP3f45pQAaM7nh7P6EkRPpump',
-    '3kCHwH': '3kCHwHecYa3AMx6TjwS4f2LdyzezibxHhb9gaPFCpump',
-    DESSA: '482b6s8n1P23H3q1p8w8Y9v2k3m4n5p6q7r8s9t0pump',
-    NIO: '7SL2VnfYsChvog5oQY9Nmtqu1wceaMiQzWoqoLQpump',
-    '4QDPF5': '4QDPF5TtNAKtU5p5pvcq9h9b44nRSikRzNrKzsUfLoat',
-    '69LjZU': '69LjZUUzxj3Cb3Fxeo1X4QpYEQTboApkhXTysPpbpump',
-    HODL: 'DKtofLM6bhb54GQy5YFSWQjQmGiZqAkjzkQJ1LTopump',
-    TripleT: 'J8PSdNP3QewKq2Z1JJJFDMaqF7KcaiJhR7gbr5KZpump',
-    SID: '5w3wVdJaESaJKyLmStM6Hv9UyUkmZ1b9DLQquAqqpump',
-    OTC: 'MukLDtJ8Cx9DxLbeyLRSWPSposTMWuwHANbuaudpump',
-};
 function fmtPx(px) {
     const n = Number(px ?? 0);
     if (!Number.isFinite(n) || n <= 0)
@@ -69,7 +55,7 @@ function renderTokenLink(meta) {
     const sym = (meta.symbol || '').trim();
     if (!sym || sym === '-')
         return '<b>-</b>';
-    const target = (meta.poolAddress || meta.tokenAddress || KNOWN_TOKEN_TARGETS[sym] || '').trim();
+    const target = (meta.poolAddress || meta.tokenAddress || '').trim();
     const href = target
         ? `https://dexscreener.com/solana/${encodeURIComponent(target)}`
         : `https://dexscreener.com/solana?q=${encodeURIComponent(sym)}`;
@@ -80,7 +66,7 @@ function renderTokenLink(meta) {
     const titleHint = entryStr
         ? `Click to view ${sym} chart with Entry @ ${fmtPx(entryStr)}`
         : `Click to view ${sym} market ticker`;
-    return `<a class="token-link" href="${escapeHtml(href)}" target="_blank" rel="noopener noreferrer" title="${escapeHtml(titleHint)}" data-sym="${escapeHtml(sym)}" data-pool="${escapeHtml(meta.poolAddress || '')}" data-token="${escapeHtml(meta.tokenAddress || KNOWN_TOKEN_TARGETS[sym] || '')}" data-entry="${escapeHtml(entryStr)}" data-cur="${escapeHtml(curStr)}" data-tp="${escapeHtml(tpStr)}" data-sl="${escapeHtml(slStr)}" data-ts="${escapeHtml(meta.timestamp || '')}" onclick="if(!event.metaKey&&!event.ctrlKey){event.preventDefault();openTickerModal(this.dataset);}"><b>${escapeHtml(sym)}</b><span class="token-link-arrow">↗</span></a>`;
+    return `<a class="token-link" href="${escapeHtml(href)}" target="_blank" rel="noopener noreferrer" title="${escapeHtml(titleHint)}" data-sym="${escapeHtml(sym)}" data-pool="${escapeHtml(meta.poolAddress || '')}" data-token="${escapeHtml(meta.tokenAddress || '')}" data-entry="${escapeHtml(entryStr)}" data-cur="${escapeHtml(curStr)}" data-tp="${escapeHtml(tpStr)}" data-sl="${escapeHtml(slStr)}" data-ts="${escapeHtml(meta.timestamp || '')}" ${target ? 'onclick="if(!event.metaKey&&!event.ctrlKey){event.preventDefault();openTickerModal(this.dataset);}"' : ''}><b>${escapeHtml(sym)}</b><span class="token-link-arrow">↗</span></a>`;
 }
 function fmtShortUtc(ts) {
     if (!ts)
@@ -88,44 +74,37 @@ function fmtShortUtc(ts) {
     const clean = String(ts).replace('T', ' ').replace('Z', '');
     return clean.length >= 19 ? `${clean.slice(5, 19)} UTC` : `${clean} UTC`;
 }
-function getExecutionMarkersForSymbol(sym, fallbackEntryPx, fallbackEntryEpoch) {
+export function getExecutionMarkersForMarket(token, pool, fallbackEntryPx, fallbackEntryEpoch) {
     const markers = [];
-    let lastBullet = 260;
-    let hadWaveTp = false;
     for (const t of latestEnrichedTrades) {
-        const tSym = (t.symbol || t.coin || '').trim();
-        if (tSym.toUpperCase() !== sym.toUpperCase())
+        if (!matchesMarket(t, token, pool))
             continue;
         const ep = t.timestamp ? Date.parse(t.timestamp) / 1000 : 0;
+        if (!Number.isFinite(ep) || ep <= 0)
+            continue;
         const timeTag = fmtShortUtc(t.timestamp);
         const isBuy = isHftEntry(t.action);
         if (isBuy) {
-            const bPx = Number(t.entry_px_usd || fallbackEntryPx || 0);
-            lastBullet = Number(t.bullet_usd || 260);
-            hadWaveTp = false;
+            const bPx = Number(t.entry_px_usd || 0);
+            const bullet = Number(t.bullet_usd || 0);
             if (bPx > 0) {
                 markers.push({
                     epochSec: ep,
                     price: bPx,
                     isBuy: true,
-                    label: `BUY IN ${fmtUsd(lastBullet)} @ ${fmtPx(bPx)} (${timeTag})`,
+                    label: `BUY IN ${fmtUsd(bullet)} @ ${fmtPx(bPx)} (${timeTag})`,
                     subLabel: timeTag,
                     color: '#3b82f6',
                 });
             }
         }
         else {
-            const baseEntry = Number(t.entry_px_usd || fallbackEntryPx || 0);
+            if (!t.action?.includes('WAVE_TP') && !t.action?.includes('EXIT') && !t.action?.includes('EJECT'))
+                continue;
             const isWave = String(t.action || '').includes('WAVE_TP');
-            const costSold = isWave ? lastBullet * 0.6 : hadWaveTp ? lastBullet * 0.4 : lastBullet;
-            if (isWave)
-                hadWaveTp = true;
-            const grossProc = Number(t.proceeds_usd || 0) + Number(t.fee_paid_usd || 0);
-            const sellPx = baseEntry > 0 && costSold > 0 && grossProc > 0
-                ? baseEntry * (grossProc / costSold)
-                : baseEntry;
+            const sellPx = exitMarkPrice(t);
             const pnl = Number(t.realized_pnl_usd || 0);
-            if (sellPx > 0) {
+            if (sellPx !== null) {
                 markers.push({
                     epochSec: ep,
                     price: sellPx,
@@ -137,7 +116,7 @@ function getExecutionMarkersForSymbol(sym, fallbackEntryPx, fallbackEntryEpoch) 
             }
         }
     }
-    if (!markers.length && fallbackEntryPx > 0) {
+    if (!markers.length && fallbackEntryPx > 0 && Number.isFinite(fallbackEntryEpoch) && fallbackEntryEpoch > 0) {
         const fallbackTag = fallbackEntryEpoch
             ? fmtShortUtc(new Date(fallbackEntryEpoch * 1000).toISOString())
             : 'Open';
@@ -150,9 +129,14 @@ function getExecutionMarkersForSymbol(sym, fallbackEntryPx, fallbackEntryEpoch) 
             color: '#3b82f6',
         });
     }
-    return markers.slice(-6);
+    return markers;
 }
 function renderEntryBarrierSvg(entryPx, curPx, tpPx, slPx, candles, markers) {
+    if (candles.length >= 2) {
+        const step = Math.max(1, candles[1][0] - candles[0][0]);
+        markers = markers.filter(m => m.epochSec >= candles[0][0]
+            && m.epochSec < candles[candles.length - 1][0] + step);
+    }
     const w = 1050;
     const h = 500;
     const padL = 18;
@@ -258,8 +242,8 @@ function renderEntryBarrierSvg(entryPx, curPx, tpPx, slPx, candles, markers) {
                 if (m.epochSec < firstEp || m.epochSec > lastEp)
                     return;
                 candles.forEach((c, idx) => {
-                    const d = Math.abs(c[0] - m.epochSec);
-                    if (d < bestDiff) {
+                    const d = m.epochSec - c[0];
+                    if (d >= 0 && d < bestDiff) {
                         bestDiff = d;
                         bestIdx = idx;
                     }
@@ -354,6 +338,7 @@ let modalState = {
     markers: [],
 };
 let modalControlsBound = false;
+let modalRequestId = 0;
 function redrawModalViewport() {
     const chartBox = document.getElementById('modal-entry-chart');
     if (!chartBox)
@@ -474,7 +459,9 @@ function setModalTimeframe(tf, btn) {
         void openTickerModal(activeModalDataset);
     }
 }
-async function openTickerModal(dataset) {
+export async function openTickerModal(dataset) {
+    const requestId = ++modalRequestId;
+    const timeframe = activeModalTimeframe;
     activeModalDataset = dataset;
     bindModalChartInteractions();
     const modal = document.getElementById('ticker-modal');
@@ -482,15 +469,15 @@ async function openTickerModal(dataset) {
         return;
     const sym = dataset.sym || 'TOKEN';
     let pool = dataset.pool || '';
-    const token = dataset.token || KNOWN_TOKEN_TARGETS[sym] || '';
+    const token = dataset.token || '';
     const entryPx = Number(dataset.entry || 0);
     let curPx = Number(dataset.cur || 0);
-    const tpPx = Number(dataset.tp || (entryPx > 0 ? entryPx * 1.085 : 0));
-    const slPx = Number(dataset.sl || (entryPx > 0 ? entryPx * 0.962 : 0));
+    const tpPx = Number(dataset.tp || 0);
+    const slPx = Number(dataset.sl || 0);
     const ts = dataset.ts || '';
     const clickedEpoch = ts ? Date.parse(ts) / 1000 : 0;
-    const markers = getExecutionMarkersForSymbol(sym, entryPx, clickedEpoch);
-    const lastSellMarker = markers.slice().reverse().find((m) => !m.isBuy);
+    const markers = getExecutionMarkersForMarket(token, pool, entryPx, dataset.cur ? clickedEpoch : 0);
+    const lastSellMarker = markers.slice().reverse().find((m) => !m.isBuy && (!ts || m.epochSec === clickedEpoch));
     if (!curPx && lastSellMarker) {
         curPx = lastSellMarker.price;
     }
@@ -516,14 +503,15 @@ async function openTickerModal(dataset) {
     }
     modal.classList.add('open');
     try {
-        if (!pool && (token || sym)) {
-            const q = token || sym;
+        if (!pool && token) {
+            const q = token;
             const dsRes = await fetch(`https://api.dexscreener.com/latest/dex/search?q=${encodeURIComponent(q)}`);
             if (dsRes.ok) {
                 const dsJson = (await dsRes.json());
+                if (requestId !== modalRequestId)
+                    return;
                 const pair = (dsJson.pairs || []).find((p) => p.chainId === 'solana' &&
-                    ((token && p.baseToken?.address === token) ||
-                        p.baseToken?.symbol?.toUpperCase() === sym.toUpperCase()));
+                    p.baseToken?.address === token);
                 if (pair?.pairAddress) {
                     pool = pair.pairAddress;
                     if (!curPx && pair.priceUsd)
@@ -537,27 +525,29 @@ async function openTickerModal(dataset) {
             }
         }
         if (pool) {
-            const barSec = activeModalTimeframe === '1h'
+            const barSec = timeframe === '1h'
                 ? 3600
-                : activeModalTimeframe === '15m'
+                : timeframe === '15m'
                     ? 900
-                    : activeModalTimeframe === '1m'
+                    : timeframe === '1m'
                         ? 60
                         : 300;
             const nowSec = Math.floor(Date.now() / 1000);
             const beforeTs = focusEpoch > 0
                 ? Math.min(nowSec + 60, Math.floor(focusEpoch + 55 * barSec))
                 : nowSec + 60;
-            const tfEndpoint = activeModalTimeframe === '1h'
+            const tfEndpoint = timeframe === '1h'
                 ? `hour?aggregate=1&limit=160&before_timestamp=${beforeTs}`
-                : activeModalTimeframe === '15m'
+                : timeframe === '15m'
                     ? `minute?aggregate=15&limit=160&before_timestamp=${beforeTs}`
-                    : activeModalTimeframe === '1m'
+                    : timeframe === '1m'
                         ? `minute?aggregate=1&limit=160&before_timestamp=${beforeTs}`
                         : `minute?aggregate=5&limit=160&before_timestamp=${beforeTs}`;
             const ohlcRes = await fetch(`https://api.geckoterminal.com/api/v2/networks/solana/pools/${encodeURIComponent(pool)}/ohlcv/${tfEndpoint}`);
             if (ohlcRes.ok) {
                 const ohlcJson = (await ohlcRes.json());
+                if (requestId !== modalRequestId)
+                    return;
                 const rawList = ohlcJson.data?.attributes?.ohlcv_list || [];
                 const candles = rawList.slice().reverse();
                 if (candles.length >= 2) {
@@ -576,7 +566,8 @@ async function openTickerModal(dataset) {
         // keep static barrier chart on network error
     }
 }
-function closeTickerModal() {
+export function closeTickerModal() {
+    ++modalRequestId;
     const modal = document.getElementById('ticker-modal');
     if (modal)
         modal.classList.remove('open');
@@ -695,25 +686,7 @@ export function applySnapshot(d) {
         0).toFixed(1);
     setText('kpi-sweep-eq', `${eps.toFixed(1)} ticks/s`);
     setText('kpi-spot-sub', `Rust: ${procUs} µs · RTT: ${rttMs} ms`);
-    const chronologicalTrades = d.trade_log || [];
-    const lastBuyBySym = new Map();
-    const enrichedTrades = chronologicalTrades.map((t) => {
-        const sym = t.symbol || t.coin || '';
-        if (isHftEntry(t.action) && sym) {
-            lastBuyBySym.set(sym, t);
-            return t;
-        }
-        const priorBuy = sym ? lastBuyBySym.get(sym) : undefined;
-        if (!priorBuy)
-            return t;
-        return {
-            ...t,
-            entry_px_usd: t.entry_px_usd ?? priorBuy.entry_px_usd,
-            entry_timestamp: priorBuy.timestamp,
-            pool_address: t.pool_address ?? priorBuy.pool_address,
-            token_address: t.token_address ?? priorBuy.token_address,
-        };
-    });
+    const enrichedTrades = enrichTradeHistory(d.trade_log || []);
     latestEnrichedTrades = enrichedTrades;
     const allTrades = enrichedTrades.slice().reverse();
     setText('tab-hft-cnt', String(hfts.length));
@@ -765,12 +738,11 @@ export function applySnapshot(d) {
                 const entryRef = !isBuy && t.entry_px_usd != null
                     ? `Buy In: ${escapeHtml(fmtPx(t.entry_px_usd))}${escapeHtml(entryTimeTag)} → `
                     : '';
-                const detailStr = (t.reason ? escapeHtml(t.reason) : '') ||
-                    (isBuy
-                        ? `Bought ${fmtUsd(t.bullet_usd || 0)} @ ${escapeHtml(fmtPx(t.entry_px_usd))} · Score ${escapeHtml(t.impulse_score ?? '-')}`
-                        : t.proceeds_usd != null
-                            ? `${entryRef}Sold for ${fmtUsd(t.proceeds_usd)} (${escapeHtml(fmtShortUtc(t.timestamp))})`
-                            : '');
+                const detailStr = (isBuy
+                    ? `Bought ${fmtUsd(t.bullet_usd || 0)} @ ${escapeHtml(fmtPx(t.entry_px_usd))} · Score ${escapeHtml(t.impulse_score ?? '-')}`
+                    : t.proceeds_usd != null
+                        ? `${entryRef}Sold for ${fmtUsd(t.proceeds_usd)} (${escapeHtml(fmtShortUtc(t.timestamp))})`
+                        : '') + (t.reason ? ` · ${escapeHtml(t.reason)}` : '');
                 return `<tr>
       <td class="mono">${escapeHtml((t.timestamp || '').replace('T', ' ').replace('Z', ''))}</td>
       <td class="mono">${assetHtml}</td>

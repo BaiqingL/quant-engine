@@ -63,9 +63,11 @@ pub struct HftSignalDecision {
 pub struct HftTickExit {
     pub action_code: i32, // 0 = HOLD, 1 = HFT_WAVE_TP_60PCT, 2 = HFT_RUNNER_TRAIL_EXIT, 3 = HFT_CROSS_CHAIN_DUMP_EJECT, 4 = HFT_TIME_OR_SL_SCRATCH
     pub fraction_to_sell: f64,
+    pub cost_sold_usd: f64,
     pub new_stop_loss_px: f64,
     pub net_realized_pnl_usd: f64,
     pub fee_and_jito_usd: f64,
+    pub reason: &'static str,
 }
 
 /// Named inputs for `evaluate_hft_slot0_entry`.
@@ -344,10 +346,16 @@ pub(crate) fn evaluate_hft_scalp_tick_with_security(
         frac = 1.0;
     }
 
+    let mut cost_sold = 0.0;
     let mut net_rpnl = 0.0;
     let mut fee_usd = 0.0;
     if action_code != 0 && frac > 0.0 {
-        let cost_sold = remaining_cost_usd * frac;
+        cost_sold = round2(remaining_cost_usd * frac).min(remaining_cost_usd);
+        // Price the actual booked quantity, including any dust promoted to a full close.
+        if round2(remaining_cost_usd - cost_sold) <= 1.0 {
+            cost_sold = remaining_cost_usd;
+            frac = 1.0;
+        }
         let gross_proc = cost_sold * (1.0 + gain);
         let amm_impact = cpmm_average_price_impact(gross_proc, pool_liquidity_usd);
         let exit_slippage_bps = if action_code == 1 {
@@ -383,9 +391,21 @@ pub(crate) fn evaluate_hft_scalp_tick_with_security(
     HftTickExit {
         action_code,
         fraction_to_sell: frac,
+        cost_sold_usd: cost_sold,
         new_stop_loss_px: new_sl,
         net_realized_pnl_usd: net_rpnl,
         fee_and_jito_usd: fee_usd,
+        reason: match action_code {
+            1 if frac == 1.0 => "Wave take-profit (full close)",
+            1 => "Wave take-profit",
+            2 => "Runner trailing stop",
+            3 => "Cross-chain SOL crash",
+            4 if security_failed => "Security verification failed",
+            4 if pool_liquidity_usd < 65_000.0 => "Pool liquidity below exit threshold",
+            4 if new_sl > safe_entry && cur_px <= new_sl => "Profit-ratchet stop",
+            4 => "Hard stop-loss",
+            _ => "",
+        },
     }
 }
 
@@ -443,6 +463,32 @@ mod tests {
             wave_tp_triggered: 0,
             sol_perp_3s_impulse_pct: 0.0,
             sol_perp_l2_obi: 0.0,
+        }
+    }
+
+    #[test]
+    fn partial_exits_price_the_booked_cents_and_full_dust_liquidation() {
+        for (remaining, expected_cost, expected_fraction) in
+            [(101.23, 60.74, 0.6), (2.49, 2.49, 1.0)]
+        {
+            let input = HftExitInput {
+                remaining_cost_usd: remaining,
+                cur_px: 1.2,
+                peak_px: 1.2,
+                ..exit_input()
+            };
+            let result = evaluate_hft_scalp_tick(input);
+            assert_eq!(result.action_code, 1);
+            assert_eq!(result.cost_sold_usd, expected_cost);
+            assert_eq!(result.fraction_to_sell, expected_fraction);
+            let gross = expected_cost * 1.2;
+            let fee =
+                round2(gross * (0.003 + 0.0018 + 2.0 * gross / (500_000.0 + 2.0 * gross)) + 0.20);
+            assert_eq!(result.fee_and_jito_usd, fee);
+            assert_eq!(
+                result.net_realized_pnl_usd,
+                round2(gross - fee - expected_cost)
+            );
         }
     }
 

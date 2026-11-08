@@ -662,15 +662,9 @@ impl SolanaOnChainOracle {
             && geyser_flow_confirmed
         {
             drift_pct.max(short_drift_pct)
-        } else if rec.samples.len() == 1
-            && hawkes_sell == 0.0
-            && cand.buys_5m >= 25
-            && cand.buys_5m >= cand.sells_5m.saturating_mul(2)
-            && (0.80..=5.50).contains(&cand.price_change_5m_pct)
-            && cand.price_change_1h_pct >= 3.0
-        {
-            cand.price_change_5m_pct
         } else {
+            // Indexed momentum cannot confirm a swap on a newly observed pool.
+            // Wait for on-chain buy flow even when discovery reports a breakout.
             0.0
         };
 
@@ -1207,6 +1201,48 @@ pub(crate) mod tests {
         assert!(oracle
             .ingest_ws_account_notification(&frames[0].0, &stale, &items, 200.0, 2, 1001.0)
             .is_empty());
+    }
+
+    #[test]
+    fn indexed_breakout_requires_observed_buy_flow() {
+        let oracle = SolanaOnChainOracle::new(Some("http://127.0.0.1:9".into()));
+        let (mut cand, frames) = push_fixture(&oracle);
+        cand.price_change_5m_pct = 2.0;
+        let items = vec![cand.clone()];
+        for (key, frame) in &frames {
+            let out = oracle.ingest_ws_account_notification(key, frame, &items, 200.0, 2, 1000.0);
+            if let Some(obs) = out.get(&cand.token_address) {
+                assert_eq!(obs.m5_chg_pct, 0.0, "first sample has no swap evidence");
+            }
+        }
+        // SOL/USD repricing alone is not token buy flow, even with indexed momentum.
+        let out = oracle.ingest_ws_account_notification(
+            &frames[1].0,
+            &frames[1].1,
+            &items,
+            202.0,
+            2,
+            1010.0,
+        );
+        assert_eq!(out[&cand.token_address].m5_chg_pct, 0.0);
+        // Once actual buy flow is observed, an otherwise valid breakout is eligible.
+        oracle
+            .rolling_tape
+            .lock()
+            .unwrap()
+            .get_mut(&(cand.pool_address.clone(), cand.token_address.clone()))
+            .unwrap()
+            .events
+            .push((1010.0, 1));
+        let out = oracle.ingest_ws_account_notification(
+            &frames[1].0,
+            &frames[1].1,
+            &items,
+            202.0,
+            2,
+            1010.0,
+        );
+        assert!(out[&cand.token_address].m5_chg_pct > 0.9);
     }
 
     #[test]

@@ -30,11 +30,13 @@ test('untrusted trade reasons and timestamps remain text in HTML and SVG', () =>
     assert(!elements.get('chart-box').innerHTML.includes(malicious));
     assert(!elements.get('chart-tooltip').innerHTML.includes(malicious));
     applySnapshot({
-      trade_log: [{ engine: 'HFT_ENGINE', action: 'EXIT', reason: malicious }],
+      trade_log: [{ engine: 'HFT_ENGINE', action: 'EXIT', reason: malicious,
+        proceeds_usd: 12, entry_px_usd: 1, timestamp: '2026-11-08T10:00:00Z' }],
       equity_history: history,
     });
     assert(elements.get('trades-tbody').innerHTML.includes('&lt;svg/&gt;'));
     assert(!elements.get('trades-tbody').innerHTML.includes(malicious));
+    assert(elements.get('trades-tbody').innerHTML.includes('Sold for $12.00'));
   } finally {
     delete globalThis.document;
   }
