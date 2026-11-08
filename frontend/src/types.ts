@@ -3,7 +3,6 @@
  */
 
 export type ChartRange = '15M' | '1H' | '6H' | 'ALL';
-export type TabName = 'overview' | 'hft' | 'trades';
 
 export interface Balances {
   hft_cash_usd: number;
@@ -192,7 +191,6 @@ export interface ChartGeometry {
 
 declare global {
   interface Window {
-    showTab: (name: TabName, btn?: HTMLElement | null) => void;
     setChartRange: (range: ChartRange, btn?: HTMLElement | null) => void;
     logout: () => Promise<void>;
     doLogin: (e: Event) => Promise<void>;

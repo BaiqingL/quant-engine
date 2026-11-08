@@ -263,12 +263,19 @@ impl HftExecutionEngine {
         sol_mid_usd: f64,
         observed_epoch: f64,
     ) {
+        if !impulse_3s_pct.is_finite()
+            || !l2_obi.is_finite()
+            || !observed_epoch.is_finite()
+            || l2_obi.abs() > 1.0
+        {
+            return;
+        }
         if let Ok(mut st) = self.state.write() {
             st.cross_chain_sensor = CrossChainSensor {
                 updated_at_epoch: observed_epoch,
                 sol_perp_3s_impulse_pct: impulse_3s_pct,
                 sol_perp_l2_obi: l2_obi,
-                sol_mid_px_usd: if sol_mid_usd > 0.0 {
+                sol_mid_px_usd: if sol_mid_usd.is_finite() && sol_mid_usd > 0.0 {
                     Some(sol_mid_usd)
                 } else {
                     None
@@ -314,9 +321,13 @@ impl HftExecutionEngine {
 
         // Begin hot-path in-memory decision timer
         let decision_start = Instant::now();
+        let idle_before = state.balances.hft_cash_usd.max(0.0);
 
         let sensor_age = now_epoch - state.cross_chain_sensor.updated_at_epoch;
-        let sensor_fresh = (-2.0..=15.0).contains(&sensor_age);
+        let sensor_fresh = (-2.0..=15.0).contains(&sensor_age)
+            && state.cross_chain_sensor.sol_perp_3s_impulse_pct.is_finite()
+            && state.cross_chain_sensor.sol_perp_l2_obi.is_finite()
+            && state.cross_chain_sensor.sol_perp_l2_obi.abs() <= 1.0;
         let sol_impulse = if sensor_fresh {
             state.cross_chain_sensor.sol_perp_3s_impulse_pct
         } else {
@@ -342,43 +353,28 @@ impl HftExecutionEngine {
                     Some(p) => p,
                     None => continue,
                 };
+                let mut cur_px = pos.current_px_usd;
+                let mut cur_liq = pos.liquidity_usd;
                 if let Some(obs) = tape.get(&t_addr) {
                     if obs.pool_address == pos.pool_address || pos.pool_address.is_empty() {
                         if obs.price_usd > 0.0 && obs.price_usd.is_finite() {
-                            pos.current_px_usd = obs.price_usd;
+                            cur_px = obs.price_usd;
                         }
                         if obs.liquidity_usd > 0.0 && obs.liquidity_usd.is_finite() {
-                            pos.liquidity_usd = obs.liquidity_usd;
+                            cur_liq = obs.liquidity_usd;
                         }
                     }
                 }
-                let cur_px = pos.current_px_usd;
                 let entry_px = pos.entry_px_usd.max(1e-12);
                 let peak_px = pos.peak_px_usd.max(entry_px).max(cur_px);
-                pos.peak_px_usd = peak_px;
-                let gain = (cur_px - entry_px) / entry_px;
-                pos.gain_pct = round2(gain * 100.0);
-                pos.peak_gain_pct = round2(((peak_px - entry_px) / entry_px) * 100.0);
-                (pos.current_value_usd, pos.unrealized_pnl_usd) =
-                    estimate_net_liquidation_value_usd(
-                        pos.remaining_cost_usd,
-                        entry_px,
-                        cur_px,
-                        pos.liquidity_usd,
-                    );
                 let hold_secs = (now_epoch - pos.opened_at_epoch).max(0.0);
-                pos.hold_seconds = round1(hold_secs);
 
                 let sl_in = if pos.stop_loss_px_usd > 0.0 {
                     pos.stop_loss_px_usd
                 } else {
                     entry_px * (1.0 + crate::config::HARD_STOP_LOSS_PCT)
                 };
-                let liq_in = if pos.liquidity_usd > 0.0 {
-                    pos.liquidity_usd
-                } else {
-                    150_000.0
-                };
+                let liq_in = if cur_liq > 0.0 { cur_liq } else { 150_000.0 };
                 let max_hold_in = if pos.max_hold_seconds > 0.0 {
                     pos.max_hold_seconds
                 } else {
@@ -405,11 +401,33 @@ impl HftExecutionEngine {
                 if res.action_code == -9 {
                     continue;
                 }
+                pos.current_px_usd = cur_px;
+                pos.liquidity_usd = cur_liq;
+                pos.peak_px_usd = peak_px;
+                let gain = (cur_px - entry_px) / entry_px;
+                pos.gain_pct = round2(gain * 100.0);
+                pos.peak_gain_pct = round2(((peak_px - entry_px) / entry_px) * 100.0);
+                (pos.current_value_usd, pos.unrealized_pnl_usd) =
+                    estimate_net_liquidation_value_usd(
+                        pos.remaining_cost_usd,
+                        entry_px,
+                        cur_px,
+                        pos.liquidity_usd,
+                    );
+                pos.hold_seconds = round1(hold_secs);
                 pos.stop_loss_px_usd = res.new_stop_loss_px;
 
                 if res.action_code != 0 && res.fraction_to_sell > 0.0 {
                     let frac = res.fraction_to_sell;
-                    let cost_sold = round2(pos.remaining_cost_usd * frac);
+                    let raw_sold = round2(pos.remaining_cost_usd * frac);
+                    let should_remove = res.action_code != 1
+                        || frac >= 0.99
+                        || pos.remaining_cost_usd - raw_sold <= 1.0;
+                    let cost_sold = if should_remove {
+                        pos.remaining_cost_usd
+                    } else {
+                        raw_sold
+                    };
                     let fee_u = round2(res.fee_and_jito_usd);
                     let pnl = round2(res.net_realized_pnl_usd);
                     let proceeds = round2((cost_sold + pnl).max(0.0));
@@ -425,8 +443,6 @@ impl HftExecutionEngine {
                     if res.action_code == 1 {
                         pos.wave_tp_triggered = true;
                     }
-                    let should_remove =
-                        res.action_code != 1 || frac >= 0.99 || pos.remaining_cost_usd <= 1.0;
                     (
                         res.action_code,
                         fee_u,
@@ -579,24 +595,35 @@ impl HftExecutionEngine {
                     continue;
                 }
 
-                let max_affordable = round2(
-                    ((state.balances.hft_cash_usd
-                        - MIN_CASH_RESERVE_USD
-                        - JITO_FRANKFURT_TIP_USD
-                        - SOLANA_BASE_AND_CU_FEE_USD)
-                        / (1.0 + DEX_LP_FEE_BPS / 10_000.0))
-                        .max(0.0),
-                );
-                let bullet_u = round2(decision.bullet_usd).min(max_affordable);
-                if bullet_u < 25.0 {
-                    continue;
-                }
-                let entry_fee_u = round2(
+                let max_affordable = (((state.balances.hft_cash_usd
+                    - MIN_CASH_RESERVE_USD
+                    - JITO_FRANKFURT_TIP_USD
+                    - SOLANA_BASE_AND_CU_FEE_USD)
+                    / (1.0 + DEX_LP_FEE_BPS / 10_000.0))
+                    .max(0.0)
+                    * 100.0)
+                    .floor()
+                    / 100.0;
+                let mut bullet_u = round2(decision.bullet_usd).min(max_affordable);
+                let mut entry_fee_u = round2(
                     bullet_u * (DEX_LP_FEE_BPS / 10_000.0)
                         + JITO_FRANKFURT_TIP_USD
                         + SOLANA_BASE_AND_CU_FEE_USD,
                 );
-                if state.balances.hft_cash_usd - bullet_u - entry_fee_u < MIN_CASH_RESERVE_USD {
+                if round2(bullet_u + entry_fee_u)
+                    > round2(state.balances.hft_cash_usd - MIN_CASH_RESERVE_USD)
+                {
+                    bullet_u = round2((bullet_u - 0.01).max(0.0));
+                    entry_fee_u = round2(
+                        bullet_u * (DEX_LP_FEE_BPS / 10_000.0)
+                            + JITO_FRANKFURT_TIP_USD
+                            + SOLANA_BASE_AND_CU_FEE_USD,
+                    );
+                }
+                if bullet_u < 25.0
+                    || round2(bullet_u + entry_fee_u)
+                        > round2(state.balances.hft_cash_usd - MIN_CASH_RESERVE_USD)
+                {
                     continue;
                 }
 
@@ -664,9 +691,8 @@ impl HftExecutionEngine {
 
         // ---------------------------------------------------------------------
         // STEP C: Accrue modeled 70% Kamino USDC (8.45% APY) + 30% JitoSOL (4.86% APY)
-        // yield on idle hft_cash_usd and skim $450 at each +$1,000 watermark step.
+        // yield on pre-trade idle hft_cash_usd and skim $450 at each +$1,000 watermark step.
         // ---------------------------------------------------------------------
-        let idle_before = state.balances.hft_cash_usd.max(0.0);
         let kamino_before = round2(idle_before * 0.70);
         let jitosol_before = round2(idle_before - kamino_before);
         let annual_before = kamino_before * (KAMINO_USDC_APY_PCT / 100.0)
@@ -868,7 +894,9 @@ impl HftExecutionEngine {
         equity_history_path: &Path,
     ) -> Result<PortfolioSummary, String> {
         let raw = std::fs::read_to_string(state_path).map_err(|e| e.to_string())?;
-        let mut st: PortfolioState = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+        let mut value: serde_json::Value = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+        crate::schema::normalize_portfolio_value(&mut value)?;
+        let mut st: PortfolioState = serde_json::from_value(value).map_err(|e| e.to_string())?;
         st.refresh_position_marks(now_epoch_seconds());
         let hist = Self::load_equity_history(equity_history_path);
         Ok(build_portfolio_summary(&st, hist))

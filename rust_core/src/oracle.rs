@@ -338,54 +338,57 @@ impl SolanaOnChainOracle {
             }
         }
         let mut last_err = "RPC snapshot failed".to_string();
-        let mut resp_opt: Option<Value> = None;
         for url in endpoints {
             let t0 = Instant::now();
-            let res = self
+            let resp = match self
                 .agent
                 .post(url)
                 .set("Content-Type", "application/json")
                 .send_string(&payload_str)
                 .map_err(|e| e.to_string())
-                .and_then(|r| r.into_json::<Value>().map_err(|e| e.to_string()));
-            match res {
-                Ok(v) if v.get("error").is_none() => {
-                    let rtt_hundredths = (t0.elapsed().as_secs_f64() * 100_000.0).round() as u64;
-                    if rtt_hundredths > 0 {
-                        self.last_rtt_ms.store(rtt_hundredths, Ordering::Relaxed);
-                    }
-                    resp_opt = Some(v);
-                    break;
-                }
-                Ok(_) => {
-                    last_err = "RPC snapshot returned error".to_string();
-                }
+                .and_then(|r| r.into_json::<Value>().map_err(|e| e.to_string()))
+            {
+                Ok(v) => v,
                 Err(e) => {
                     last_err = e;
+                    continue;
                 }
+            };
+            if resp.get("error").is_some() {
+                last_err = "RPC snapshot returned error".to_string();
+                continue;
             }
+            let Some(result) = resp.get("result") else {
+                last_err = "missing RPC result".to_string();
+                continue;
+            };
+            let Some(slot) = result
+                .get("context")
+                .and_then(|c| c.get("slot"))
+                .and_then(Value::as_u64)
+            else {
+                last_err = "missing RPC slot".to_string();
+                continue;
+            };
+            if slot < min_slot {
+                last_err = "RPC slot regressed".to_string();
+                continue;
+            }
+            let Some(values) = result.get("value").and_then(Value::as_array).cloned() else {
+                last_err = "missing RPC account values".to_string();
+                continue;
+            };
+            if values.len() != pubkeys.len() {
+                last_err = "RPC account count mismatch".to_string();
+                continue;
+            }
+            let rtt_hundredths = (t0.elapsed().as_secs_f64() * 100_000.0).round() as u64;
+            if rtt_hundredths > 0 {
+                self.last_rtt_ms.store(rtt_hundredths, Ordering::Relaxed);
+            }
+            return Ok((slot, values));
         }
-        let resp = resp_opt.ok_or(last_err)?;
-        let result = resp
-            .get("result")
-            .ok_or_else(|| "missing RPC result".to_string())?;
-        let slot = result
-            .get("context")
-            .and_then(|c| c.get("slot"))
-            .and_then(Value::as_u64)
-            .ok_or_else(|| "missing RPC slot".to_string())?;
-        if slot < min_slot {
-            return Err("RPC slot regressed".to_string());
-        }
-        let values = result
-            .get("value")
-            .and_then(Value::as_array)
-            .ok_or_else(|| "missing RPC account values".to_string())?
-            .clone();
-        if values.len() != pubkeys.len() {
-            return Err("RPC account count mismatch".to_string());
-        }
-        Ok((slot, values))
+        Err(last_err)
     }
 
     fn discover_pool_vault_metadata(&self, items: &[DiscoveredTokenCandidate]) {

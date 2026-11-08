@@ -13,7 +13,12 @@ pub fn now_epoch_seconds() -> f64 {
 }
 
 pub fn format_utc_iso(epoch_secs: f64) -> String {
-    let secs = (epoch_secs.max(0.0) as u64) as i64;
+    let clamped = if epoch_secs.is_finite() {
+        epoch_secs.clamp(0.0, 253_402_300_799.0)
+    } else {
+        0.0
+    };
+    let secs = (clamped as u64) as i64;
     let days = secs.div_euclid(86_400);
     let rem = secs.rem_euclid(86_400);
     let hour = rem / 3600;

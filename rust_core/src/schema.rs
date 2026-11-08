@@ -302,11 +302,11 @@ impl Default for YieldSweepState {
         Self {
             mode: "MODELED_ONLY".to_string(),
             idle_cash_swept_breakdown: YieldSweepBreakdown {
-                kamino_usdc: 10_500.0,
-                jitosol: 4_500.0,
+                kamino_usdc: 7_000.0,
+                jitosol: 3_000.0,
             },
             total_idle_cash_swept_usd: DEFAULT_TOTAL_CAPITAL_USD,
-            est_annual_idle_sweep_yield_usd: 1_105.95,
+            est_annual_idle_sweep_yield_usd: 737.30,
         }
     }
 }
@@ -545,8 +545,20 @@ pub fn normalize_portfolio_value(state: &mut Value) -> Result<(), String> {
         }
     }
 
-    // 2. Validate retired invested capital in balances before any mutation
-    if let Some(b_obj) = obj.get("balances").and_then(Value::as_object) {
+    // 2. Validate retired invested capital and balance types before any mutation
+    if let Some(b_val) = obj.get("balances") {
+        let Some(b_obj) = b_val.as_object() else {
+            return Err("Portfolio balances must be a JSON object".to_string());
+        };
+        for (k, v) in b_obj {
+            if (BALANCE_FIELDS.contains(&k.as_str())
+                || RETIRED_INVESTED_BALANCE_KEYS.contains(&k.as_str()))
+                && !v.is_null()
+                && v.as_f64().filter(|x| x.is_finite()).is_none()
+            {
+                return Err(format!("Invalid numeric balance field: {k}"));
+            }
+        }
         for &k in RETIRED_INVESTED_BALANCE_KEYS {
             if parse_f64(b_obj.get(k)) != 0.0 {
                 return Err(
@@ -569,12 +581,11 @@ pub fn normalize_portfolio_value(state: &mut Value) -> Result<(), String> {
             "polymarket_cash_usd",
             "vault_cash_usd",
         ] {
-            let added = b
-                .remove(legacy_cash)
-                .map(|v| parse_f64(Some(&v)))
-                .unwrap_or(0.0);
-            let cur = parse_f64(b.get("hft_cash_usd"));
-            b.insert("hft_cash_usd".to_string(), json!(round2(cur + added)));
+            if let Some(removed) = b.remove(legacy_cash) {
+                let added = parse_f64(Some(&removed));
+                let cur = parse_f64(b.get("hft_cash_usd"));
+                b.insert("hft_cash_usd".to_string(), json!(round2(cur + added)));
+            }
         }
 
         for (old_k, new_k) in [

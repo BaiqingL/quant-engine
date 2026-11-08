@@ -94,14 +94,7 @@ pub fn evaluate_hft_slot0_entry(input: HftEntryInput) -> HftSignalDecision {
         is_pre_cached_safe,
         base_hft_bullet_usd,
     } = input;
-    let zero = HftSignalDecision {
-        action_code: 0,
-        bullet_usd: 0.0,
-        target_scalp_tp_px: 0.0,
-        hard_scalp_sl_px: 0.0,
-        max_hold_seconds: 0.0,
-        impulse_score: 0.0,
-    };
+    let zero = HftSignalDecision::default();
 
     if ![
         spot_px_usd,
@@ -119,6 +112,7 @@ pub fn evaluate_hft_slot0_entry(input: HftEntryInput) -> HftSignalDecision {
         || is_pre_cached_safe == 0
         || spot_px_usd <= 0.0
         || pool_liquidity_usd < MIN_POOL_LIQUIDITY_USD
+        || sol_perp_l2_obi.abs() > 1.0
     {
         return zero;
     }
@@ -162,6 +156,9 @@ pub fn evaluate_hft_slot0_entry(input: HftEntryInput) -> HftSignalDecision {
     let impact_cap = pool_liquidity_usd * 0.5 * ((1.0 + impact_budget).sqrt() - 1.0);
     let desired = base_hft_bullet_usd * cross_chain_boost * depth_scale * impulse_scale;
     let bullet = round2(desired.min(impact_cap)).min((impact_cap * 100.0).floor() / 100.0);
+    if bullet <= 0.0 {
+        return zero;
+    }
     let score =
         ((buy_sell_ratio_1m * 25.0) + (price_impulse_10s_pct * 6.0) + (sol_perp_l2_obi * 20.0))
             .clamp(50.0, 99.9);
@@ -172,8 +169,8 @@ pub fn evaluate_hft_slot0_entry(input: HftEntryInput) -> HftSignalDecision {
 
     // Dynamic Pool-Depth & Orderflow-Impulse Scaling for Wave TP and Stop-Loss:
     //   - Shallower pools ($120k-$180k) with high 1m B/S ratio (>=2.2x) get pushed further by the retail
-    //     DexScreener copy-wave (Wave TP scales up to +14.5%, SL scales to -4.4%).
-    //   - Deeper pools ($350k-$600k) move more smoothly (Wave TP scales to +6.5%, tight SL at -2.7%),
+    //     DexScreener copy-wave (Wave TP scales up to +12.5%, SL scales to -4.4%).
+    //   - Deeper pools ($350k-$600k) move more smoothly (Wave TP scales to +6.0%, tight SL at -2.7%),
     //     always preserving a >= 2.25x Reward-to-Risk ratio after the 0.96% RT LP + Jito fee.
     if (1_200_000.0..=2_500_000.0).contains(&pool_liquidity_usd)
         && (price_impulse_10s_pct < 1.15 || buy_sell_ratio_1m < 2.05)
@@ -279,25 +276,19 @@ pub(crate) fn evaluate_hft_scalp_tick_with_security(
     let peak_gain = (new_peak - safe_entry) / safe_entry;
 
     // Davis & Norman (1990) & Shreve & Soner (1994) Transaction-Cost No-Trade Boundary:
-    // Ratchet stop to +1.4% (above the 1.06% RT DEX+Jito friction hurdle) once scalp reaches +3.2%
+    // Ratchet stop to +2.0% once scalp reaches +3.5%
     let mut new_sl = if cur_sl_px > 0.0 {
         cur_sl_px
     } else {
         safe_entry * (1.0 + HARD_STOP_LOSS_PCT)
     };
     if new_peak >= safe_entry * (1.0 + RATCHET_TRIGGER_GAIN_PCT) {
-        let lock_sl = safe_entry * (1.0 + RATCHET_LOCK_GAIN_PCT);
-        if lock_sl > new_sl {
-            new_sl = lock_sl;
-        }
+        new_sl = new_sl.max(safe_entry * (1.0 + RATCHET_LOCK_GAIN_PCT));
     }
-    // If vertical barrier (900s) is reached while trade is profitable (gain >= +1.4%),
+    // If vertical barrier (900s) is reached while trade is profitable (gain >= +2.0%),
     // ratchet stop-loss to +1.2% net profit floor instead of force-dumping into AMM spread
     if hold_seconds >= max_hold_seconds && gain >= RATCHET_LOCK_GAIN_PCT {
-        let time_lock_sl = safe_entry * 1.012;
-        if time_lock_sl > new_sl {
-            new_sl = time_lock_sl;
-        }
+        new_sl = new_sl.max(safe_entry * 1.012);
     }
 
     // Local convex ratchet / runner policy, motivated by transaction-cost control
@@ -332,7 +323,11 @@ pub(crate) fn evaluate_hft_scalp_tick_with_security(
     } else if sol_perp_3s_impulse_pct <= -0.80 && sol_perp_l2_obi <= -0.55 {
         action_code = 3;
         frac = 1.0;
-    } else if wave_tp_triggered == 0 && cur_px >= eff_tp_px && pool_liquidity_usd >= 65_000.0 {
+    } else if wave_tp_triggered == 0
+        && cur_px >= eff_tp_px
+        && cur_px > new_sl
+        && pool_liquidity_usd >= 65_000.0
+    {
         // 2. Sell 60% at the entry-specific target (+8.5% fallback).
         action_code = 1;
         frac = WAVE_TP_SELL_FRACTION;

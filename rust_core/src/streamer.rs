@@ -407,19 +407,20 @@ impl MultiChainPushStreamer {
             .and_then(Value::as_f64)
             .unwrap_or(now_epoch * 1000.0);
         let observed_epoch = observed_ms / 1000.0;
+        if !observed_epoch.is_finite() || !(-2.0..=5.0).contains(&(now_epoch - observed_epoch)) {
+            return false;
+        }
         let sensor = crate::hft_engine::evaluate_sol_l2_sensor(&bp, &bs, &ap, &az);
         if sensor.mid <= 0.0 {
             return false;
         }
 
-        self.l2_updates_received.fetch_add(1, Ordering::Relaxed);
-        if let Ok(mut mid_guard) = self.sol_mid_usd.write() {
-            *mid_guard = sensor.mid;
-        }
-
         let mut impulse_3s = 0.0;
-        if (-2.0..=5.0).contains(&(now_epoch - observed_epoch)) {
+        {
             let mut hist = self.sol_px_history.lock().expect("sol_px_history lock");
+            if hist.last().is_some_and(|x| observed_epoch < x.0) {
+                return false;
+            }
             if hist.last().map(|x| observed_epoch > x.0).unwrap_or(true) {
                 hist.push((observed_epoch, sensor.mid));
             }
@@ -429,6 +430,11 @@ impl MultiChainPushStreamer {
                     impulse_3s = ((sensor.mid / prior.1 - 1.0) * 100.0 * 1000.0).round() / 1000.0;
                 }
             }
+        }
+
+        self.l2_updates_received.fetch_add(1, Ordering::Relaxed);
+        if let Ok(mut mid_guard) = self.sol_mid_usd.write() {
+            *mid_guard = sensor.mid;
         }
 
         // Mirror `/dev/shm/q5_live_l2_books.json`
@@ -978,9 +984,13 @@ impl MultiChainPushStreamer {
                             } else {
                                 self.security_shield.verify_solana_token(tok)
                             };
-                            let is_transient = v.verdict.contains("unavailable")
+                            let is_transient = (v.verdict.contains("unavailable")
                                 || v.verdict.contains("RPC_VERIFY_WARNING")
-                                || v.verdict.contains("worker failed");
+                                || v.verdict.contains("worker failed"))
+                                && !v.verdict.contains("ACTIVE_")
+                                && !v.verdict.contains("HIGH_RUGCHECK_SCORE")
+                                && !v.verdict.contains("UNLOCKED_LP")
+                                && !v.verdict.contains("RPC_MINT_HARD_FAIL");
                             let eff_safe = v.is_safe || (is_open && is_transient);
                             (tok.clone(), eff_safe)
                         })

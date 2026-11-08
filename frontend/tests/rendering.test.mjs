@@ -60,6 +60,8 @@ test('scorecard renders live values and clears stale values for older snapshots'
     ids.forEach((id, i) => assert.equal(elements.get(`sc-${id}`).textContent, expected[i]));
     applySnapshot({});
     ids.forEach(id => assert.equal(elements.get(`sc-${id}`).textContent, '—'));
+    applySnapshot({ quant_scorecard: { net_profit_factor: null } });
+    ids.forEach(id => assert.equal(elements.get(`sc-${id}`).textContent, '—'));
   } finally {
     delete globalThis.document;
   }

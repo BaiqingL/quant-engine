@@ -357,30 +357,14 @@ pub struct ParameterResearchEntry {
 }
 
 fn classify_family(struct_name: &str, field_name: &str) -> &'static str {
-    if field_name.contains("atr") || field_name.contains("leverage") {
-        if matches!(
-            field_name,
-            "min_leverage" | "max_leverage" | "atr_period_hours" | "atr_target_vol_numerator"
-        ) {
-            "volatility"
-        } else {
-            "barriers"
-        }
-    } else if [
-        "stop", "trail", "ratchet", "tp0", "tp1", "tp2", "wave_tp", "hold", "scratch",
-    ]
-    .iter()
-    .any(|t| field_name.contains(t))
-    {
-        "barriers"
-    } else if ["ttl", "cooldown", "runaway"]
+    if ["stop", "trail", "ratchet", "wave_tp", "hold"]
         .iter()
         .any(|t| field_name.contains(t))
     {
+        "barriers"
+    } else if field_name.contains("cooldown") {
         "persistence"
-    } else if field_name.contains("downswing") || field_name.contains("upswing_max") {
-        "regimes"
-    } else if ["liquidity", "lp_", "liq_to", "slippage"]
+    } else if ["liquidity", "slippage"]
         .iter()
         .any(|t| field_name.contains(t))
     {
@@ -389,17 +373,14 @@ fn classify_family(struct_name: &str, field_name: &str) -> &'static str {
         } else {
             "impact"
         }
-    } else if ["buy_sell", "buys_count", "impulse", "l2_"]
+    } else if ["buy_sell", "buys_count", "impulse"]
         .iter()
         .any(|t| field_name.contains(t))
     {
         "flow"
     } else if field_name.contains("quarantine") {
         "toxicity"
-    } else if ["fee", "bribe", "tip", "gas", "drift", "rt_cost"]
-        .iter()
-        .any(|t| field_name.contains(t))
-    {
+    } else if ["fee", "tip"].iter().any(|t| field_name.contains(t)) {
         "no_trade"
     } else {
         "policy"

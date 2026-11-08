@@ -21,14 +21,15 @@ export function setRawEquityHistory(hist) {
     rawEquityHistory = Array.isArray(hist) ? hist : [];
 }
 export function fmtUsd(v, signed = false) {
-    const n = Number(v || 0);
+    const raw = Number(v ?? 0);
+    const n = Number.isFinite(raw) ? raw : 0;
     const s = Math.abs(n).toLocaleString('en-US', {
         minimumFractionDigits: 2,
         maximumFractionDigits: 2,
     });
-    if (!signed)
-        return '$' + s;
-    return (n >= 0 ? '+$' : '-$') + s;
+    if (n < 0)
+        return '-$' + s;
+    return (signed ? '+$' : '$') + s;
 }
 function fmtTimeShort(ts) {
     if (!ts)
@@ -86,7 +87,12 @@ export function renderChart(fullHist) {
     const box = document.getElementById('chart-box');
     if (!box)
         return;
-    const rawFiltered = filterHistoryByRange(fullHist || [], currentChartRange);
+    const validPoints = (fullHist || []).filter((p) => {
+        const ep = Number(p?.epoch ?? 0);
+        const eq = Number(p?.total_equity_usd ?? initialCapital);
+        return Number.isFinite(ep) && ep >= 0 && ep <= 253402300799 && Number.isFinite(eq);
+    });
+    const rawFiltered = filterHistoryByRange(validPoints, currentChartRange);
     if (!rawFiltered || rawFiltered.length < 2) {
         activeChartGeom = null;
         box.innerHTML =

@@ -188,7 +188,7 @@ pub mod linux_uring {
             *sq_array.add(idx as usize) = idx;
             (*sq_tail_ptr).store(tail.wrapping_add(1), Ordering::Release);
 
-            let ret = libc::syscall(
+            let mut ret = libc::syscall(
                 SYS_IO_URING_ENTER,
                 self.ring_fd,
                 1u32,
@@ -197,6 +197,17 @@ pub mod linux_uring {
                 ptr::null::<libc::sigset_t>(),
                 0usize,
             );
+            while ret < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                ret = libc::syscall(
+                    SYS_IO_URING_ENTER,
+                    self.ring_fd,
+                    0u32,
+                    1u32,
+                    IORING_ENTER_GETEVENTS,
+                    ptr::null::<libc::sigset_t>(),
+                    0usize,
+                );
+            }
             if ret < 0 {
                 return Err(-14);
             }
@@ -263,8 +274,10 @@ fn write_single_file_atomic(path: &str, data: &[u8]) -> std::io::Result<()> {
         std::process::id(),
         NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
     );
+    let mut created_tmp = false;
     let result = (|| -> std::io::Result<()> {
         let mut file = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+        created_tmp = true;
         #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
         let wrote_via_uring = false;
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -277,8 +290,8 @@ fn write_single_file_atomic(path: &str, data: &[u8]) -> std::io::Result<()> {
                 if linux_uring::try_uring_writev(file.as_raw_fd(), data).is_ok() {
                     wrote_via_uring = true;
                 } else {
-                    let _ = file.set_len(0);
-                    let _ = file.seek(SeekFrom::Start(0));
+                    file.set_len(0)?;
+                    file.seek(SeekFrom::Start(0))?;
                 }
             }
         }
@@ -298,7 +311,7 @@ fn write_single_file_atomic(path: &str, data: &[u8]) -> std::io::Result<()> {
         Ok(())
     })();
 
-    if result.is_err() {
+    if result.is_err() && created_tmp {
         let _ = std::fs::remove_file(&tmp);
     }
     result

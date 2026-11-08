@@ -10,15 +10,6 @@ function setText(id, text) {
     if (el)
         el.textContent = text;
 }
-function showTab(name, btn) {
-    document.querySelectorAll('.tab-panel').forEach((el) => el.classList.remove('active'));
-    document.querySelectorAll('.tab-btn').forEach((el) => el.classList.remove('active'));
-    const panel = document.getElementById('tab-' + name);
-    if (panel)
-        panel.classList.add('active');
-    if (btn)
-        btn.classList.add('active');
-}
 function isHftEntry(action) {
     const a = String(action || '').toUpperCase();
     return a.includes('BUY') || a.endsWith('_LONG') || a.endsWith('_SHORT') || a.endsWith('_ENTRY');
@@ -81,13 +72,20 @@ export function applySnapshot(d) {
         setText('mode-badge', String(d.mode));
     }
     const sc = d.quant_scorecard;
-    if (sc) {
+    if (sc &&
+        Number.isFinite(sc.net_profit_factor) &&
+        Number.isFinite(sc.win_rate_pct) &&
+        Number.isFinite(sc.payoff_ratio) &&
+        Number.isFinite(sc.wave_tp_hit_rate_pct) &&
+        Number.isFinite(sc.fee_drag_pct) &&
+        Number.isFinite(sc.max_drawdown_pct) &&
+        Number.isFinite(sc.ema_tick_latency_us)) {
         setText('sc-pf', `${sc.net_profit_factor.toFixed(2)}x`);
         setText('sc-wr', `${sc.win_rate_pct.toFixed(1)}% · ${sc.winning_exits} / ${sc.losing_exits}`);
         setText('sc-payoff', `+${fmtUsd(sc.avg_win_usd)} / -${fmtUsd(Math.abs(sc.avg_loss_usd))} (${sc.payoff_ratio.toFixed(2)}x)`);
         setText('sc-wavetp', `${sc.wave_tp_hit_rate_pct.toFixed(1)}% · ${sc.wave_tp_hits} / ${sc.completed_round_trips}`);
         setText('sc-feedrag', `${sc.fee_drag_pct.toFixed(0)}%`);
-        setText('sc-dd', `-${fmtUsd(sc.max_drawdown_usd)} (${sc.max_drawdown_pct.toFixed(2)}%) · ${sc.ema_tick_latency_us.toFixed(2)} µs`);
+        setText('sc-dd', `-${fmtUsd(Math.abs(sc.max_drawdown_usd))} (${sc.max_drawdown_pct.toFixed(2)}%) · ${sc.ema_tick_latency_us.toFixed(2)} µs`);
     }
     else {
         for (const id of ['pf', 'wr', 'payoff', 'wavetp', 'feedrag', 'dd'])
@@ -109,10 +107,8 @@ export function applySnapshot(d) {
     const solImp = Number(sensor.sol_perp_3s_impulse_pct || 0);
     const solObi = Number(sensor.sol_perp_l2_obi || 0);
     const solMid = Number(sensor.sol_mid_px_usd || 0);
-    for (const badgeId of ['sensor-status-badge', 'duality-regime-badge']) {
-        const regBadge = document.getElementById(badgeId);
-        if (!regBadge)
-            continue;
+    const regBadge = document.getElementById('sensor-status-badge');
+    if (regBadge) {
         if (solImp <= -0.6 || solObi < -0.45) {
             regBadge.textContent = `SOL Veto (${solImp.toFixed(2)}% · OBI ${solObi.toFixed(2)})`;
             regBadge.className = 'badge badge-red';
@@ -143,12 +139,9 @@ export function applySnapshot(d) {
         renderChart(hist);
         lastChartSnapshot = chartSnapshot;
     }
-    const posHtml = renderHftPositions(hfts);
-    for (const id of ['hft-tbody', 'overview-hft-tbody']) {
-        const el = document.getElementById(id);
-        if (el)
-            el.innerHTML = posHtml;
-    }
+    const posEl = document.getElementById('overview-hft-tbody');
+    if (posEl)
+        posEl.innerHTML = renderHftPositions(hfts);
     const trades = allTrades.slice(0, 30);
     const tradesTbody = document.getElementById('trades-tbody');
     if (tradesTbody) {
@@ -323,7 +316,6 @@ async function doLogin(e) {
 }
 function initDashboard() {
     if (typeof window !== 'undefined') {
-        window.showTab = showTab;
         window.setChartRange = setChartRange;
         window.logout = logout;
         window.doLogin = doLogin;

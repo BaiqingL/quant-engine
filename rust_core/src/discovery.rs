@@ -343,23 +343,25 @@ impl ContractSecurityShield {
         if tok.status != 0 || raw.len() < 82 {
             return Err("invalid SPL/Token-2022 mint layout".to_string());
         }
-        let mint_opt = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
-        let mint_auth = if mint_opt == 0 {
-            None
-        } else if mint_opt == 1 {
-            Some(b58encode(&raw[4..36]))
-        } else {
-            return Err("invalid mintAuthority COption tag".to_string());
-        };
-
-        let freeze_opt = u32::from_le_bytes([raw[46], raw[47], raw[48], raw[49]]);
-        let freeze_auth = if freeze_opt == 0 {
-            None
-        } else if freeze_opt == 1 {
-            Some(b58encode(&raw[50..82]))
-        } else {
-            return Err("invalid freezeAuthority COption tag".to_string());
-        };
+        fn decode_coption_pubkey(
+            raw: &[u8],
+            offset: usize,
+            label: &str,
+        ) -> Result<Option<String>, String> {
+            let tag = u32::from_le_bytes([
+                raw[offset],
+                raw[offset + 1],
+                raw[offset + 2],
+                raw[offset + 3],
+            ]);
+            match tag {
+                0 => Ok(None),
+                1 => Ok(Some(b58encode(&raw[offset + 4..offset + 36]))),
+                _ => Err(format!("invalid {label} COption tag")),
+            }
+        }
+        let mint_auth = decode_coption_pubkey(raw, 0, "mintAuthority")?;
+        let freeze_auth = decode_coption_pubkey(raw, 46, "freezeAuthority")?;
         Ok((mint_auth, freeze_auth))
     }
 
@@ -408,10 +410,14 @@ impl ContractSecurityShield {
             match Self::decode_rpc_mint(&val) {
                 Ok((mint_auth, freeze_auth)) => return (mint_auth, freeze_auth, None),
                 Err(err) => {
-                    last_warning = format!("RPC_VERIFY_WARNING ({err})");
-                    if err.contains("TransferFeeConfig") || err.contains("mint layout") {
-                        break;
+                    if err.contains("TransferFeeConfig")
+                        || err.contains("mint layout")
+                        || err.contains("COption tag")
+                        || err.contains("unsupported token program")
+                    {
+                        return (None, None, Some(format!("RPC_MINT_HARD_FAIL ({err})")));
                     }
+                    last_warning = format!("RPC_VERIFY_WARNING ({err})");
                 }
             }
         }
@@ -459,12 +465,11 @@ impl ContractSecurityShield {
         if !rc.get("risks").is_some_and(Value::is_array) {
             danger_risks.push("Invalid RugCheck response".to_string());
         }
-        let score = rc
+        let score_opt = rc
             .get("score_normalised")
             .or_else(|| rc.get("score"))
-            .and_then(Value::as_i64)
-            .unwrap_or(1)
-            .max(1);
+            .and_then(Value::as_i64);
+        let score = score_opt.unwrap_or(1).max(1);
         let raw_lp = parse_f64(rc.get("lpLockedPct"));
         let has_token_program = rc
             .get("tokenProgram")
@@ -475,20 +480,31 @@ impl ContractSecurityShield {
             .and_then(Value::as_array)
             .is_some_and(|arr| {
                 arr.iter().any(|r| {
-                    r.get("name")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default()
-                        .to_ascii_lowercase()
-                        .contains("lp unlocked")
+                    !r.is_object()
+                        || r.get("name")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_ascii_lowercase()
+                            .contains("lp unlocked")
                 })
             });
-        let lp_locked = if raw_lp >= 25.0 || !has_token_program || has_lp_risk || score > 25 {
+        let lp_locked = if raw_lp >= 25.0
+            || !has_token_program
+            || score_opt.is_none()
+            || has_lp_risk
+            || score > 25
+            || !(0.0..=0.10).contains(&raw_lp)
+        {
             raw_lp
         } else {
             100.0
         };
         if let Some(risks) = rc.get("risks").and_then(Value::as_array) {
             for r in risks {
+                if !r.is_object() {
+                    danger_risks.push("Invalid RugCheck risk entry".to_string());
+                    continue;
+                }
                 let lvl = r
                     .get("level")
                     .and_then(Value::as_str)
