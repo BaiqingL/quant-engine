@@ -51,6 +51,8 @@ export interface TradeEvent {
     chain?: string;
     symbol?: string;
     coin?: string;
+    token_address?: string;
+    pool_address?: string;
     bullet_usd?: number;
     entry_px_usd?: number;
     impulse_score?: number;

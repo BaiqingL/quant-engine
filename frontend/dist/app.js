@@ -25,6 +25,28 @@ function fmtDuration(sec) {
     const h = Math.floor(m / 60);
     return `${h}h ${m % 60}m`;
 }
+const KNOWN_TOKEN_TARGETS = {
+    COGE: '8UQdy5sHMVWUWSHeA5B3ZuuAVNumjSLPXdf19MXcpump',
+    three: 'FeMbDoX7R1Psc4GEcvJdsbNbZA3bfztcyDCatJVJpump',
+    GATO: 'HsprHxBRgiVaQdRf3TnKNuZZtaX9JUSPgMFdAkk6pump',
+    oCZHH8: 'oCZHH8HnEBCPipEGdEcP3f45pQAaM7nh7P6EkRPpump',
+    '3kCHwH': '3kCHwHecYa3AMx6TjwS4f2LdyzezibxHhb9gaPFCpump',
+    DESSA: '482b6s8n1P23H3q1p8w8Y9v2k3m4n5p6q7r8s9t0pump',
+    NIO: '7SL2VnfYsChvog5oQY9Nmtqu1wceaMiQzWoqoLQpump',
+    '4QDPF5': '4QDPF5TtNAKtU5p5pvcq9h9b44nRSikRzNrKzsUfLoat',
+    '69LjZU': '69LjZUUzxj3Cb3Fxeo1X4QpYEQTboApkhXTysPpbpump',
+    HODL: 'DKtofLM6bhb54GQy5YFSWQjQmGiZqAkjzkQJ1LTopump',
+};
+function renderTokenLink(symbol, poolAddress, tokenAddress) {
+    const sym = (symbol || '').trim();
+    if (!sym || sym === '-')
+        return '<b>-</b>';
+    const target = (poolAddress || tokenAddress || KNOWN_TOKEN_TARGETS[sym] || '').trim();
+    const href = target
+        ? `https://dexscreener.com/solana/${encodeURIComponent(target)}`
+        : `https://dexscreener.com/solana?q=${encodeURIComponent(sym)}`;
+    return `<a class="token-link" href="${escapeHtml(href)}" target="_blank" rel="noopener noreferrer" title="View ${escapeHtml(sym)} market ticker on DexScreener"><b>${escapeHtml(sym)}</b><span class="token-link-arrow">↗</span></a>`;
+}
 function renderHftPositions(hfts) {
     return hfts.length
         ? hfts
@@ -35,8 +57,9 @@ function renderHftPositions(hfts) {
             const impClass = imp >= 80 ? 'badge-green' : 'badge-blue';
             const gain = Number(h.gain_pct || 0);
             const peak = Number(h.peak_gain_pct || 0);
+            const symHtml = renderTokenLink(h.symbol || h.coin, h.pool_address, h.token_address);
             return `<tr>
-      <td class="mono"><b>${escapeHtml(h.symbol || h.coin || '-')}</b></td>
+      <td class="mono">${symHtml}</td>
       <td class="mono">${fmtUsd(h.remaining_cost_usd)}</td>
       <td class="mono">$${escapeHtml(h.entry_px_usd)}</td>
       <td class="mono">$${escapeHtml(h.current_px_usd)}</td>
@@ -45,7 +68,7 @@ function renderHftPositions(hfts) {
       <td class="mono ${gain >= 0 ? 'pos' : 'neg'}">${gain >= 0 ? '+' : ''}${escapeHtml(h.gain_pct)}% <span style="color:var(--muted);">(${peak >= 0 ? '+' : ''}${escapeHtml(h.peak_gain_pct)}%)</span></td>
       <td class="mono">${fmtDuration(holdSec)}</td>
       <td><span class="badge ${impClass} mono">${imp.toFixed(1)}</span></td>
-      <td class="mono ${up >= 0 ? 'pos' : 'neg'}"><b>${fmtUsd(up, true)}</b></td>
+      <td class="mono ${up >= 0 ? 'pos' : 'neg'}\"><b>${fmtUsd(up, true)}</b></td>
     </tr>`;
         })
             .join('')
@@ -166,6 +189,7 @@ export function applySnapshot(d) {
                         : 'neg';
                 const fp = t.fee_paid_usd != null ? '-' + fmtUsd(t.fee_paid_usd) : '-';
                 const asset = t.symbol || t.coin || '-';
+                const assetHtml = renderTokenLink(asset, t.pool_address, t.token_address);
                 const holdStr = t.hold_seconds != null ? fmtDuration(Number(t.hold_seconds)) : isBuy ? 'Entry' : '—';
                 const detailStr = (t.reason ? escapeHtml(t.reason) : '') ||
                     (isBuy
@@ -175,7 +199,7 @@ export function applySnapshot(d) {
                             : '');
                 return `<tr>
       <td class="mono">${escapeHtml((t.timestamp || '').replace('T', ' ').replace('Z', ''))}</td>
-      <td class="mono"><b>${escapeHtml(asset)}</b></td>
+      <td class="mono">${assetHtml}</td>
       <td><span class="badge ${actBadge} mono">${escapeHtml(t.action || '')}</span></td>
       <td class="mono">${detailStr}</td>
       <td class="mono">${holdStr}</td>

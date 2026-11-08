@@ -312,6 +312,23 @@
   tbody tr:hover { background: rgba(24, 24, 27, 0.45); }
   .pos { color: var(--green); }
   .neg { color: var(--red); }
+  .token-link {
+    color: var(--fg);
+    text-decoration: none;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    border-bottom: 1px dashed rgba(255, 255, 255, 0.28);
+    transition: color 0.12s ease, border-color 0.12s ease;
+  }
+  .token-link:hover {
+    color: var(--blue);
+    border-bottom-color: var(--blue);
+  }
+  .token-link-arrow {
+    font-size: 10px;
+    color: var(--muted);
+  }
   .section-title {
     font-size: 14px;
     font-weight: 600;

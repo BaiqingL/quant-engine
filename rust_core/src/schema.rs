@@ -262,6 +262,10 @@ pub struct TradeEvent {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub symbol: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub token_address: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pool_address: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub bullet_usd: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub entry_px_usd: Option<f64>,

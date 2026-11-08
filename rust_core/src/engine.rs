@@ -348,7 +348,17 @@ impl HftExecutionEngine {
         // ---------------------------------------------------------------------
         let open_addrs: Vec<String> = state.hft_positions.keys().cloned().collect();
         for t_addr in open_addrs {
-            let (action_code, fee_u, pnl, symbol, hold_secs, should_remove, cost_sold, proceeds) = {
+            let (
+                action_code,
+                fee_u,
+                pnl,
+                symbol,
+                pool_addr,
+                hold_secs,
+                should_remove,
+                cost_sold,
+                proceeds,
+            ) = {
                 let pos = match state.hft_positions.get_mut(&t_addr) {
                     Some(p) => p,
                     None => continue,
@@ -448,6 +458,7 @@ impl HftExecutionEngine {
                         fee_u,
                         pnl,
                         pos.symbol.clone(),
+                        pos.pool_address.clone(),
                         pos.hold_seconds,
                         should_remove,
                         cost_sold,
@@ -458,6 +469,7 @@ impl HftExecutionEngine {
                         0,
                         0.0,
                         0.0,
+                        String::new(),
                         String::new(),
                         pos.hold_seconds,
                         false,
@@ -509,6 +521,12 @@ impl HftExecutionEngine {
                     action: act_str.to_string(),
                     chain: Some("solana".to_string()),
                     symbol: Some(symbol),
+                    token_address: Some(t_addr.clone()),
+                    pool_address: if pool_addr.is_empty() {
+                        None
+                    } else {
+                        Some(pool_addr)
+                    },
                     proceeds_usd: Some(proceeds),
                     fee_paid_usd: Some(fee_u),
                     realized_pnl_usd: Some(pnl),
@@ -680,6 +698,8 @@ impl HftExecutionEngine {
                     action: "HFT_SLOT0_JITO_BUY".to_string(),
                     chain: Some("solana".to_string()),
                     symbol: Some(cand.symbol.clone()),
+                    token_address: Some(t_addr.clone()),
+                    pool_address: Some(cand.pool_address.clone()),
                     bullet_usd: Some(bullet_u),
                     entry_px_usd: Some(eff_entry_px),
                     impulse_score: Some(round1(decision.impulse_score)),
