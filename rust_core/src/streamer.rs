@@ -973,7 +973,11 @@ impl MultiChainPushStreamer {
                     .map(|tok| {
                         let is_open = open_set.contains(tok);
                         s.spawn(move || {
-                            let v = self.security_shield.verify_solana_token(tok);
+                            let v = if is_open {
+                                self.security_shield.reverify_solana_token(tok)
+                            } else {
+                                self.security_shield.verify_solana_token(tok)
+                            };
                             let is_transient = v.verdict.contains("unavailable")
                                 || v.verdict.contains("RPC_VERIFY_WARNING")
                                 || v.verdict.contains("worker failed");

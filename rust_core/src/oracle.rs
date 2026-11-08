@@ -878,41 +878,13 @@ impl SolanaOnChainOracle {
             })
             .filter(|key| seen.insert(key.clone()))
             .collect();
-        let max_known_slot = self
-            .rolling_tape
-            .lock()
-            .expect("tape lock")
-            .values()
-            .map(|r| r.slot)
-            .max()
-            .unwrap_or(0);
-        let max_cached_slot = {
-            let cache = self.account_raw_cache.read().expect("account cache lock");
-            pubkeys
-                .iter()
-                .filter_map(|k| cache.get(k).map(|a| a.slot))
-                .max()
-                .unwrap_or(0)
-        };
-        let mut batch_slots = Vec::new();
-        let mut batch_results = Vec::new();
+        let mut fetched = HashSet::new();
         for batch in pubkeys.chunks(100) {
             let Ok((slot, accounts)) = self.rpc_snapshot(batch, 0) else {
                 continue;
             };
-            batch_slots.push(slot);
-            batch_results.push((batch, accounts));
-        }
-        let eff_slot = batch_slots
-            .into_iter()
-            .max()
-            .unwrap_or(0)
-            .max(max_known_slot)
-            .max(max_cached_slot);
-        let mut fetched = HashSet::new();
-        for (batch, accounts) in batch_results {
             for (key, account) in batch.iter().zip(&accounts) {
-                if self.cache_raw_account(key, account, eff_slot) {
+                if self.cache_raw_account(key, account, slot) {
                     fetched.insert(key.clone());
                 }
             }

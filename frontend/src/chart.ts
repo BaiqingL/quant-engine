@@ -279,6 +279,20 @@ export function handleChartPointer(clientX: number): void {
   dotBenchmark.setAttribute('cy', pBenchmark.y.toFixed(1));
   dotBenchmark.setAttribute('visibility', 'visible');
 
+  const hasSplitPnl =
+    bestIdx === ptsEq.length - 1 || item.unrealized_pnl_usd != null || item.realized_pnl_usd != null;
+  const splitRowsHtml = hasSplitPnl
+    ? `
+    <div class="tt-row">
+      <span class="tt-label">Unrealized PnL (Open)</span>
+      <span class="mono ${upnlVal >= 0 ? 'pos' : 'neg'}">${fmtUsd(upnlVal, true)}</span>
+    </div>
+    <div class="tt-row">
+      <span class="tt-label">Realized PnL (Closed)</span>
+      <span class="mono ${rpnlVal >= 0 ? 'pos' : 'neg'}">${fmtUsd(rpnlVal, true)}</span>
+    </div>`
+    : '';
+
   tt.innerHTML = `
     <div class="tt-time mono">${escapeHtml(fmtTimeFull(item.timestamp))}</div>
     <div class="tt-row">
@@ -293,15 +307,7 @@ export function handleChartPointer(clientX: number): void {
     <div class="tt-row">
       <span class="tt-label">Net Alpha</span>
       <span class="mono ${netAlpha >= 0 ? 'pos' : 'neg'}"><b>${fmtUsd(netAlpha, true)}</b></span>
-    </div>
-    <div class="tt-row">
-      <span class="tt-label">Unrealized PnL (Open)</span>
-      <span class="mono ${upnlVal >= 0 ? 'pos' : 'neg'}">${fmtUsd(upnlVal, true)}</span>
-    </div>
-    <div class="tt-row">
-      <span class="tt-label">Realized PnL (Closed)</span>
-      <span class="mono ${rpnlVal >= 0 ? 'pos' : 'neg'}">${fmtUsd(rpnlVal, true)}</span>
-    </div>
+    </div>${splitRowsHtml}
     <div class="tt-row">
       <span class="tt-label">Total Net PnL</span>
       <span class="mono ${netPnl >= 0 ? 'pos' : 'neg'}"><b>${fmtUsd(netPnl, true)}</b></span>

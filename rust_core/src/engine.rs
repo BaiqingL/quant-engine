@@ -294,6 +294,9 @@ impl HftExecutionEngine {
     pub fn update_live_tape(&self, observations: HashMap<String, PoolTapeObservation>) {
         if let Ok(mut tape) = self.live_tape.write() {
             for (k, v) in observations {
+                if tape.get(&k).is_some_and(|prev| prev.slot > v.slot) {
+                    continue;
+                }
                 tape.insert(k, v);
             }
         }
@@ -671,9 +674,14 @@ impl HftExecutionEngine {
         let last_epoch = state.balances.last_yield_accrual_epoch.unwrap_or(now_epoch);
         let dt = (now_epoch - last_epoch).clamp(0.0, 7200.0);
         let accrued = round4(annual_before * dt / (365.0 * 86400.0));
-        state.balances.last_yield_accrual_epoch = Some(now_epoch);
-        state.balances.accrued_yield_usd = round4(state.balances.accrued_yield_usd + accrued);
-        state.balances.sweep_cash_usd = round4(state.balances.sweep_cash_usd + accrued);
+        if accrued > 0.0
+            || state.balances.last_yield_accrual_epoch.is_none()
+            || (now_epoch - last_epoch) > 7200.0
+        {
+            state.balances.last_yield_accrual_epoch = Some(now_epoch);
+            state.balances.accrued_yield_usd = round4(state.balances.accrued_yield_usd + accrued);
+            state.balances.sweep_cash_usd = round4(state.balances.sweep_cash_usd + accrued);
+        }
 
         let upnl: f64 = round2(
             state

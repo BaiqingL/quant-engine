@@ -74,8 +74,12 @@ pub(crate) fn round4(x: f64) -> f64 {
 
 pub(crate) fn parse_f64(v: Option<&Value>) -> f64 {
     match v {
-        Some(Value::Number(n)) => n.as_f64().unwrap_or(0.0),
-        Some(Value::String(s)) => s.parse::<f64>().unwrap_or(0.0),
+        Some(Value::Number(n)) => n.as_f64().filter(|x| x.is_finite()).unwrap_or(0.0),
+        Some(Value::String(s)) => s
+            .parse::<f64>()
+            .ok()
+            .filter(|x| x.is_finite())
+            .unwrap_or(0.0),
         _ => 0.0,
     }
 }

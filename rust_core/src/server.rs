@@ -823,7 +823,7 @@ impl DashboardServer {
 
         let mut reader = BufReader::new(stream.try_clone()?);
         let mut request_line = String::new();
-        if reader.read_line(&mut request_line)? == 0 {
+        if (&mut reader).take(8192).read_line(&mut request_line)? == 0 {
             return Ok(());
         }
         let parts: Vec<&str> = request_line.split_whitespace().collect();
@@ -840,9 +840,9 @@ impl DashboardServer {
         };
 
         let mut headers = HashMap::new();
-        loop {
+        for _ in 0..64 {
             let mut line = String::new();
-            if reader.read_line(&mut line)? == 0 {
+            if (&mut reader).take(8192).read_line(&mut line)? == 0 {
                 break;
             }
             let trimmed = line.trim_end_matches(['\r', '\n']);

@@ -539,7 +539,7 @@ impl ContractSecurityShield {
         if rugcheck_score > 35 {
             reasons.push(format!("HIGH_RUGCHECK_SCORE ({rugcheck_score})"));
         }
-        if lp_locked_pct < 25.0 {
+        if !lp_locked_pct.is_finite() || !(25.0..=100.0).contains(&lp_locked_pct) {
             reasons.push(format!("UNLOCKED_LP ({lp_locked_pct:.1}%)"));
         }
         let hard_fail = !reasons.is_empty();
