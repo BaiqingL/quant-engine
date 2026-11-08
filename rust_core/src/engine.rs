@@ -354,6 +354,7 @@ impl HftExecutionEngine {
                 pnl,
                 symbol,
                 pool_addr,
+                entry_px_out,
                 hold_secs,
                 should_remove,
                 cost_sold,
@@ -459,6 +460,7 @@ impl HftExecutionEngine {
                         pnl,
                         pos.symbol.clone(),
                         pos.pool_address.clone(),
+                        entry_px,
                         pos.hold_seconds,
                         should_remove,
                         cost_sold,
@@ -471,6 +473,7 @@ impl HftExecutionEngine {
                         0.0,
                         String::new(),
                         String::new(),
+                        0.0,
                         pos.hold_seconds,
                         false,
                         0.0,
@@ -527,6 +530,7 @@ impl HftExecutionEngine {
                     } else {
                         Some(pool_addr)
                     },
+                    entry_px_usd: Some(entry_px_out),
                     proceeds_usd: Some(proceeds),
                     fee_paid_usd: Some(fee_u),
                     realized_pnl_usd: Some(pnl),

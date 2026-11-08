@@ -196,5 +196,7 @@ declare global {
     setChartRange: (range: ChartRange, btn?: HTMLElement | null) => void;
     logout: () => Promise<void>;
     doLogin: (e: Event) => Promise<void>;
+    openTickerModal: (dataset: DOMStringMap) => void;
+    closeTickerModal: () => void;
   }
 }

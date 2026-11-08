@@ -329,6 +329,77 @@
     font-size: 10px;
     color: var(--muted);
   }
+  .modal-backdrop {
+    position: fixed;
+    inset: 0;
+    background: rgba(0, 0, 0, 0.78);
+    backdrop-filter: blur(6px);
+    z-index: 100;
+    display: none;
+    align-items: center;
+    justify-content: center;
+    padding: 20px;
+  }
+  .modal-backdrop.open {
+    display: flex;
+  }
+  .modal-card {
+    width: 100%;
+    max-width: 1020px;
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    overflow: hidden;
+    box-shadow: 0 25px 50px -12px rgba(0, 0, 0, 0.85);
+    display: flex;
+    flex-direction: column;
+    max-height: 92vh;
+  }
+  .modal-header {
+    padding: 14px 18px;
+    border-bottom: 1px solid var(--border);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+    background: #101014;
+  }
+  .modal-levels {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .modal-body {
+    padding: 16px 18px;
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+  }
+  .entry-chart-box {
+    width: 100%;
+    height: 210px;
+    background: #09090b;
+    border: 1px solid var(--border-subtle);
+    border-radius: 8px;
+    overflow: hidden;
+    position: relative;
+  }
+  .dex-iframe-wrap {
+    width: 100%;
+    height: 410px;
+    border: 1px solid var(--border-subtle);
+    border-radius: 8px;
+    overflow: hidden;
+    background: #09090b;
+  }
+  .dex-iframe-wrap iframe {
+    width: 100%;
+    height: 100%;
+    border: 0;
+  }
   .section-title {
     font-size: 14px;
     font-weight: 600;
@@ -489,6 +560,37 @@
       </div>
     </div>
   </main>
+
+  <!-- In-Page Market Ticker & Entry Price Overlay Modal -->
+  <div class="modal-backdrop" id="ticker-modal" onclick="if(event.target===this)closeTickerModal()">
+    <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="modal-sym-title">
+      <div class="modal-header">
+        <div class="modal-levels">
+          <span style="font-size:15px;font-weight:600;" class="mono" id="modal-sym-title">TOKEN</span>
+          <span class="badge badge-blue mono" id="modal-entry-pill">Entry: —</span>
+          <span class="badge mono" id="modal-cur-pill">Price: —</span>
+          <span class="badge badge-green mono" id="modal-tp-pill">Wave TP: —</span>
+          <span class="badge badge-red mono" id="modal-sl-pill">Stop: —</span>
+        </div>
+        <div style="display:flex;align-items:center;gap:8px;">
+          <a class="btn" id="modal-dex-ext" href="https://dexscreener.com/solana" target="_blank" rel="noopener noreferrer">Open on DexScreener ↗</a>
+          <button class="btn" onclick="closeTickerModal()">Close ✕</button>
+        </div>
+      </div>
+      <div class="modal-body">
+        <div>
+          <div style="font-size:12px;color:var(--muted);margin-bottom:6px;display:flex;justify-content:space-between;">
+            <span id="modal-chart-subtitle">Live Pool Price Curve vs. Entry Price, Wave TP &amp; Stop Loss Barriers</span>
+            <span class="mono" id="modal-entry-time"></span>
+          </div>
+          <div class="entry-chart-box" id="modal-entry-chart"></div>
+        </div>
+        <div class="dex-iframe-wrap">
+          <iframe id="modal-dex-iframe" title="DexScreener Live Market Chart" src="about:blank" loading="lazy"></iframe>
+        </div>
+      </div>
+    </div>
+  </div>
 
   <script type="module" src="./dist/app.js"></script>
 </body>

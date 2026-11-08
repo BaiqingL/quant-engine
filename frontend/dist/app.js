@@ -36,16 +36,208 @@ const KNOWN_TOKEN_TARGETS = {
     '4QDPF5': '4QDPF5TtNAKtU5p5pvcq9h9b44nRSikRzNrKzsUfLoat',
     '69LjZU': '69LjZUUzxj3Cb3Fxeo1X4QpYEQTboApkhXTysPpbpump',
     HODL: 'DKtofLM6bhb54GQy5YFSWQjQmGiZqAkjzkQJ1LTopump',
+    TripleT: 'J8PSdNP3QewKq2Z1JJJFDMaqF7KcaiJhR7gbr5KZpump',
+    SID: '5w3wVdJaESaJKyLmStM6Hv9UyUkmZ1b9DLQquAqqpump',
+    OTC: 'MukLDtJ8Cx9DxLbeyLRSWPSposTMWuwHANbuaudpump',
 };
-function renderTokenLink(symbol, poolAddress, tokenAddress) {
-    const sym = (symbol || '').trim();
+function fmtPx(px) {
+    const n = Number(px ?? 0);
+    if (!Number.isFinite(n) || n <= 0)
+        return '—';
+    if (n >= 1)
+        return `$${n.toFixed(4)}`;
+    if (n >= 0.01)
+        return `$${n.toFixed(6)}`;
+    return `$${n.toFixed(7)}`;
+}
+function renderTokenLink(meta) {
+    const sym = (meta.symbol || '').trim();
     if (!sym || sym === '-')
         return '<b>-</b>';
-    const target = (poolAddress || tokenAddress || KNOWN_TOKEN_TARGETS[sym] || '').trim();
+    const target = (meta.poolAddress || meta.tokenAddress || KNOWN_TOKEN_TARGETS[sym] || '').trim();
     const href = target
         ? `https://dexscreener.com/solana/${encodeURIComponent(target)}`
         : `https://dexscreener.com/solana?q=${encodeURIComponent(sym)}`;
-    return `<a class="token-link" href="${escapeHtml(href)}" target="_blank" rel="noopener noreferrer" title="View ${escapeHtml(sym)} market ticker on DexScreener"><b>${escapeHtml(sym)}</b><span class="token-link-arrow">↗</span></a>`;
+    const entryStr = meta.entryPx && meta.entryPx > 0 ? String(meta.entryPx) : '';
+    const curStr = meta.currentPx && meta.currentPx > 0 ? String(meta.currentPx) : '';
+    const tpStr = meta.tpPx && meta.tpPx > 0 ? String(meta.tpPx) : '';
+    const slStr = meta.slPx && meta.slPx > 0 ? String(meta.slPx) : '';
+    const titleHint = entryStr
+        ? `Click to view ${sym} chart with Entry @ ${fmtPx(entryStr)}`
+        : `Click to view ${sym} market ticker`;
+    return `<a class="token-link" href="${escapeHtml(href)}" target="_blank" rel="noopener noreferrer" title="${escapeHtml(titleHint)}" data-sym="${escapeHtml(sym)}" data-pool="${escapeHtml(meta.poolAddress || '')}" data-token="${escapeHtml(meta.tokenAddress || KNOWN_TOKEN_TARGETS[sym] || '')}" data-entry="${escapeHtml(entryStr)}" data-cur="${escapeHtml(curStr)}" data-tp="${escapeHtml(tpStr)}" data-sl="${escapeHtml(slStr)}" data-ts="${escapeHtml(meta.timestamp || '')}" onclick="if(!event.metaKey&&!event.ctrlKey){event.preventDefault();openTickerModal(this.dataset);}"><b>${escapeHtml(sym)}</b><span class="token-link-arrow">↗</span></a>`;
+}
+function renderEntryBarrierSvg(entryPx, curPx, tpPx, slPx, candles, entryEpochSec) {
+    const w = 960;
+    const h = 210;
+    const padL = 78;
+    const padR = 148;
+    const padT = 18;
+    const padB = 26;
+    const plotW = w - padL - padR;
+    const plotH = h - padT - padB;
+    const prices = [];
+    if (entryPx > 0)
+        prices.push(entryPx);
+    if (curPx > 0)
+        prices.push(curPx);
+    if (tpPx > 0)
+        prices.push(tpPx);
+    if (slPx > 0)
+        prices.push(slPx);
+    for (const c of candles) {
+        if (c[2] > 0)
+            prices.push(c[2]);
+        if (c[3] > 0)
+            prices.push(c[3]);
+    }
+    if (!prices.length) {
+        return '<div style="color:#a1a1aa;padding:80px 0;text-align:center;">No price levels available</div>';
+    }
+    const minP = Math.min(...prices);
+    const maxP = Math.max(...prices);
+    const span = Math.max((maxP - minP) * 1.24, (entryPx || minP) * 0.04, 1e-9);
+    const midP = (minP + maxP) * 0.5;
+    const lo = Math.max(0, midP - span * 0.5);
+    const hi = midP + span * 0.5;
+    const toY = (p) => padT + plotH - ((p - lo) / Math.max(hi - lo, 1e-12)) * plotH;
+    let pathHtml = '';
+    let entryMarkerHtml = '';
+    if (candles.length >= 2) {
+        const xStep = plotW / (candles.length - 1);
+        const pts = candles.map((c, i) => `${(padL + i * xStep).toFixed(1)},${toY(c[4]).toFixed(1)}`);
+        pathHtml = `<polyline fill="none" stroke="#a1a1aa" stroke-width="2" points="${pts.join(' ')}" />`;
+        if (entryEpochSec > 0) {
+            let bestIdx = -1;
+            let bestDiff = Infinity;
+            candles.forEach((c, idx) => {
+                const d = Math.abs(c[0] - entryEpochSec);
+                if (d < bestDiff) {
+                    bestDiff = d;
+                    bestIdx = idx;
+                }
+            });
+            if (bestIdx >= 0 && bestDiff <= 7200) {
+                const ex = padL + bestIdx * xStep;
+                const ey = entryPx > 0 ? toY(entryPx) : toY(candles[bestIdx][4]);
+                entryMarkerHtml = `
+          <line x1="${ex.toFixed(1)}" y1="${padT}" x2="${ex.toFixed(1)}" y2="${padT + plotH}" stroke="#3b82f6" stroke-width="1.2" stroke-dasharray="3,3" />
+          <circle cx="${ex.toFixed(1)}" cy="${ey.toFixed(1)}" r="5" fill="#3b82f6" stroke="#09090b" stroke-width="2" />
+          <text x="${Math.min(w - padR - 50, Math.max(padL + 4, ex - 28)).toFixed(1)}" y="${(padT + 11).toFixed(1)}" fill="#60a5fa" font-size="10" font-family="JetBrains Mono, monospace">ENTRY FILL</text>`;
+            }
+        }
+    }
+    else if (entryPx > 0 && curPx > 0) {
+        const y0 = toY(entryPx);
+        const y1 = toY(curPx);
+        const col = curPx >= entryPx ? '#22c55e' : '#ef4444';
+        pathHtml = `
+      <line x1="${padL + 60}" y1="${y0.toFixed(1)}" x2="${padL + plotW - 60}" y2="${y1.toFixed(1)}" stroke="${col}" stroke-width="2.5" />
+      <circle cx="${padL + 60}" cy="${y0.toFixed(1)}" r="5" fill="#3b82f6" />
+      <circle cx="${padL + plotW - 60}" cy="${y1.toFixed(1)}" r="5" fill="${col}" />`;
+    }
+    const drawLevel = (px, label, color, dash) => {
+        if (!(px > 0))
+            return '';
+        const y = toY(px);
+        return `
+      <line x1="${padL}" y1="${y.toFixed(1)}" x2="${w - padR}" y2="${y.toFixed(1)}" stroke="${color}" stroke-width="1.5" stroke-dasharray="${dash}" />
+      <text x="${w - padR + 6}" y="${(y + 4).toFixed(1)}" fill="${color}" font-size="11" font-family="JetBrains Mono, monospace" font-weight="600">${escapeHtml(label)} ${escapeHtml(fmtPx(px))}</text>`;
+    };
+    return `<svg viewBox="0 0 ${w} ${h}" width="100%" height="100%">
+    <rect x="${padL}" y="${padT}" width="${plotW}" height="${plotH}" fill="rgba(255,255,255,0.015)" rx="4" />
+    ${drawLevel(tpPx, 'WAVE TP', '#22c55e', '5,4')}
+    ${drawLevel(entryPx, 'ENTRY', '#3b82f6', '6,3')}
+    ${drawLevel(curPx, 'MARK', '#e4e4e7', '2,3')}
+    ${drawLevel(slPx, 'STOP', '#ef4444', '5,4')}
+    ${pathHtml}
+    ${entryMarkerHtml}
+  </svg>`;
+}
+async function openTickerModal(dataset) {
+    const modal = document.getElementById('ticker-modal');
+    if (!modal)
+        return;
+    const sym = dataset.sym || 'TOKEN';
+    let pool = dataset.pool || '';
+    let token = dataset.token || KNOWN_TOKEN_TARGETS[sym] || '';
+    const entryPx = Number(dataset.entry || 0);
+    let curPx = Number(dataset.cur || 0);
+    const tpPx = Number(dataset.tp || (entryPx > 0 ? entryPx * 1.085 : 0));
+    const slPx = Number(dataset.sl || (entryPx > 0 ? entryPx * 0.962 : 0));
+    const ts = dataset.ts || '';
+    const entryEpoch = ts ? Date.parse(ts) / 1000 : 0;
+    setText('modal-sym-title', `${sym} / SOL`);
+    setText('modal-entry-pill', `Entry: ${fmtPx(entryPx)}`);
+    setText('modal-cur-pill', `Mark: ${fmtPx(curPx || entryPx)}`);
+    setText('modal-tp-pill', `Wave TP: ${fmtPx(tpPx)}`);
+    setText('modal-sl-pill', `Stop: ${fmtPx(slPx)}`);
+    setText('modal-entry-time', ts ? `Entered ${ts.replace('T', ' ').replace('Z', ' UTC')}` : '');
+    const chartBox = document.getElementById('modal-entry-chart');
+    if (chartBox) {
+        chartBox.innerHTML = renderEntryBarrierSvg(entryPx, curPx, tpPx, slPx, [], entryEpoch);
+    }
+    const target = pool || token;
+    const extLink = document.getElementById('modal-dex-ext');
+    if (extLink) {
+        extLink.href = target
+            ? `https://dexscreener.com/solana/${encodeURIComponent(target)}`
+            : `https://dexscreener.com/solana?q=${encodeURIComponent(sym)}`;
+    }
+    const iframe = document.getElementById('modal-dex-iframe');
+    if (iframe && target) {
+        iframe.src = `https://dexscreener.com/solana/${encodeURIComponent(target)}?embed=1&theme=dark&trades=0&info=0`;
+    }
+    modal.classList.add('open');
+    try {
+        if (!pool && (token || sym)) {
+            const q = token || sym;
+            const dsRes = await fetch(`https://api.dexscreener.com/latest/dex/search?q=${encodeURIComponent(q)}`);
+            if (dsRes.ok) {
+                const dsJson = (await dsRes.json());
+                const pair = (dsJson.pairs || []).find((p) => p.chainId === 'solana' &&
+                    ((token && p.baseToken?.address === token) ||
+                        p.baseToken?.symbol?.toUpperCase() === sym.toUpperCase()));
+                if (pair?.pairAddress) {
+                    pool = pair.pairAddress;
+                    if (!curPx && pair.priceUsd)
+                        curPx = Number(pair.priceUsd);
+                    setText('modal-cur-pill', `Mark: ${fmtPx(curPx || entryPx)}`);
+                    if (extLink) {
+                        extLink.href = `https://dexscreener.com/solana/${encodeURIComponent(pool)}`;
+                    }
+                    if (iframe && !target) {
+                        iframe.src = `https://dexscreener.com/solana/${encodeURIComponent(pool)}?embed=1&theme=dark&trades=0&info=0`;
+                    }
+                }
+            }
+        }
+        if (pool && chartBox) {
+            const ohlcRes = await fetch(`https://api.geckoterminal.com/api/v2/networks/solana/pools/${encodeURIComponent(pool)}/ohlcv/minute?aggregate=5&limit=60`);
+            if (ohlcRes.ok) {
+                const ohlcJson = (await ohlcRes.json());
+                const rawList = ohlcJson.data?.attributes?.ohlcv_list || [];
+                const candles = rawList.slice().reverse();
+                if (candles.length >= 2) {
+                    if (!curPx)
+                        curPx = candles[candles.length - 1][4];
+                    setText('modal-cur-pill', `Mark: ${fmtPx(curPx || entryPx)}`);
+                    chartBox.innerHTML = renderEntryBarrierSvg(entryPx, curPx, tpPx, slPx, candles, entryEpoch);
+                }
+            }
+        }
+    }
+    catch {
+        // keep static barrier chart on network error
+    }
+}
+function closeTickerModal() {
+    const modal = document.getElementById('ticker-modal');
+    if (modal)
+        modal.classList.remove('open');
+    const iframe = document.getElementById('modal-dex-iframe');
+    if (iframe)
+        iframe.src = 'about:blank';
 }
 function renderHftPositions(hfts) {
     return hfts.length
@@ -57,7 +249,16 @@ function renderHftPositions(hfts) {
             const impClass = imp >= 80 ? 'badge-green' : 'badge-blue';
             const gain = Number(h.gain_pct || 0);
             const peak = Number(h.peak_gain_pct || 0);
-            const symHtml = renderTokenLink(h.symbol || h.coin, h.pool_address, h.token_address);
+            const symHtml = renderTokenLink({
+                symbol: h.symbol || h.coin,
+                poolAddress: h.pool_address,
+                tokenAddress: h.token_address,
+                entryPx: h.entry_px_usd,
+                currentPx: h.current_px_usd,
+                tpPx: h.target_wave_tp_px_usd,
+                slPx: h.stop_loss_px_usd,
+                timestamp: h.opened_at,
+            });
             return `<tr>
       <td class="mono">${symHtml}</td>
       <td class="mono">${fmtUsd(h.remaining_cost_usd)}</td>
@@ -152,7 +353,25 @@ export function applySnapshot(d) {
         0).toFixed(1);
     setText('kpi-sweep-eq', `${eps.toFixed(1)} ticks/s`);
     setText('kpi-spot-sub', `Rust: ${procUs} µs · RTT: ${rttMs} ms`);
-    const allTrades = (d.trade_log || []).slice().reverse();
+    const chronologicalTrades = d.trade_log || [];
+    const lastBuyBySym = new Map();
+    const enrichedTrades = chronologicalTrades.map((t) => {
+        const sym = t.symbol || t.coin || '';
+        if (isHftEntry(t.action) && sym) {
+            lastBuyBySym.set(sym, t);
+            return t;
+        }
+        const priorBuy = sym ? lastBuyBySym.get(sym) : undefined;
+        if (!priorBuy)
+            return t;
+        return {
+            ...t,
+            entry_px_usd: t.entry_px_usd ?? priorBuy.entry_px_usd,
+            pool_address: t.pool_address ?? priorBuy.pool_address,
+            token_address: t.token_address ?? priorBuy.token_address,
+        };
+    });
+    const allTrades = enrichedTrades.slice().reverse();
     setText('tab-hft-cnt', String(hfts.length));
     setText('tab-trade-cnt', String(allTrades.length));
     const chartSnapshot = JSON.stringify(d.equity_history || []);
@@ -189,13 +408,20 @@ export function applySnapshot(d) {
                         : 'neg';
                 const fp = t.fee_paid_usd != null ? '-' + fmtUsd(t.fee_paid_usd) : '-';
                 const asset = t.symbol || t.coin || '-';
-                const assetHtml = renderTokenLink(asset, t.pool_address, t.token_address);
+                const assetHtml = renderTokenLink({
+                    symbol: asset,
+                    poolAddress: t.pool_address,
+                    tokenAddress: t.token_address,
+                    entryPx: t.entry_px_usd,
+                    timestamp: t.timestamp,
+                });
                 const holdStr = t.hold_seconds != null ? fmtDuration(Number(t.hold_seconds)) : isBuy ? 'Entry' : '—';
+                const entryRef = !isBuy && t.entry_px_usd != null ? `Entry: $${escapeHtml(t.entry_px_usd)} · ` : '';
                 const detailStr = (t.reason ? escapeHtml(t.reason) : '') ||
                     (isBuy
                         ? `${fmtUsd(t.bullet_usd || 0)} @ $${escapeHtml(t.entry_px_usd || '-')} (Score ${escapeHtml(t.impulse_score ?? '-')})`
                         : t.proceeds_usd != null
-                            ? `Proceeds: ${fmtUsd(t.proceeds_usd)}`
+                            ? `${entryRef}Proceeds: ${fmtUsd(t.proceeds_usd)}`
                             : '');
                 return `<tr>
       <td class="mono">${escapeHtml((t.timestamp || '').replace('T', ' ').replace('Z', ''))}</td>
@@ -343,6 +569,8 @@ function initDashboard() {
         window.setChartRange = setChartRange;
         window.logout = logout;
         window.doLogin = doLogin;
+        window.openTickerModal = openTickerModal;
+        window.closeTickerModal = closeTickerModal;
     }
     if (typeof document !== 'undefined' && document.getElementById('chart-box')) {
         bindChartEvents();
