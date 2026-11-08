@@ -112,11 +112,11 @@ export function renderChart(fullHist: EquityPoint[]): void {
   }));
 
   const w = Math.max(box.clientWidth || 920, 320);
-  const h = 250;
-  const padL = 68;
-  const padR = 68;
-  const padT = 18;
-  const padB = 30;
+  const h = 270;
+  const padL = 82;
+  const padR = 82;
+  const padT = 20;
+  const padB = 34;
   const plotW = Math.max(w - padL - padR, 100);
   const plotH = h - padT - padB;
   const bottomY = padT + plotH;
@@ -160,8 +160,8 @@ export function renderChart(fullHist: EquityPoint[]): void {
     const lbl = fmtUsd(gVal);
     gridSvg += `
       <line x1="${padL}" y1="${gy}" x2="${w - padR}" y2="${gy}" stroke="#27272a" stroke-width="1" stroke-dasharray="3 3" />
-      <text x="${padL - 8}" y="${Number(gy) + 3.5}" text-anchor="end" fill="#71717a" font-size="10.5" font-family="JetBrains Mono, monospace">${escapeHtml(lbl)}</text>
-      <text x="${w - padR + 8}" y="${Number(gy) + 3.5}" text-anchor="start" fill="#71717a" font-size="10.5" font-family="JetBrains Mono, monospace">${escapeHtml(lbl)}</text>
+      <text x="${padL - 10}" y="${Number(gy) + 4}" text-anchor="end" fill="#a1a1aa" font-size="11" letter-spacing="0.2" font-family="JetBrains Mono, monospace">${escapeHtml(lbl)}</text>
+      <text x="${w - padR + 10}" y="${Number(gy) + 4}" text-anchor="start" fill="#a1a1aa" font-size="11" letter-spacing="0.2" font-family="JetBrains Mono, monospace">${escapeHtml(lbl)}</text>
     `;
   }
 

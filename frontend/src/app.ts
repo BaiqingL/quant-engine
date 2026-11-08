@@ -101,12 +101,12 @@ function renderEntryBarrierSvg(
   candles: Array<[number, number, number, number, number]>,
   entryEpochSec: number
 ): string {
-  const w = 960;
-  const h = 210;
-  const padL = 78;
-  const padR = 148;
-  const padT = 18;
-  const padB = 26;
+  const w = 1020;
+  const h = 260;
+  const padL = 86;
+  const padR = 195;
+  const padT = 24;
+  const padB = 30;
   const plotW = w - padL - padR;
   const plotH = h - padT - padB;
 
@@ -120,11 +120,11 @@ function renderEntryBarrierSvg(
     if (c[3] > 0) prices.push(c[3]);
   }
   if (!prices.length) {
-    return '<div style="color:#a1a1aa;padding:80px 0;text-align:center;">No price levels available</div>';
+    return '<div style="color:#a1a1aa;padding:95px 0;text-align:center;">No price levels available</div>';
   }
   const minP = Math.min(...prices);
   const maxP = Math.max(...prices);
-  const span = Math.max((maxP - minP) * 1.24, (entryPx || minP) * 0.04, 1e-9);
+  const span = Math.max((maxP - minP) * 1.32, (entryPx || minP) * 0.045, 1e-9);
   const midP = (minP + maxP) * 0.5;
   const lo = Math.max(0, midP - span * 0.5);
   const hi = midP + span * 0.5;
@@ -152,7 +152,7 @@ function renderEntryBarrierSvg(
         entryMarkerHtml = `
           <line x1="${ex.toFixed(1)}" y1="${padT}" x2="${ex.toFixed(1)}" y2="${padT + plotH}" stroke="#3b82f6" stroke-width="1.2" stroke-dasharray="3,3" />
           <circle cx="${ex.toFixed(1)}" cy="${ey.toFixed(1)}" r="5" fill="#3b82f6" stroke="#09090b" stroke-width="2" />
-          <text x="${Math.min(w - padR - 50, Math.max(padL + 4, ex - 28)).toFixed(1)}" y="${(padT + 11).toFixed(1)}" fill="#60a5fa" font-size="10" font-family="JetBrains Mono, monospace">ENTRY FILL</text>`;
+          <text x="${Math.min(w - padR - 64, Math.max(padL + 6, ex - 32)).toFixed(1)}" y="${(padT - 6).toFixed(1)}" fill="#60a5fa" font-size="11" font-family="JetBrains Mono, monospace" font-weight="600">ENTRY FILL</text>`;
       }
     }
   } else if (entryPx > 0 && curPx > 0) {
@@ -165,20 +165,42 @@ function renderEntryBarrierSvg(
       <circle cx="${padL + plotW - 60}" cy="${y1.toFixed(1)}" r="5" fill="${col}" />`;
   }
 
-  const drawLevel = (px: number, label: string, color: string, dash: string): string => {
-    if (!(px > 0)) return '';
-    const y = toY(px);
-    return `
-      <line x1="${padL}" y1="${y.toFixed(1)}" x2="${w - padR}" y2="${y.toFixed(1)}" stroke="${color}" stroke-width="1.5" stroke-dasharray="${dash}" />
-      <text x="${w - padR + 6}" y="${(y + 4).toFixed(1)}" fill="${color}" font-size="11" font-family="JetBrains Mono, monospace" font-weight="600">${escapeHtml(label)} ${escapeHtml(fmtPx(px))}</text>`;
-  };
+  // De-collide right-hand barrier labels so closely spaced levels never overlap
+  const rawLevels = [
+    { px: tpPx, label: 'WAVE TP', color: '#22c55e', dash: '5,4' },
+    { px: entryPx, label: 'ENTRY', color: '#60a5fa', dash: '6,3' },
+    { px: curPx, label: 'MARK', color: '#fafafa', dash: '2,3' },
+    { px: slPx, label: 'STOP', color: '#f43f5e', dash: '5,4' },
+  ]
+    .filter((l) => l.px > 0)
+    .map((l) => ({ ...l, lineY: toY(l.px), labelY: toY(l.px) }))
+    .sort((a, b) => a.lineY - b.lineY);
+
+  const minGap = 20;
+  for (let i = 1; i < rawLevels.length; i++) {
+    if (rawLevels[i].labelY - rawLevels[i - 1].labelY < minGap) {
+      rawLevels[i].labelY = rawLevels[i - 1].labelY + minGap;
+    }
+  }
+  if (rawLevels.length > 0 && rawLevels[rawLevels.length - 1].labelY > h - 10) {
+    const overflow = rawLevels[rawLevels.length - 1].labelY - (h - 10);
+    for (let i = 0; i < rawLevels.length; i++) {
+      rawLevels[i].labelY = Math.max(14 + i * minGap, rawLevels[i].labelY - overflow);
+    }
+  }
+
+  const levelsSvg = rawLevels
+    .map(
+      (l) => `
+      <line x1="${padL}" y1="${l.lineY.toFixed(1)}" x2="${w - padR}" y2="${l.lineY.toFixed(1)}" stroke="${l.color}" stroke-width="1.5" stroke-dasharray="${l.dash}" />
+      <polyline fill="none" stroke="${l.color}" stroke-width="1" opacity="0.65" points="${w - padR},${l.lineY.toFixed(1)} ${w - padR + 8},${l.labelY.toFixed(1)} ${w - padR + 13},${l.labelY.toFixed(1)}" />
+      <text x="${w - padR + 16}" y="${(l.labelY + 4).toFixed(1)}" fill="${l.color}" font-size="11.5" letter-spacing="0.2" font-family="JetBrains Mono, monospace" font-weight="600">${escapeHtml(l.label)} ${escapeHtml(fmtPx(l.px))}</text>`
+    )
+    .join('');
 
   return `<svg viewBox="0 0 ${w} ${h}" width="100%" height="100%">
     <rect x="${padL}" y="${padT}" width="${plotW}" height="${plotH}" fill="rgba(255,255,255,0.015)" rx="4" />
-    ${drawLevel(tpPx, 'WAVE TP', '#22c55e', '5,4')}
-    ${drawLevel(entryPx, 'ENTRY', '#3b82f6', '6,3')}
-    ${drawLevel(curPx, 'MARK', '#e4e4e7', '2,3')}
-    ${drawLevel(slPx, 'STOP', '#ef4444', '5,4')}
+    ${levelsSvg}
     ${pathHtml}
     ${entryMarkerHtml}
   </svg>`;
@@ -316,14 +338,14 @@ function renderHftPositions(hfts: HftPosition[]): string {
           return `<tr>
       <td class="mono">${symHtml}</td>
       <td class="mono">${fmtUsd(h.remaining_cost_usd)}</td>
-      <td class="mono">$${escapeHtml(h.entry_px_usd)}</td>
-      <td class="mono">$${escapeHtml(h.current_px_usd)}</td>
-      <td class="mono pos">$${escapeHtml(h.target_wave_tp_px_usd)}</td>
-      <td class="mono neg">$${escapeHtml(h.stop_loss_px_usd)}</td>
+      <td class="mono" title="$${escapeHtml(h.entry_px_usd)}">${escapeHtml(fmtPx(h.entry_px_usd))}</td>
+      <td class="mono" title="$${escapeHtml(h.current_px_usd)}">${escapeHtml(fmtPx(h.current_px_usd))}</td>
+      <td class="mono pos" title="$${escapeHtml(h.target_wave_tp_px_usd)}">${escapeHtml(fmtPx(h.target_wave_tp_px_usd))}</td>
+      <td class="mono neg" title="$${escapeHtml(h.stop_loss_px_usd)}">${escapeHtml(fmtPx(h.stop_loss_px_usd))}</td>
       <td class="mono ${gain >= 0 ? 'pos' : 'neg'}">${gain >= 0 ? '+' : ''}${escapeHtml(h.gain_pct)}% <span style="color:var(--muted);">(${peak >= 0 ? '+' : ''}${escapeHtml(h.peak_gain_pct)}%)</span></td>
       <td class="mono">${fmtDuration(holdSec)}</td>
       <td><span class="badge ${impClass} mono">${imp.toFixed(1)}</span></td>
-      <td class="mono ${up >= 0 ? 'pos' : 'neg'}\"><b>${fmtUsd(up, true)}</b></td>
+      <td class="mono ${up >= 0 ? 'pos' : 'neg'}"><b>${fmtUsd(up, true)}</b></td>
     </tr>`;
         })
         .join('')
@@ -496,11 +518,11 @@ export function applySnapshot(d: PortfolioSummary): void {
             const holdStr =
               t.hold_seconds != null ? fmtDuration(Number(t.hold_seconds)) : isBuy ? 'Entry' : '—';
             const entryRef =
-              !isBuy && t.entry_px_usd != null ? `Entry: $${escapeHtml(t.entry_px_usd)} · ` : '';
+              !isBuy && t.entry_px_usd != null ? `Entry: ${escapeHtml(fmtPx(t.entry_px_usd))} · ` : '';
             const detailStr =
               (t.reason ? escapeHtml(t.reason) : '') ||
               (isBuy
-                ? `${fmtUsd(t.bullet_usd || 0)} @ $${escapeHtml(t.entry_px_usd || '-')} (Score ${escapeHtml(t.impulse_score ?? '-')})`
+                ? `${fmtUsd(t.bullet_usd || 0)} @ ${escapeHtml(fmtPx(t.entry_px_usd))} (Score ${escapeHtml(t.impulse_score ?? '-')})`
                 : t.proceeds_usd != null
                   ? `${entryRef}Proceeds: ${fmtUsd(t.proceeds_usd)}`
                   : '');
