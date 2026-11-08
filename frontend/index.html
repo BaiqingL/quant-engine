@@ -377,30 +377,6 @@
     overflow: hidden;
     position: relative;
   }
-  .embed-hud {
-    position: absolute;
-    top: 12px;
-    left: 16px;
-    z-index: 15;
-    pointer-events: none;
-    background: rgba(9, 9, 11, 0.88);
-    backdrop-filter: blur(8px);
-    border: 1px solid rgba(255, 255, 255, 0.12);
-    border-radius: 8px;
-    padding: 8px 12px;
-    display: flex;
-    flex-direction: column;
-    gap: 5px;
-    max-width: calc(100% - 260px);
-    box-shadow: 0 10px 25px -5px rgba(0, 0, 0, 0.75);
-  }
-  .embed-hud-row {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    font-size: 11.5px;
-    flex-wrap: wrap;
-  }
   .section-title {
     font-size: 14px;
     font-weight: 600;
@@ -585,10 +561,7 @@
         </div>
       </div>
       <div class="modal-body">
-        <div class="entry-chart-box">
-          <div class="embed-hud mono" id="modal-embed-hud"></div>
-          <div id="modal-entry-chart" style="width:100%;height:100%;"></div>
-        </div>
+        <div class="entry-chart-box" id="modal-entry-chart"></div>
       </div>
     </div>
   </div>

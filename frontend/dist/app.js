@@ -149,7 +149,7 @@ function renderEntryBarrierSvg(entryPx, curPx, tpPx, slPx, candles, markers) {
     const h = 500;
     const padL = 18;
     const padR = 235;
-    const padT = 82;
+    const padT = 26;
     const padB = 36;
     const plotW = w - padL - padR;
     const plotH = h - padT - padB;
@@ -326,25 +326,6 @@ function renderEntryBarrierSvg(entryPx, curPx, tpPx, slPx, candles, markers) {
     ${xAxisHtml}
   </svg>`;
 }
-function renderEmbedHud(sym, entryPx, curPx, tpPx, slPx, markers) {
-    const hud = document.getElementById('modal-embed-hud');
-    if (!hud)
-        return;
-    const rows = markers.map((m) => `<div class="embed-hud-row">
-      <span style="color:${m.color};font-weight:600;">${m.isBuy ? '🟢' : '🎯'} ${escapeHtml(m.label)}</span>
-      <span style="color:var(--muted);">(${escapeHtml(m.subLabel)})</span>
-    </div>`);
-    rows.push(`<div class="embed-hud-row" style="border-top:1px solid rgba(255,255,255,0.1);padding-top:4px;margin-top:2px;">
-      <span style="color:#60a5fa;">Buy In: <b>${escapeHtml(fmtPx(entryPx))}</b></span>
-      <span>·</span>
-      <span style="color:#10b981;">Sell TP: <b>${escapeHtml(fmtPx(tpPx))}</b></span>
-      <span>·</span>
-      <span style="color:#f43f5e;">Stop Sell: <b>${escapeHtml(fmtPx(slPx))}</b></span>
-      <span>·</span>
-      <span style="color:#fafafa;">Mark: <b>${escapeHtml(fmtPx(curPx || entryPx))}</b></span>
-    </div>`);
-    hud.innerHTML = `<div style="font-size:11px;color:var(--muted);font-weight:600;margin-bottom:2px;">${escapeHtml(sym)} EXECUTION LEVELS ON CHART</div>${rows.join('')}`;
-}
 let activeModalDataset = null;
 let activeModalTimeframe = '5m';
 function setModalTimeframe(tf, btn) {
@@ -383,7 +364,6 @@ async function openTickerModal(dataset) {
     setText('modal-cur-pill', `Sell / Mark: ${fmtPx(curPx || entryPx)}`);
     setText('modal-tp-pill', `Sell Target (TP): ${fmtPx(tpPx)}`);
     setText('modal-sl-pill', `Stop-Loss Sell: ${fmtPx(slPx)}`);
-    renderEmbedHud(sym, entryPx, curPx, tpPx, slPx, markers);
     const chartBox = document.getElementById('modal-entry-chart');
     if (chartBox) {
         chartBox.innerHTML = renderEntryBarrierSvg(entryPx, curPx, tpPx, slPx, [], markers);
@@ -410,7 +390,6 @@ async function openTickerModal(dataset) {
                     if (!curPx && pair.priceUsd)
                         curPx = Number(pair.priceUsd);
                     setText('modal-cur-pill', `Sell / Mark: ${fmtPx(curPx || entryPx)}`);
-                    renderEmbedHud(sym, entryPx, curPx, tpPx, slPx, markers);
                     if (extLink) {
                         extLink.href = `https://dexscreener.com/solana/${encodeURIComponent(pool)}`;
                     }
@@ -434,7 +413,6 @@ async function openTickerModal(dataset) {
                     if (!curPx)
                         curPx = candles[candles.length - 1][4];
                     setText('modal-cur-pill', `Sell / Mark: ${fmtPx(curPx || entryPx)}`);
-                    renderEmbedHud(sym, entryPx, curPx, tpPx, slPx, markers);
                     chartBox.innerHTML = renderEntryBarrierSvg(entryPx, curPx, tpPx, slPx, candles, markers);
                 }
             }
