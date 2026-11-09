@@ -24,6 +24,7 @@ const STATE_FIELDS: &[&str] = &[
     "cross_chain_sensor",
     "ws_stream_telemetry",
     "execution_blocked_reason",
+    "persistence_error",
 ];
 
 const BALANCE_FIELDS: &[&str] = &[
@@ -559,6 +560,10 @@ pub struct PortfolioState {
     pub ws_stream_telemetry: WsStreamTelemetry,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub execution_blocked_reason: Option<String>,
+    /// A valid in-memory ledger awaits confirmed publication. New financial
+    /// decisions remain blocked until retry succeeds; no balances are reset.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub persistence_error: Option<String>,
 }
 
 impl Default for PortfolioState {
@@ -580,6 +585,7 @@ impl Default for PortfolioState {
             cross_chain_sensor: CrossChainSensor::default(),
             ws_stream_telemetry: WsStreamTelemetry::default(),
             execution_blocked_reason: None,
+            persistence_error: None,
         }
     }
 }
@@ -716,6 +722,8 @@ pub struct PortfolioSummary {
     pub trade_log: Vec<TradeEvent>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub execution_blocked_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub persistence_error: Option<String>,
 }
 
 fn is_nonempty_json_value(v: &Value) -> bool {

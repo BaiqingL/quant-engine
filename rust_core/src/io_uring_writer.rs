@@ -344,9 +344,31 @@ pub fn write_path_atomic(path: impl AsRef<Path>, data: &[u8]) -> Result<u64, i64
 /// Publish one snapshot to explicit disk and mirror paths. Each rename is atomic;
 /// the two files are not a cross-filesystem transaction. Time includes both writes.
 pub fn write_state_pair_atomic(path: &Path, mirror: &Path, data: &[u8]) -> Result<u64, String> {
+    write_state_pair_atomic_detailed(path, mirror, data).map_err(|error| error.message)
+}
+
+#[derive(Debug)]
+pub struct StatePublicationError {
+    /// True only after the primary write, rename and parent-directory sync all
+    /// succeeded. False does not assert that a failed rename/sync left no file.
+    pub primary_published: bool,
+    pub message: String,
+}
+
+pub fn write_state_pair_atomic_detailed(
+    path: &Path,
+    mirror: &Path,
+    data: &[u8],
+) -> Result<u64, StatePublicationError> {
     let start = Instant::now();
-    write_single_file_atomic(path, data).map_err(|e| e.to_string())?;
-    write_single_file_atomic(mirror, data).map_err(|e| e.to_string())?;
+    write_single_file_atomic(path, data).map_err(|error| StatePublicationError {
+        primary_published: false,
+        message: format!("Primary portfolio durability is unconfirmed: {error}"),
+    })?;
+    write_single_file_atomic(mirror, data).map_err(|error| StatePublicationError {
+        primary_published: true,
+        message: format!("Primary portfolio is durable; mirror publication failed: {error}"),
+    })?;
     let ns = start.elapsed().as_nanos().min(u64::MAX as u128).max(1) as u64;
     GLOBAL_TICK_TELEMETRY.record_io_uring_flush_ns(ns);
     Ok(ns)
@@ -373,8 +395,24 @@ mod tests {
         std::fs::create_dir_all(&root).unwrap();
         let disk = root.join("state.json");
         let mirror = root.join("missing/mirror.json");
-        assert!(write_state_pair_atomic(&disk, &mirror, b"{} replacement").is_err());
+        let error =
+            write_state_pair_atomic_detailed(&disk, &mirror, b"{} replacement").unwrap_err();
+        assert!(error.primary_published);
+        assert!(error.message.contains("mirror publication failed"));
         assert_eq!(std::fs::read(&disk).unwrap(), b"{} replacement");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn primary_failure_does_not_claim_confirmed_durability_or_write_mirror() {
+        let root = std::env::temp_dir().join(format!("primary-error-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let mirror = root.join("mirror.json");
+        let error = write_state_pair_atomic_detailed(&root, &mirror, b"snapshot").unwrap_err();
+        assert!(!error.primary_published);
+        assert!(error.message.contains("durability is unconfirmed"));
+        assert!(!mirror.exists());
         std::fs::remove_dir_all(root).unwrap();
     }
 

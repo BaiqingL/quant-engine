@@ -229,7 +229,9 @@ impl Default for TelegramNotifier {
 }
 
 pub struct HftExecutionEngine {
+    decision_lock: Mutex<()>,
     publication_lock: Mutex<()>,
+    pending_notifications: Mutex<Vec<TradeEvent>>,
     last_valid_state: RwLock<PortfolioState>,
     pub state_path: PathBuf,
     pub equity_history_path: PathBuf,
@@ -275,7 +277,9 @@ impl HftExecutionEngine {
         let equity_history = Self::load_equity_history(&equity_history_path);
 
         let engine = Self {
+            decision_lock: Mutex::new(()),
             publication_lock: Mutex::new(()),
+            pending_notifications: Mutex::new(Vec::new()),
             last_valid_state: RwLock::new(state.clone()),
             state_path,
             equity_history_path,
@@ -521,6 +525,33 @@ impl HftExecutionEngine {
     /// Kamino/JitoSOL yield sweep & profit ratchet. Timing excludes lock acquisition,
     /// timestamps, notifications, serialization, network and persistence.
     pub fn sync_portfolio_on_tick(&self, now_epoch: f64) -> TickSyncOutcome {
+        // Serialize financial decisions through publication. Otherwise a second
+        // tick can trade after the first releases state but before its I/O fails.
+        let _decision = self.decision_lock.lock().expect("decision lock poisoned");
+        let publication_pending = self
+            .state
+            .read()
+            .expect("state lock poisoned")
+            .persistence_error
+            .is_some();
+        if publication_pending {
+            // Publication acquires publication -> state. Retry before taking any
+            // decision-loop state/tape locks, and resume trading on a later tick.
+            let flush_ns = match self.save_state() {
+                Ok(flush_ns) => {
+                    self.maybe_record_equity_point(now_epoch);
+                    flush_ns
+                }
+                Err(error) => {
+                    eprintln!("portfolio retry failed: {error}");
+                    0
+                }
+            };
+            return TickSyncOutcome {
+                flush_ns,
+                ..Default::default()
+            };
+        }
         let mut state = self.state.write().expect("state lock poisoned");
         let tape = self.live_tape.read().expect("tape lock poisoned");
         let candidates = self.candidates.read().expect("candidates lock poisoned");
@@ -1122,26 +1153,38 @@ impl HftExecutionEngine {
                 pos.opened_at = now_iso.clone();
             }
         }
+        let mut notifications = Vec::with_capacity(pending_events.len());
         for mut ev in pending_events {
             ev.timestamp = now_iso.clone();
-            self.telegram.notify_trade_async(&ev);
+            notifications.push(ev.clone());
             state.trade_log.push(ev);
         }
         if state.trade_log.len() > 300 {
             let drain_n = state.trade_log.len() - 300;
             state.trade_log.drain(0..drain_n);
         }
+        // Readers must see the durability barrier as soon as financial state
+        // becomes visible, including time spent waiting for the writer mutex.
+        state.persistence_error = Some("Portfolio publication is pending".into());
 
         drop(sec_cache);
         drop(candidates);
         drop(tape);
         drop(state);
-
-        self.maybe_record_equity_point(now_epoch);
-        let flush_ns = self.save_state().unwrap_or_else(|err| {
-            eprintln!("portfolio publication failed: {err}");
-            0
-        });
+        self.pending_notifications
+            .lock()
+            .expect("notification lock poisoned")
+            .extend(notifications);
+        let flush_ns = match self.save_state() {
+            Ok(flush_ns) => {
+                self.maybe_record_equity_point(now_epoch);
+                flush_ns
+            }
+            Err(error) => {
+                eprintln!("portfolio publication failed: {error}");
+                0
+            }
+        };
 
         TickSyncOutcome {
             opened,
@@ -1216,40 +1259,70 @@ impl HftExecutionEngine {
             if let Some(reason) = &st.execution_blocked_reason {
                 return Err(format!("Portfolio publication blocked: {reason}"));
             }
+            st.persistence_error = Some("Portfolio publication is pending".into());
             st.ws_stream_telemetry.last_tick_processing_ns =
                 Some(GLOBAL_TICK_TELEMETRY.last_tick_processing_ns());
             st.ws_stream_telemetry.ema_tick_processing_ns =
                 Some(GLOBAL_TICK_TELEMETRY.ema_tick_processing_ns());
             st.ws_stream_telemetry.io_uring_flush_ns =
                 Some(GLOBAL_TICK_TELEMETRY.io_uring_flush_ns());
+            let mut published = st.clone();
+            // Clear the persisted marker only on the candidate snapshot. The
+            // live marker is cleared after confirmed successful publication.
+            published.persistence_error = None;
             (
-                serde_json::to_vec(&*st).map_err(|e| e.to_string())?,
-                st.clone(),
+                serde_json::to_vec(&published).map_err(|e| e.to_string())?,
+                published,
             )
         };
         if let Some(parent) = self.state_path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        let flush_ns = crate::io_uring_writer::write_state_pair_atomic(
+        let publication = crate::io_uring_writer::write_state_pair_atomic_detailed(
             &self.state_path,
             &self.shm_state_path,
             &raw,
-        )?;
-        *self
-            .last_valid_state
-            .write()
-            .expect("last valid state lock poisoned") = published_state;
-        self.state
-            .write()
-            .expect("state lock poisoned")
-            .ws_stream_telemetry
-            .io_uring_flush_ns = Some(flush_ns);
-        Ok(flush_ns)
+        );
+        if publication.is_ok()
+            || publication
+                .as_ref()
+                .is_err_and(|error| error.primary_published)
+        {
+            *self
+                .last_valid_state
+                .write()
+                .expect("last valid state lock poisoned") = published_state;
+            // This queue prevents retries from duplicating notifications. It is
+            // deliberately not claimed to be a crash-transactional outbox.
+            let notifications = std::mem::take(
+                &mut *self
+                    .pending_notifications
+                    .lock()
+                    .expect("notification lock poisoned"),
+            );
+            for event in notifications {
+                self.telegram.notify_trade_async(&event);
+            }
+        }
+        let mut state = self.state.write().expect("state lock poisoned");
+        match publication {
+            Ok(flush_ns) => {
+                state.persistence_error = None;
+                state.ws_stream_telemetry.io_uring_flush_ns = Some(flush_ns);
+                Ok(flush_ns)
+            }
+            Err(error) => {
+                state.persistence_error = Some(error.message.clone());
+                Err(error.message)
+            }
+        }
     }
 
     pub fn get_portfolio_summary(&self) -> PortfolioSummary {
         let mut st = self.state.read().expect("state lock poisoned").clone();
-        if let Err(reason) = st.validate_financial_state() {
+        let invalid_financials = st.validate_financial_state().err();
+        let persistence_error = st.persistence_error.clone();
+        if invalid_financials.is_some() || persistence_error.is_some() {
             let invalid_positions: HashMap<_, _> = st
                 .hft_positions
                 .iter()
@@ -1265,7 +1338,8 @@ impl HftExecutionEngine {
                 .read()
                 .expect("last valid state lock poisoned")
                 .clone();
-            st.execution_blocked_reason = Some(reason);
+            st.execution_blocked_reason = invalid_financials;
+            st.persistence_error = persistence_error;
             for (token, reason) in invalid_positions {
                 if let Some(position) = st.hft_positions.get_mut(&token) {
                     position.execution_blocked_reason = Some(reason);
@@ -1529,6 +1603,7 @@ fn build_portfolio_summary(
         ws_stream_telemetry: telemetry,
         trade_log: state.trade_log.clone(),
         execution_blocked_reason: state.execution_blocked_reason.clone(),
+        persistence_error: state.persistence_error.clone(),
     }
 }
 
@@ -2540,6 +2615,185 @@ mod tests {
         assert_eq!(loaded.trade_log.len(), 1);
         assert_eq!(std::fs::read(&path).unwrap(), bytes);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn unconfirmed_in_flight_publication_is_hidden_from_summary_and_research() {
+        let (mut engine, dir) = execution_test_engine("in-flight-publication");
+        let (sender, notifications) = sync_channel(16);
+        engine.telegram = Arc::new(TelegramNotifier { sender });
+        let now = 1_760_000_000.0;
+        engine.update_cross_chain_sensor(0.45, 0.35, 185.0, now);
+        engine.update_discovery_and_security(
+            vec![execution_candidate("mint", "pool")],
+            HashMap::from([("mint".into(), true)]),
+        );
+        engine.update_live_tape(HashMap::from([(
+            "mint".into(),
+            execution_quote("mint", "pool", 1.0, now),
+        )]));
+        let engine = Arc::new(engine);
+        let publication_guard = engine.publication_lock.lock().unwrap();
+        let worker_engine = Arc::clone(&engine);
+        let worker = std::thread::spawn(move || worker_engine.sync_portfolio_on_tick(now));
+        let deadline = Instant::now() + std::time::Duration::from_secs(2);
+        let mut saw_pending = false;
+        while Instant::now() < deadline {
+            let state = engine.state.read().unwrap();
+            if state.hft_positions.contains_key("mint") {
+                saw_pending = state.persistence_error.is_some();
+                break;
+            }
+            drop(state);
+            std::thread::yield_now();
+        }
+        let research_blocked = crate::research::snapshot(&engine, "test".into()).is_err();
+        let unpublished_summary = engine.get_portfolio_summary();
+        let notifications_before = notifications.try_iter().count();
+        drop(publication_guard);
+        let result = worker.join().unwrap();
+        assert!(saw_pending);
+        assert!(research_blocked);
+        assert_eq!(unpublished_summary.open_hft_positions_count, 0);
+        assert_eq!(unpublished_summary.balances.hft_cash_usd, 10_000.0);
+        assert!(unpublished_summary.persistence_error.is_some());
+        assert_eq!(notifications_before, 0);
+        assert_eq!(result.opened, ["mint"]);
+        assert!(result.flush_ns > 0);
+        assert_eq!(notifications.try_iter().count(), 1);
+        let published = engine.get_portfolio_summary();
+        assert_eq!(published.open_hft_positions_count, 1);
+        assert!(published.persistence_error.is_none());
+        assert!(crate::research::snapshot(&engine, "test".into()).is_ok());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn publication_failures_pause_decisions_retry_idempotently_and_notify_only_durable_events() {
+        for mirror_only in [false, true] {
+            let (mut engine, dir) = execution_test_engine(if mirror_only {
+                "mirror-retry"
+            } else {
+                "primary-retry"
+            });
+            let (sender, notifications) = sync_channel(16);
+            engine.telegram = Arc::new(TelegramNotifier { sender });
+            let now = 1_760_000_000.0;
+            engine.update_cross_chain_sensor(0.45, 0.35, 185.0, now);
+            engine.update_discovery_and_security(
+                vec![execution_candidate("mint", "pool")],
+                HashMap::from([("mint".into(), true)]),
+            );
+            engine.update_live_tape(HashMap::from([(
+                "mint".into(),
+                execution_quote("mint", "pool", 1.0, now),
+            )]));
+            let blocked_path = if mirror_only {
+                engine.shm_state_path.clone()
+            } else {
+                engine.state_path.clone()
+            };
+            let saved_path = dir.join("original.json");
+            let original_bytes = std::fs::read(&blocked_path).unwrap();
+            // Renaming onto a directory fails even when tests run as root.
+            std::fs::rename(&blocked_path, &saved_path).unwrap();
+            std::fs::create_dir(&blocked_path).unwrap();
+            let outcome = engine.sync_portfolio_on_tick(now);
+            assert_eq!(outcome.opened, ["mint"]);
+            assert_eq!(outcome.flush_ns, 0);
+            let pending = engine.state.read().unwrap().clone();
+            assert_eq!(pending.hft_positions.len(), 1);
+            assert_eq!(pending.trade_log.len(), 1);
+            assert!(pending
+                .persistence_error
+                .as_deref()
+                .unwrap()
+                .contains(if mirror_only {
+                    "mirror publication failed"
+                } else {
+                    "durability is unconfirmed"
+                }));
+            assert_eq!(std::fs::read(&saved_path).unwrap(), original_bytes);
+            let mut notification_count = notifications.try_iter().count();
+            assert_eq!(notification_count, usize::from(mirror_only));
+            assert_eq!(
+                engine.pending_notifications.lock().unwrap().len(),
+                usize::from(!mirror_only)
+            );
+            let summary = engine.get_portfolio_summary();
+            assert!(summary.persistence_error.is_some());
+            assert_eq!(summary.open_hft_positions_count, usize::from(mirror_only));
+            if mirror_only {
+                let durable: PortfolioState =
+                    serde_json::from_slice(&std::fs::read(&engine.state_path).unwrap()).unwrap();
+                assert_eq!(durable.balances, pending.balances);
+                assert_eq!(durable.trade_log, pending.trade_log);
+            }
+
+            engine.update_discovery_and_security(
+                vec![execution_candidate("new-mint", "new-pool")],
+                HashMap::from([("new-mint".into(), true)]),
+            );
+            engine.update_live_tape(HashMap::from([(
+                "new-mint".into(),
+                execution_quote("new-mint", "new-pool", 1.0, now + 1.0),
+            )]));
+            let outcome = engine.sync_portfolio_on_tick(now + 1.0);
+            assert!(outcome.opened.is_empty() && outcome.closed_or_trimmed.is_empty());
+            assert_eq!(outcome.flush_ns, 0);
+            assert_eq!(engine.state.read().unwrap().balances, pending.balances);
+            assert_eq!(engine.state.read().unwrap().trade_log, pending.trade_log);
+            assert_eq!(engine.state.read().unwrap().hft_positions.len(), 1);
+            assert_eq!(notifications.try_iter().count(), 0);
+
+            std::fs::remove_dir(&blocked_path).unwrap();
+            std::fs::rename(&saved_path, &blocked_path).unwrap();
+            let recovery = engine.sync_portfolio_on_tick(now + 2.0);
+            assert!(recovery.opened.is_empty() && recovery.closed_or_trimmed.is_empty());
+            assert!(recovery.flush_ns > 0);
+            assert!(engine.state.read().unwrap().persistence_error.is_none());
+            assert_eq!(engine.state.read().unwrap().balances, pending.balances);
+            assert_eq!(engine.state.read().unwrap().trade_log, pending.trade_log);
+            notification_count += notifications.try_iter().count();
+            assert_eq!(notification_count, 1);
+            assert!(engine.pending_notifications.lock().unwrap().is_empty());
+            let disk = std::fs::read(&engine.state_path).unwrap();
+            assert_eq!(disk, std::fs::read(&engine.shm_state_path).unwrap());
+            let durable: PortfolioState = serde_json::from_slice(&disk).unwrap();
+            assert_eq!(durable.balances, pending.balances);
+            assert_eq!(durable.trade_log, pending.trade_log);
+            assert_eq!(durable.hft_positions, pending.hft_positions);
+
+            // Recovery publishes the pending ledger only. A later tick may make
+            // a fresh decision; it must not replay the first event/notification.
+            assert_eq!(
+                engine.sync_portfolio_on_tick(now + 3.0).opened,
+                ["new-mint"]
+            );
+            assert_eq!(notifications.try_iter().count(), 1);
+            let final_state = engine.state.read().unwrap().clone();
+            assert_eq!(final_state.trade_log.len(), 2);
+            let state_path = engine.state_path.clone();
+            let mirror_path = engine.shm_state_path.clone();
+            drop(engine);
+            let engine = HftExecutionEngine::new_with_mirror(state_path, mirror_path);
+            let reloaded = engine.state.read().unwrap();
+            assert_eq!(reloaded.balances, final_state.balances);
+            assert_eq!(reloaded.trade_log, final_state.trade_log);
+            assert_eq!(
+                reloaded.hft_positions.len(),
+                final_state.hft_positions.len()
+            );
+            for (token, position) in &final_state.hft_positions {
+                let loaded = &reloaded.hft_positions[token];
+                assert_eq!(loaded.remaining_cost_usd, position.remaining_cost_usd);
+                assert_eq!(loaded.entry_px_usd, position.entry_px_usd);
+                assert_eq!(loaded.fees_paid_usd, position.fees_paid_usd);
+            }
+            assert!(reloaded.persistence_error.is_none());
+            drop(reloaded);
+            std::fs::remove_dir_all(dir).unwrap();
+        }
     }
 
     #[test]

@@ -184,6 +184,11 @@ in-memory state blocks trading and preserves the last valid durable snapshot.
 The same guard rejects nonfinite or invalid portfolio balances. Status displays
 the last known valid portfolio with a blocking reason; research snapshots return
 an error until state is valid rather than publishing null financial amounts.
+Publication failures retain pending changes in memory and pause subsequent
+financial decisions until an idempotent retry succeeds. Status exposes the
+failure alongside the last durable portfolio. A primary-disk failure and a
+mirror-only failure are distinguished; notifications wait for primary publication.
+This is not a crash-durable notification outbox or a cross-filesystem transaction.
 
 The SOL sensor uses the documented five-level `fast` subscription. Measured
 book imbalance is not transformed optimistically by recent returns. A three-second
@@ -289,6 +294,16 @@ integer rounding. For example, at a 1.5% input fee, charging `q*f` instead of
 `q*f/(1-f)` understates the fee debit by about 2.28 bps of `q`. Net proceeds also
 retain a zero floor in the extreme case where fixed charges exceed sale receipts;
 none of the eight retained completed trades encountered that edge case.
+
+One remaining execution-state gap is explicit pause/freeze invalidation: when a
+decoder positively observes an unexecutable pool or frozen vault, the previous
+quote currently remains eligible until its existing 3.5-second freshness limit.
+A future typed rejection path should immediately block that token/pool while
+retaining its last displayed mark, and clear the block only after a newer valid
+coherent snapshot. Transport errors must remain distinct from positive rejections.
+No live pause/freeze was observed during this audit. Per-endpoint timing/failure
+telemetry is also needed before changing RPC failover order or retry policy;
+one shared RTT metric cannot attribute a particular quote's delay.
 
 Research citations in configuration describe only implemented behavior and its
 limits. Retired leverage/Kelly/regime claims and guaranteed net reward/risk or

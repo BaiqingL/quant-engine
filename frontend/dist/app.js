@@ -672,9 +672,9 @@ export function applySnapshot(d) {
     setText('kpi-benchmark', `Gross: ${fmtUsd(grossPnl, true)} · Fees: -${fmtUsd(d.total_fees_paid_usd || 0)}`);
     const executionStatus = document.getElementById('execution-status');
     if (executionStatus) {
-        const blocked = d.execution_blocked_reason;
+        const blocked = d.execution_blocked_reason || d.persistence_error;
         executionStatus.hidden = !blocked;
-        executionStatus.textContent = blocked ? `Trading blocked — ${blocked}. Showing the last valid portfolio.` : '';
+        executionStatus.textContent = blocked ? `Trading blocked — ${blocked}. Showing the last durable portfolio.` : '';
     }
     const hfts = d.hft_positions || [];
     const sensor = d.cross_chain_sensor || {};

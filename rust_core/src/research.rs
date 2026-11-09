@@ -34,6 +34,9 @@ pub fn snapshot(engine: &HftExecutionEngine, revision: String) -> Result<Researc
     // serialization and network I/O happen after release.
     let state = engine.state.read().expect("state lock poisoned");
     state.validate_financial_state()?;
+    if state.persistence_error.is_some() {
+        return Err("Portfolio persistence is pending".into());
+    }
     let tape = engine.live_tape.read().expect("tape lock poisoned");
     let candidates = engine.candidates.read().expect("candidate lock poisoned");
     let security = engine

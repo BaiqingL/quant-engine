@@ -53,7 +53,10 @@ test('portfolio execution block stays visible as text and clears on recovery', (
     applySnapshot({ execution_blocked_reason: reason });
     assert.equal(banner.hidden, false);
     assert(banner.textContent.includes(reason));
-    assert(banner.textContent.includes('last valid portfolio'));
+    assert(banner.textContent.includes('last durable portfolio'));
+    applySnapshot({ persistence_error: 'Storage unavailable; pending changes retained in memory' });
+    assert.equal(banner.hidden, false);
+    assert(banner.textContent.includes('Storage unavailable'));
     applySnapshot({});
     assert.equal(banner.hidden, true);
     assert.equal(banner.textContent, '');

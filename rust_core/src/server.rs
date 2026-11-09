@@ -1086,7 +1086,7 @@ impl DashboardServer {
                         503,
                         "Service Unavailable",
                         "application/json; charset=utf-8",
-                        b"{\"error\":\"Research snapshot unavailable: invalid portfolio state\"}",
+                        b"{\"error\":\"Research snapshot unavailable: portfolio validation or persistence blocked\"}",
                         &[("Cache-Control", "no-store")],
                     );
                 }
@@ -1197,11 +1197,24 @@ impl DashboardServer {
         .unwrap_or_else(|_| self.engine.get_portfolio_summary());
         // Invalid in-memory state is deliberately not persisted. Keep durable
         // balances visible while surfacing the current trading block.
-        let state = self.engine.state.read().expect("state lock poisoned");
-        summary.execution_blocked_reason = state
-            .validate_financial_state()
-            .err()
-            .or_else(|| state.execution_blocked_reason.clone());
+        let (blocked, persistence_error) = {
+            let state = self.engine.state.read().expect("state lock poisoned");
+            (
+                state
+                    .validate_financial_state()
+                    .err()
+                    .or_else(|| state.execution_blocked_reason.clone()),
+                state.persistence_error.clone(),
+            )
+        };
+        if blocked.is_some() || persistence_error.is_some() {
+            // A primary rename may have succeeded before its directory sync
+            // failed. Use the confirmed snapshot cache while durability is
+            // uncertain, rather than treating a readable file as committed.
+            summary = self.engine.get_portfolio_summary();
+        }
+        summary.execution_blocked_reason = blocked;
+        summary.persistence_error = persistence_error;
         summary
     }
 
@@ -1635,6 +1648,13 @@ mod tests {
             .execution_blocked_reason
             .is_none());
         assert!(crate::research::snapshot(&engine, "test".into()).is_ok());
+        engine.state.write().unwrap().persistence_error = Some("Storage unavailable".into());
+        assert_eq!(
+            server.get_current_summary().persistence_error.as_deref(),
+            Some("Storage unavailable")
+        );
+        assert!(crate::research::snapshot(&engine, "test".into()).is_err());
+        engine.state.write().unwrap().persistence_error = None;
         std::fs::remove_dir_all(dir).unwrap();
     }
 
