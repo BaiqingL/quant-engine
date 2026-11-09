@@ -89,7 +89,7 @@ test('stale positions and security diagnostics are visible, escaped, and absent 
         pending_cross_chain_exit: { sol_perp_3s_impulse_pct: -1 }, execution_blocked_reason: malicious }],
       trade_log: [{ engine: 'HFT_ENGINE', action: 'HFT_SCALP_EXIT', timestamp: '2026-11-09T04:00:00Z',
         proceeds_usd: 98, diagnostics: { quote_age_seconds: 0.25, quote_source: malicious,
-          quote_slot: 123, security_check: { verdict: malicious } } }],
+          quote_slot: 123, trade_fee_bps: 150, security_check: { verdict: malicious } } }],
     });
     const positions = elements.get('overview-hft-tbody').innerHTML;
     const trades = elements.get('trades-tbody').innerHTML;
@@ -101,6 +101,7 @@ test('stale positions and security diagnostics are visible, escaped, and absent 
     assert(!positions.includes(malicious));
     assert(trades.includes('Quote 0.25s old'));
     assert(trades.includes('slot 123'));
+    assert(trades.includes('Modeled swap fee 150.00 bps'));
     assert(trades.includes(`Security: ${escapeHtml(malicious)}`));
     assert(!trades.includes(malicious));
     applySnapshot({ hft_positions: [position], trade_log: [] });

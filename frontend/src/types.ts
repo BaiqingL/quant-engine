@@ -51,6 +51,7 @@ export interface HftPosition {
   pending_security_check?: TokenSecurityVerdict | null;
   pending_cross_chain_exit?: CrossChainSensor | null;
   execution_blocked_reason?: string | null;
+  trade_fee_bps?: number | null;
 }
 
 export interface TokenSecurityVerdict {
@@ -81,6 +82,7 @@ export interface TradeDiagnostics {
   security_check?: TokenSecurityVerdict | null;
   cross_chain_sensor?: CrossChainSensor | null;
   cross_chain_trigger?: CrossChainSensor | null;
+  trade_fee_bps?: number | null;
 }
 
 export interface TradeEvent {

@@ -29,7 +29,13 @@ Pump prices include signed virtual quote reserves and exclude accrued protocol/
 creator fees from spendable depth. Boosted Pump pools are observed but excluded
 from execution: the current symmetric-reserve fill model does not model their
 withdrawable-liquidity constraint. All Pump quotes include current mutable pool
-state with both vaults in one transaction or RPC response.
+state with both vaults in one transaction or RPC response. Execution also requires
+a verified pool fee. Raydium CP-Swap fees come from the pool and its `AmmConfig`
+in the same RPC response as both vaults. The model uses trade plus enabled creator
+fee as a conservative per-leg rate; protocol/fund fees are shares of the trade fee,
+not extra charges. Pump's dynamic fee schedule is not modeled, so Pump execution
+remains disabled even for unboosted pools. Unknown fees never fall back to 30 bps
+for new fills. The 30 bps compatibility default applies only to legacy valuations.
 
 Existing portfolios support cash-only migration to HFT. Retired exposure must
 be reconciled before startup. The sweep is an overlay on idle cash, not additional equity.
@@ -234,9 +240,13 @@ and end quotes, permits at most two seconds of endpoint sampling delay, reports
 missing endpoints, and groups results by code revision and five-minute blocks.
 Events do not overlap within a market/horizon; different markets and blocks can
 still be dependent. Entry/exit impact and costs use the same shared functions as
-the paper engine. This is a hypothetical opportunity study, not a strategy
+the paper engine, using each observation's verified fee. Older captures without
+fee metadata remain readable but cannot become new modeled opportunities.
+This is a hypothetical opportunity study, not a strategy
 backtest: portfolio capacity, intervening stops/security exits and market impact
-feedback are omitted. Missing labels are not zero-return trades. No Sharpe,
+feedback are omitted. Missing labels are not zero-return trades. Mean returns are
+conditional on observed endpoints; disappearance from the discovery shortlist
+can make missingness informative. No Sharpe,
 significance, optimal threshold or profitability claim follows from a short run.
 
 The continued audit corrected these independently reproducible issues:
@@ -248,6 +258,29 @@ The continued audit corrected these independently reproducible issues:
 | [Cont, Kukanov and Stoikov](https://arxiv.org/abs/1011.6402) study order-book event imbalance; [Gould and Bonart](https://arxiv.org/abs/1512.03492) study queue imbalance. | Distinguish measured book depth, reserve-change counts and indexed trade counts. These papers do not calibrate our AMM thresholds or support replacing measured −0.90 imbalance with −0.05 when SOL is flat. |
 | [Bailey et al.](https://www.davidhbailey.com/dhbpapers/backtest-prob.pdf) analyze selection from repeated strategy trials. | Fix evaluation horizons before capture, preserve missing data and chronological blocks, and avoid choosing thresholds from a handful of losses. Existing threshold values remain uncalibrated local policy. |
 | Positive-price ratios should be invariant to changing price units. | Remove artificial `1e-12` entry/peak floors; regression tests cover 1e-15 through 1e9 without changing dollar P&L or decisions. |
+| [Raydium's pinned swap calculator](https://github.com/raydium-io/raydium-cp-swap/blob/b3187ae53a1b95a201f855a59024a12ca8f5b51a/programs/cp-swap/src/curve/calculator.rs) distinguishes trader fees from protocol/fund shares. A coherent FLOAT snapshot at slot 467183855 has 0.5 bps trade fee and 149.5 bps enabled creator fee. | Replace the universal 30 bps assumption with verified pool fees in entry affordability, fills, marks, persisted valuation, diagnostics and research. Missing or unmodeled fee schedules block execution. This snapshot does not establish the earlier trade's fee configuration. |
+| Prospective capture found consistently fresh SOL data but many stale pool quotes; the conversion value was sampled before metadata and reserve requests. | Read the latest timestamped SOL conversion after each RPC group. Preserve the reserve request's start time in quote age; do not relax freshness or relabel old reserves as new. |
+
+Fees change the required economics before any predictive signal is considered.
+For a fixed illustrative case (liquidity $600,000, buy/sell proxy 2.5, momentum
+1.5%, SOL return 0.1%, OBI 0.2), the current rules select $390 and gross spot
+barriers of +6.0% / -2.6%. Using the shared cost functions and full liquidation
+at either barrier gives:
+
+| Modeled pool fee per leg | Net target payoff | Net stop payoff | Net reward/risk | Break-even win rate |
+| --- | ---: | ---: | ---: | ---: |
+| 30 bps | +$18.01 | -$15.71 | 1.15 | 46.59% |
+| 150 bps | +$8.38 | -$24.93 | 0.34 | 74.84% |
+
+The break-even rate is `loss / (win + loss)`. This is a deterministic illustration,
+not a backtest or estimated win rate: actual partial profit-taking, trailing exits,
+gaps and security exits change the distribution. No thresholds were selected from
+this example. The fill model still adds proportional fees, impact and assumed
+slippage; it does not reproduce exact instruction-level fee/curve interactions or
+integer rounding. For example, at a 1.5% input fee, charging `q*f` instead of
+`q*f/(1-f)` understates the fee debit by about 2.28 bps of `q`. Net proceeds also
+retain a zero floor in the extreme case where fixed charges exceed sale receipts;
+none of the eight retained completed trades encountered that edge case.
 
 Research citations in configuration describe only implemented behavior and its
 limits. Retired leverage/Kelly/regime claims and guaranteed net reward/risk or

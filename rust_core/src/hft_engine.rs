@@ -28,13 +28,32 @@ pub fn cpmm_average_buy_price_premium(notional_usd: f64, pool_liquidity_usd: f64
     2.0 * notional_usd / pool_liquidity_usd
 }
 
-/// Estimated cash proceeds and unrealized P&L after a normal full liquidation.
-/// Entry fees are already realized and must not be deducted a second time.
+/// Compatibility estimate for historical positions modeled at 30 bps.
+/// Production quotes must supply their verified rate to the explicit-fee helper.
 pub fn estimate_net_liquidation_value_usd(
     remaining_cost_usd: f64,
     entry_px_usd: f64,
     current_px_usd: f64,
     pool_liquidity_usd: f64,
+) -> (f64, f64) {
+    estimate_net_liquidation_value_usd_with_fee(
+        remaining_cost_usd,
+        entry_px_usd,
+        current_px_usd,
+        pool_liquidity_usd,
+        DEX_LP_FEE_BPS,
+    )
+}
+
+/// Estimated cash proceeds and unrealized P&L after a normal full liquidation.
+/// Entry fees are already realized. This retains the paper model's first-order
+/// proportional fee plus impact approximation; it is not an exact swap quote.
+pub fn estimate_net_liquidation_value_usd_with_fee(
+    remaining_cost_usd: f64,
+    entry_px_usd: f64,
+    current_px_usd: f64,
+    pool_liquidity_usd: f64,
+    trade_fee_bps: f64,
 ) -> (f64, f64) {
     if remaining_cost_usd <= 0.0 {
         return (0.0, 0.0);
@@ -42,7 +61,7 @@ pub fn estimate_net_liquidation_value_usd(
     let gross = remaining_cost_usd * current_px_usd / entry_px_usd;
     let fees = round2(
         gross
-            * (DEX_LP_FEE_BPS / 10_000.0
+            * (trade_fee_bps / 10_000.0
                 + cpmm_average_price_impact(gross, pool_liquidity_usd)
                 + HFT_COPY_WAVE_SLIPPAGE_BPS / 10_000.0)
             + JITO_FRANKFURT_TIP_USD
@@ -206,6 +225,7 @@ pub struct HftExitInput {
     pub cur_sl_px: f64,
     pub remaining_cost_usd: f64,
     pub pool_liquidity_usd: f64,
+    pub trade_fee_bps: f64,
     pub hold_seconds: f64,
     pub max_hold_seconds: f64,
     pub wave_tp_triggered: i32,
@@ -240,6 +260,7 @@ pub(crate) fn evaluate_hft_scalp_tick_with_risk_exit(
         cur_sl_px,
         remaining_cost_usd,
         pool_liquidity_usd,
+        trade_fee_bps,
         hold_seconds,
         max_hold_seconds,
         wave_tp_triggered,
@@ -255,6 +276,7 @@ pub(crate) fn evaluate_hft_scalp_tick_with_risk_exit(
         cur_sl_px,
         remaining_cost_usd,
         pool_liquidity_usd,
+        trade_fee_bps,
         hold_seconds,
         max_hold_seconds,
         sol_perp_3s_impulse_pct,
@@ -273,6 +295,7 @@ pub(crate) fn evaluate_hft_scalp_tick_with_risk_exit(
         .iter()
         .any(|v| *v <= 0.0)
         || hold_seconds < 0.0
+        || !(0.0..10_000.0).contains(&trade_fee_bps)
         || target_tp_px < 0.0
         || cur_sl_px < 0.0
         || sol_perp_l2_obi.abs() > 1.0
@@ -388,7 +411,7 @@ pub(crate) fn evaluate_hft_scalp_tick_with_risk_exit(
                 }
         };
         fee_usd = round2(
-            gross_proc * (DEX_LP_FEE_BPS / 10_000.0 + amm_impact + exit_slippage_bps / 10_000.0)
+            gross_proc * (trade_fee_bps / 10_000.0 + amm_impact + exit_slippage_bps / 10_000.0)
                 + JITO_FRANKFURT_TIP_USD
                 + SOLANA_BASE_AND_CU_FEE_USD,
         );
@@ -466,11 +489,57 @@ mod tests {
             cur_sl_px: 0.962,
             remaining_cost_usd: 100.0,
             pool_liquidity_usd: 500_000.0,
+            trade_fee_bps: DEX_LP_FEE_BPS,
             hold_seconds: 10.0,
             max_hold_seconds: 900.0,
             wave_tp_triggered: 0,
             sol_perp_3s_impulse_pct: 0.0,
             sol_perp_l2_obi: 0.0,
+        }
+    }
+
+    #[test]
+    fn verified_pool_fee_changes_both_liquidation_marks_and_exit_costs() {
+        let legacy = estimate_net_liquidation_value_usd_with_fee(100.0, 1.0, 1.0, 500_000.0, 30.0);
+        let higher = estimate_net_liquidation_value_usd_with_fee(100.0, 1.0, 1.0, 500_000.0, 150.0);
+        assert_eq!(round2(legacy.0 - higher.0), 1.20);
+        assert_eq!(round2(legacy.1 - higher.1), 1.20);
+        let low_fee_exit = evaluate_hft_scalp_tick_with_security(
+            HftExitInput {
+                cur_px: 1.0,
+                trade_fee_bps: 30.0,
+                ..exit_input()
+            },
+            true,
+        );
+        let high_fee_exit = evaluate_hft_scalp_tick_with_security(
+            HftExitInput {
+                cur_px: 1.0,
+                trade_fee_bps: 150.0,
+                ..exit_input()
+            },
+            true,
+        );
+        assert_eq!(
+            round2(high_fee_exit.fee_and_jito_usd - low_fee_exit.fee_and_jito_usd),
+            1.20
+        );
+        assert_eq!(
+            round2(low_fee_exit.net_realized_pnl_usd - high_fee_exit.net_realized_pnl_usd),
+            1.20
+        );
+        for invalid in [-1.0, 10_000.0, f64::NAN, f64::INFINITY] {
+            assert_eq!(
+                evaluate_hft_scalp_tick_with_security(
+                    HftExitInput {
+                        trade_fee_bps: invalid,
+                        ..exit_input()
+                    },
+                    true
+                )
+                .action_code,
+                -9
+            );
         }
     }
 
@@ -885,6 +954,7 @@ mod tests {
                 cur_sl_px: 0.962,
                 remaining_cost_usd: 100.0,
                 pool_liquidity_usd: 220_000.0,
+                trade_fee_bps: DEX_LP_FEE_BPS,
                 hold_seconds: age,
                 max_hold_seconds: 900.0,
                 wave_tp_triggered: wave,

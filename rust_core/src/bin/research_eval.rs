@@ -16,14 +16,14 @@ use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{BufRead, BufReader};
 use web3_quant_core::config::{
-    DEFAULT_BASE_BULLET_USD, DEX_LP_FEE_BPS, HFT_COPY_WAVE_SLIPPAGE_BPS, JITO_FRANKFURT_TIP_USD,
+    DEFAULT_BASE_BULLET_USD, HFT_COPY_WAVE_SLIPPAGE_BPS, JITO_FRANKFURT_TIP_USD,
     MAX_10S_IMPULSE_PCT, MAX_TAPE_STALENESS_SECONDS, MIN_10S_IMPULSE_PCT, MIN_1H_TREND_CHG_PCT,
     MIN_1M_BUY_SELL_RATIO, MIN_5M_BUYS_COUNT, MIN_POOL_LIQUIDITY_USD, SOLANA_BASE_AND_CU_FEE_USD,
 };
 use web3_quant_core::engine::{DiscoveredTokenCandidate, PoolTapeObservation};
 use web3_quant_core::hft_engine::{
-    cpmm_average_buy_price_premium, estimate_net_liquidation_value_usd, evaluate_hft_slot0_entry,
-    HftEntryInput,
+    cpmm_average_buy_price_premium, estimate_net_liquidation_value_usd_with_fee,
+    evaluate_hft_slot0_entry, HftEntryInput,
 };
 use web3_quant_core::research::{
     ResearchCandidate as CandidateSnapshot, ResearchSnapshot as Snapshot,
@@ -50,6 +50,7 @@ struct Sample {
     slot: u64,
     price: f64,
     liquidity: f64,
+    trade_fee_bps: f64,
     entry: Option<Entry>,
 }
 
@@ -115,6 +116,8 @@ struct Report {
     signal_eligible_quotes: u64,
     newly_eligible_repeated_quotes: u64,
     release_segments: u64,
+    snapshot_counts_by_revision: BTreeMap<String, u64>,
+    missing_fee_quote_counts_by_revision: BTreeMap<String, u64>,
     signal_rejection_counts: BTreeMap<String, u64>,
     by_revision: BTreeMap<String, BTreeMap<u64, HorizonReport>>,
 }
@@ -126,6 +129,11 @@ fn reject(report: &mut Report, reason: &str) {
         .or_default() += 1;
 }
 
+fn observed_fee(q: &PoolTapeObservation) -> Option<f64> {
+    q.trade_fee_bps
+        .filter(|fee| fee.is_finite() && (0.0..10_000.0).contains(fee))
+}
+
 fn valid_quote(q: &PoolTapeObservation, c: &DiscoveredTokenCandidate, now: f64) -> bool {
     c.chain == "solana"
         && !c.token_address.is_empty()
@@ -134,6 +142,7 @@ fn valid_quote(q: &PoolTapeObservation, c: &DiscoveredTokenCandidate, now: f64) 
         && q.pool_address == c.pool_address
         && q.slot > 0
         && q.execution_liquidity_supported
+        && observed_fee(q).is_some()
         && matches!(
             q.source.as_str(),
             "YELLOWSTONE_TRANSACTION" | "SOLANA_RPC_SNAPSHOT"
@@ -152,6 +161,7 @@ fn signal_entry(
     c: &CandidateSnapshot,
     q: &PoolTapeObservation,
 ) -> Result<Entry, &'static str> {
+    let trade_fee_bps = observed_fee(q).ok_or("missing_or_invalid_observed_fee")?;
     let sensor = &s.sensor;
     // Mirrors the engine's observation-age bound. Unlike a 0% return,
     // an unknown or excessively old reference window cannot authorize a signal.
@@ -210,7 +220,7 @@ fn signal_entry(
                 + cpmm_average_buy_price_premium(q_usd, q.liquidity_usd)
                 + HFT_COPY_WAVE_SLIPPAGE_BPS / 10_000.0),
         fee: round2(
-            q_usd * DEX_LP_FEE_BPS / 10_000.0 + JITO_FRANKFURT_TIP_USD + SOLANA_BASE_AND_CU_FEE_USD,
+            q_usd * trade_fee_bps / 10_000.0 + JITO_FRANKFURT_TIP_USD + SOLANA_BASE_AND_CU_FEE_USD,
         ),
     })
 }
@@ -243,6 +253,10 @@ fn collect(reader: impl BufRead) -> Result<(Markets, Report), String> {
         }
         last_capture = snapshot.captured_at_epoch;
         report.valid_snapshots += 1;
+        *report
+            .snapshot_counts_by_revision
+            .entry(snapshot.release_revision.clone())
+            .or_default() += 1;
         if previous_revision.as_ref() != Some(&snapshot.release_revision) {
             report.release_segments += 1;
             previous_revision = Some(snapshot.release_revision.clone());
@@ -253,7 +267,20 @@ fn collect(reader: impl BufRead) -> Result<(Markets, Report), String> {
                 .as_ref()
                 .filter(|q| valid_quote(q, &candidate.candidate, last_capture))
             else {
-                reject(&mut report, "missing_stale_invalid_or_wrong_pool_quote");
+                let reason = if candidate
+                    .quote
+                    .as_ref()
+                    .is_some_and(|quote| observed_fee(quote).is_none())
+                {
+                    *report
+                        .missing_fee_quote_counts_by_revision
+                        .entry(snapshot.release_revision.clone())
+                        .or_default() += 1;
+                    "missing_or_invalid_observed_fee"
+                } else {
+                    "missing_stale_invalid_or_wrong_pool_quote"
+                };
+                reject(&mut report, reason);
                 continue;
             };
             let market = markets
@@ -307,6 +334,7 @@ fn collect(reader: impl BufRead) -> Result<(Markets, Report), String> {
                 slot: q.slot,
                 price: q.price_usd,
                 liquidity: q.liquidity_usd,
+                trade_fee_bps: q.trade_fee_bps.expect("validated observed fee"),
                 entry,
             });
         }
@@ -336,11 +364,12 @@ fn evaluate(markets: &Markets, report: &mut Report) {
                     .take_while(|s| s.captured_at <= next_start)
                     .find(|s| s.captured_at >= target && s.observed_at >= target);
                 let result = end.map(|end| {
-                    let (proceeds, _) = estimate_net_liquidation_value_usd(
+                    let (proceeds, _) = estimate_net_liquidation_value_usd_with_fee(
                         entry.notional,
                         entry.effective_price,
                         end.price,
                         end.liquidity,
+                        end.trade_fee_bps,
                     );
                     let pnl = round2(proceeds - entry.notional - entry.fee);
                     let mark = (end.price / start.price - 1.0) * 10_000.0;
@@ -387,7 +416,8 @@ fn main() {
             "selection": "First signal-qualified decision per unique quote, including eligibility transitions while a quote stays fresh; nonoverlapping per contiguous release segment/token/pool/horizon. Portfolio admission and cash constraints are excluded.",
             "universe": "Only candidates present in the captured discovery shortlist; upstream security/discovery selection is not reconstructed. This is not an unbiased full-market universe.",
             "model_version": "All captures use the evaluator executable's current entry gates and cost formulas, grouped by capture release revision. Historical policy versions are not replayed.",
-            "execution": "Hypothetical full liquidation at next valid endpoint; shared normal exit-cost model plus entry costs. No intervening stops or security exits modeled.",
+            "execution": "Hypothetical full liquidation at next valid endpoint; observed per-pool fee bounds at entry and endpoint, plus shared normal exit-cost model. First-order additive fee/impact/slippage and q*fee entry debit are approximations, not exact swap fills. Net return divides P&L by trade notional, excluding entry fee from that denominator. No intervening stops or security exits modeled.",
+            "fee_data": "Missing or invalid observed fee bounds exclude quotes. Earlier capture revisions without fee observations are unusable under this model; no fee rate is retrofitted.",
             "limitations": "Descriptive only. Markets share risk factors; nonoverlap does not imply independence. No fitted parameters, strategy backtest, Sharpe ratio, confidence claim or profitability guarantee. Missing endpoints remain missing. Return means are conditional on observed endpoints; removal from the discovery shortlist and other missingness may be informative. Horizons never cross a captured release change, including rollback to an earlier revision."
         },
         "report": report
@@ -414,7 +444,8 @@ mod tests {
                     "liquidity_usd":200000.0, "updated_at_epoch":quote_time, "slot":quote_time as u64,
                     "m5_chg_pct":2.0, "h1_chg_pct":5.0, "m5_buys":40.0, "m5_sells":10.0,
                     "m5_bs_ratio":3.0, "h1_bs_ratio":3.0, "cabal_slots_delta":0,
-                    "source":"SOLANA_RPC_SNAPSHOT", "execution_liquidity_supported":true },
+                    "source":"SOLANA_RPC_SNAPSHOT", "execution_liquidity_supported":true,
+                    "trade_fee_bps":30.0 },
                 "security_check": { "chain":"solana", "token_address":"mint", "is_safe":true,
                     "mint_authority":null, "freeze_authority":null, "rugcheck_normalised_score":1,
                     "lp_locked_pct":100.0, "verdict":"PASSED_SOLANA_CONTRACT_SHIELD", "checked_at_epoch":now }
@@ -550,6 +581,98 @@ mod tests {
         assert_eq!(metrics.mean_net_return_bps, None);
     }
 
+    #[test]
+    fn missing_or_invalid_observed_fees_are_not_replaced_by_a_default() {
+        for fee in [
+            serde_json::Value::Null,
+            serde_json::json!(-1.0),
+            serde_json::json!(10_000.0),
+        ] {
+            let mut snapshot = snapshot_json(1000.0, 1000.0);
+            snapshot["candidates"][0]["quote"]["trade_fee_bps"] = fee;
+            let line = snapshot.to_string();
+            let (markets, report) = collect(BufReader::new(line.as_bytes())).unwrap();
+            assert!(markets.is_empty());
+            assert_eq!(report.signal_eligible_quotes, 0);
+            assert_eq!(
+                report.signal_rejection_counts["missing_or_invalid_observed_fee"],
+                1
+            );
+        }
+        // The pre-fee-observation schema remains readable but is unusable for
+        // this cost model; there must be no retrospective 30bps substitution.
+        let mut legacy = snapshot_json(1000.0, 1000.0);
+        legacy["candidates"][0]["quote"]
+            .as_object_mut()
+            .unwrap()
+            .remove("trade_fee_bps");
+        let line = legacy.to_string();
+        let (markets, report) = collect(BufReader::new(line.as_bytes())).unwrap();
+        assert!(markets.is_empty());
+        assert_eq!(report.valid_snapshots, 1);
+        assert_eq!(
+            report.signal_rejection_counts["missing_or_invalid_observed_fee"],
+            1
+        );
+    }
+
+    #[test]
+    fn entry_and_endpoint_use_their_own_observed_fee_bounds() {
+        let mut start = snapshot_json(1000.0, 1000.0);
+        start["candidates"][0]["quote"]["trade_fee_bps"] = serde_json::json!(150.0);
+        let mut end = snapshot_json(1010.0, 1010.0);
+        end["candidates"][0]["quote"]["trade_fee_bps"] = serde_json::json!(200.0);
+        end["sensor"]["impulse_window_seconds"] = serde_json::Value::Null;
+        let lines = format!("{start}\n{end}");
+        let (markets, mut report) = collect(BufReader::new(lines.as_bytes())).unwrap();
+        let entry = markets.values().next().unwrap()[0].entry.unwrap();
+        assert_eq!(entry.fee, round2(entry.notional * 0.015 + 0.20));
+        evaluate(&markets, &mut report);
+        let metrics = &report.by_revision["test-revision"][&10].totals;
+        let (proceeds, _) = estimate_net_liquidation_value_usd_with_fee(
+            entry.notional,
+            entry.effective_price,
+            1.0,
+            200_000.0,
+            200.0,
+        );
+        assert_eq!(metrics.labeled_events, 1);
+        assert_eq!(
+            metrics.mean_hypothetical_pnl_usd,
+            Some(round2(proceeds - entry.notional - entry.fee))
+        );
+        // Flat marks still lose over 3.5% from the observed 1.5% entry and
+        // 2% exit charges, before impact/slippage and fixed charges.
+        assert!(metrics.mean_net_return_bps.unwrap() < -350.0);
+    }
+
+    #[test]
+    fn unusable_older_revision_stays_visible_in_capture_coverage() {
+        let mut legacy = snapshot_json(1000.0, 1000.0);
+        legacy["release_revision"] = serde_json::json!("legacy-without-fees");
+        legacy["candidates"][0]["quote"]["trade_fee_bps"] = serde_json::Value::Null;
+        let current = snapshot_json(1010.0, 1010.0);
+        let lines = format!("{legacy}\n{current}");
+        let (markets, mut report) = collect(BufReader::new(lines.as_bytes())).unwrap();
+        evaluate(&markets, &mut report);
+        assert_eq!(report.snapshot_counts_by_revision["legacy-without-fees"], 1);
+        assert_eq!(report.snapshot_counts_by_revision["test-revision"], 1);
+        assert_eq!(
+            report.missing_fee_quote_counts_by_revision["legacy-without-fees"],
+            1
+        );
+        assert!(!report
+            .missing_fee_quote_counts_by_revision
+            .contains_key("test-revision"));
+        assert!(!report.by_revision.contains_key("legacy-without-fees"));
+        assert_eq!(
+            report.by_revision["test-revision"][&10]
+                .totals
+                .selected_signal_events,
+            1
+        );
+    }
+
     fn sample(time: f64, price: f64, entry: bool) -> Sample {
         Sample {
             captured_at: time,
@@ -557,6 +680,7 @@ mod tests {
             slot: time as u64,
             price,
             liquidity: 200_000.0,
+            trade_fee_bps: 30.0,
             entry: entry.then_some(Entry {
                 notional: 100.0,
                 effective_price: 1.0028,
@@ -578,7 +702,8 @@ mod tests {
         let m = &report.by_revision["rev"][&10].totals;
         assert_eq!(m.selected_signal_events, 1);
         assert_eq!(m.labeled_events, 1);
-        let (proceeds, _) = estimate_net_liquidation_value_usd(100.0, 1.0028, 1.01, 200_000.0);
+        let (proceeds, _) =
+            estimate_net_liquidation_value_usd_with_fee(100.0, 1.0028, 1.01, 200_000.0, 30.0);
         assert_eq!(
             m.mean_hypothetical_pnl_usd,
             Some(round2(proceeds - 100.0 - 0.50))

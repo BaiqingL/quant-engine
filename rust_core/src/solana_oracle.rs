@@ -135,6 +135,39 @@ pub fn pump_reserve_adjustment(raw: &[u8]) -> Option<PumpReserveAdjustment> {
     })
 }
 
+/// Conservative per-leg fee rate for Raydium CP-Swap's paper fill model.
+/// Protocol/fund rates split the trade fee; they are not additional trader costs.
+/// When the creator fee is on output, summing rates slightly overstates the
+/// exact multiplicative haircut. Integer rounding and fee/impact interaction
+/// remain approximations of the paper execution model.
+/// Source: raydium-cp-swap b3187ae53a1b95a201f855a59024a12ca8f5b51a,
+/// programs/cp-swap/src/{states/config,curve/calculator,curve/fees}.rs.
+pub fn cpmm_trade_fee_bps(pool: &[u8], config: &[u8]) -> Option<f64> {
+    const AMM_CONFIG_DISCRIMINATOR: [u8; 8] = [218, 244, 33, 104, 203, 203, 43, 111];
+    if decode_pool(pool, 2).status != 0
+        || config.len() < 236
+        || config[..8] != AMM_CONFIG_DISCRIMINATOR
+        || config[9] > 1
+        || pool[389] > 2
+        || pool[390] > 1
+    {
+        return None;
+    }
+    let protocol_share = u64_at(config, 20);
+    let fund_share = u64_at(config, 28);
+    if protocol_share.checked_add(fund_share)? > 1_000_000 {
+        return None;
+    }
+    let trade_fee = u64_at(config, 12);
+    let creator_fee = if pool[390] == 1 {
+        u64_at(config, 108)
+    } else {
+        0
+    };
+    let total = trade_fee.checked_add(creator_fee)?;
+    (total < 1_000_000).then_some(total as f64 / 100.0)
+}
+
 pub fn price(
     raw: &[u8],
     kind: i32,
@@ -351,6 +384,45 @@ mod tests {
                 2.0 * row["spendable_quote"].as_u64().unwrap() as f64
             );
         }
+    }
+
+    #[test]
+    fn cpmm_live_fee_config_uses_creator_fee_but_not_protocol_shares() {
+        use base64::Engine;
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../tests/fixtures/raydium_float_fee_snapshot.json"
+        ))
+        .unwrap();
+        let decode = |name: &str| {
+            base64::engine::general_purpose::STANDARD
+                .decode(fixture["accounts"][name]["raw_base64"].as_str().unwrap())
+                .unwrap()
+        };
+        let mut raw = decode("pool");
+        let mut config = decode("config");
+        assert_eq!(cpmm_trade_fee_bps(&raw, &config), Some(150.0));
+        assert_eq!(u64_at(&config, 12), 50);
+        assert_eq!(u64_at(&config, 108), 14950);
+        assert_eq!(u64_at(&config, 20), 120000);
+        assert_eq!(u64_at(&config, 28), 40000);
+        for fee_on in [0, 1, 2] {
+            raw[389] = fee_on;
+            assert_eq!(cpmm_trade_fee_bps(&raw, &config), Some(150.0));
+        }
+        raw[390] = 0;
+        assert_eq!(cpmm_trade_fee_bps(&raw, &config), Some(0.5));
+        raw[390] = 1;
+        raw[389] = 3;
+        assert_eq!(cpmm_trade_fee_bps(&raw, &config), None);
+        raw[389] = 1;
+        for len in [0, 8, 108, 235] {
+            assert_eq!(cpmm_trade_fee_bps(&raw, &config[..len]), None);
+        }
+        config[0] ^= 1;
+        assert_eq!(cpmm_trade_fee_bps(&raw, &config), None);
+        config[0] ^= 1;
+        config[12..20].copy_from_slice(&985050u64.to_le_bytes());
+        assert_eq!(cpmm_trade_fee_bps(&raw, &config), None);
     }
 
     #[test]

@@ -897,6 +897,10 @@ export function applySnapshot(d: PortfolioSummary): void {
               }
               const slot = diagnostics.quote_slot;
               if (Number.isSafeInteger(slot) && slot > 0) diagnosticParts.push(`slot ${slot}`);
+              const swapFee = diagnostics.trade_fee_bps;
+              if (typeof swapFee === 'number' && Number.isFinite(swapFee) && swapFee >= 0 && swapFee < 10_000) {
+                diagnosticParts.push(`Modeled swap fee ${swapFee.toFixed(2)} bps`);
+              }
               if (diagnostics.security_check?.verdict) {
                 diagnosticParts.push(`Security: ${diagnostics.security_check.verdict}`);
               }

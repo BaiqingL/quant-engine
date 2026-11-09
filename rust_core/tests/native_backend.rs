@@ -46,6 +46,7 @@ fn native_entry_exit_telemetry_and_atomic_mirror() {
         cabal_slots_delta: 2,
         source: "PROCESSED_POOL_OBSERVATION".into(),
         execution_liquidity_supported: true,
+        trade_fee_bps: Some(web3_quant_core::config::DEX_LP_FEE_BPS),
     };
     // Warm allocator/code paths; then measure representative entry and exit decisions.
     engine.sync_portfolio_on_tick(now);

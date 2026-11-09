@@ -673,6 +673,7 @@ impl MultiChainPushStreamer {
                     conversion,
                     self.cabal_slots_delta(),
                     source_epoch.min(now_epoch),
+                    now_epoch,
                 );
                 if !observations.is_empty() {
                     self.engine.update_live_tape(observations);
@@ -830,7 +831,6 @@ impl MultiChainPushStreamer {
     }
 
     fn refresh_oracle_and_sync(&self, _now_epoch: f64) {
-        let conversion = self.quote_conversion();
         let items = self.oracle_items(false);
         let cur_slot = self.latest_solana_slot.load(Ordering::Relaxed);
         let cabal_slot = self.last_cabal_slot.load(Ordering::Relaxed);
@@ -839,9 +839,13 @@ impl MultiChainPushStreamer {
         } else {
             i32::MAX
         };
-        let observations =
-            self.oracle
-                .fetch_live_onchain_tape_with_conversion(&items, conversion, slots_delta);
+        let observations = self
+            .oracle
+            .fetch_live_onchain_tape_with_conversion_provider(
+                &items,
+                || self.quote_conversion(),
+                slots_delta,
+            );
         if !observations.is_empty() {
             self.engine.update_live_tape(observations);
         }
@@ -1026,17 +1030,17 @@ impl MultiChainPushStreamer {
                     .name(name.into())
                     .spawn(move || {
                         while !streamer.stop_flag.load(Ordering::Relaxed) {
-                            let conversion = streamer.quote_conversion();
                             let items = streamer.oracle_items(open_only);
                             if !items.is_empty() {
                                 if open_only {
                                     *streamer.last_open_refresh.lock().expect("refresh lock") =
                                         Some(Instant::now());
                                 }
-                                let observations =
-                                    streamer.oracle.fetch_live_onchain_tape_with_conversion(
+                                let observations = streamer
+                                    .oracle
+                                    .fetch_live_onchain_tape_with_conversion_provider(
                                         &items,
-                                        conversion,
+                                        || streamer.quote_conversion(),
                                         streamer.cabal_slots_delta(),
                                     );
                                 streamer.engine.update_live_tape(observations);

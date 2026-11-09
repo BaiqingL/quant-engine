@@ -220,6 +220,7 @@ pub struct PoolObservationInput<'a> {
     pub cand: &'a DiscoveredTokenCandidate,
     pub meta: &'a CachedPoolMetadata,
     pub pool_raw: &'a [u8],
+    pub fee_config_raw: Option<&'a [u8]>,
     pub v0_raw: &'a [u8],
     pub v0_owner: i32,
     pub v1_raw: &'a [u8],
@@ -229,6 +230,7 @@ pub struct PoolObservationInput<'a> {
     pub slot: u64,
     pub cabal_slots_delta: i32,
     pub now: f64,
+    pub received_at_epoch: f64,
 }
 
 impl SolanaOnChainOracle {
@@ -515,6 +517,7 @@ impl SolanaOnChainOracle {
             cand,
             meta,
             pool_raw,
+            fee_config_raw,
             v0_raw,
             v0_owner,
             v1_raw,
@@ -524,7 +527,16 @@ impl SolanaOnChainOracle {
             slot,
             cabal_slots_delta,
             now,
+            received_at_epoch,
         } = input;
+        if !now.is_finite()
+            || !received_at_epoch.is_finite()
+            || now <= 0.0
+            || !(-0.5..=crate::config::MAX_TAPE_STALENESS_SECONDS)
+                .contains(&(received_at_epoch - now))
+        {
+            return Err("stale or invalid pool observation time".into());
+        }
         let actual_pool = crate::solana_oracle::decode_pool(pool_raw, meta.kind);
         if actual_pool.status != 0 {
             return Err("invalid pool layout".to_string());
@@ -535,7 +547,9 @@ impl SolanaOnChainOracle {
             b58encode(&actual_pool.keys[2]),
             b58encode(&actual_pool.keys[3]),
         ];
-        if actual_keys != meta.keys {
+        if actual_keys != meta.keys
+            || (meta.kind == 2 && pool_raw.get(8..40) != meta.pool_raw.get(8..40))
+        {
             if let Ok(mut cache) = self.pool_meta_cache.write() {
                 cache.remove(&cand.pool_address);
             }
@@ -563,7 +577,7 @@ impl SolanaOnChainOracle {
             if !sol_price_observed_at_epoch.is_finite()
                 || sol_price_observed_at_epoch <= 0.0
                 || !(-0.5..=crate::config::MAX_TAPE_STALENESS_SECONDS)
-                    .contains(&(now - sol_price_observed_at_epoch))
+                    .contains(&(received_at_epoch - sol_price_observed_at_epoch))
             {
                 return Err("stale or invalid SOL/USD conversion".into());
             }
@@ -694,7 +708,15 @@ impl SolanaOnChainOracle {
             0.0
         };
 
+        let trade_fee_bps = if meta.kind == 2 {
+            fee_config_raw.and_then(|raw| crate::solana_oracle::cpmm_trade_fee_bps(pool_raw, raw))
+        } else {
+            // Pump's dynamic fee schedule and Whirlpool tick execution are not
+            // represented by this model. Unknown fees cannot authorize a fill.
+            None
+        };
         Ok(PoolTapeObservation {
+            trade_fee_bps,
             updated_at_epoch: quote_observed_at,
             token_address: cand.token_address.clone(),
             pool_address: cand.pool_address.clone(),
@@ -761,6 +783,7 @@ impl SolanaOnChainOracle {
         conversion: QuoteConversion,
         cabal_slots_delta: i32,
         now: f64,
+        received_at_epoch: f64,
     ) -> Result<PoolTapeObservation, String> {
         // Clone under the cache lock; record_pool_observation can invalidate metadata.
         let (pool, v0, v1) = {
@@ -796,6 +819,7 @@ impl SolanaOnChainOracle {
             cand,
             meta,
             pool_raw,
+            fee_config_raw: None,
             v0_raw: &v0.raw,
             v0_owner: Self::token_owner_code(&v0.owner),
             v1_raw: &v1.raw,
@@ -805,6 +829,7 @@ impl SolanaOnChainOracle {
             slot: v0.slot,
             cabal_slots_delta,
             now: observed_at,
+            received_at_epoch,
         })?;
         obs.source = "YELLOWSTONE_TRANSACTION".to_string();
         Ok(obs)
@@ -910,6 +935,7 @@ impl SolanaOnChainOracle {
             },
             cabal_slots_delta,
             now,
+            now,
         )
     }
 
@@ -927,6 +953,7 @@ impl SolanaOnChainOracle {
         conversion: QuoteConversion,
         cabal_slots_delta: i32,
         now: f64,
+        received_at_epoch: f64,
     ) -> HashMap<String, PoolTapeObservation> {
         let mut out = HashMap::new();
         let Some(signature) = txn_signature else {
@@ -958,8 +985,20 @@ impl SolanaOnChainOracle {
             return out;
         }
         for (cand, meta) in cached {
-            if let Ok(obs) = self.observe_cached(cand, &meta, conversion, cabal_slots_delta, now) {
-                out.insert(cand.token_address.clone(), obs);
+            if let Ok(obs) = self.observe_cached(
+                cand,
+                &meta,
+                conversion,
+                cabal_slots_delta,
+                now,
+                received_at_epoch,
+            ) {
+                // A swap does not write its AMM config. Only a coherent RPC
+                // snapshot can establish the current fee schedule in this path.
+                // Do not replace an executable RPC quote with fee-unverified push.
+                if meta.kind != 2 {
+                    out.insert(cand.token_address.clone(), obs);
+                }
             }
         }
         out
@@ -985,6 +1024,21 @@ impl SolanaOnChainOracle {
         &self,
         items: &[DiscoveredTokenCandidate],
         conversion: QuoteConversion,
+        cabal_slots_delta: i32,
+    ) -> HashMap<String, PoolTapeObservation> {
+        self.fetch_live_onchain_tape_with_conversion_provider(
+            items,
+            || conversion,
+            cabal_slots_delta,
+        )
+    }
+
+    /// Sample the latest conversion after each network response, while retaining
+    /// the reserve request start time. Metadata lookup latency must not freeze FX.
+    pub fn fetch_live_onchain_tape_with_conversion_provider(
+        &self,
+        items: &[DiscoveredTokenCandidate],
+        conversion_provider: impl Fn() -> QuoteConversion,
         cabal_slots_delta: i32,
     ) -> HashMap<String, PoolTapeObservation> {
         let mut out = HashMap::new();
@@ -1019,11 +1073,14 @@ impl SolanaOnChainOracle {
         let mut keys: Vec<String> = Vec::new();
         let mut indices = Vec::new();
         for (index, (cand, meta)) in cached_items.iter().enumerate() {
-            let required = vec![
+            let mut required = vec![
                 meta.keys[2].clone(),
                 meta.keys[3].clone(),
                 cand.pool_address.clone(),
             ];
+            if meta.kind == 2 {
+                required.push(b58encode(&meta.pool_raw[8..40]));
+            }
             let additional = required.iter().filter(|key| !keys.contains(key)).count();
             if keys.len() + additional > 100 {
                 batches.push((std::mem::take(&mut keys), std::mem::take(&mut indices)));
@@ -1070,6 +1127,8 @@ impl SolanaOnChainOracle {
                     continue;
                 }
             };
+            let conversion = conversion_provider();
+            let received_at_epoch = now_epoch_seconds();
             let decoded: HashMap<_, _> = keys
                 .iter()
                 .zip(&accounts)
@@ -1094,6 +1153,15 @@ impl SolanaOnChainOracle {
                         }
                         raw
                     };
+                    let fee_config_raw = if meta.kind == 2 {
+                        pool_raw
+                            .get(8..40)
+                            .and_then(|key| decoded.get(&b58encode(key)))
+                            .filter(|(owner, _)| owner == RAYDIUM_CPMM_PROGRAM)
+                            .map(|(_, raw)| raw.as_slice())
+                    } else {
+                        None
+                    };
                     let cache = self.account_raw_cache.read().expect("account cache lock");
                     if [&meta.keys[2], &meta.keys[3], &cand.pool_address]
                         .iter()
@@ -1106,6 +1174,7 @@ impl SolanaOnChainOracle {
                         cand,
                         meta,
                         pool_raw,
+                        fee_config_raw,
                         v0_raw,
                         v0_owner: Self::token_owner_code(v0_owner),
                         v1_raw,
@@ -1115,6 +1184,7 @@ impl SolanaOnChainOracle {
                         slot,
                         cabal_slots_delta,
                         now: snapshot_started_at,
+                        received_at_epoch,
                     })?;
                     obs.source = "SOLANA_RPC_SNAPSHOT".to_string();
                     Ok(obs)
@@ -1172,10 +1242,20 @@ pub(crate) mod tests {
         };
         let mut r = vec![0u8; len];
         r[..8].copy_from_slice(&disc);
+        if kind == 2 {
+            r[8..40].fill(99);
+        }
         for (i, offset) in offsets.iter().enumerate() {
             r[*offset..*offset + 32].copy_from_slice(&keys[i]);
         }
         r
+    }
+
+    fn synthetic_cpmm_config() -> Vec<u8> {
+        let mut raw = vec![0; 236];
+        raw[..8].copy_from_slice(&[218, 244, 33, 104, 203, 203, 43, 111]);
+        raw[12..20].copy_from_slice(&3000u64.to_le_bytes());
+        raw
     }
 
     fn synthetic_vault_raw(mint: [u8; 32], amount: u64) -> Vec<u8> {
@@ -1281,6 +1361,7 @@ pub(crate) mod tests {
                 cand,
                 meta: &meta,
                 pool_raw: &meta.pool_raw,
+                fee_config_raw: None,
                 v0_raw: &v0,
                 v0_owner: 1,
                 v1_raw: &v1,
@@ -1290,6 +1371,7 @@ pub(crate) mod tests {
                 slot: 100,
                 cabal_slots_delta: 2,
                 now,
+                received_at_epoch: now,
             })
             .unwrap();
         HashMap::from([(cand.token_address.clone(), obs)])
@@ -1372,12 +1454,19 @@ pub(crate) mod tests {
     type MockRpcBatch = (Vec<String>, Vec<Value>, u64, Option<u64>);
 
     fn mock_rpc_contexts(batches: Vec<MockRpcBatch>) -> (String, std::thread::JoinHandle<()>) {
+        mock_rpc_contexts_with_delays(batches, Vec::new())
+    }
+
+    fn mock_rpc_contexts_with_delays(
+        batches: Vec<MockRpcBatch>,
+        delays: Vec<Duration>,
+    ) -> (String, std::thread::JoinHandle<()>) {
         use std::io::{BufRead, Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         listener.set_nonblocking(true).unwrap();
         let thread = std::thread::spawn(move || {
-            for (keys, values, slot, min_slot) in batches {
+            for (index, (keys, values, slot, min_slot)) in batches.into_iter().enumerate() {
                 let deadline = Instant::now() + Duration::from_secs(5);
                 let mut stream = loop {
                     match listener.accept() {
@@ -1414,6 +1503,9 @@ pub(crate) mod tests {
                 assert_eq!(request["params"][0], json!(keys));
                 if let Some(min_slot) = min_slot {
                     assert_eq!(request["params"][1]["minContextSlot"], min_slot);
+                }
+                if let Some(delay) = delays.get(index) {
+                    std::thread::sleep(*delay);
                 }
                 let response = json!({"jsonrpc":"2.0","id":1,"result":{"context":{"slot":slot},"value":values}}).to_string();
                 write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", response.len(), response).unwrap();
@@ -1504,6 +1596,10 @@ pub(crate) mod tests {
                 values.push(json!({"owner":SPL_TOKEN_PROGRAM,"data":[BASE64_STD.encode(synthetic_vault_raw(mint, 1_000_000_000_000)),"base64"]}));
             }
             values.push(json!({"owner":RAYDIUM_CPMM_PROGRAM,"data":[BASE64_STD.encode(&meta.pool_raw),"base64"]}));
+            if index % 33 == 0 {
+                keys.push(b58encode(&[99; 32]));
+                values.push(json!({"owner":RAYDIUM_CPMM_PROGRAM,"data":[BASE64_STD.encode(synthetic_cpmm_config()),"base64"]}));
+            }
             oracle
                 .pool_meta_cache
                 .write()
@@ -1511,17 +1607,19 @@ pub(crate) mod tests {
                 .insert(cand.pool_address.clone(), meta);
             items.push(cand);
         }
-        // 34 three-account pools require 99 + 3 keys, never 100 + 2.
+        // One shared config per response: 33*3+1 =100 keys, then3+1 =4.
         let (url, server) = mock_rpc_contexts(vec![
-            (keys[..99].to_vec(), values[..99].to_vec(), 100, None),
-            (keys[99..].to_vec(), values[99..].to_vec(), 101, None),
+            (keys[..100].to_vec(), values[..100].to_vec(), 100, None),
+            (keys[100..].to_vec(), values[100..].to_vec(), 101, None),
         ]);
         oracle.rpc_url = url;
         let out = oracle.fetch_live_onchain_tape(&items, 200.0, 2);
         server.join().unwrap();
         assert_eq!(out.len(), 34);
         assert_eq!(out[&items[33].token_address].slot, 101);
-        assert!(out.values().all(|obs| obs.price_usd == 0.2));
+        assert!(out
+            .values()
+            .all(|obs| obs.price_usd == 0.2 && obs.trade_fee_bps == Some(30.0)));
     }
 
     #[test]
@@ -1567,6 +1665,112 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn live_cpmm_rpc_requires_current_fee_config_and_suppresses_unverified_push() {
+        let fixture: Value = serde_json::from_str(include_str!(
+            "../tests/fixtures/raydium_float_fee_snapshot.json"
+        ))
+        .unwrap();
+        let accounts = &fixture["accounts"];
+        let raw = |name: &str| {
+            BASE64_STD
+                .decode(accounts[name]["raw_base64"].as_str().unwrap())
+                .unwrap()
+        };
+        let pool_raw = raw("pool");
+        let decoded = crate::solana_oracle::decode_pool(&pool_raw, 2);
+        let meta = CachedPoolMetadata {
+            kind: 2,
+            keys: decoded.keys.map(|key| b58encode(&key)),
+            decimals: [9, 6],
+            pool_raw: pool_raw.clone(),
+        };
+        let cand = DiscoveredTokenCandidate {
+            chain: "solana".into(),
+            pool_address: accounts["pool"]["address"].as_str().unwrap().into(),
+            token_address: meta.keys[1].clone(),
+            symbol: "FLOAT".into(),
+            price_usd: 0.0,
+            liquidity_usd: 0.0,
+            price_change_5m_pct: 0.0,
+            price_change_1h_pct: 0.0,
+            buys_5m: 0,
+            sells_5m: 0,
+        };
+        for valid_owner in [true, false] {
+            let mut oracle = SolanaOnChainOracle::new(Some("http://127.0.0.1:9".into()));
+            oracle
+                .pool_meta_cache
+                .write()
+                .unwrap()
+                .insert(cand.pool_address.clone(), meta.clone());
+            let names = ["vault0", "vault1", "pool", "config"];
+            let keys = names
+                .iter()
+                .map(|name| accounts[name]["address"].as_str().unwrap().to_string())
+                .collect();
+            let mut values: Vec<Value> = names
+                .iter()
+                .map(|name| {
+                    json!({"owner":accounts[name]["owner"],
+                "data":[accounts[name]["raw_base64"],"base64"]})
+                })
+                .collect();
+            if !valid_owner {
+                values[3]["owner"] = json!(SPL_TOKEN_PROGRAM);
+            }
+            let (url, server) = mock_rpc(vec![(keys, values)]);
+            oracle.rpc_url = url;
+            oracle.last_rtt_ms.store(0, Ordering::Relaxed);
+            let provider_calls = std::cell::Cell::new(0);
+            let provider_time = std::cell::Cell::new(0.0);
+            let out = oracle.fetch_live_onchain_tape_with_conversion_provider(
+                std::slice::from_ref(&cand),
+                || {
+                    // Provider must run after the RPC has returned, not before network work.
+                    assert!(oracle.last_rtt_ms.load(Ordering::Relaxed) > 0);
+                    provider_calls.set(provider_calls.get() + 1);
+                    let now = now_epoch_seconds();
+                    provider_time.set(now);
+                    QuoteConversion {
+                        price_usd: 200.0,
+                        observed_at_epoch: now,
+                    }
+                },
+                0,
+            );
+            server.join().unwrap();
+            assert_eq!(provider_calls.get(), 1);
+            let obs = &out[&cand.token_address];
+            assert_eq!(
+                obs.trade_fee_bps,
+                if valid_owner { Some(150.0) } else { None }
+            );
+            assert!(
+                obs.updated_at_epoch < provider_time.get(),
+                "reserve request start must remain the older timestamp"
+            );
+            for name in ["pool", "vault0", "vault1"] {
+                let pushed = oracle.ingest_versioned_account_update(
+                    accounts[name]["address"].as_str().unwrap(),
+                    accounts[name]["owner"].as_str().unwrap(),
+                    &raw(name),
+                    101,
+                    1,
+                    Some(&[1; 64]),
+                    std::slice::from_ref(&cand),
+                    200.0,
+                    0,
+                    now_epoch_seconds(),
+                );
+                assert!(
+                    pushed.is_empty(),
+                    "unverified pushed fees must not replace RPC quotes"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn discovery_fetches_only_uncached_mint() {
         let mut oracle = SolanaOnChainOracle::new(Some("http://127.0.0.1:9".into()));
         let (cand, _) = push_fixture(&oracle);
@@ -1602,6 +1806,80 @@ pub(crate) mod tests {
                 .get(&cand.pool_address),
             Some(&meta)
         );
+    }
+
+    #[test]
+    fn conversion_provider_refreshes_after_slow_metadata_without_renewing_pool_age() {
+        let mut oracle = SolanaOnChainOracle::new(Some("http://127.0.0.1:9".into()));
+        let (cand, frames) = push_fixture(&oracle);
+        let meta = oracle
+            .pool_meta_cache
+            .write()
+            .unwrap()
+            .remove(&cand.pool_address)
+            .unwrap();
+        let mut mint = vec![0; 82];
+        mint[44] = 6;
+        mint[45] = 1;
+        let pool_value =
+            json!({"owner":PUMPSWAP_PROGRAM,"data":[BASE64_STD.encode(&meta.pool_raw),"base64"]});
+        let (url, server) = mock_rpc_contexts_with_delays(
+            vec![
+                (
+                    vec![cand.pool_address.clone()],
+                    vec![pool_value.clone()],
+                    100,
+                    None,
+                ),
+                (
+                    vec![cand.token_address.clone()],
+                    vec![
+                        json!({"owner":SPL_TOKEN_PROGRAM,"data":[BASE64_STD.encode(mint),"base64"]}),
+                    ],
+                    100,
+                    None,
+                ),
+                (
+                    vec![
+                        meta.keys[2].clone(),
+                        meta.keys[3].clone(),
+                        cand.pool_address.clone(),
+                    ],
+                    vec![
+                        frames[0].1["value"].clone(),
+                        frames[1].1["value"].clone(),
+                        pool_value,
+                    ],
+                    100,
+                    None,
+                ),
+            ],
+            vec![Duration::from_millis(1800), Duration::from_millis(1800)],
+        );
+        oracle.rpc_url = url;
+        let before_metadata = now_epoch_seconds();
+        let conversion_time = std::cell::Cell::new(0.0);
+        let out = oracle.fetch_live_onchain_tape_with_conversion_provider(
+            std::slice::from_ref(&cand),
+            || {
+                let time = now_epoch_seconds();
+                conversion_time.set(time);
+                QuoteConversion {
+                    price_usd: 200.0,
+                    observed_at_epoch: time,
+                }
+            },
+            0,
+        );
+        server.join().unwrap();
+        assert!(
+            conversion_time.get() - before_metadata > crate::config::MAX_TAPE_STALENESS_SECONDS
+        );
+        let obs = &out[&cand.token_address];
+        assert_eq!(obs.price_usd, 0.2);
+        assert!(obs.updated_at_epoch > before_metadata + 3.5);
+        assert!(obs.updated_at_epoch < conversion_time.get());
+        assert!(now_epoch_seconds() - obs.updated_at_epoch < 1.0);
     }
 
     #[test]
@@ -1671,6 +1949,7 @@ pub(crate) mod tests {
                 cand: &cand,
                 meta,
                 pool_raw: &meta.pool_raw,
+                fee_config_raw: None,
                 v0_raw: &frames[0].1,
                 v0_owner: 1,
                 v1_raw: quote_raw,
@@ -1680,6 +1959,7 @@ pub(crate) mod tests {
                 slot: 100,
                 cabal_slots_delta: 0,
                 now: 1000.0,
+                received_at_epoch: 1000.0,
             })
         };
         let conversion = QuoteConversion {
@@ -1728,6 +2008,39 @@ pub(crate) mod tests {
         .unwrap();
         assert_eq!(obs.updated_at_epoch, 1000.0);
         assert_eq!(obs.price_usd, 0.2);
+    }
+
+    #[test]
+    fn delayed_source_frames_accept_current_fx_without_refreshing_reserve_age() {
+        let oracle = SolanaOnChainOracle::new(Some("http://127.0.0.1:9".into()));
+        let (cand, frames) = binary_push_fixture(&oracle);
+        let (pool_key, pool_raw) = binary_pool_update_fixture(&oracle, &cand);
+        let inputs = [
+            (pool_key, &pool_raw, PUMPSWAP_PROGRAM),
+            (frames[0].0, &frames[0].1, SPL_TOKEN_PROGRAM),
+            (frames[1].0, &frames[1].1, SPL_TOKEN_PROGRAM),
+        ];
+        let mut out = HashMap::new();
+        for (key, raw, owner) in inputs {
+            out = oracle.ingest_versioned_account_update_with_conversion(
+                &b58encode(&key),
+                owner,
+                raw,
+                100,
+                1,
+                Some(&[1; 64]),
+                std::slice::from_ref(&cand),
+                QuoteConversion {
+                    price_usd: 200.0,
+                    observed_at_epoch: 1001.5,
+                },
+                0,
+                1000.0,
+                1002.0,
+            );
+        }
+        assert_eq!(out[&cand.token_address].updated_at_epoch, 1000.0);
+        assert_eq!(out[&cand.token_address].price_usd, 0.2);
     }
 
     #[test]
@@ -1986,6 +2299,7 @@ pub(crate) mod tests {
                 cand: &cand,
                 meta: &meta_pump,
                 pool_raw: &pool_pump,
+                fee_config_raw: None,
                 v0_raw: &v0_t0,
                 v0_owner: 1,
                 v1_raw: &v1_t0,
@@ -1995,6 +2309,7 @@ pub(crate) mod tests {
                 cabal_slots_delta: 2,
                 sol_price_observed_at_epoch: 1000.0,
                 now: 1000.0,
+                received_at_epoch: 1000.0,
             })
             .unwrap();
         assert_eq!(obs0.price_usd, 0.2);
@@ -2009,6 +2324,7 @@ pub(crate) mod tests {
                 cand: &cand,
                 meta: &meta_pump,
                 pool_raw: &pool_pump,
+                fee_config_raw: None,
                 v0_raw: &v0_t1,
                 v0_owner: 1,
                 v1_raw: &v1_t1,
@@ -2018,6 +2334,7 @@ pub(crate) mod tests {
                 cabal_slots_delta: 2,
                 sol_price_observed_at_epoch: 1005.0,
                 now: 1005.0,
+                received_at_epoch: 1005.0,
             })
             .unwrap();
         assert!(obs1.price_usd > obs0.price_usd);
@@ -2028,7 +2345,7 @@ pub(crate) mod tests {
             kind: 2,
             keys: keys_b58.clone(),
             decimals: [6, 9],
-            pool_raw: Vec::new(),
+            pool_raw: synthetic_pool_raw(2, keys_raw),
         };
         let pool_cpmm = synthetic_pool_raw(2, keys_raw);
         let obs_cpmm = oracle
@@ -2036,6 +2353,7 @@ pub(crate) mod tests {
                 cand: &cand,
                 meta: &meta_cpmm,
                 pool_raw: &pool_cpmm,
+                fee_config_raw: None,
                 v0_raw: &v0_t1,
                 v0_owner: 1,
                 v1_raw: &v1_t1,
@@ -2045,6 +2363,7 @@ pub(crate) mod tests {
                 cabal_slots_delta: 2,
                 sol_price_observed_at_epoch: 1010.0,
                 now: 1010.0,
+                received_at_epoch: 1010.0,
             })
             .unwrap();
         assert!(obs_cpmm.execution_liquidity_supported);
@@ -2064,6 +2383,7 @@ pub(crate) mod tests {
                 cand: &cand,
                 meta: &meta_whirl,
                 pool_raw: &pool_whirl,
+                fee_config_raw: None,
                 v0_raw: &v0_t1,
                 v0_owner: 1,
                 v1_raw: &v1_t1,
@@ -2073,6 +2393,7 @@ pub(crate) mod tests {
                 cabal_slots_delta: 2,
                 sol_price_observed_at_epoch: 1015.0,
                 now: 1015.0,
+                received_at_epoch: 1015.0,
             })
             .unwrap();
         assert_eq!(obs_whirl.liquidity_usd, 0.0);

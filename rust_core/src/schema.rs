@@ -224,6 +224,10 @@ pub struct HftPosition {
     pub gain_pct: f64,
     pub peak_gain_pct: f64,
     pub liquidity_usd: f64,
+    /// Last verified pool fee used by the paper cost model. None preserves the
+    /// historical 30 bps model for legacy marks, never for a new execution quote.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trade_fee_bps: Option<f64>,
     pub target_wave_tp_px_usd: f64,
     pub stop_loss_px_usd: f64,
     pub impulse_score: f64,
@@ -268,6 +272,7 @@ impl Default for HftPosition {
             gain_pct: 0.0,
             peak_gain_pct: 0.0,
             liquidity_usd: 0.0,
+            trade_fee_bps: None,
             target_wave_tp_px_usd: 0.0,
             stop_loss_px_usd: 0.0,
             impulse_score: 0.0,
@@ -328,6 +333,12 @@ impl HftPosition {
         if self.initial_cost_usd > 0.0 && self.remaining_cost_usd - self.initial_cost_usd > 0.005 {
             return Err("remaining cost exceeds initial cost".into());
         }
+        if self
+            .trade_fee_bps
+            .is_some_and(|fee| !fee.is_finite() || !(0.0..10_000.0).contains(&fee))
+        {
+            return Err("trade_fee_bps must be finite and between 0 and 10000".into());
+        }
         for (name, value) in [
             ("unrealized_pnl_usd", Some(self.unrealized_pnl_usd)),
             ("realized_pnl_usd", self.realized_pnl_usd),
@@ -355,6 +366,8 @@ pub struct TradeDiagnostics {
     pub quote_slot: u64,
     pub quote_source: String,
     pub liquidity_usd: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trade_fee_bps: Option<f64>,
     pub stop_before_px_usd: f64,
     pub stop_after_px_usd: f64,
     /// Difference below the effective trigger, not an execution-price guarantee.
@@ -552,11 +565,12 @@ impl PortfolioState {
                 let gain = current / entry - 1.0;
                 pos.gain_pct = round2(gain * 100.0);
                 (pos.current_value_usd, pos.unrealized_pnl_usd) =
-                    crate::hft_engine::estimate_net_liquidation_value_usd(
+                    crate::hft_engine::estimate_net_liquidation_value_usd_with_fee(
                         cost,
                         entry,
                         current,
                         pos.liquidity_usd,
+                        pos.trade_fee_bps.unwrap_or(crate::config::DEX_LP_FEE_BPS),
                     );
             }
             if pos.opened_at_epoch > 0.0 && now_epoch >= pos.opened_at_epoch {

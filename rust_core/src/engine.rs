@@ -10,15 +10,21 @@
 //!     `hft_cash_usd` and skims `$450` at each `+$1,000` watermark step.
 //!   - Sends non-blocking Telegram notifications via a bounded single-worker channel.
 
+#[cfg(test)]
+use crate::config::DEX_LP_FEE_BPS;
 use crate::config::{
-    DEFAULT_BASE_BULLET_USD, DEX_LP_FEE_BPS, HFT_COPY_WAVE_SLIPPAGE_BPS, JITOSOL_APY_PCT,
-    JITO_FRANKFURT_TIP_USD, KAMINO_USDC_APY_PCT, LOSS_QUARANTINE_SECONDS, MAX_10S_IMPULSE_PCT,
-    MAX_CONCURRENT_SCALPS, MAX_HOLD_SECONDS, MIN_10S_IMPULSE_PCT, MIN_1H_TREND_CHG_PCT,
-    MIN_1M_BUY_SELL_RATIO, MIN_5M_BUYS_COUNT, MIN_CASH_RESERVE_USD, MIN_POOL_LIQUIDITY_USD,
-    TOKEN_COOLDOWN_SECONDS, WATERMARK_SKIM_USD, WATERMARK_STEP_USD,
+    DEFAULT_BASE_BULLET_USD, HFT_COPY_WAVE_SLIPPAGE_BPS, JITOSOL_APY_PCT, JITO_FRANKFURT_TIP_USD,
+    KAMINO_USDC_APY_PCT, LOSS_QUARANTINE_SECONDS, MAX_10S_IMPULSE_PCT, MAX_CONCURRENT_SCALPS,
+    MAX_HOLD_SECONDS, MIN_10S_IMPULSE_PCT, MIN_1H_TREND_CHG_PCT, MIN_1M_BUY_SELL_RATIO,
+    MIN_5M_BUYS_COUNT, MIN_CASH_RESERVE_USD, MIN_POOL_LIQUIDITY_USD, TOKEN_COOLDOWN_SECONDS,
+    WATERMARK_SKIM_USD, WATERMARK_STEP_USD,
 };
 use crate::config::{MAX_TAPE_STALENESS_SECONDS, SOLANA_BASE_AND_CU_FEE_USD};
-use crate::hft_engine::{cpmm_average_buy_price_premium, estimate_net_liquidation_value_usd};
+#[cfg(test)]
+use crate::hft_engine::estimate_net_liquidation_value_usd;
+use crate::hft_engine::{
+    cpmm_average_buy_price_premium, estimate_net_liquidation_value_usd_with_fee,
+};
 use crate::util::{format_utc_iso, load_dotenv_map, now_epoch_seconds, round1, round2, round4};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -88,6 +94,9 @@ pub struct PoolTapeObservation {
     pub cabal_slots_delta: i32,
     pub source: String,
     pub execution_liquidity_supported: bool,
+    /// Verified total trader fee; absent metadata cannot authorize execution.
+    #[serde(default)]
+    pub trade_fee_bps: Option<f64>,
 }
 
 impl PoolTapeObservation {
@@ -98,6 +107,9 @@ impl PoolTapeObservation {
 
     fn is_executable(&self, now: f64) -> bool {
         self.execution_liquidity_supported
+            && self
+                .trade_fee_bps
+                .is_some_and(|fee| fee.is_finite() && (0.0..10_000.0).contains(&fee))
             && self.price_usd.is_finite()
             && self.price_usd > 0.0
             && self.liquidity_usd.is_finite()
@@ -116,6 +128,7 @@ impl PoolTapeObservation {
             quote_slot: self.slot,
             quote_source: self.source.clone(),
             liquidity_usd: self.liquidity_usd,
+            trade_fee_bps: self.trade_fee_bps,
             ..Default::default()
         }
     }
@@ -594,6 +607,12 @@ impl HftExecutionEngine {
                 if quote.is_some_and(|obs| !obs.execution_liquidity_supported) {
                     pos.execution_blocked_reason =
                         Some("Pool execution liquidity model is unsupported".into());
+                } else if quote.is_some_and(|obs| {
+                    !obs.trade_fee_bps
+                        .is_some_and(|fee| fee.is_finite() && (0.0..10_000.0).contains(&fee))
+                }) {
+                    pos.execution_blocked_reason =
+                        Some("Pool trading fee is unavailable or invalid".into());
                 }
                 pos.hold_seconds = round1((now_epoch - pos.opened_at_epoch).max(0.0));
                 // Keep the last valuation, explicitly marked stale, until a real
@@ -604,6 +623,9 @@ impl HftExecutionEngine {
                 let obs = quote.expect("fresh quote checked above");
                 let cur_px = obs.price_usd;
                 let cur_liq = obs.liquidity_usd;
+                let trade_fee_bps = obs
+                    .trade_fee_bps
+                    .expect("executable quote has verified fee");
                 let entry_px = pos.entry_px_usd;
                 let peak_px = pos.peak_px_usd.max(entry_px).max(cur_px);
                 let hold_secs = (now_epoch - pos.opened_at_epoch).max(0.0);
@@ -629,6 +651,7 @@ impl HftExecutionEngine {
                         cur_sl_px: sl_in,
                         remaining_cost_usd: pos.remaining_cost_usd,
                         pool_liquidity_usd: liq_in,
+                        trade_fee_bps,
                         hold_seconds: hold_secs,
                         max_hold_seconds: max_hold_in,
                         wave_tp_triggered: if pos.wave_tp_triggered { 1 } else { 0 },
@@ -643,16 +666,18 @@ impl HftExecutionEngine {
                 }
                 pos.current_px_usd = cur_px;
                 pos.liquidity_usd = cur_liq;
+                pos.trade_fee_bps = Some(trade_fee_bps);
                 pos.peak_px_usd = peak_px;
                 let gain = (cur_px - entry_px) / entry_px;
                 pos.gain_pct = round2(gain * 100.0);
                 pos.peak_gain_pct = round2(((peak_px - entry_px) / entry_px) * 100.0);
                 (pos.current_value_usd, pos.unrealized_pnl_usd) =
-                    estimate_net_liquidation_value_usd(
+                    estimate_net_liquidation_value_usd_with_fee(
                         pos.remaining_cost_usd,
                         entry_px,
                         cur_px,
                         pos.liquidity_usd,
+                        trade_fee_bps,
                     );
                 pos.hold_seconds = round1(hold_secs);
                 pos.stop_loss_px_usd = res.new_stop_loss_px;
@@ -686,11 +711,12 @@ impl HftExecutionEngine {
                     pos.remaining_cost_usd = round2((pos.remaining_cost_usd - cost_sold).max(0.0));
                     pos.fees_paid_usd = round2(pos.fees_paid_usd + fee_u);
                     (pos.current_value_usd, pos.unrealized_pnl_usd) =
-                        estimate_net_liquidation_value_usd(
+                        estimate_net_liquidation_value_usd_with_fee(
                             pos.remaining_cost_usd,
                             entry_px,
                             cur_px,
                             pos.liquidity_usd,
+                            trade_fee_bps,
                         );
                     if res.action_code == 1 {
                         pos.wave_tp_triggered = true;
@@ -852,6 +878,9 @@ impl HftExecutionEngine {
                     None => obs.cabal_slots_delta,
                 };
                 let liq = obs.liquidity_usd;
+                let trade_fee_bps = obs
+                    .trade_fee_bps
+                    .expect("executable quote has verified fee");
                 if liq < MIN_POOL_LIQUIDITY_USD {
                     continue;
                 }
@@ -889,14 +918,14 @@ impl HftExecutionEngine {
                     - MIN_CASH_RESERVE_USD
                     - JITO_FRANKFURT_TIP_USD
                     - SOLANA_BASE_AND_CU_FEE_USD)
-                    / (1.0 + DEX_LP_FEE_BPS / 10_000.0))
+                    / (1.0 + trade_fee_bps / 10_000.0))
                     .max(0.0)
                     * 100.0)
                     .floor()
                     / 100.0;
                 let mut bullet_u = round2(decision.bullet_usd).min(max_affordable);
                 let mut entry_fee_u = round2(
-                    bullet_u * (DEX_LP_FEE_BPS / 10_000.0)
+                    bullet_u * (trade_fee_bps / 10_000.0)
                         + JITO_FRANKFURT_TIP_USD
                         + SOLANA_BASE_AND_CU_FEE_USD,
                 );
@@ -905,7 +934,7 @@ impl HftExecutionEngine {
                 {
                     bullet_u = round2((bullet_u - 0.01).max(0.0));
                     entry_fee_u = round2(
-                        bullet_u * (DEX_LP_FEE_BPS / 10_000.0)
+                        bullet_u * (trade_fee_bps / 10_000.0)
                             + JITO_FRANKFURT_TIP_USD
                             + SOLANA_BASE_AND_CU_FEE_USD,
                     );
@@ -921,7 +950,13 @@ impl HftExecutionEngine {
                 let eff_entry_px = obs.price_usd
                     * (1.0 + entry_amm_impact + (HFT_COPY_WAVE_SLIPPAGE_BPS / 10_000.0));
                 let (current_value_usd, unrealized_pnl_usd) =
-                    estimate_net_liquidation_value_usd(bullet_u, eff_entry_px, obs.price_usd, liq);
+                    estimate_net_liquidation_value_usd_with_fee(
+                        bullet_u,
+                        eff_entry_px,
+                        obs.price_usd,
+                        liq,
+                        trade_fee_bps,
+                    );
                 state
                     .hft_token_cooldowns
                     .insert(t_addr.clone(), now_epoch + TOKEN_COOLDOWN_SECONDS);
@@ -946,6 +981,7 @@ impl HftExecutionEngine {
                     gain_pct: 0.0,
                     peak_gain_pct: 0.0,
                     liquidity_usd: liq,
+                    trade_fee_bps: Some(trade_fee_bps),
                     target_wave_tp_px_usd: decision.target_scalp_tp_px,
                     stop_loss_px_usd: decision.hard_scalp_sl_px,
                     impulse_score: round1(decision.impulse_score),
@@ -1595,6 +1631,7 @@ mod tests {
             cabal_slots_delta: 2,
             source: "PROCESSED_POOL_OBSERVATION".into(),
             execution_liquidity_supported: true,
+            trade_fee_bps: Some(DEX_LP_FEE_BPS),
         }
     }
 
@@ -1910,6 +1947,147 @@ mod tests {
             drop(state);
             std::fs::remove_dir_all(dir).unwrap();
         }
+    }
+
+    #[test]
+    fn observed_pool_fees_control_affordability_marks_restart_and_exit_accounting() {
+        let (engine, dir) = execution_test_engine("observed-pool-fees");
+        let now = 1_760_000_000.0;
+        engine.state.write().unwrap().balances.hft_cash_usd = 100.0;
+        engine.update_cross_chain_sensor(0.45, 0.35, 185.0, now);
+        engine.update_discovery_and_security(
+            vec![execution_candidate("mint", "pool")],
+            HashMap::from([("mint".into(), true)]),
+        );
+        let mut quote = execution_quote("mint", "pool", 1.0, now);
+        quote.trade_fee_bps = Some(150.0);
+        engine.update_live_tape(HashMap::from([("mint".into(), quote.clone())]));
+        assert_eq!(engine.sync_portfolio_on_tick(now).opened, ["mint"]);
+        let original = engine.state.read().unwrap().hft_positions["mint"].clone();
+        assert_eq!(original.remaining_cost_usd, 98.32);
+        assert_eq!(original.fees_paid_usd, 1.67);
+        assert_eq!(engine.state.read().unwrap().balances.hft_cash_usd, 0.01);
+        assert_eq!(original.trade_fee_bps, Some(150.0));
+        assert_eq!(
+            engine.state.read().unwrap().trade_log[0]
+                .diagnostics
+                .as_ref()
+                .unwrap()
+                .trade_fee_bps,
+            Some(150.0)
+        );
+
+        quote.updated_at_epoch = now + 1.0;
+        quote.trade_fee_bps = Some(200.0);
+        quote.price_usd = 1.01;
+        engine.update_live_tape(HashMap::from([("mint".into(), quote.clone())]));
+        assert!(engine
+            .sync_portfolio_on_tick(now + 1.0)
+            .closed_or_trimmed
+            .is_empty());
+        let expected_mark = estimate_net_liquidation_value_usd_with_fee(
+            original.remaining_cost_usd,
+            original.entry_px_usd,
+            quote.price_usd,
+            quote.liquidity_usd,
+            200.0,
+        );
+        let summary = engine.get_portfolio_summary();
+        assert_eq!(summary.hft_positions[0].trade_fee_bps, Some(200.0));
+        assert_eq!(
+            (
+                summary.hft_positions[0].current_value_usd,
+                summary.hft_positions[0].unrealized_pnl_usd
+            ),
+            expected_mark
+        );
+        drop(engine);
+        let engine =
+            HftExecutionEngine::new_with_mirror(dir.join("state.json"), dir.join("mirror.json"));
+        let summary = engine.get_portfolio_summary();
+        assert_eq!(summary.hft_positions[0].trade_fee_bps, Some(200.0));
+        assert_eq!(
+            (
+                summary.hft_positions[0].current_value_usd,
+                summary.hft_positions[0].unrealized_pnl_usd
+            ),
+            expected_mark
+        );
+
+        quote.updated_at_epoch = now + 2.0;
+        quote.price_usd = 0.90;
+        engine.update_live_tape(HashMap::from([("mint".into(), quote.clone())]));
+        assert_eq!(
+            engine.sync_portfolio_on_tick(now + 2.0).closed_or_trimmed,
+            ["mint"]
+        );
+        let state = engine.state.read().unwrap();
+        let exit = state.trade_log.last().unwrap();
+        let gross = original.remaining_cost_usd * quote.price_usd / original.entry_px_usd;
+        let expected_fee = round2(
+            gross
+                * (0.020
+                    + crate::hft_engine::cpmm_average_price_impact(gross, quote.liquidity_usd)
+                    + crate::config::HFT_STRESS_EXIT_SLIPPAGE_BPS / 10_000.0)
+                + JITO_FRANKFURT_TIP_USD
+                + SOLANA_BASE_AND_CU_FEE_USD,
+        );
+        assert_eq!(exit.fee_paid_usd, Some(expected_fee));
+        assert_eq!(
+            exit.diagnostics.as_ref().unwrap().trade_fee_bps,
+            Some(200.0)
+        );
+        assert_eq!(exit.proceeds_usd, Some(round2(gross - expected_fee)));
+        assert_eq!(
+            state.balances.hft_cash_usd,
+            round2(0.01 + exit.proceeds_usd.unwrap())
+        );
+        assert_eq!(
+            state.balances.realized_pnl_usd,
+            round2(-1.67 + exit.realized_pnl_usd.unwrap())
+        );
+        drop(state);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn missing_or_invalid_quote_fees_cannot_authorize_entries_or_exits() {
+        let (engine, dir) = execution_test_engine("unverified-pool-fees");
+        let now = 1_760_000_000.0;
+        engine.update_cross_chain_sensor(0.45, 0.35, 185.0, now);
+        engine.update_discovery_and_security(
+            vec![execution_candidate("mint", "pool")],
+            HashMap::from([("mint".into(), true)]),
+        );
+        for fee in [None, Some(-1.0), Some(10_000.0), Some(f64::NAN)] {
+            let mut quote = execution_quote("mint", "pool", 1.0, now);
+            quote.trade_fee_bps = fee;
+            engine.live_tape.write().unwrap().clear();
+            engine.update_live_tape(HashMap::from([("mint".into(), quote)]));
+            assert!(engine.sync_portfolio_on_tick(now).opened.is_empty());
+        }
+        seed_execution_position(&engine, now - 10.0);
+        let before = engine.state.read().unwrap().clone();
+        let mut quote = execution_quote("mint", "pool", 0.90, now);
+        quote.trade_fee_bps = None;
+        engine.live_tape.write().unwrap().clear();
+        engine.update_live_tape(HashMap::from([("mint".into(), quote)]));
+        assert!(engine
+            .sync_portfolio_on_tick(now)
+            .closed_or_trimmed
+            .is_empty());
+        let state = engine.state.read().unwrap();
+        assert_eq!(state.balances, before.balances);
+        assert_eq!(state.trade_log, before.trade_log);
+        assert_eq!(
+            state.hft_positions["mint"]
+                .execution_blocked_reason
+                .as_deref(),
+            Some("Pool trading fee is unavailable or invalid")
+        );
+        assert!(state.hft_positions["mint"].quote_stale);
+        drop(state);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -2711,6 +2889,7 @@ mod tests {
                 cabal_slots_delta: 2,
                 source: "PROCESSED_POOL_OBSERVATION".to_string(),
                 execution_liquidity_supported: true,
+                trade_fee_bps: Some(DEX_LP_FEE_BPS),
             },
         );
         engine.update_live_tape(tape);
@@ -2806,6 +2985,7 @@ mod tests {
                 cabal_slots_delta: 2,
                 source: "PROCESSED_POOL_OBSERVATION".to_string(),
                 execution_liquidity_supported: true,
+                trade_fee_bps: Some(DEX_LP_FEE_BPS),
             },
         );
         engine.update_live_tape(tape2);
