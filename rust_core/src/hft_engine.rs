@@ -16,13 +16,20 @@ use crate::config::{
 };
 use crate::config::{
     HFT_DRAIN_PENALTY_SLIPPAGE_BPS, HFT_RUNNER_EXIT_SLIPPAGE_BPS, HFT_STRESS_EXIT_SLIPPAGE_BPS,
-    SOLANA_ATA_RENT_EXEMPT_USD, SOLANA_BASE_AND_CU_FEE_USD,
+    SOLANA_BASE_AND_CU_FEE_USD,
 };
 use crate::util::{round1, round2};
 
 /// Constant-product average fill haircut relative to spot, with quote reserve L/2.
 pub fn cpmm_average_price_impact(notional_usd: f64, pool_liquidity_usd: f64) -> f64 {
     (2.0 * notional_usd) / (pool_liquidity_usd + 2.0 * notional_usd)
+}
+
+/// Average buy-price premium relative to spot for quote input q and quote reserve L/2.
+/// With x*y=k, tokens bought=x*q/(y+q), so q/tokens=spot*(1+q/y).
+/// Callers validate finite nonnegative notional and positive liquidity, as for the sell haircut.
+pub fn cpmm_average_buy_price_premium(notional_usd: f64, pool_liquidity_usd: f64) -> f64 {
+    2.0 * notional_usd / pool_liquidity_usd
 }
 
 /// Estimated cash proceeds and unrealized P&L after a normal full liquidation.
@@ -377,12 +384,7 @@ pub(crate) fn evaluate_hft_scalp_tick_with_security(
         fee_usd = round2(
             gross_proc * (DEX_LP_FEE_BPS / 10_000.0 + amm_impact + exit_slippage_bps / 10_000.0)
                 + JITO_FRANKFURT_TIP_USD
-                + SOLANA_BASE_AND_CU_FEE_USD
-                + if security_failed {
-                    SOLANA_ATA_RENT_EXEMPT_USD
-                } else {
-                    0.0
-                },
+                + SOLANA_BASE_AND_CU_FEE_USD,
         );
         let net_proc = (gross_proc - fee_usd).max(0.0);
         net_rpnl = round2(net_proc - cost_sold);
@@ -514,7 +516,34 @@ mod tests {
     }
 
     #[test]
-    fn exit_slippage_regimes_include_stress_drain_and_rent() {
+    fn buy_premium_matches_reserve_output_and_round_trip_has_costs() {
+        assert_eq!(cpmm_average_buy_price_premium(0.0, 120_000.0), 0.0);
+        for (quote_input, liquidity) in [(25.0, 120_000.0), (500.0, 500_000.0), (100.0, 200.0)] {
+            let quote_reserve = liquidity / 2.0;
+            let token_reserve = quote_reserve / 2.0;
+            let spot = quote_reserve / token_reserve;
+            // Compute output independently from the constant-product reserves.
+            let tokens_bought = token_reserve * quote_input / (quote_reserve + quote_input);
+            let average_buy_price =
+                spot * (1.0 + cpmm_average_buy_price_premium(quote_input, liquidity));
+            assert!((average_buy_price - quote_input / tokens_bought).abs() < 1e-12);
+
+            // The paper model quotes each leg against the observed market reserves.
+            let gross_exit = tokens_bought * spot;
+            let impact_only_proceeds =
+                gross_exit * (1.0 - cpmm_average_price_impact(gross_exit, liquidity));
+            let reserve_output = quote_reserve * tokens_bought / (token_reserve + tokens_bought);
+            assert!((impact_only_proceeds - reserve_output).abs() < 1e-9);
+            assert!(impact_only_proceeds < quote_input);
+            let (net_proceeds, net_pnl) =
+                estimate_net_liquidation_value_usd(quote_input, average_buy_price, spot, liquidity);
+            assert!(net_proceeds < impact_only_proceeds);
+            assert!(net_pnl < 0.0);
+        }
+    }
+
+    #[test]
+    fn exit_slippage_regimes_include_stress_and_drain() {
         let base = exit_input();
         let wave = HftExitInput {
             cur_px: 1.1,
@@ -576,12 +605,29 @@ mod tests {
                     * (0.003
                         + 2.0 * gross / (input.pool_liquidity_usd + 2.0 * gross)
                         + bps / 10_000.0)
-                    + 0.20
-                    + if security { 0.37 } else { 0.0 },
+                    + 0.20,
             );
             assert_eq!(result.fee_and_jito_usd, expected);
         }
         assert_eq!(evaluate_hft_scalp_tick(scratch).action_code, 0);
+    }
+
+    #[test]
+    fn security_exit_does_not_charge_a_token_account_creation_deposit() {
+        // A security verdict does not create an ATA. Its rent-exempt balance is a
+        // refundable deposit, not an exit fee (Solana create/close-account docs).
+        // Account creation/closure is not part of this paper execution model.
+        let result = evaluate_hft_scalp_tick_with_security(
+            HftExitInput {
+                cur_px: 1.0,
+                ..exit_input()
+            },
+            true,
+        );
+        // $100 proceeds: $0.30 LP + ~$0.04 impact + $0.47 stressed slippage + $0.20 fixed.
+        assert_eq!(result.action_code, 4);
+        assert_eq!(result.fee_and_jito_usd, 1.01);
+        assert_eq!(result.net_realized_pnl_usd, -1.01);
     }
 
     #[test]

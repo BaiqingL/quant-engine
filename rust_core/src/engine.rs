@@ -18,7 +18,7 @@ use crate::config::{
     TOKEN_COOLDOWN_SECONDS, WATERMARK_SKIM_USD, WATERMARK_STEP_USD,
 };
 use crate::config::{MAX_TAPE_STALENESS_SECONDS, SOLANA_BASE_AND_CU_FEE_USD};
-use crate::hft_engine::{cpmm_average_price_impact, estimate_net_liquidation_value_usd};
+use crate::hft_engine::{cpmm_average_buy_price_premium, estimate_net_liquidation_value_usd};
 use crate::util::{format_utc_iso, load_dotenv_map, now_epoch_seconds, round1, round2, round4};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -33,8 +33,26 @@ use crate::config::DEFAULT_TOTAL_CAPITAL_USD as DEFAULT_INITIAL_CAPITAL_USD;
 
 use crate::schema::{
     CrossChainSensor, EquityPoint, HftPosition, PodMetrics, PortfolioState, PortfolioSummary,
-    QuantScorecard, TradeEvent, YieldSweepBreakdown, YieldSweepState, GLOBAL_TICK_TELEMETRY,
+    QuantScorecard, TradeDiagnostics, TradeEvent, YieldSweepBreakdown, YieldSweepState,
+    GLOBAL_TICK_TELEMETRY,
 };
+
+#[derive(Clone, Debug)]
+pub struct SecurityStatus {
+    approved: bool,
+    hard_failure: bool,
+    check: Option<crate::discovery::TokenSecurityVerdict>,
+}
+
+impl SecurityStatus {
+    fn permits_entry(&self, now: f64) -> bool {
+        self.approved
+            && self
+                .check
+                .as_ref()
+                .is_none_or(|check| check.is_fresh_at(now))
+    }
+}
 
 /// Pre-discovered Solana pool candidate cached by the background 15-second loop.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -70,6 +88,37 @@ pub struct PoolTapeObservation {
     pub cabal_slots_delta: i32,
     pub source: String,
     pub execution_liquidity_supported: bool,
+}
+
+impl PoolTapeObservation {
+    fn age_seconds(&self, now: f64) -> Option<f64> {
+        (now.is_finite() && self.updated_at_epoch.is_finite() && self.updated_at_epoch > 0.0)
+            .then_some(now - self.updated_at_epoch)
+    }
+
+    fn is_executable(&self, now: f64) -> bool {
+        self.execution_liquidity_supported
+            && self.price_usd.is_finite()
+            && self.price_usd > 0.0
+            && self.liquidity_usd.is_finite()
+            && self.liquidity_usd > 0.0
+            && self
+                .age_seconds(now)
+                .is_some_and(|age| (-0.5..=MAX_TAPE_STALENESS_SECONDS).contains(&age))
+    }
+
+    fn diagnostics(&self, now: f64) -> TradeDiagnostics {
+        TradeDiagnostics {
+            decision_epoch: now,
+            mark_px_usd: self.price_usd,
+            quote_observed_at_epoch: self.updated_at_epoch,
+            quote_age_seconds: now - self.updated_at_epoch,
+            quote_slot: self.slot,
+            quote_source: self.source.clone(),
+            liquidity_usd: self.liquidity_usd,
+            ..Default::default()
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -174,7 +223,7 @@ pub struct HftExecutionEngine {
     pub state: RwLock<PortfolioState>,
     pub equity_history: RwLock<Vec<EquityPoint>>,
     pub candidates: RwLock<Vec<DiscoveredTokenCandidate>>,
-    pub security_cache: RwLock<HashMap<String, bool>>,
+    pub security_cache: RwLock<HashMap<String, SecurityStatus>>,
     pub live_tape: RwLock<HashMap<String, PoolTapeObservation>>,
     pub telegram: Arc<TelegramNotifier>,
 }
@@ -303,6 +352,7 @@ impl HftExecutionEngine {
         }
     }
 
+    /// Compatibility helper for offline fixtures. Runtime uses timestamped checks.
     pub fn update_discovery_and_security(
         &self,
         candidates: Vec<DiscoveredTokenCandidate>,
@@ -312,14 +362,105 @@ impl HftExecutionEngine {
             *c = candidates;
         }
         if let Ok(mut sc) = self.security_cache.write() {
-            *sc = security_verdicts;
+            *sc = security_verdicts
+                .into_iter()
+                .map(|(key, approved)| {
+                    (
+                        key,
+                        SecurityStatus {
+                            approved,
+                            hard_failure: !approved,
+                            check: None,
+                        },
+                    )
+                })
+                .collect();
         }
+    }
+
+    /// Keep detailed decisions; transient unavailability blocks entries but alone
+    /// never becomes a hard failure for an already-open position.
+    pub fn update_discovery_and_security_checks(
+        &self,
+        candidates: Vec<DiscoveredTokenCandidate>,
+        checks: HashMap<String, crate::discovery::TokenSecurityVerdict>,
+    ) {
+        let mut c = self.candidates.write().expect("candidates lock poisoned");
+        let mut sc = self.security_cache.write().expect("security lock poisoned");
+        *c = candidates;
+        *sc = checks
+            .into_iter()
+            .map(|(key, check)| {
+                (
+                    key,
+                    SecurityStatus {
+                        approved: check.is_safe,
+                        hard_failure: !check.is_safe && !check.is_transient_failure(),
+                        check: Some(check),
+                    },
+                )
+            })
+            .collect();
+    }
+
+    /// Publish a completed check without waiting for the rest of discovery.
+    /// A hard failure latches its first cause on an existing position immediately.
+    /// Returns true when that position needs an exit evaluation; the caller must
+    /// run the tick after this method returns and releases both locks.
+    pub fn update_security_check(
+        &self,
+        token: String,
+        check: crate::discovery::TokenSecurityVerdict,
+    ) -> bool {
+        if token != check.token_address
+            || !check.checked_at_epoch.is_finite()
+            || check.checked_at_epoch <= 0.0
+        {
+            return false;
+        }
+        // Match sync_portfolio_on_tick's state -> security acquisition order.
+        let mut state = self.state.write().expect("state lock poisoned");
+        let mut cache = self.security_cache.write().expect("security lock poisoned");
+        if cache
+            .get(&token)
+            .and_then(|status| status.check.as_ref())
+            .is_some_and(|previous| previous.checked_at_epoch > check.checked_at_epoch)
+        {
+            return false;
+        }
+        let hard_failure = !check.is_safe && !check.is_transient_failure();
+        let evaluate_exit =
+            if let Some(position) = state.hft_positions.get_mut(&token).filter(|_| hard_failure) {
+                position.security_exit_pending = true;
+                position
+                    .pending_security_check
+                    .get_or_insert_with(|| check.clone());
+                true
+            } else {
+                false
+            };
+        cache.insert(
+            token,
+            SecurityStatus {
+                approved: check.is_safe,
+                hard_failure,
+                check: Some(check),
+            },
+        );
+        evaluate_exit
     }
 
     pub fn update_live_tape(&self, observations: HashMap<String, PoolTapeObservation>) {
         if let Ok(mut tape) = self.live_tape.write() {
             for (k, v) in observations {
-                if tape.get(&k).is_some_and(|prev| prev.slot > v.slot) {
+                if !v.updated_at_epoch.is_finite() || v.updated_at_epoch <= 0.0 {
+                    continue;
+                }
+                if tape.get(&k).is_some_and(|prev| {
+                    prev.pool_address == v.pool_address
+                        && (prev.slot > v.slot
+                            || (prev.slot == v.slot && prev.updated_at_epoch > v.updated_at_epoch))
+                }) {
                     continue;
                 }
                 tape.insert(k, v);
@@ -379,23 +520,32 @@ impl HftExecutionEngine {
                 proceeds,
                 exit_reason,
                 position_net_pnl,
+                diagnostics,
             ) = {
                 let pos = match state.hft_positions.get_mut(&t_addr) {
                     Some(p) => p,
                     None => continue,
                 };
-                let mut cur_px = pos.current_px_usd;
-                let mut cur_liq = pos.liquidity_usd;
-                if let Some(obs) = tape.get(&t_addr) {
-                    if obs.pool_address == pos.pool_address || pos.pool_address.is_empty() {
-                        if obs.price_usd > 0.0 && obs.price_usd.is_finite() {
-                            cur_px = obs.price_usd;
-                        }
-                        if obs.liquidity_usd > 0.0 && obs.liquidity_usd.is_finite() {
-                            cur_liq = obs.liquidity_usd;
-                        }
+                if let Some(status) = sec_cache.get(&t_addr).filter(|s| s.hard_failure) {
+                    pos.security_exit_pending = true;
+                    if pos.pending_security_check.is_none() {
+                        pos.pending_security_check = status.check.clone();
                     }
                 }
+                let quote = tape
+                    .get(&t_addr)
+                    .filter(|obs| obs.pool_address == pos.pool_address);
+                pos.quote_age_seconds = quote.and_then(|obs| obs.age_seconds(now_epoch));
+                pos.quote_stale = quote.is_none_or(|obs| !obs.is_executable(now_epoch));
+                pos.hold_seconds = round1((now_epoch - pos.opened_at_epoch).max(0.0));
+                // Keep the last valuation, explicitly marked stale, until a real
+                // executable quote arrives. Never manufacture a fill from that mark.
+                if pos.quote_stale {
+                    continue;
+                }
+                let obs = quote.expect("fresh quote checked above");
+                let cur_px = obs.price_usd;
+                let cur_liq = obs.liquidity_usd;
                 let entry_px = pos.entry_px_usd.max(1e-12);
                 let peak_px = pos.peak_px_usd.max(entry_px).max(cur_px);
                 let hold_secs = (now_epoch - pos.opened_at_epoch).max(0.0);
@@ -427,7 +577,7 @@ impl HftExecutionEngine {
                         sol_perp_3s_impulse_pct: sol_impulse,
                         sol_perp_l2_obi: sol_obi,
                     },
-                    sec_cache.get(&t_addr) == Some(&false),
+                    pos.security_exit_pending,
                 );
                 if res.action_code == -9 {
                     continue;
@@ -454,6 +604,23 @@ impl HftExecutionEngine {
                     let fee_u = round2(res.fee_and_jito_usd);
                     let pnl = round2(res.net_realized_pnl_usd);
                     pos.realized_pnl_usd = pos.realized_pnl_usd.map(|prev| round2(prev + pnl));
+                    let mut diagnostics = obs.diagnostics(now_epoch);
+                    diagnostics.stop_before_px_usd = sl_in;
+                    diagnostics.stop_after_px_usd = res.new_stop_loss_px;
+                    if matches!(res.reason, "Hard stop-loss" | "Profit-ratchet stop") {
+                        let trigger = res
+                            .new_stop_loss_px
+                            .max(entry_px * (1.0 + crate::config::HARD_STOP_LOSS_PCT));
+                        diagnostics.stop_overshoot_bps =
+                            Some(((trigger - cur_px) / entry_px * 10_000.0).max(0.0));
+                    }
+                    diagnostics.cost_sold_usd = Some(cost_sold);
+                    diagnostics.position_realized_pnl_usd = pos.realized_pnl_usd;
+                    diagnostics.security_check = if pos.security_exit_pending {
+                        pos.pending_security_check.clone()
+                    } else {
+                        sec_cache.get(&t_addr).and_then(|s| s.check.clone())
+                    };
                     let proceeds = round2((cost_sold + pnl).max(0.0));
                     pos.remaining_cost_usd = round2((pos.remaining_cost_usd - cost_sold).max(0.0));
                     pos.fees_paid_usd = round2(pos.fees_paid_usd + fee_u);
@@ -480,6 +647,7 @@ impl HftExecutionEngine {
                         proceeds,
                         res.reason,
                         pos.realized_pnl_usd,
+                        Some(diagnostics),
                     )
                 } else {
                     (
@@ -494,6 +662,7 @@ impl HftExecutionEngine {
                         0.0,
                         0.0,
                         "",
+                        None,
                         None,
                     )
                 }
@@ -518,12 +687,12 @@ impl HftExecutionEngine {
                 // Unknown legacy outcomes get the longer cooldown without an invented loss strike.
                 if should_remove
                     && (position_net_pnl.is_none_or(|pnl| pnl <= 0.0)
-                        || sec_cache.get(&t_addr) == Some(&false))
+                        || exit_reason == "Security verification failed")
                 {
                     state
                         .hft_token_cooldowns
                         .insert(t_addr.clone(), now_epoch + LOSS_QUARANTINE_SECONDS);
-                    if position_net_pnl.is_some() || sec_cache.get(&t_addr) == Some(&false) {
+                    if position_net_pnl.is_some() || exit_reason == "Security verification failed" {
                         let strikes = state.hft_token_strikes.entry(t_addr.clone()).or_insert(0);
                         *strikes = strikes.saturating_add(1);
                         if *strikes >= 2 && !state.tokens_bought_once.contains(&t_addr) {
@@ -555,6 +724,7 @@ impl HftExecutionEngine {
                     realized_pnl_usd: Some(pnl),
                     hold_seconds: Some(hold_secs),
                     reason: Some(exit_reason.to_string()),
+                    diagnostics,
                     ..Default::default()
                 });
                 closed_or_trimmed.push(t_addr);
@@ -567,7 +737,13 @@ impl HftExecutionEngine {
         // ---------------------------------------------------------------------
         // STEP B: Evaluate New Slot-0 Jito Frankfurt HFT Entries (`evaluate_hft_slot0_entry`)
         // ---------------------------------------------------------------------
-        if sensor_fresh && state.hft_positions.len() < MAX_CONCURRENT_SCALPS {
+        if sensor_fresh
+            && state.hft_positions.len() < MAX_CONCURRENT_SCALPS
+            && !state
+                .hft_positions
+                .values()
+                .any(|pos| pos.quote_stale || pos.security_exit_pending)
+        {
             for cand in candidates.iter() {
                 if state.hft_positions.len() >= MAX_CONCURRENT_SCALPS {
                     break;
@@ -589,24 +765,18 @@ impl HftExecutionEngine {
                     Some(o) => o,
                     None => continue,
                 };
-                if !obs.updated_at_epoch.is_finite()
-                    || obs.updated_at_epoch <= 0.0
-                    || !(-0.5..=MAX_TAPE_STALENESS_SECONDS)
-                        .contains(&(now_epoch - obs.updated_at_epoch))
-                {
-                    continue;
-                }
-                if obs.source != "PROCESSED_POOL_OBSERVATION"
+                if !obs.is_executable(now_epoch)
+                    || !matches!(
+                        obs.source.as_str(),
+                        "PROCESSED_POOL_OBSERVATION"
+                            | "YELLOWSTONE_TRANSACTION"
+                            | "SOLANA_RPC_SNAPSHOT"
+                    )
                     || obs.pool_address != cand.pool_address
-                    || !obs.execution_liquidity_supported
                 {
                     continue;
                 }
-                let liq = if obs.liquidity_usd > 0.0 {
-                    obs.liquidity_usd
-                } else {
-                    cand.liquidity_usd
-                };
+                let liq = obs.liquidity_usd;
                 if liq < MIN_POOL_LIQUIDITY_USD {
                     continue;
                 }
@@ -617,7 +787,9 @@ impl HftExecutionEngine {
                 {
                     continue;
                 }
-                let is_safe = sec_cache.get(t_addr).copied().unwrap_or(false);
+                let is_safe = sec_cache
+                    .get(t_addr)
+                    .is_some_and(|s| s.permits_entry(now_epoch));
                 if !is_safe {
                     continue;
                 }
@@ -670,7 +842,7 @@ impl HftExecutionEngine {
                     continue;
                 }
 
-                let entry_amm_impact = cpmm_average_price_impact(bullet_u, liq);
+                let entry_amm_impact = cpmm_average_buy_price_premium(bullet_u, liq);
                 let eff_entry_px = obs.price_usd
                     * (1.0 + entry_amm_impact + (HFT_COPY_WAVE_SLIPPAGE_BPS / 10_000.0));
                 let (current_value_usd, unrealized_pnl_usd) =
@@ -707,6 +879,10 @@ impl HftExecutionEngine {
                     wave_tp_triggered: false,
                     opened_at_epoch: now_epoch,
                     opened_at: String::new(),
+                    quote_stale: false,
+                    quote_age_seconds: obs.age_seconds(now_epoch),
+                    security_exit_pending: false,
+                    pending_security_check: None,
                 };
                 state.hft_positions.insert(t_addr.clone(), pos);
                 state.balances.hft_cash_usd =
@@ -730,6 +906,12 @@ impl HftExecutionEngine {
                     entry_px_usd: Some(eff_entry_px),
                     impulse_score: Some(round1(decision.impulse_score)),
                     fee_paid_usd: Some(entry_fee_u),
+                    diagnostics: Some(TradeDiagnostics {
+                        stop_before_px_usd: decision.hard_scalp_sl_px,
+                        stop_after_px_usd: decision.hard_scalp_sl_px,
+                        security_check: sec_cache.get(t_addr).and_then(|s| s.check.clone()),
+                        ..obs.diagnostics(now_epoch)
+                    }),
                     ..Default::default()
                 });
             }
@@ -1310,6 +1492,108 @@ fn send_telegram_http(token: &str, chat_id: &str, html_text: &str) -> Result<(),
 mod tests {
     use super::*;
 
+    fn execution_test_engine(label: &str) -> (HftExecutionEngine, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("q5-{label}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let engine =
+            HftExecutionEngine::new_with_mirror(dir.join("state.json"), dir.join("mirror.json"));
+        (engine, dir)
+    }
+
+    fn execution_quote(token: &str, pool: &str, price: f64, now: f64) -> PoolTapeObservation {
+        PoolTapeObservation {
+            updated_at_epoch: now,
+            token_address: token.into(),
+            pool_address: pool.into(),
+            price_usd: price,
+            liquidity_usd: 500_000.0,
+            m5_chg_pct: 2.4,
+            h1_chg_pct: 5.0,
+            m5_buys: 40.0,
+            m5_sells: 12.0,
+            m5_bs_ratio: 3.15,
+            h1_bs_ratio: 2.2,
+            slot: 300_000_001,
+            cabal_slots_delta: 2,
+            source: "PROCESSED_POOL_OBSERVATION".into(),
+            execution_liquidity_supported: true,
+        }
+    }
+
+    fn execution_candidate(token: &str, pool: &str) -> DiscoveredTokenCandidate {
+        DiscoveredTokenCandidate {
+            chain: "solana".into(),
+            pool_address: pool.into(),
+            token_address: token.into(),
+            symbol: "TEST".into(),
+            price_usd: 1.0,
+            liquidity_usd: 500_000.0,
+            price_change_5m_pct: 2.4,
+            price_change_1h_pct: 5.0,
+            buys_5m: 40,
+            sells_5m: 12,
+        }
+    }
+
+    fn security_check(
+        token: &str,
+        is_safe: bool,
+        reason: &str,
+        now: f64,
+    ) -> crate::discovery::TokenSecurityVerdict {
+        crate::discovery::TokenSecurityVerdict {
+            chain: "solana".into(),
+            token_address: token.into(),
+            is_safe,
+            mint_authority: None,
+            freeze_authority: None,
+            rugcheck_normalised_score: 1,
+            lp_locked_pct: if is_safe { 100.0 } else { 0.0 },
+            verdict: reason.into(),
+            checked_at_epoch: now,
+        }
+    }
+
+    fn seed_execution_position(engine: &HftExecutionEngine, now: f64) {
+        let mut state = engine.state.write().unwrap();
+        state.balances.hft_cash_usd = 9899.50;
+        state.balances.hft_invested_usd = 100.0;
+        state.balances.realized_pnl_usd = -0.50;
+        state.trade_log.push(TradeEvent {
+            timestamp: format_utc_iso(now),
+            engine: "HFT_ENGINE".into(),
+            action: "HFT_SLOT0_JITO_BUY".into(),
+            token_address: Some("mint".into()),
+            pool_address: Some("pool".into()),
+            symbol: Some("TEST".into()),
+            bullet_usd: Some(100.0),
+            entry_px_usd: Some(1.0),
+            fee_paid_usd: Some(0.50),
+            ..Default::default()
+        });
+        state.hft_positions.insert(
+            "mint".into(),
+            HftPosition {
+                token_address: "mint".into(),
+                pool_address: "pool".into(),
+                symbol: "TEST".into(),
+                entry_px_usd: 1.0,
+                current_px_usd: 1.0,
+                peak_px_usd: 1.0,
+                initial_cost_usd: 100.0,
+                remaining_cost_usd: 100.0,
+                fees_paid_usd: 0.50,
+                realized_pnl_usd: Some(-0.50),
+                liquidity_usd: 500_000.0,
+                target_wave_tp_px_usd: 1.085,
+                stop_loss_px_usd: 0.962,
+                opened_at: format_utc_iso(now),
+                opened_at_epoch: now,
+                ..Default::default()
+            },
+        );
+    }
+
     #[test]
     fn default_mirror_falls_back_to_a_distinct_sibling_without_shared_memory() {
         let root = std::env::temp_dir().join(format!("default-mirror-{}", std::process::id()));
@@ -1487,6 +1771,10 @@ mod tests {
                     },
                 );
             }
+            engine.update_live_tape(HashMap::from([(
+                "mint".into(),
+                execution_quote("mint", "pool", price, now + 1.0),
+            )]));
             engine.sync_portfolio_on_tick(now + 1.0);
             if label == "runner" {
                 let mut state = engine.state.write().unwrap();
@@ -1497,8 +1785,11 @@ mod tests {
                 assert!(state.hft_token_strikes.is_empty());
                 let pos = state.hft_positions.get_mut("mint").unwrap();
                 assert!(pos.realized_pnl_usd.unwrap() > 0.0);
-                pos.current_px_usd = 0.99;
                 drop(state);
+                engine.update_live_tape(HashMap::from([(
+                    "mint".into(),
+                    execution_quote("mint", "pool", 0.99, now + 2.0),
+                )]));
                 engine.sync_portfolio_on_tick(now + 2.0);
             }
             let state = engine.state.read().unwrap();
@@ -1541,6 +1832,326 @@ mod tests {
             drop(state);
             std::fs::remove_dir_all(dir).unwrap();
         }
+    }
+
+    #[test]
+    fn unexecutable_quotes_never_book_exits_and_fresh_gaps_are_not_price_capped() {
+        let (engine, dir) = execution_test_engine("unexecutable-exit-quotes");
+        let now = 1_760_000_000.0;
+        seed_execution_position(&engine, now - 10.0);
+        let base = execution_quote("mint", "pool", 0.90, now);
+        let mut stale = base.clone();
+        stale.updated_at_epoch = now - MAX_TAPE_STALENESS_SECONDS - 0.001;
+        let mut wrong_pool = base.clone();
+        wrong_pool.pool_address = "other-pool".into();
+        let mut future = base.clone();
+        future.updated_at_epoch = now + 0.501;
+        let mut unsupported = base.clone();
+        unsupported.execution_liquidity_supported = false;
+        let mut zero_liquidity = base.clone();
+        zero_liquidity.liquidity_usd = 0.0;
+        let mut invalid_price = base.clone();
+        invalid_price.price_usd = f64::NAN;
+        for quote in [
+            None,
+            Some(stale),
+            Some(wrong_pool),
+            Some(future),
+            Some(unsupported),
+            Some(zero_liquidity),
+            Some(invalid_price),
+        ] {
+            engine.live_tape.write().unwrap().clear();
+            if let Some(quote) = quote {
+                engine.update_live_tape(HashMap::from([("mint".into(), quote)]));
+            }
+            let result = engine.sync_portfolio_on_tick(now);
+            assert!(result.closed_or_trimmed.is_empty());
+            let state = engine.state.read().unwrap();
+            assert_eq!(state.trade_log.len(), 1);
+            assert_eq!(state.balances.hft_cash_usd, 9899.50);
+            assert_eq!(state.balances.realized_pnl_usd, -0.50);
+            let position = &state.hft_positions["mint"];
+            assert!(position.quote_stale);
+            assert_eq!(position.remaining_cost_usd, 100.0);
+            assert_eq!(position.current_px_usd, 1.0);
+        }
+
+        engine.live_tape.write().unwrap().clear();
+        engine.update_live_tape(HashMap::from([("mint".into(), base)]));
+        assert_eq!(
+            engine.sync_portfolio_on_tick(now).closed_or_trimmed,
+            ["mint"]
+        );
+        let state = engine.state.read().unwrap();
+        assert!(state.hft_positions.is_empty());
+        let exit = state.trade_log.last().unwrap();
+        assert_eq!(exit.reason.as_deref(), Some("Hard stop-loss"));
+        let diagnostic = exit.diagnostics.as_ref().unwrap();
+        assert_eq!(diagnostic.mark_px_usd, 0.90);
+        assert_eq!(diagnostic.quote_age_seconds, 0.0);
+        assert_eq!(diagnostic.quote_slot, 300_000_001);
+        assert_eq!(diagnostic.liquidity_usd, 500_000.0);
+        assert!((diagnostic.stop_overshoot_bps.unwrap() - 620.0).abs() < 1e-9);
+        // A fresh 10% gap is filled at the observed price, never the 3.8% trigger.
+        assert!(exit.proceeds_usd.unwrap() < 90.0);
+        assert_eq!(
+            diagnostic.position_realized_pnl_usd,
+            Some(round2(exit.realized_pnl_usd.unwrap() - 0.50))
+        );
+        drop(state);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn hard_security_exit_survives_stale_quotes_safe_rechecks_and_restart() {
+        let (engine, dir) = execution_test_engine("security-exit-latch");
+        let now = 1_760_000_000.0;
+        seed_execution_position(&engine, now - 10.0);
+        let denied = security_check("mint", false, "UNLOCKED_LP (0.0%)", now);
+        engine.update_discovery_and_security_checks(
+            vec![],
+            HashMap::from([("mint".into(), denied.clone())]),
+        );
+        engine.update_live_tape(HashMap::from([(
+            "mint".into(),
+            execution_quote("mint", "pool", 1.01, now - 30.0),
+        )]));
+        assert!(engine
+            .sync_portfolio_on_tick(now)
+            .closed_or_trimmed
+            .is_empty());
+        {
+            let state = engine.state.read().unwrap();
+            let position = &state.hft_positions["mint"];
+            assert!(position.quote_stale);
+            assert!(position.security_exit_pending);
+            assert_eq!(position.pending_security_check.as_ref(), Some(&denied));
+            assert_eq!(state.trade_log.len(), 1);
+        }
+        drop(engine);
+
+        let engine =
+            HftExecutionEngine::new_with_mirror(dir.join("state.json"), dir.join("mirror.json"));
+        let safe = security_check("mint", true, "PASSED_SOLANA_CONTRACT_SHIELD", now + 1.0);
+        engine.update_discovery_and_security_checks(vec![], HashMap::from([("mint".into(), safe)]));
+        assert!(engine
+            .sync_portfolio_on_tick(now + 1.0)
+            .closed_or_trimmed
+            .is_empty());
+        assert!(engine.state.read().unwrap().hft_positions["mint"].security_exit_pending);
+        engine.update_live_tape(HashMap::from([(
+            "mint".into(),
+            execution_quote("mint", "pool", 1.01, now + 2.0),
+        )]));
+        assert_eq!(
+            engine.sync_portfolio_on_tick(now + 2.0).closed_or_trimmed,
+            ["mint"]
+        );
+        let saved: PortfolioState =
+            serde_json::from_slice(&std::fs::read(dir.join("state.json")).unwrap()).unwrap();
+        assert!(saved.hft_positions.is_empty());
+        let exit = saved.trade_log.last().unwrap();
+        assert_eq!(exit.reason.as_deref(), Some("Security verification failed"));
+        let diagnostic = exit.diagnostics.as_ref().unwrap();
+        assert_eq!(diagnostic.security_check.as_ref(), Some(&denied));
+        assert_eq!(diagnostic.decision_epoch, now + 2.0);
+        assert_eq!(diagnostic.quote_observed_at_epoch, now + 2.0);
+        assert_eq!(diagnostic.quote_source, "PROCESSED_POOL_OBSERVATION");
+        assert_eq!(
+            saved.hft_token_cooldowns["mint"],
+            now + 2.0 + LOSS_QUARANTINE_SECONDS
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn completed_security_checks_latch_without_waiting_for_discovery_batch() {
+        let (engine, dir) = execution_test_engine("immediate-security-publish");
+        let now = 1_760_000_000.0;
+        seed_execution_position(&engine, now - 10.0);
+        let first_failure = security_check("mint", false, "UNLOCKED_LP (0.0%)", now);
+        assert!(engine.update_security_check("mint".into(), first_failure.clone()));
+        // No batch update or tick has run; the first completed worker already latched it.
+        assert!(engine.candidates.read().unwrap().is_empty());
+        {
+            let state = engine.state.read().unwrap();
+            let position = &state.hft_positions["mint"];
+            assert!(position.security_exit_pending);
+            assert_eq!(
+                position.pending_security_check.as_ref(),
+                Some(&first_failure)
+            );
+            assert_eq!(state.trade_log.len(), 1);
+        }
+        assert!(!engine.update_security_check(
+            "mint".into(),
+            security_check("mint", true, "PASSED_SOLANA_CONTRACT_SHIELD", now + 1.0)
+        ));
+        assert!(engine.state.read().unwrap().hft_positions["mint"].security_exit_pending);
+        assert!(engine.update_security_check(
+            "mint".into(),
+            security_check("mint", false, "HIGH_RUGCHECK_SCORE (50)", now + 2.0)
+        ));
+        assert_eq!(
+            engine.state.read().unwrap().hft_positions["mint"]
+                .pending_security_check
+                .as_ref(),
+            Some(&first_failure)
+        );
+        engine.update_live_tape(HashMap::from([(
+            "mint".into(),
+            execution_quote("mint", "pool", 1.01, now + 2.0),
+        )]));
+        assert_eq!(
+            engine.sync_portfolio_on_tick(now + 2.0).closed_or_trimmed,
+            ["mint"]
+        );
+        let state = engine.state.read().unwrap();
+        assert_eq!(
+            state
+                .trade_log
+                .last()
+                .unwrap()
+                .diagnostics
+                .as_ref()
+                .unwrap()
+                .security_check
+                .as_ref(),
+            Some(&first_failure)
+        );
+        drop(state);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn stale_or_misidentified_security_results_do_not_replace_newer_checks() {
+        let (engine, dir) = execution_test_engine("security-publish-order");
+        let now = 1_760_000_000.0;
+        seed_execution_position(&engine, now - 10.0);
+        let newest = security_check("mint", true, "PASSED_SOLANA_CONTRACT_SHIELD", now);
+        assert!(!engine.update_security_check("mint".into(), newest.clone()));
+        for check in [
+            security_check("mint", false, "UNLOCKED_LP (0.0%)", now - 1.0),
+            security_check("other", false, "UNLOCKED_LP (0.0%)", now + 1.0),
+            security_check("mint", false, "UNLOCKED_LP (0.0%)", f64::NAN),
+            security_check("mint", false, "UNLOCKED_LP (0.0%)", 0.0),
+        ] {
+            assert!(!engine.update_security_check("mint".into(), check));
+            let state = engine.state.read().unwrap();
+            assert!(!state.hft_positions["mint"].security_exit_pending);
+            assert!(state.hft_positions["mint"].pending_security_check.is_none());
+            let cache = engine.security_cache.read().unwrap();
+            assert_eq!(cache["mint"].check.as_ref(), Some(&newest));
+            assert!(cache["mint"].approved);
+        }
+        let unavailable =
+            security_check("mint", false, "RUGCHECK_UNAVAILABLE (HTTP 429)", now + 1.0);
+        assert!(!engine.update_security_check("mint".into(), unavailable.clone()));
+        assert!(!engine.state.read().unwrap().hft_positions["mint"].security_exit_pending);
+        assert_eq!(
+            engine.security_cache.read().unwrap()["mint"].check.as_ref(),
+            Some(&unavailable)
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn stale_security_approval_cannot_authorize_a_fresh_trade_signal() {
+        let (engine, dir) = execution_test_engine("security-entry-freshness");
+        let now = 1_760_000_000.0;
+        let candidate = execution_candidate("mint", "pool");
+        engine.update_cross_chain_sensor(0.45, 0.35, 185.0, now);
+        engine.update_live_tape(HashMap::from([(
+            "mint".into(),
+            execution_quote("mint", "pool", 1.0, now),
+        )]));
+        for checked_at in [
+            0.0,
+            now - crate::discovery::SECURITY_CACHE_TTL_SECONDS,
+            now - 3600.0,
+            now + 1.0,
+        ] {
+            let check = security_check("mint", true, "PASSED_SOLANA_CONTRACT_SHIELD", checked_at);
+            engine.update_discovery_and_security_checks(
+                vec![candidate.clone()],
+                HashMap::from([("mint".into(), check)]),
+            );
+            assert!(engine.sync_portfolio_on_tick(now).opened.is_empty());
+            assert!(engine.state.read().unwrap().trade_log.is_empty());
+        }
+        let fresh = security_check("mint", true, "PASSED_SOLANA_CONTRACT_SHIELD", now);
+        engine.update_discovery_and_security_checks(
+            vec![candidate],
+            HashMap::from([("mint".into(), fresh.clone())]),
+        );
+        assert_eq!(engine.sync_portfolio_on_tick(now).opened, ["mint"]);
+        let state = engine.state.read().unwrap();
+        assert_eq!(
+            state
+                .trade_log
+                .last()
+                .unwrap()
+                .diagnostics
+                .as_ref()
+                .unwrap()
+                .security_check
+                .as_ref(),
+            Some(&fresh)
+        );
+        drop(state);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn transient_security_check_preserves_open_position_but_blocks_new_entry() {
+        let (engine, dir) = execution_test_engine("transient-security-policy");
+        let now = 1_760_000_000.0;
+        seed_execution_position(&engine, now - 10.0);
+        engine.update_cross_chain_sensor(0.45, 0.35, 185.0, now);
+        let candidate = execution_candidate("other", "other-pool");
+        let transient = security_check("mint", false, "RUGCHECK_UNAVAILABLE (HTTP 429)", now);
+        let other_transient =
+            security_check("other", false, "RPC_VERIFY_WARNING (transport Io)", now);
+        engine.update_discovery_and_security_checks(
+            vec![candidate.clone()],
+            HashMap::from([
+                ("mint".into(), transient.clone()),
+                ("other".into(), other_transient),
+            ]),
+        );
+        engine.update_live_tape(HashMap::from([
+            ("mint".into(), execution_quote("mint", "pool", 1.01, now)),
+            (
+                "other".into(),
+                execution_quote("other", "other-pool", 1.0, now),
+            ),
+        ]));
+        let result = engine.sync_portfolio_on_tick(now);
+        assert!(result.opened.is_empty());
+        assert!(result.closed_or_trimmed.is_empty());
+        {
+            let state = engine.state.read().unwrap();
+            assert_eq!(state.hft_positions.len(), 1);
+            assert!(!state.hft_positions["mint"].security_exit_pending);
+            assert!(!state.hft_positions["mint"].quote_stale);
+            assert_eq!(state.trade_log.len(), 1);
+        }
+        // Prove the candidate was otherwise eligible: a fresh passing check opens it.
+        engine.update_discovery_and_security_checks(
+            vec![candidate],
+            HashMap::from([
+                ("mint".into(), transient),
+                (
+                    "other".into(),
+                    security_check("other", true, "PASSED_SOLANA_CONTRACT_SHIELD", now + 1.0),
+                ),
+            ]),
+        );
+        let result = engine.sync_portfolio_on_tick(now + 1.0);
+        assert_eq!(result.opened, ["other"]);
+        assert!(result.closed_or_trimmed.is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -1706,7 +2317,7 @@ mod tests {
         );
         assert_eq!(
             initial.entry_px_usd,
-            1.0 + cpmm_average_price_impact(initial.initial_cost_usd, 220_000.0) + 0.0018
+            1.0 + 2.0 * initial.initial_cost_usd / 220_000.0 + 0.0018
         );
         assert!(initial.unrealized_pnl_usd < 0.0);
         assert_eq!(
@@ -1724,7 +2335,7 @@ mod tests {
         tape2.insert(
             cand.token_address.clone(),
             PoolTapeObservation {
-                updated_at_epoch: now,
+                updated_at_epoch: now + 15.0,
                 token_address: cand.token_address.clone(),
                 pool_address: cand.pool_address.clone(),
                 price_usd: 1.10,

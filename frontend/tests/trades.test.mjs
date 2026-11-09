@@ -36,6 +36,17 @@ test('exit markers use sold cost from accounting without inventing missing sizes
   assert.equal(exitMarkPrice({ ...partial, proceeds_usd: 5 }), null);
 });
 
+test('exit markers prefer valid recorded marks and fall back for invalid diagnostics', () => {
+  const event = { ...sell('a', '02'), entry_px_usd: 2 };
+  const fallback = exitMarkPrice(event);
+  assert.equal(exitMarkPrice({ ...event, diagnostics: { mark_px_usd: 2.123456789 } }), 2.123456789);
+  assert.equal(exitMarkPrice({ diagnostics: { mark_px_usd: 0.25 } }), 0.25,
+    'recorded marks do not require reconstructable historical accounting');
+  for (const invalid of [0, -1, NaN, Infinity, null, '2.5']) {
+    assert.equal(exitMarkPrice({ ...event, diagnostics: { mark_px_usd: invalid } }), fallback);
+  }
+});
+
 test('old selected trades retain their markers beyond six more recent fills', () => {
   globalThis.document = { getElementById() { return null; }, querySelectorAll() { return []; } };
   try {

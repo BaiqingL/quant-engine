@@ -101,13 +101,16 @@ pub fn encode_yellowstone_subscribe_request(tracked_accounts: &[String]) -> Vec<
     frame
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq)]
 pub enum YellowstoneUpdate {
     Account {
         pubkey: String,
         owner: String,
         data: Vec<u8>,
         slot: u64,
+        write_version: u64,
+        txn_signature: Option<Vec<u8>>,
+        created_at_epoch: Option<f64>,
     },
     Slot {
         slot: u64,
@@ -170,6 +173,7 @@ fn proto_field<'a>(input: &mut &'a [u8]) -> Option<(u64, ProtoValue<'a>)> {
 /// Unknown fields are skipped; truncated and invalid wire data is rejected.
 pub fn decode_yellowstone_frame(mut payload: &[u8]) -> Option<YellowstoneUpdate> {
     let mut update = None;
+    let mut created_at_epoch = None;
     while !payload.is_empty() {
         match proto_field(&mut payload)? {
             (2, ProtoValue::Bytes(mut account)) => {
@@ -184,11 +188,20 @@ pub fn decode_yellowstone_frame(mut payload: &[u8]) -> Option<YellowstoneUpdate>
                 }
                 let mut info = info?;
                 let (mut pubkey, mut owner, mut data) = (None, None, &[][..]);
+                let mut write_version = 0;
+                let mut txn_signature = None;
                 while !info.is_empty() {
                     match proto_field(&mut info)? {
                         (1, ProtoValue::Bytes(bytes)) => pubkey = Some(bytes),
                         (3, ProtoValue::Bytes(bytes)) => owner = Some(bytes),
                         (6, ProtoValue::Bytes(bytes)) => data = bytes,
+                        (7, ProtoValue::Varint(value)) => write_version = value,
+                        (8, ProtoValue::Bytes(bytes)) => {
+                            if bytes.len() != 64 {
+                                return None;
+                            }
+                            txn_signature = Some(bytes.to_vec());
+                        }
                         _ => {}
                     }
                 }
@@ -201,6 +214,9 @@ pub fn decode_yellowstone_frame(mut payload: &[u8]) -> Option<YellowstoneUpdate>
                     owner: crate::oracle::b58encode(owner),
                     data: data.to_vec(),
                     slot,
+                    write_version,
+                    txn_signature,
+                    created_at_epoch: None,
                 });
             }
             (3, ProtoValue::Bytes(mut bytes)) => {
@@ -212,8 +228,29 @@ pub fn decode_yellowstone_frame(mut payload: &[u8]) -> Option<YellowstoneUpdate>
                 }
                 update = Some(YellowstoneUpdate::Slot { slot });
             }
+            (11, ProtoValue::Bytes(mut bytes)) => {
+                let (mut seconds, mut nanos) = (0_u64, 0_u64);
+                while !bytes.is_empty() {
+                    match proto_field(&mut bytes)? {
+                        (1, ProtoValue::Varint(value)) => seconds = value,
+                        (2, ProtoValue::Varint(value)) => nanos = value,
+                        _ => {}
+                    }
+                }
+                if seconds > i64::MAX as u64 || nanos >= 1_000_000_000 {
+                    return None;
+                }
+                created_at_epoch = Some(seconds as f64 + nanos as f64 / 1e9);
+            }
             _ => {}
         }
+    }
+    if let Some(YellowstoneUpdate::Account {
+        created_at_epoch: epoch,
+        ..
+    }) = &mut update
+    {
+        *epoch = created_at_epoch;
     }
     update
 }
@@ -548,17 +585,8 @@ impl MultiChainPushStreamer {
                     self.latest_solana_slot.fetch_max(slot, Ordering::Relaxed);
                     self.last_cabal_slot.fetch_max(slot, Ordering::Relaxed);
                 }
-                let should_poll = self
-                    .last_open_refresh
-                    .lock()
-                    .map(|last| last.is_none_or(|t| t.elapsed() >= Duration::from_millis(1500)))
-                    .unwrap_or(false);
-                if should_poll {
-                    self.refresh_oracle_and_sync(now_epoch);
-                } else {
-                    self.refresh_ws_telemetry(now_epoch);
-                    self.engine.sync_portfolio_on_tick(now_epoch);
-                }
+                self.refresh_ws_telemetry(now_epoch);
+                self.engine.sync_portfolio_on_tick(now_epoch);
                 true
             }
             "slotNotification" => {
@@ -570,28 +598,6 @@ impl MultiChainPushStreamer {
                     .and_then(Value::as_u64)
                 {
                     self.latest_solana_slot.fetch_max(slot, Ordering::Relaxed);
-                }
-                let sol_px = self.sol_mid_usd.read().map(|v| *v).unwrap_or(0.0);
-                let refresh = if sol_px > 0.0 {
-                    let mut last = self.last_open_refresh.lock().expect("refresh lock");
-                    if last.is_none_or(|time| time.elapsed() >= Duration::from_millis(400)) {
-                        *last = Some(Instant::now());
-                        true
-                    } else {
-                        false
-                    }
-                } else {
-                    false
-                };
-                if refresh {
-                    let observations = self.oracle.fetch_live_onchain_tape(
-                        &self.oracle_items(true),
-                        sol_px,
-                        self.cabal_slots_delta(),
-                    );
-                    if !observations.is_empty() {
-                        self.engine.update_live_tape(observations);
-                    }
                 }
                 self.refresh_ws_telemetry(now_epoch);
                 self.engine.sync_portfolio_on_tick(now_epoch);
@@ -609,28 +615,6 @@ impl MultiChainPushStreamer {
         match update {
             YellowstoneUpdate::Slot { slot } => {
                 self.latest_solana_slot.fetch_max(slot, Ordering::Relaxed);
-                let sol_px = self.sol_mid_usd.read().map(|v| *v).unwrap_or(0.0);
-                let refresh = if sol_px > 0.0 {
-                    let mut last = self.last_open_refresh.lock().expect("refresh lock");
-                    if last.is_none_or(|time| time.elapsed() >= Duration::from_millis(400)) {
-                        *last = Some(Instant::now());
-                        true
-                    } else {
-                        false
-                    }
-                } else {
-                    false
-                };
-                if refresh {
-                    let observations = self.oracle.fetch_live_onchain_tape(
-                        &self.oracle_items(true),
-                        sol_px,
-                        self.cabal_slots_delta(),
-                    );
-                    if !observations.is_empty() {
-                        self.engine.update_live_tape(observations);
-                    }
-                }
                 self.refresh_ws_telemetry(now_epoch);
                 self.engine.sync_portfolio_on_tick(now_epoch);
             }
@@ -639,6 +623,9 @@ impl MultiChainPushStreamer {
                 owner,
                 data,
                 slot,
+                write_version,
+                txn_signature,
+                created_at_epoch,
             } => {
                 self.latest_solana_slot.fetch_max(slot, Ordering::Relaxed);
                 self.last_cabal_slot.fetch_max(slot, Ordering::Relaxed);
@@ -674,15 +661,27 @@ impl MultiChainPushStreamer {
                     }
                 }
                 let sol_px = self.sol_mid_usd.read().map(|v| *v).unwrap_or(0.0);
-                let observations = self.oracle.ingest_raw_account_update(
+                // Publisher time prevents queued/replayed frames from looking fresh.
+                // Missing source time cannot authorize a paper fill; RPC is the fallback.
+                let Some(source_epoch) = created_at_epoch.filter(|time| {
+                    time.is_finite()
+                        && *time > 0.0
+                        && (-0.5..=crate::config::MAX_TAPE_STALENESS_SECONDS)
+                            .contains(&(now_epoch - time))
+                }) else {
+                    return true;
+                };
+                let observations = self.oracle.ingest_versioned_account_update(
                     &pubkey,
-                    owner,
-                    data,
+                    &owner,
+                    &data,
                     slot,
+                    write_version,
+                    txn_signature.as_deref(),
                     &self.oracle_items(false),
                     sol_px,
                     self.cabal_slots_delta(),
-                    now_epoch,
+                    source_epoch.min(now_epoch),
                 );
                 if !observations.is_empty() {
                     self.engine.update_live_tape(observations);
@@ -834,7 +833,6 @@ impl MultiChainPushStreamer {
             return;
         }
         let items = self.oracle_items(false);
-        *self.last_open_refresh.lock().expect("refresh lock") = Some(Instant::now());
         let cur_slot = self.latest_solana_slot.load(Ordering::Relaxed);
         let cabal_slot = self.last_cabal_slot.load(Ordering::Relaxed);
         let slots_delta = if cur_slot >= cabal_slot && cabal_slot > 0 {
@@ -848,8 +846,9 @@ impl MultiChainPushStreamer {
         if !observations.is_empty() {
             self.engine.update_live_tape(observations);
         }
-        self.refresh_ws_telemetry(now_epoch);
-        self.engine.sync_portfolio_on_tick(now_epoch);
+        let completed_epoch = now_epoch_seconds();
+        self.refresh_ws_telemetry(completed_epoch);
+        self.engine.sync_portfolio_on_tick(completed_epoch);
     }
 
     fn refresh_ws_telemetry(&self, now_epoch: f64) {
@@ -986,14 +985,18 @@ impl MultiChainPushStreamer {
                             } else {
                                 self.security_shield.verify_solana_token(tok)
                             };
-                            let eff_safe = v.is_safe || (is_open && v.is_transient_failure());
-                            (tok.clone(), eff_safe)
+                            // Publish as soon as this check completes. An open
+                            // position's hazard must not wait for unrelated RPCs.
+                            if self.engine.update_security_check(tok.clone(), v.clone()) {
+                                self.engine.sync_portfolio_on_tick(now_epoch_seconds());
+                            }
+                            (tok.clone(), v)
                         })
                     })
                     .collect();
                 for h in handles {
-                    if let Ok((tok, is_safe)) = h.join() {
-                        verdicts.insert(tok, is_safe);
+                    if let Ok((tok, verdict)) = h.join() {
+                        verdicts.insert(tok, verdict);
                     }
                 }
             });
@@ -1001,16 +1004,57 @@ impl MultiChainPushStreamer {
 
         let safe_pools: Vec<DiscoveredTokenCandidate> = pools
             .into_iter()
-            .filter(|c| verdicts.get(&c.token_address).copied().unwrap_or(false))
+            .filter(|c| verdicts.get(&c.token_address).is_some_and(|v| v.is_safe))
             .collect();
         self.engine
-            .update_discovery_and_security(safe_pools, verdicts);
+            .update_discovery_and_security_checks(safe_pools, verdicts);
         self.engine.sync_portfolio_on_tick(now_epoch_seconds());
         self.refresh_oracle_and_sync(now_epoch_seconds());
     }
 
     pub fn start_background_threads(self: &Arc<Self>) -> Vec<std::thread::JoinHandle<()>> {
-        let mut handles = Vec::with_capacity(4);
+        let mut handles = Vec::with_capacity(6);
+
+        // RPC never runs on a stream reader: a slow request must not queue newer
+        // account frames behind it. Open positions get a dedicated fallback worker.
+        for (open_only, interval_ms, name) in [
+            (true, 400, "q5-open-quote-refresh"),
+            (false, 1500, "q5-candidate-quote-refresh"),
+        ] {
+            let streamer = Arc::clone(self);
+            handles.push(
+                std::thread::Builder::new()
+                    .name(name.into())
+                    .spawn(move || {
+                        while !streamer.stop_flag.load(Ordering::Relaxed) {
+                            let sol_px = streamer.sol_mid_usd.read().map(|v| *v).unwrap_or(0.0);
+                            let items = streamer.oracle_items(open_only);
+                            if sol_px > 0.0 && !items.is_empty() {
+                                if open_only {
+                                    *streamer.last_open_refresh.lock().expect("refresh lock") =
+                                        Some(Instant::now());
+                                }
+                                let observations = streamer.oracle.fetch_live_onchain_tape(
+                                    &items,
+                                    sol_px,
+                                    streamer.cabal_slots_delta(),
+                                );
+                                streamer.engine.update_live_tape(observations);
+                                let now = now_epoch_seconds();
+                                streamer.refresh_ws_telemetry(now);
+                                streamer.engine.sync_portfolio_on_tick(now);
+                            }
+                            for _ in 0..interval_ms / 100 {
+                                if streamer.stop_flag.load(Ordering::Relaxed) {
+                                    break;
+                                }
+                                std::thread::sleep(Duration::from_millis(100));
+                            }
+                        }
+                    })
+                    .expect("spawn quote refresh"),
+            );
+        }
 
         // 1. Hyperliquid SOL l2Book WebSocket thread
         let s_hl = Arc::clone(self);
@@ -1239,6 +1283,32 @@ mod tests {
         payload
     }
 
+    fn versioned_account_payload(
+        key: &[u8],
+        owner: &[u8],
+        raw: &[u8],
+        slot: u64,
+        epoch: u64,
+    ) -> Vec<u8> {
+        let mut info = Vec::new();
+        proto_bytes(&mut info, 1, key);
+        proto_bytes(&mut info, 3, owner);
+        proto_bytes(&mut info, 6, raw);
+        proto_varint(&mut info, 7 << 3);
+        proto_varint(&mut info, 1);
+        proto_bytes(&mut info, 8, &[7; 64]);
+        let mut account = Vec::new();
+        proto_bytes(&mut account, 1, &info);
+        proto_varint(&mut account, 2 << 3);
+        proto_varint(&mut account, slot);
+        let mut payload = Vec::new();
+        proto_bytes(&mut payload, 2, &account);
+        let mut timestamp = vec![8];
+        proto_varint(&mut timestamp, epoch);
+        proto_bytes(&mut payload, 11, &timestamp);
+        payload
+    }
+
     #[test]
     fn yellowstone_request_matches_wire_schema() {
         let key = "a".repeat(32);
@@ -1293,6 +1363,9 @@ mod tests {
                 owner: crate::oracle::b58encode(&[43; 32]),
                 data: raw.to_vec(),
                 slot: u64::MAX,
+                write_version: 0,
+                txn_signature: None,
+                created_at_epoch: None,
             })
         );
         assert_eq!(
@@ -1309,9 +1382,30 @@ mod tests {
                 pubkey: crate::oracle::b58encode(&[1; 32]),
                 owner: crate::oracle::b58encode(&[2; 32]),
                 data: vec![],
-                slot: 0
+                slot: 0,
+                write_version: 0,
+                txn_signature: None,
+                created_at_epoch: None,
             })
         );
+    }
+
+    #[test]
+    fn yellowstone_preserves_transaction_identity_and_source_timestamp() {
+        let frame = versioned_account_payload(&[1; 32], &[2; 32], &[3; 8], 456, 1000);
+        match decode_yellowstone_frame(&frame).unwrap() {
+            YellowstoneUpdate::Account {
+                write_version,
+                txn_signature,
+                created_at_epoch,
+                ..
+            } => {
+                assert_eq!(write_version, 1);
+                assert_eq!(txn_signature, Some(vec![7; 64]));
+                assert_eq!(created_at_epoch, Some(1000.0));
+            }
+            _ => panic!("expected account update"),
+        }
     }
 
     #[test]
@@ -1352,9 +1446,24 @@ mod tests {
         engine.candidates.write().unwrap().push(cand.clone());
         *streamer.sol_mid_usd.write().unwrap() = 200.0;
         streamer.oracle.last_rtt_ms.store(431, Ordering::Relaxed);
-        for (index, (key, raw)) in frames.iter().enumerate() {
+        // Queued/replayed frames must not acquire a new receipt timestamp.
+        for (key, raw) in &frames {
+            for epoch in [990, 1001] {
+                assert!(streamer.handle_yellowstone_grpc_frame(
+                    &versioned_account_payload(key, &owner, raw, 100, epoch),
+                    1000.0,
+                ));
+            }
             assert!(streamer
-                .handle_yellowstone_grpc_frame(&account_payload(key, &owner, raw, 100), 1000.0));
+                .handle_yellowstone_grpc_frame(&account_payload(key, &owner, raw, 100), 1000.0,));
+        }
+        assert!(engine.live_tape.read().unwrap().is_empty());
+        streamer.solana_slot_events.store(0, Ordering::Relaxed);
+        for (index, (key, raw)) in frames.iter().enumerate() {
+            assert!(streamer.handle_yellowstone_grpc_frame(
+                &versioned_account_payload(key, &owner, raw, 100, 1000),
+                1000.0
+            ));
             assert_eq!(
                 engine
                     .live_tape
@@ -1443,7 +1552,7 @@ mod tests {
                 1000.0
             ));
         }
-        assert!(engine
+        assert!(!engine
             .live_tape
             .read()
             .unwrap()

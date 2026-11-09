@@ -79,7 +79,7 @@ fn main() {
                             if obs.liquidity_usd >= 120_000.0 && obs.m5_chg_pct > best_m5 {
                                 best_m5 = obs.m5_chg_pct;
                                 best_str = format!(
-                                    "{}(m5={:+.2}%,h1={:+.2}%,bs={:.2}x,b5={:.0},liq=${:.0}k,age={:.1}s,dSlot={})",
+                                    "{}(m5={:+.2}%,h1={:+.2}%,bs={:.2}x,b5={:.0},liq=${:.0}k,age={:.1}s,dSlot={},source={},slot={})",
                                     c.symbol,
                                     obs.m5_chg_pct,
                                     obs.h1_chg_pct,
@@ -87,7 +87,9 @@ fn main() {
                                     obs.m5_buys,
                                     obs.liquidity_usd / 1000.0,
                                     now - obs.updated_at_epoch,
-                                    obs.cabal_slots_delta
+                                    obs.cabal_slots_delta,
+                                    obs.source,
+                                    obs.slot,
                                 );
                             }
                         }

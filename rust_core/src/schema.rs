@@ -232,6 +232,13 @@ pub struct HftPosition {
     pub wave_tp_triggered: bool,
     pub opened_at_epoch: f64,
     pub opened_at: String,
+    /// No paper execution is permitted while the pool quote is unavailable/stale.
+    pub quote_stale: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub quote_age_seconds: Option<f64>,
+    pub security_exit_pending: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pending_security_check: Option<crate::discovery::TokenSecurityVerdict>,
 }
 
 impl Default for HftPosition {
@@ -264,8 +271,36 @@ impl Default for HftPosition {
             wave_tp_triggered: false,
             opened_at_epoch: 0.0,
             opened_at: String::new(),
+            quote_stale: true,
+            quote_age_seconds: None,
+            security_exit_pending: false,
+            pending_security_check: None,
         }
     }
+}
+
+/// Inputs actually used to book a paper fill. Optional on historical events.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default)]
+pub struct TradeDiagnostics {
+    pub decision_epoch: f64,
+    pub mark_px_usd: f64,
+    pub quote_observed_at_epoch: f64,
+    pub quote_age_seconds: f64,
+    pub quote_slot: u64,
+    pub quote_source: String,
+    pub liquidity_usd: f64,
+    pub stop_before_px_usd: f64,
+    pub stop_after_px_usd: f64,
+    /// Difference below the effective trigger, not an execution-price guarantee.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stop_overshoot_bps: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cost_sold_usd: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub position_realized_pnl_usd: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub security_check: Option<crate::discovery::TokenSecurityVerdict>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Default)]
@@ -301,6 +336,8 @@ pub struct TradeEvent {
     pub skim_amount_usd: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub diagnostics: Option<TradeDiagnostics>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Default)]

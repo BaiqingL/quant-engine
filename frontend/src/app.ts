@@ -685,11 +685,18 @@ function renderHftPositions(hfts: HftPosition[]): string {
             slPx: h.stop_loss_px_usd,
             timestamp: h.opened_at,
           });
+          const quoteAge = h.quote_age_seconds;
+          const quoteAgeText = typeof quoteAge === 'number' && Number.isFinite(quoteAge) && quoteAge >= 0
+            ? ` · ${quoteAge.toFixed(1)}s old` : '';
+          const quoteWarning = h.quote_stale
+            ? `<br><span class="badge badge-red">Stale quote${quoteAgeText}</span>` : '';
+          const securityWarning = h.security_exit_pending
+            ? `<br><span class="badge badge-red" title="${escapeHtml(h.pending_security_check?.verdict || 'Awaiting a fresh quote to execute the security exit')}">Security exit pending</span>` : '';
           return `<tr>
       <td class="mono">${symHtml}</td>
       <td class="mono">${fmtUsd(h.remaining_cost_usd)}</td>
       <td class="mono" title="$${escapeHtml(h.entry_px_usd)}">${escapeHtml(fmtPx(h.entry_px_usd))}</td>
-      <td class="mono" title="$${escapeHtml(h.current_px_usd)}">${escapeHtml(fmtPx(h.current_px_usd))}</td>
+      <td class="mono" title="$${escapeHtml(h.current_px_usd)}">${escapeHtml(fmtPx(h.current_px_usd))}${quoteWarning}${securityWarning}</td>
       <td class="mono pos" title="$${escapeHtml(h.target_wave_tp_px_usd)}">${escapeHtml(fmtPx(h.target_wave_tp_px_usd))}</td>
       <td class="mono neg" title="$${escapeHtml(h.stop_loss_px_usd)}">${escapeHtml(fmtPx(h.stop_loss_px_usd))}</td>
       <td class="mono ${gain >= 0 ? 'pos' : 'neg'}">${gain >= 0 ? '+' : ''}${escapeHtml(h.gain_pct)}% <span style="color:var(--muted);">(${peak >= 0 ? '+' : ''}${escapeHtml(h.peak_gain_pct)}%)</span></td>
@@ -864,11 +871,31 @@ export function applySnapshot(d: PortfolioSummary): void {
                 : t.proceeds_usd != null
                   ? `${entryRef}Sold for ${fmtUsd(t.proceeds_usd)} (${escapeHtml(fmtShortUtc(t.timestamp))})`
                   : '') + (t.reason ? ` · ${escapeHtml(t.reason)}` : '');
+            const diagnosticParts: string[] = [];
+            const diagnostics = t.diagnostics;
+            if (diagnostics) {
+              const age = diagnostics.quote_age_seconds;
+              if (typeof age === 'number' && Number.isFinite(age) && age >= 0) {
+                diagnosticParts.push(`Quote ${age.toFixed(2)}s old`);
+              }
+              const source = diagnostics.quote_source;
+              if (source) {
+                diagnosticParts.push(source === 'YELLOWSTONE_TRANSACTION' ? 'Geyser transaction'
+                  : source === 'SOLANA_RPC_SNAPSHOT' ? 'Solana RPC' : source);
+              }
+              const slot = diagnostics.quote_slot;
+              if (Number.isSafeInteger(slot) && slot > 0) diagnosticParts.push(`slot ${slot}`);
+              if (diagnostics.security_check?.verdict) {
+                diagnosticParts.push(`Security: ${diagnostics.security_check.verdict}`);
+              }
+            }
+            const diagnosticHtml = diagnosticParts.length
+              ? `<br><small style="color:var(--muted);">${escapeHtml(diagnosticParts.join(' · '))}</small>` : '';
             return `<tr>
       <td class="mono">${escapeHtml((t.timestamp || '').replace('T', ' ').replace('Z', ''))}</td>
       <td class="mono">${assetHtml}</td>
       <td><span class="badge ${actBadge} mono">${escapeHtml(actLabel)}</span></td>
-      <td class="mono">${detailStr}</td>
+      <td class="mono">${detailStr}${diagnosticHtml}</td>
       <td class="mono">${holdStr}</td>
       <td class="mono neg">${fp}</td>
       <td class="mono ${rpClass}"><b>${rp}</b></td>

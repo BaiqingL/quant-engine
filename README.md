@@ -43,6 +43,15 @@ program ID do not prove LP was burned; pools without verified lock/burn evidence
 remain excluded. Provider outages block entries but do not alone revoke an open
 position's prior approval. Observed hazards always override transient errors.
 
+Security decisions now retain their exact verdict and local verification time.
+Approvals and denials expire after 60 seconds; this limits local cache reuse, not
+the age of an upstream cached report. Entries require a current passing check.
+RugCheck's raw and normalized scores are separate fields; only a valid normalized
+0–100 score is compared with the configured threshold. Error-bearing reports and
+unknown risk severities fail closed. Transport diagnostics omit URLs/credentials.
+Completed hard failures are published and evaluated immediately instead of waiting
+for unrelated candidate checks to finish.
+
 Build and verify:
 
 ```sh
@@ -86,6 +95,11 @@ histories in that window. Partial exits are combined and entry fees deducted;
 orphaned exits, ambiguous legacy symbol matches and still-open trades are excluded.
 The legacy API fields `winning_exits` and `losing_exits` now count completed trades.
 New exit events include the specific trigger in `reason` alongside their proceeds.
+New entry/exit events also retain `diagnostics`: actual mark, quote source/slot,
+observation time and age, liquidity, stop thresholds, stop overshoot, sold cost,
+cumulative position P&L and the complete security verdict when available. Older
+events remain readable without these fields. Dashboard markers prefer the recorded
+mark and use the accounting reconstruction only for legacy events.
 Position `realized_pnl_usd` accumulates entry fees and partial exits. Cooldowns and
 loss strikes use the completed position's net result, once at final closure.
 Legacy positions recover this value only from a complete identified history;
@@ -143,6 +157,43 @@ cannot authorize the first observation of a pool. Missing, non-positive or
 non-finite quote timestamps fail the entry freshness check. Profit-reserve skims
 transfer from the post-trade cash balance so simultaneous entries or exits cannot
 be overwritten by the pre-trade balance.
+
+Both entries and paper exits require a finite, positive matching-pool price and
+execution liquidity, with quote age at most 3.5 seconds (0.5 seconds of future
+clock tolerance). Stale positions retain their last valuation, visibly labeled
+stale, and pause additional entries. A hard security failure latches a pending
+exit in persisted state; a later safe response does not cancel it. The exit books
+at the next fresh observed price, with its original security verdict. There is no
+fabricated fill during a quote outage and no guaranteed loss cap during a gap.
+
+Pushed vault prices require matching transaction signatures and slots; write
+versions prevent older or duplicate same-slot updates from refreshing a quote.
+Yellowstone publisher time is retained, and the oldest required component sets
+quote age. Unversioned WebSocket account notifications cannot establish coherent
+reserve pairs, so they rely on RPC fallback. Each RPC price uses one complete
+`getMultipleAccounts` response, keeps each pool inside the 100-account batch cap,
+and requests an advancing context slot. RPC and pushed account caches are never
+mixed. Request time counts toward quote age. Dedicated RPC workers refresh open
+positions and candidates without blocking WebSocket/Geyser readers.
+
+## Trade diagnosis and research — 2026-11-09
+
+The seven completed paper trades recorded through 03:32 UTC after the reset lost
+$22.07 net. KMifrk and CBUCKS hard stops contributed $36.07 of losses; their
+inferred marks were 5.43% and 6.50% below effective entry before exit charges.
+Three security exits contributed +$4.53 net. Exact historical quote inputs and
+security verdicts were not retained, so the original causes cannot be established
+from those logs. The defects below are independently reproduced, not asserted as
+proven causes of particular historical losses.
+
+| Evidence | Applied correction |
+| --- | --- |
+| [Agave Geyser](https://docs.anza.xyz/validator/geyser/) documents multiple account writes per slot, ordered by write version; [Yellowstone's protocol](https://github.com/rpcpool/yellowstone-grpc/blob/master/yellowstone-grpc-proto/proto/geyser.proto) includes transaction identity and creation time. | Pair vault updates by transaction, preserve ordering and source age. A regression reproduces the former artificial 11.1% intermediate price during a half-updated swap. |
+| [Solana RPC](https://solana.com/docs/rpc/http/getmultipleaccounts) supplies response context, a 100-key cap and `minContextSlot`; [account subscriptions](https://solana.com/docs/rpc/websocket/accountsubscribe) report account changes independently. | Keep each pool within a single RPC snapshot, separate snapshots from pushed caches, and poll independently of stream readers. |
+| [RugCheck's official schema](https://api.rugcheck.xyz/swagger/doc.json) separates raw/normalized scores and exposes an error field. [Provider documentation](https://fluxrpc.com/docs/rugcheck/getTokenReportSummary) demonstrates raw 1272 versus normalized 24. | Validate the normalized field, expire local decisions, retain exact verdicts and reject incomplete/error responses. The 60-second TTL is an operational bound, not a fitted strategy parameter. |
+| [Solana token-account creation](https://solana.com/docs/tokens/basics/create-token-account) requires a refundable storage deposit; [closure](https://solana.com/docs/tokens/basics/close-account) returns the balance. | Remove the fictional $0.37 account-creation charge on every security exit. The old model overcharged these three exits by $1.11. Existing ledger/history is preserved. |
+| The [constant-product invariant](https://developers.uniswap.org/docs/get-started/concepts/how-uniswap-works) gives average buy premium `q/y` and sell haircut `q/(y+q)` for quote reserve `y = liquidity/2`. | Separate buy and sell impact formulas. The previous buy underestimate was under 0.08 basis point at the sizing cap and does not explain the losses. |
+| [FINRA's stop-order guidance](https://www.finra.org/investors/insights/stop-orders-factors-consider-during-volatile-markets) explains that a trigger price is not an execution guarantee. The same distinction applies to this paper market-exit model. | Retain gap losses and execution costs, record actual trigger/quote data, and do not cap paper fills at the stop or tune thresholds to this seven-trade sample. |
 
 `io_uring_flush_ns` measures publication of both the disk snapshot and mirror,
 including sync and rename; it may describe the fallback writer when io_uring is

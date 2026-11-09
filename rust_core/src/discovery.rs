@@ -12,7 +12,7 @@ use crate::oracle::{
     TOKEN_2022_PROGRAM,
 };
 use crate::util::load_dotenv_map;
-use crate::util::parse_f64;
+use crate::util::{now_epoch_seconds, parse_f64};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -22,6 +22,9 @@ use std::time::Duration;
 const GECKOTERMINAL_BASE: &str = "https://api.geckoterminal.com/api/v2";
 const RUGCHECK_SUMMARY_URL_TEMPLATE: &str =
     "https://api.rugcheck.xyz/v1/tokens/{mint}/report/summary";
+/// Bounds local reuse, not the age of RugCheck's own cached upstream report.
+/// Open positions bypass this cache on every discovery cycle.
+pub const SECURITY_CACHE_TTL_SECONDS: f64 = 60.0;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct DexMarketsDiscovery {
@@ -38,6 +41,9 @@ pub struct TokenSecurityVerdict {
     pub rugcheck_normalised_score: i64,
     pub lp_locked_pct: f64,
     pub verdict: String,
+    /// Local verification completion time; missing legacy timestamps cannot authorize reuse.
+    #[serde(default)]
+    pub checked_at_epoch: f64,
 }
 
 impl TokenSecurityVerdict {
@@ -46,8 +52,18 @@ impl TokenSecurityVerdict {
     pub fn is_transient_failure(&self) -> bool {
         !self.is_safe
             && self.verdict.split("; ").all(|reason| {
-                reason.starts_with("RPC_VERIFY_WARNING (") || reason == "RUGCHECK_UNAVAILABLE"
+                reason.starts_with("RPC_VERIFY_WARNING (")
+                    || reason == "RUGCHECK_UNAVAILABLE"
+                    || reason.starts_with("RUGCHECK_UNAVAILABLE (")
             })
+    }
+
+    pub fn is_fresh_at(&self, now_epoch: f64) -> bool {
+        let age = now_epoch - self.checked_at_epoch;
+        self.checked_at_epoch.is_finite()
+            && self.checked_at_epoch > 0.0
+            && now_epoch.is_finite()
+            && (0.0..SECURITY_CACHE_TTL_SECONDS).contains(&age)
     }
 }
 
@@ -306,6 +322,14 @@ pub struct ContractSecurityShield {
 }
 
 impl ContractSecurityShield {
+    /// Never persist `ureq::Error`'s Display text: it can include credential-bearing RPC URLs.
+    fn safe_http_error(error: &ureq::Error) -> String {
+        match error {
+            ureq::Error::Status(status, _) => format!("HTTP {status}"),
+            ureq::Error::Transport(error) => format!("transport {:?}", error.kind()),
+        }
+    }
+
     pub fn new(rpc_url: Option<String>) -> Self {
         let env_map = load_dotenv_map();
         let helius_key = std::env::var("HELIUS_API_KEY")
@@ -408,9 +432,7 @@ impl ContractSecurityShield {
             {
                 Ok(r) => r,
                 Err(e) => {
-                    let msg = e.to_string();
-                    let short: String = msg.chars().take(40).collect();
-                    last_warning = format!("RPC_VERIFY_WARNING ({short})");
+                    last_warning = format!("RPC_VERIFY_WARNING ({})", Self::safe_http_error(&e));
                     continue;
                 }
             };
@@ -450,40 +472,52 @@ impl ContractSecurityShield {
     fn rugcheck_summary(&self, mint_address: &str) -> (i64, f64, Vec<String>) {
         let mut danger_risks = Vec::new();
         let url = self.rugcheck_url_template.replace("{mint}", mint_address);
-        let Ok(resp) = self
+        let resp = match self
             .agent
             .get(&url)
             .set("Accept", "application/json")
             .call()
-        else {
-            return (
-                1,
-                0.0,
-                vec!["RugCheck verification unavailable".to_string()],
-            );
+        {
+            Ok(resp) => resp,
+            Err(error) => {
+                return (
+                    1,
+                    0.0,
+                    vec![format!(
+                        "RugCheck verification unavailable ({})",
+                        Self::safe_http_error(&error)
+                    )],
+                );
+            }
         };
         let Ok(rc) = resp.into_json::<Value>() else {
             return (
                 1,
                 0.0,
-                vec!["RugCheck verification unavailable".to_string()],
+                vec!["RugCheck verification unavailable (invalid JSON)".to_string()],
             );
         };
         Self::parse_rugcheck_json(&rc, &mut danger_risks)
     }
 
     fn parse_rugcheck_json(rc: &Value, danger_risks: &mut Vec<String>) -> (i64, f64, Vec<String>) {
+        if rc.get("error").is_some_and(|error| {
+            !error.is_null() && error.as_str().is_none_or(|message| !message.is_empty())
+        }) {
+            danger_risks.push("RugCheck response contains an error".to_string());
+        }
         if !rc.get("risks").is_some_and(Value::is_array) {
             danger_risks.push("Invalid RugCheck response".to_string());
         }
-        let score_opt = rc
-            .get("score_normalised")
-            .or_else(|| rc.get("score"))
-            .and_then(Value::as_i64);
-        if score_opt.is_none_or(|score| score < 0) {
-            danger_risks.push("Invalid RugCheck score".to_string());
+        // The schema declares two different scores. The raw sum is unbounded and
+        // cannot be substituted for the normalized 0..100 score in our threshold.
+        // https://api.rugcheck.xyz/swagger/doc.json (dto.TokenCheckSummary)
+        // https://fluxrpc.com/docs/rugcheck/getTokenReportSummary
+        let score_opt = rc.get("score_normalised").and_then(Value::as_i64);
+        if score_opt.is_none_or(|score| !(0..=100).contains(&score)) {
+            danger_risks.push("Invalid RugCheck normalized score".to_string());
         }
-        let score = score_opt.unwrap_or(1).max(1);
+        let score = score_opt.unwrap_or(1);
         let lp_opt = rc
             .get("lpLockedPct")
             .and_then(|value| {
@@ -514,7 +548,7 @@ impl ContractSecurityShield {
                     .and_then(Value::as_str)
                     .unwrap_or_default()
                     .to_string();
-                if lvl == "danger" {
+                if lvl == "danger" || lvl == "critical" {
                     // Keep provider-reported names distinct from our availability markers.
                     danger_risks.push(format!(
                         "Reported danger: {}",
@@ -524,6 +558,8 @@ impl ContractSecurityShield {
                             &name
                         }
                     ));
+                } else if !matches!(lvl.as_str(), "warn" | "warning" | "info") {
+                    danger_risks.push("Invalid RugCheck risk severity".to_string());
                 }
             }
         }
@@ -556,10 +592,21 @@ impl ContractSecurityShield {
                 matches!(
                     risk.as_str(),
                     "RugCheck verification unavailable" | "RugCheck worker failed"
-                )
+                ) || risk.starts_with("RugCheck verification unavailable (")
             });
         if report_unavailable {
-            reasons.push("RUGCHECK_UNAVAILABLE".to_string());
+            let details: Vec<&str> = danger_risks
+                .iter()
+                .filter_map(|risk| {
+                    risk.strip_prefix("RugCheck verification unavailable (")
+                        .and_then(|detail| detail.strip_suffix(')'))
+                })
+                .collect();
+            reasons.push(if details.is_empty() {
+                "RUGCHECK_UNAVAILABLE".to_string()
+            } else {
+                format!("RUGCHECK_UNAVAILABLE ({})", details.join(", "))
+            });
         } else if !danger_risks.is_empty() {
             reasons.push(format!("RUGCHECK_DANGER ({})", danger_risks.join(", ")));
         }
@@ -587,13 +634,16 @@ impl ContractSecurityShield {
             } else {
                 reasons.join("; ")
             },
+            checked_at_epoch: now_epoch_seconds(),
         }
     }
 
     pub fn verify_solana_token(&self, mint_address: &str) -> TokenSecurityVerdict {
         if let Ok(cache) = self.cache.read() {
             if let Some(existing) = cache.get(&mint_address.to_string()) {
-                if existing.is_safe || !existing.is_transient_failure() {
+                if existing.is_fresh_at(now_epoch_seconds())
+                    && (existing.is_safe || !existing.is_transient_failure())
+                {
                     return existing.clone();
                 }
             }
@@ -682,6 +732,7 @@ mod tests {
     #[test]
     fn score_and_lp_lock_boundaries() {
         for (score, lp, safe, reason) in [
+            (0, 85.0, true, ""),
             (1, 85.0, true, ""),
             (35, 25.0, true, ""),
             (36, 85.0, false, "HIGH_RUGCHECK_SCORE (36)"),
@@ -743,6 +794,157 @@ mod tests {
             );
             assert_eq!(verdict.lp_locked_pct, lp);
         }
+    }
+
+    #[test]
+    fn raw_scores_and_provider_errors_cannot_authorize_entries() {
+        // RugCheck's documented example has raw score 1272 and normalized score24.
+        // Only the normalized value can be compared with our threshold35.
+        let mut report = json!({"score": 1272, "score_normalised": 24,
+            "lpLockedPct": 100.0, "risks": [{"level": "warn", "name": "Low liquidity"}]});
+        assert!(verdict_from_report(report.clone()).is_safe);
+        report.as_object_mut().unwrap().remove("score_normalised");
+        for raw_score in [1, 1272] {
+            report["score"] = json!(raw_score);
+            let verdict = verdict_from_report(report.clone());
+            assert!(!verdict.is_safe);
+            assert!(verdict
+                .verdict
+                .contains("Invalid RugCheck normalized score"));
+            assert!(!verdict.verdict.contains("HIGH_RUGCHECK_SCORE"));
+        }
+        report["score_normalised"] = json!(24);
+        report["error"] = json!("failed to build report");
+        assert!(!verdict_from_report(report.clone()).is_safe);
+        report["error"] = json!("");
+        assert!(verdict_from_report(report.clone()).is_safe);
+        for score in [json!(101), json!(24.5), json!("24")] {
+            report["score_normalised"] = score;
+            assert!(!verdict_from_report(report.clone()).is_safe);
+        }
+    }
+
+    #[test]
+    fn unknown_or_critical_risk_severity_cannot_be_ignored() {
+        for level in [Value::Null, json!(""), json!("unknown"), json!("critical")] {
+            let verdict = verdict_from_report(json!({"score_normalised": 1,
+                "lpLockedPct": 100.0, "risks": [{"name": "unsafe", "level": level}]}));
+            assert!(!verdict.is_safe);
+            assert!(!verdict.is_transient_failure());
+        }
+    }
+
+    #[test]
+    fn verification_timestamps_bound_reuse_and_legacy_verdicts_expire() {
+        let mut verdict = verdict_from_report(json!({
+            "score_normalised": 1, "lpLockedPct": 85.0, "risks": []
+        }));
+        verdict.checked_at_epoch = 1000.0;
+        assert!(verdict.is_fresh_at(1000.0));
+        assert!(verdict.is_fresh_at(1059.9));
+        for now in [999.0, 1060.0, f64::NAN, f64::INFINITY] {
+            assert!(!verdict.is_fresh_at(now));
+        }
+        let mut legacy = serde_json::to_value(&verdict).unwrap();
+        legacy.as_object_mut().unwrap().remove("checked_at_epoch");
+        let restored: TokenSecurityVerdict = serde_json::from_value(legacy).unwrap();
+        assert!(!restored.is_fresh_at(1.0));
+        for invalid in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            verdict.checked_at_epoch = invalid;
+            assert!(!verdict.is_fresh_at(1000.0));
+        }
+    }
+
+    #[test]
+    fn expired_approval_rechecks_and_cannot_survive_provider_outage() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        drop(listener);
+        let mut shield = ContractSecurityShield::new(Some(url.clone()));
+        shield.rugcheck_url_template = url;
+        let mut expired = verdict_from_report(json!({
+            "score_normalised": 1, "lpLockedPct": 85.0, "risks": []
+        }));
+        expired.checked_at_epoch = now_epoch_seconds() - SECURITY_CACHE_TTL_SECONDS;
+        shield.cache.write().unwrap().insert("mint".into(), expired);
+        let verdict = shield.verify_solana_token("mint");
+        assert!(!verdict.is_safe);
+        assert!(verdict.is_transient_failure());
+        assert!(verdict.is_fresh_at(now_epoch_seconds()));
+    }
+
+    #[test]
+    fn stale_denial_recovers_only_after_both_sources_pass() {
+        use base64::Engine;
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut socket, _) = listener.accept().unwrap();
+                socket
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n\r\n") {
+                    let mut byte = [0];
+                    socket.read_exact(&mut byte).unwrap();
+                    request.push(byte[0]);
+                    assert!(request.len() < 8192);
+                }
+                let headers = String::from_utf8_lossy(&request);
+                let content_length = headers
+                    .lines()
+                    .filter_map(|line| line.split_once(':'))
+                    .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+                    .map(|(_, value)| value.trim().parse::<usize>().unwrap())
+                    .unwrap_or(0);
+                assert!(content_length < 8192);
+                let mut request_body = vec![0; content_length];
+                socket.read_exact(&mut request_body).unwrap();
+                let body = if request.starts_with(b"POST ") {
+                    let mut mint = vec![0; 82];
+                    mint[44] = 6;
+                    mint[45] = 1;
+                    json!({"result": {"value": {"owner": SPL_TOKEN_PROGRAM,
+                        "data": [base64::engine::general_purpose::STANDARD.encode(mint), "base64"]}}})
+                } else {
+                    json!({"score_normalised": 1, "lpLockedPct": 85.0, "risks": []})
+                }.to_string();
+                write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body).unwrap();
+            }
+        });
+        let mut shield = ContractSecurityShield::new(Some(url.clone()));
+        shield.rugcheck_url_template = url;
+        let mut denied = verdict_from_report(json!({}));
+        assert!(!denied.is_transient_failure());
+        denied.checked_at_epoch = now_epoch_seconds() - SECURITY_CACHE_TTL_SECONDS;
+        shield.cache.write().unwrap().insert("mint".into(), denied);
+        assert!(shield.verify_solana_token("mint").is_safe);
+        server.join().unwrap();
+        assert!(shield.verify_solana_token("mint").is_safe);
+    }
+
+    #[test]
+    fn transport_diagnostics_never_include_credential_bearing_urls() {
+        let error = ureq::get("http://user:supersecret@127.0.0.1:0/?api-key=supersecret")
+            .call()
+            .unwrap_err();
+        let detail = ContractSecurityShield::safe_http_error(&error);
+        assert!(!detail.contains("supersecret"));
+        assert!(!detail.contains("127.0.0.1"));
+        assert!(detail.starts_with("transport "));
+        let verdict = ContractSecurityShield::build_verdict(
+            "mint",
+            None,
+            None,
+            None,
+            1,
+            0.0,
+            &["RugCheck verification unavailable (HTTP 429)".into()],
+        );
+        assert!(verdict.is_transient_failure());
+        assert_eq!(verdict.verdict, "RUGCHECK_UNAVAILABLE (HTTP 429)");
     }
 
     #[test]
@@ -1089,7 +1291,7 @@ mod tests {
 
         // 3. RugCheck danger flag -> rejected
         let rc_json = json!({
-            "score_normalised": 850,
+            "score_normalised": 85,
             "lpLockedPct": 100.0,
             "risks": [
                 {"level": "danger", "name": "Freeze Authority still enabled"}
@@ -1097,7 +1299,7 @@ mod tests {
         });
         let mut dangers = Vec::new();
         let (score, lp, _) = ContractSecurityShield::parse_rugcheck_json(&rc_json, &mut dangers);
-        assert_eq!(score, 850);
+        assert_eq!(score, 85);
         assert_eq!(lp, 100.0);
         assert_eq!(dangers.len(), 1);
         let rc_verdict = ContractSecurityShield::build_verdict(

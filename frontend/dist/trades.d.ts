@@ -3,5 +3,5 @@ import type { TradeEvent } from './types.js';
 export declare function matchesMarket(trade: TradeEvent, token: string, pool: string): boolean;
 /** Preserve event data and fill legacy entry references only when unambiguous. */
 export declare function enrichTradeHistory(events: TradeEvent[]): TradeEvent[];
-/** Reconstruct the observed exit mark from the actual sold cost, including partials. */
+/** Prefer the recorded decision mark; reconstruct only legacy fills from sold cost. */
 export declare function exitMarkPrice(event: TradeEvent): number | null;

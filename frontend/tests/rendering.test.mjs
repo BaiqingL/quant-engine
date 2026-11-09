@@ -68,3 +68,41 @@ test('scorecard renders live values and clears stale values for older snapshots'
     delete globalThis.document;
   }
 });
+
+
+test('stale positions and security diagnostics are visible, escaped, and absent on legacy snapshots', () => {
+  const malicious = '<img src=x onerror="alert(1)">';
+  const elements = new Map(['overview-hft-tbody', 'trades-tbody'].map(id => [id, { innerHTML: '' }]));
+  globalThis.document = {
+    getElementById(id) { return elements.get(id) ?? null; },
+    querySelectorAll() { return []; },
+  };
+  const position = {
+    symbol: 'TEST', entry_px_usd: 1, current_px_usd: 0.98, remaining_cost_usd: 100,
+    unrealized_pnl_usd: -2, gain_pct: -2, peak_gain_pct: 0, target_wave_tp_px_usd: 1.08,
+    stop_loss_px_usd: 0.96, impulse_score: 80, hold_seconds: 9,
+  };
+  try {
+    applySnapshot({
+      hft_positions: [{ ...position, quote_stale: true, quote_age_seconds: 8.25,
+        security_exit_pending: true, pending_security_check: { verdict: malicious } }],
+      trade_log: [{ engine: 'HFT_ENGINE', action: 'HFT_SCALP_EXIT', timestamp: '2026-11-09T04:00:00Z',
+        proceeds_usd: 98, diagnostics: { quote_age_seconds: 0.25, quote_source: malicious,
+          quote_slot: 123, security_check: { verdict: malicious } } }],
+    });
+    const positions = elements.get('overview-hft-tbody').innerHTML;
+    const trades = elements.get('trades-tbody').innerHTML;
+    assert(positions.includes('Stale quote · 8.3s old'));
+    assert(positions.includes('Security exit pending'));
+    assert(positions.includes(escapeHtml(malicious)));
+    assert(!positions.includes(malicious));
+    assert(trades.includes('Quote 0.25s old'));
+    assert(trades.includes('slot 123'));
+    assert(trades.includes(`Security: ${escapeHtml(malicious)}`));
+    assert(!trades.includes(malicious));
+    applySnapshot({ hft_positions: [position], trade_log: [] });
+    const legacy = elements.get('overview-hft-tbody').innerHTML;
+    assert(!legacy.includes('Stale quote'));
+    assert(!legacy.includes('Security exit pending'));
+  } finally { delete globalThis.document; }
+});

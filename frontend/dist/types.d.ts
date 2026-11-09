@@ -42,6 +42,36 @@ export interface HftPosition {
     wave_tp_triggered?: boolean;
     opened_at_epoch?: number;
     opened_at?: string;
+    quote_stale?: boolean;
+    quote_age_seconds?: number | null;
+    security_exit_pending?: boolean;
+    pending_security_check?: TokenSecurityVerdict | null;
+}
+export interface TokenSecurityVerdict {
+    chain: string;
+    token_address: string;
+    is_safe: boolean;
+    mint_authority: string | null;
+    freeze_authority: string | null;
+    rugcheck_normalised_score: number;
+    lp_locked_pct: number;
+    verdict: string;
+    checked_at_epoch: number;
+}
+export interface TradeDiagnostics {
+    decision_epoch: number;
+    mark_px_usd: number;
+    quote_observed_at_epoch: number;
+    quote_age_seconds: number;
+    quote_slot: number;
+    quote_source: string;
+    liquidity_usd: number;
+    stop_before_px_usd: number;
+    stop_after_px_usd: number;
+    stop_overshoot_bps?: number | null;
+    cost_sold_usd?: number | null;
+    position_realized_pnl_usd?: number | null;
+    security_check?: TokenSecurityVerdict | null;
 }
 export interface TradeEvent {
     timestamp: string;
@@ -63,6 +93,7 @@ export interface TradeEvent {
     hold_seconds?: number;
     skim_amount_usd?: number;
     reason?: string;
+    diagnostics?: TradeDiagnostics | null;
 }
 export interface PodMetrics {
     pod_id: string;

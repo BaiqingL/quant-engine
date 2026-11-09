@@ -48,8 +48,11 @@ export function enrichTradeHistory(events) {
     }
     return sorted;
 }
-/** Reconstruct the observed exit mark from the actual sold cost, including partials. */
+/** Prefer the recorded decision mark; reconstruct only legacy fills from sold cost. */
 export function exitMarkPrice(event) {
+    const mark = event.diagnostics?.mark_px_usd;
+    if (typeof mark === 'number' && Number.isFinite(mark) && mark > 0)
+        return mark;
     const { entry_px_usd: entry, proceeds_usd: proceeds, realized_pnl_usd: pnl, fee_paid_usd: fee } = event;
     if ([entry, proceeds, pnl, fee].some(v => typeof v !== 'number' || !Number.isFinite(v)))
         return null;
