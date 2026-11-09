@@ -1,12 +1,8 @@
-//! Solana & Cross-Chain Sub-Slot HFT Engine (`hft_engine.rs`):
-//! Exploits our Nuremberg server's 4.31ms proximity to Jito Frankfurt Block Engine
-//! and 29.8ms Helius `processed`-commitment WebSocket stream:
-//!   1. Slot-N+1 Cabal Lead-Lag Front-Runner: Enters within 1 Solana slot (~350ms) when
-//!      a tracked Cabal wallet + orderflow impulse hits a pre-cached safe pool, and sells
-//!      60% into the 15s–120s retail DexScreener copy-bot wave at +8.5% (`TP_HFT`).
-//!   2. Cross-Chain HL-to-Solana Impulse Guard: Uses 3-second SOL/BTC Perp L2 OBI & price
-//!      impulse from Hyperliquid WS to front-run on-chain Solana AMM repricing (ejecting
-//!      HFT scalps in 4.31ms via Jito Frankfurt when SOL Perp dumps <= -0.8% in 3s).
+//! Paper Solana DEX entry/exit rules and a Hyperliquid SOL risk sensor.
+//! Pool momentum, reserve-flow proxies and SOL book imbalance are local signals;
+//! their thresholds have not been calibrated into a predictive return model.
+//! This module models execution costs but sends no signed swaps or Jito bundles.
+//! Decision timing excludes network latency and is not a fill-time guarantee.
 
 use crate::config::{
     DEX_LP_FEE_BPS, HARD_STOP_LOSS_PCT, HFT_COPY_WAVE_SLIPPAGE_BPS, JITO_FRANKFURT_TIP_USD,
@@ -126,8 +122,8 @@ pub fn evaluate_hft_slot0_entry(input: HftEntryInput) -> HftSignalDecision {
         return zero;
     }
 
-    // Cross-Chain Lead-Lag Veto: If SOL Perp on Hyperliquid is dumping (<= -0.6% in 3s or OBI < -0.45),
-    // block any Solana DEX buy before the on-chain pool reprices downward!
+    // Local risk veto on the measured SOL return and book imbalance.
+    // Cross-venue lead/lag and these thresholds are hypotheses, not measured alpha.
     if sol_perp_3s_impulse_pct <= -0.60 || sol_perp_l2_obi < -0.45 {
         return HftSignalDecision {
             action_code: 2,
@@ -140,9 +136,9 @@ pub fn evaluate_hft_slot0_entry(input: HftEntryInput) -> HftSignalDecision {
         return zero;
     }
 
-    // Cont, Kukanov & Stoikov (2014, J. Financial Econometrics 12(1), 47-88):
-    // Require Slot-0..8 Cabal trigger + strong Order Flow Imbalance (B/S >= 1.85x)
-    // + early breakout velocity (+0.60% to +6.50% in $120k-$400k AMM pools) before exhaustion.
+    // These gates use a slot-age proxy, a blended buy/sell count/flow proxy and
+    // observed momentum. They are not the event-level limit-order-book OFI in
+    // Cont/Kukanov/Stoikov (2014), nor evidence of wallet attribution or lead/lag.
     if cabal_slots_delta > MAX_CABAL_SLOTS_DELTA
         || buy_sell_ratio_1m < MIN_1M_BUY_SELL_RATIO
         || !(MIN_10S_IMPULSE_PCT..=MAX_10S_IMPULSE_PCT).contains(&price_impulse_10s_pct)
@@ -176,11 +172,9 @@ pub fn evaluate_hft_slot0_entry(input: HftEntryInput) -> HftSignalDecision {
         return zero;
     }
 
-    // Dynamic Pool-Depth & Orderflow-Impulse Scaling for Wave TP and Stop-Loss:
-    //   - Shallower pools ($120k-$180k) with high 1m B/S ratio (>=2.2x) get pushed further by the retail
-    //     DexScreener copy-wave (Wave TP scales up to +12.5%, SL scales to -4.4%).
-    //   - Deeper pools ($350k-$600k) move more smoothly (Wave TP scales to +6.0%, tight SL at -2.7%),
-    //     always preserving a >= 2.25x Reward-to-Risk ratio after the 0.96% RT LP + Jito fee.
+    // Local depth/flow-dependent barrier policy. The gross thresholds do not
+    // guarantee a net reward/risk ratio: fees, impact, partial sales, trailing
+    // exits and quote gaps all affect the realized payoff distribution.
     if (1_200_000.0..=2_500_000.0).contains(&pool_liquidity_usd)
         && (price_impulse_10s_pct < 1.15 || buy_sell_ratio_1m < 2.05)
     {
@@ -197,7 +191,7 @@ pub fn evaluate_hft_slot0_entry(input: HftEntryInput) -> HftSignalDecision {
         bullet_usd: bullet,
         target_scalp_tp_px: spot_px_usd * (1.0 + dyn_wave_tp_pct),
         hard_scalp_sl_px: spot_px_usd * (1.0 - dyn_sl_pct),
-        max_hold_seconds: MAX_HOLD_SECONDS, // 15-minute (900s = 3x 5m candles) Triple-Barrier vertical horizon
+        max_hold_seconds: MAX_HOLD_SECONDS, // Age threshold for a profitable-position ratchet, not a forced timeout.
         impulse_score: round1(score),
     }
 }
@@ -227,6 +221,16 @@ pub fn evaluate_hft_scalp_tick(input: HftExitInput) -> HftTickExit {
 pub(crate) fn evaluate_hft_scalp_tick_with_security(
     input: HftExitInput,
     security_failed: bool,
+) -> HftTickExit {
+    evaluate_hft_scalp_tick_with_risk_exit(input, security_failed, false)
+}
+
+/// A triggered risk exit remains pending until a fresh executable quote arrives.
+/// Keep its trigger separate from current sensor inputs used to model slippage.
+pub(crate) fn evaluate_hft_scalp_tick_with_risk_exit(
+    input: HftExitInput,
+    security_failed: bool,
+    cross_chain_exit_pending: bool,
 ) -> HftTickExit {
     let HftExitInput {
         entry_px,
@@ -279,13 +283,15 @@ pub(crate) fn evaluate_hft_scalp_tick_with_security(
         };
     }
 
-    let safe_entry = entry_px.max(1e-12);
+    // Positive prices were validated above. A dollar-denominated epsilon would
+    // change returns and stop decisions for valid low-price tokens.
+    let safe_entry = entry_px;
     let new_peak = peak_px.max(cur_px);
     let gain = (cur_px - safe_entry) / safe_entry;
     let peak_gain = (new_peak - safe_entry) / safe_entry;
 
-    // Davis & Norman (1990) & Shreve & Soner (1994) Transaction-Cost No-Trade Boundary:
-    // Ratchet stop to +2.0% once scalp reaches +3.5%
+    // Local gross-price ratchet: lock +2.0% after a +3.5% observed peak.
+    // This is not a solved Davis-Norman/Shreve-Soner no-trade boundary.
     let mut new_sl = if cur_sl_px > 0.0 {
         cur_sl_px
     } else {
@@ -294,8 +300,8 @@ pub(crate) fn evaluate_hft_scalp_tick_with_security(
     if new_peak >= safe_entry * (1.0 + RATCHET_TRIGGER_GAIN_PCT) {
         new_sl = new_sl.max(safe_entry * (1.0 + RATCHET_LOCK_GAIN_PCT));
     }
-    // If vertical barrier (900s) is reached while trade is profitable (gain >= +2.0%),
-    // ratchet stop-loss to +1.7% gross (+0.6% net profit floor after exit LP + Jito friction)
+    // After the configured age threshold, profitable positions get a +1.7%
+    // gross-price stop. Costs and gaps mean this is not a guaranteed net floor.
     if hold_seconds >= max_hold_seconds && gain >= RATCHET_LOCK_GAIN_PCT {
         new_sl = new_sl.max(safe_entry * 1.017);
     }
@@ -324,12 +330,14 @@ pub(crate) fn evaluate_hft_scalp_tick_with_security(
     let mut action_code = 0;
     let mut frac = 0.0;
 
-    // 1. Cross-Chain SOL Perp Dump Eject: If SOL Perp dumps <= -0.8% in 3s with toxic OBI < -0.55,
-    //    front-run the on-chain Solana AMM repricing and eject immediately via Jito Frankfurt!
+    // A security failure or the local SOL crash condition requests a paper exit.
+    // The caller must supply a fresh pool quote; no on-chain fill is submitted.
     if security_failed {
         action_code = 4;
         frac = 1.0;
-    } else if sol_perp_3s_impulse_pct <= -0.80 && sol_perp_l2_obi <= -0.55 {
+    } else if cross_chain_exit_pending
+        || (sol_perp_3s_impulse_pct <= -0.80 && sol_perp_l2_obi <= -0.55)
+    {
         action_code = 3;
         frac = 1.0;
     } else if wave_tp_triggered == 0
@@ -341,9 +349,7 @@ pub(crate) fn evaluate_hft_scalp_tick_with_security(
         action_code = 1;
         frac = WAVE_TP_SELL_FRACTION;
         new_sl = new_sl.max(safe_entry * 1.025);
-    } else if wave_tp_triggered != 0
-        && ((new_peak - cur_px) / new_peak.max(1e-12)) >= dyn_runner_trail_pct
-    {
+    } else if wave_tp_triggered != 0 && ((new_peak - cur_px) / new_peak) >= dyn_runner_trail_pct {
         // 3. Trail the runner by 3.5%, tightening to 2.2% at a +14% peak.
         action_code = 2;
         frac = 1.0;
@@ -465,6 +471,49 @@ mod tests {
             wave_tp_triggered: 0,
             sol_perp_3s_impulse_pct: 0.0,
             sol_perp_l2_obi: 0.0,
+        }
+    }
+
+    #[test]
+    fn exit_rules_are_invariant_to_token_price_units() {
+        for input in [
+            exit_input(),
+            HftExitInput {
+                cur_px: 0.94,
+                peak_px: 1.0,
+                ..exit_input()
+            },
+            HftExitInput {
+                cur_px: 1.12,
+                peak_px: 1.12,
+                ..exit_input()
+            },
+            HftExitInput {
+                cur_px: 1.12,
+                peak_px: 1.15,
+                wave_tp_triggered: 1,
+                ..exit_input()
+            },
+        ] {
+            let expected = evaluate_hft_scalp_tick(input);
+            for scale in [1e-15, 1e-9, 1.0, 1e9] {
+                let actual = evaluate_hft_scalp_tick(HftExitInput {
+                    entry_px: input.entry_px * scale,
+                    target_tp_px: input.target_tp_px * scale,
+                    cur_px: input.cur_px * scale,
+                    peak_px: input.peak_px * scale,
+                    cur_sl_px: input.cur_sl_px * scale,
+                    ..input
+                });
+                assert_eq!(actual.action_code, expected.action_code, "scale={scale}");
+                assert_eq!(actual.fraction_to_sell, expected.fraction_to_sell);
+                assert_eq!(actual.cost_sold_usd, expected.cost_sold_usd);
+                assert_eq!(actual.fee_and_jito_usd, expected.fee_and_jito_usd);
+                assert_eq!(actual.net_realized_pnl_usd, expected.net_realized_pnl_usd);
+                assert!(
+                    (actual.new_stop_loss_px / scale - expected.new_stop_loss_px).abs() < 1e-12
+                );
+            }
         }
     }
 

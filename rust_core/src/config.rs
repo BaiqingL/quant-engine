@@ -190,14 +190,14 @@ pub const RESEARCH_NOTES: &[(&str, ResearchNote)] = &[
         citation: "Glosten, L.R. & Milgrom, P.R. (1985), Journal of Financial Economics 14(1), 71-100.",
         url: None,
         formula: "Exit slippage increases with adverse order flow and liquidity stress.",
-        scope: "Motivates adverse-selection costs; all slippage and rent constants are local paper-trading assumptions, not calibrated results from the paper.",
+        scope: "Motivates adverse-selection costs; all slippage constants are local paper-trading assumptions, not calibrated results from the paper.",
     }),
     ("backtest_overfitting", ResearchNote {
         family: "backtest_overfitting",
-        citation: "Bailey, D.H., Borwein, J.M., López de Prado, M. & Zhu, Q.J. (2014), Notices of the AMS 61(5), 458-471.",
-        url: None,
-        formula: "Report net liquidation value after modeled execution costs and reject stale entry quotes.",
-        scope: "Motivates skepticism about backtest performance; these accounting and freshness policies do not eliminate overfitting or establish live profitability.",
+        citation: "Bailey, D.H., Borwein, J.M., López de Prado, M. & Zhu, Q.J. (2015), The Probability of Backtest Overfitting, author manuscript.",
+        url: Some("https://www.davidhbailey.com/dhbpapers/backtest-prob.pdf"),
+        formula: "PBO estimates how often the in-sample selected strategy underperforms out of sample across strategy trials and data partitions.",
+        scope: "The current engine does not estimate PBO. Keep a trial registry and temporally separated evaluation data; cost accounting and a small paper-trade sample do not establish predictive edge.",
     }),
     (
         "anti_rug",
@@ -207,16 +207,6 @@ pub const RESEARCH_NOTES: &[(&str, ResearchNote)] = &[
             url: Some("https://doi.org/10.3390/math10060949"),
             formula: "Reject any authority, verification error or danger risk, score > 35, or LP locked < 25%; eject below $65,000 pool liquidity.",
             scope: "Motivates on-chain scam screening. RugCheck gates, Solana authority checks, liquidity threshold and 24-hour quarantine are local policies, not calibrated results from the paper.",
-        },
-    ),
-    (
-        "volatility",
-        ResearchNote {
-            family: "volatility",
-            citation: "Moreira, A. & Muir, T. (2017), Volatility-Managed Portfolios, Journal of Finance 72(4), 1611–1644. doi:10.1111/jofi.12513",
-            url: Some("https://onlinelibrary.wiley.com/doi/10.1111/jofi.12513"),
-            formula: "Paper: r_managed[t+1] = c / realized_variance[t] * r[t+1]. Code: L = clip(0.048 / ATR_fraction, 3, 6).",
-            scope: "Inverse ATR leverage is a volatility-targeting proxy, not the paper's inverse-variance strategy. Bounds and target are local calibration.",
         },
     ),
     (
@@ -236,17 +226,7 @@ pub const RESEARCH_NOTES: &[(&str, ResearchNote)] = &[
             citation: "Gârleanu, N. & Pedersen, L.H. (2013), Dynamic Trading with Predictable Returns and Transaction Costs, Journal of Finance 68(6), 2309–2340. doi:10.1111/jofi.12080",
             url: Some("https://docs.lhpedersen.com/DynamicTrading.pdf"),
             formula: "Signal: E[f(t+h)|f(t)] = exp(-kappa*h)*f(t); half-life = log(2)/kappa. Optimal trading partially adjusts holdings toward an aim portfolio.",
-            scope: "Our fixed cooldown/TTL/36h horizon is not an estimated signal half-life or the paper's optimal trading solution.",
-        },
-    ),
-    (
-        "regimes",
-        ResearchNote {
-            family: "regimes",
-            citation: "Hamilton, J.D. (1989), A New Approach to the Economic Analysis of Nonstationary Time Series and the Business Cycle, Econometrica 57(2), 357–384. doi:10.2307/1912559; Ang, A. & Bekaert, G. (2002), International Asset Allocation With Regime Shifts, Review of Financial Studies 15(4), 1137–1187. doi:10.1093/rfs/15.4.1137",
-            url: Some("https://www0.gsb.columbia.edu/faculty/gbekaert/papers/international%20assel%20allocation.pdf"),
-            formula: "P_ij = Pr(S[t]=j|S[t-1]=i); posterior[j] proportional to likelihood(y[t]|j)*sum_i(P_ij*posterior_previous[i]). Code proxy: bear = short_count/position_count >= 0.65; slots = 0 if bear else 12.",
-            scope: "The hard whale-ratio gate is deterministic; no transition probabilities or latent-state filter are estimated.",
+            scope: "The fixed cooldown is an operational policy, not an estimated signal half-life or the paper's optimal trading solution.",
         },
     ),
     (
@@ -260,13 +240,13 @@ pub const RESEARCH_NOTES: &[(&str, ResearchNote)] = &[
         },
     ),
     (
-        "microprice",
+        "queue_imbalance",
         ResearchNote {
-            family: "microprice",
-            citation: "Stoikov, S. (2018), The micro-price: a high-frequency estimator of future prices, Quantitative Finance 18(12), 1959–1966. doi:10.1080/14697688.2018.1489139",
-            url: Some("https://www.tandfonline.com/doi/abs/10.1080/14697688.2018.1489139"),
-            formula: "Weighted-mid proxy=(ask*bid_size+bid*ask_size)/(bid_size+ask_size); edge_bps=10000*(proxy-mid)/mid. L2 scalp uses top-five USD depths in place of best-quote sizes.",
-            scope: "Stoikov's micro-price incorporates conditional future price adjustments; this weighted mid is only a proxy.",
+            family: "queue_imbalance",
+            citation: "Gould, M.D. & Bonart, J. (2015), Queue Imbalance as a One-Tick-Ahead Price Predictor in a Limit Order Book, arXiv:1512.03492.",
+            url: Some("https://arxiv.org/abs/1512.03492"),
+            formula: "Code: B5=sum(bid_price*bid_size), A5=sum(ask_price*ask_size), OBI=(B5-A5)/(B5+A5), midpoint=(best_bid+best_ask)/2.",
+            scope: "The paper fits next-tick predictions to best-quote queue sizes for Nasdaq stocks. Five-level SOL notional imbalance and cross-venue horizons require separate validation; no fitted micro-price or win probability is computed.",
         },
     ),
     (
@@ -275,8 +255,8 @@ pub const RESEARCH_NOTES: &[(&str, ResearchNote)] = &[
             family: "flow",
             citation: "Cont, R., Kukanov, A. & Stoikov, S. (2014), The Price Impact of Order Book Events, Journal of Financial Econometrics 12(1), 47–88. doi:10.1093/jjfinec/nbt003",
             url: Some("https://arxiv.org/abs/1011.6402"),
-            formula: "e_n=1[b_n>=b_prev]*q_bid_n-1[b_n<=b_prev]*q_bid_prev-1[a_n<=a_prev]*q_ask_n+1[a_n>=a_prev]*q_ask_prev; OFI=sum(e_n); delta_mid=beta*OFI+epsilon. Code OBI=(B5-A5)/(B5+A5); buy/sell ratio=buy_volume/sell_volume.",
-            scope: "Static OBI and volume ratios are not event-level OFI. Their thresholds and momentum windows are local calibrations.",
+            formula: "e_n=1[b_n>=b_prev]*q_bid_n-1[b_n<=b_prev]*q_bid_prev-1[a_n<=a_prev]*q_ask_n+1[a_n>=a_prev]*q_ask_prev; OFI=sum(e_n); delta_mid=beta*OFI+epsilon. Code combines an indexed buy/sell transaction-count ratio with exponentially weighted signs of observed reserve changes.",
+            scope: "Static book imbalance, trade-count ratios and net reserve-change signs are distinct from event-level OFI. They are not volume measures; RPC snapshots can aggregate multiple swaps. Thresholds and cross-venue predictive effects are uncalibrated local hypotheses.",
         },
     ),
     (
@@ -285,7 +265,7 @@ pub const RESEARCH_NOTES: &[(&str, ResearchNote)] = &[
             family: "no_trade",
             citation: "Davis, M.H.A. & Norman, A.R. (1990), Portfolio Selection with Transaction Costs, Mathematics of Operations Research 15(4), 676–713. doi:10.1287/moor.15.4.676",
             url: Some("https://pubsonline.informs.org/doi/10.1287/moor.15.4.676"),
-            formula: "No trade when risky weight w lies in [w_lower,w_upper]; trade toward the boundary outside. Code cost hurdle: expected_move > round_trip_friction; fee_usd=notional*fee_bps/10000+fixed_cost.",
+            formula: "No trade when risky weight w lies in [w_lower,w_upper]; trade toward the boundary outside. Code deducts notional*fee_bps/10000+fixed_cost plus modeled impact/slippage; it does not estimate expected return or solve a cost hurdle.",
             scope: "A fixed holding horizon or take-profit threshold is not the paper's solved free-boundary no-trade region.",
         },
     ),
@@ -300,23 +280,13 @@ pub const RESEARCH_NOTES: &[(&str, ResearchNote)] = &[
         },
     ),
     (
-        "kelly",
-        ResearchNote {
-            family: "kelly",
-            citation: "Thorp, E.O. (2006), The Kelly Criterion in Blackjack, Sports Betting, and the Stock Market, Handbook of Asset and Liability Management, volume 1, chapter 9, 385–428. doi:10.1016/S1872-0978(06)01009-X",
-            url: Some("https://sites.oxy.edu/lengyel/M330/thorp/paper.htm"),
-            formula: "Binary payoff odds b: f*=(b*p-(1-p))/b; fractional f=alpha*f*. Local OBI proxy p=(1+abs(OBI))/2, b=1, alpha=0.25, bankroll=5000 USD gives margin_K=1250*abs(OBI).",
-            scope: "OBI is not a calibrated win probability. Even odds is a sizing proxy, not the actual TP/SL payoff; this is not an empirically optimal Kelly allocation.",
-        },
-    ),
-    (
         "impact",
         ResearchNote {
             family: "impact",
             citation: "Almgren, R. & Chriss, N. (2001), Optimal Execution of Portfolio Transactions, Journal of Risk 3(2), 5–39. doi:10.21314/JOR.2001.041",
             url: Some("https://www.math.nyu.edu/~almgren/papers/optliq.pdf"),
-            formula: "Minimize E[execution_cost]+lambda*Var[execution_cost], with linear temporary impact h(v)=epsilon*sign(v)+eta*v and permanent impact g(v)=gamma*v. Local cap: D5=sum(top5 bid price*size)+sum(top5 ask price*size); margin_D=0.05*D5/4. bullet_usd=min(round_cents(min(margin_K,margin_D)),floor_cents(margin_D)); entry_fee=round_cents(bullet_usd*4*1.5/10000+0.02).",
-            scope: "5% total depth, 4x leverage and cent rounding are engineering choices. This participation cap is impact-motivated; it does not solve the Almgren–Chriss trajectory or estimate eta/gamma. No minimum size overrides the cap.",
+            formula: "Minimize E[execution_cost]+lambda*Var[execution_cost], with linear temporary impact h(v)=epsilon*sign(v)+eta*v and permanent impact g(v)=gamma*v. Local constant-product sizing cap: q <= (liquidity/2)*(sqrt(1+impact_budget)-1), with cent rounding downward at the cap.",
+            scope: "The pool-impact budget and cent rounding are local engineering policies. The engine has no leveraged allocation or estimated eta/gamma and does not solve an Almgren–Chriss execution trajectory.",
         },
     ),
     ("hawkes", ResearchNote { family: "hawkes", citation: "Bacry, E., Mastromatteo, I. & Muzy, J.-F. (2015), Hawkes Processes in Finance.", url: Some("https://arxiv.org/abs/1502.04592"), formula: "w=exp(-age/60); ratio=(sum_buy(w)+1)/(sum_sell(w)+1); chain_weight=min(0.15*n,0.60).", scope: "Exponential reserve-delta proxy, not calibrated Hawkes excitation. All weights and windows are local choices." }),
@@ -331,7 +301,7 @@ pub const RESEARCH_NOTES: &[(&str, ResearchNote)] = &[
             citation: "None: application policy, operational metadata or externally supplied observation; no academic provenance claimed.",
             url: None,
             formula: "Allocation=sum(component budgets); notional=margin*leverage; gate=1[observation passes configured bound]; yield=principal*(annual_rate/100)*elapsed_seconds/(365*86400). Identifiers/lists have no mathematical formula.",
-            scope: "All configured numeric values are local assumptions unless explicitly identified otherwise. APYs, fees, cohorts and wallet identifiers require independent refresh; no paper validates these values.",
+            scope: "All configured numeric values are local assumptions unless explicitly identified otherwise. APYs, fees and identifiers require independent refresh; no paper validates these values or the strategy's profitability.",
         },
     ),
 ];
@@ -447,7 +417,7 @@ mod tests {
         assert_eq!(app.hft.max_concurrent_scalps, 10);
         assert_eq!(app.yield_sweep.kamino_usdc_apy_pct, 8.45);
         assert_eq!(app.yield_sweep.jitosol_apy_pct, 4.86);
-        assert_eq!(RESEARCH_NOTES.len(), 20);
+        assert_eq!(RESEARCH_NOTES.len(), 17);
 
         let research = parameter_research();
         assert!(research.contains_key("HftScalpConfig.min_pool_liquidity_usd"));

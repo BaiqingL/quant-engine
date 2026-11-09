@@ -1073,6 +1073,23 @@ impl DashboardServer {
             return self.stream_websocket(stream, headers);
         }
 
+        if path == "/api/research" {
+            let revision = std::fs::read_to_string("RELEASE_REVISION")
+                .unwrap_or_else(|_| "working-tree".into())
+                .trim()
+                .to_string();
+            let snapshot = crate::research::snapshot(&self.engine, revision);
+            let body = serde_json::to_vec(&snapshot).map_err(std::io::Error::other)?;
+            return write_http_response(
+                &mut stream,
+                200,
+                "OK",
+                "application/json; charset=utf-8",
+                &body,
+                &[("Cache-Control", "no-store")],
+            );
+        }
+
         if matches!(path, "/metrics" | "/api/metrics") {
             let summary = self.get_current_summary();
             let body = generate_prometheus_metrics(&summary);
@@ -1644,6 +1661,34 @@ mod tests {
         }
 
         // 2. Authenticated status and metrics endpoints
+        for authenticated in [false, true] {
+            let mut s = TcpStream::connect(addr).unwrap();
+            let cookie_header = if authenticated {
+                format!("Cookie: {cookie}\r\n")
+            } else {
+                String::new()
+            };
+            write!(
+                s,
+                "GET /api/research HTTP/1.1\r\nHost: localhost\r\n{cookie_header}\r\n"
+            )
+            .unwrap();
+            let mut response = String::new();
+            s.read_to_string(&mut response).unwrap();
+            if authenticated {
+                assert!(response.starts_with("HTTP/1.1 200"));
+                assert!(response.contains("Cache-Control: no-store"));
+                let body: serde_json::Value =
+                    serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap();
+                assert_eq!(body["schema_version"], 1);
+                assert!(body["captured_at_epoch"].as_f64().unwrap() > 0.0);
+                assert!(body["candidates"].is_array());
+                assert!(body["open_positions"].is_object());
+            } else {
+                assert!(response.starts_with("HTTP/1.1 401"));
+                assert!(!response.contains("captured_at_epoch"));
+            }
+        }
         for status_path in ["/api/v5/status", "/api/status"] {
             let mut s = TcpStream::connect(addr).unwrap();
             write!(

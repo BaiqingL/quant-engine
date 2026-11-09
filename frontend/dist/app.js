@@ -599,11 +599,15 @@ function renderHftPositions(hfts) {
                 ? `<br><span class="badge badge-red">Stale quote${quoteAgeText}</span>` : '';
             const securityWarning = h.security_exit_pending
                 ? `<br><span class="badge badge-red" title="${escapeHtml(h.pending_security_check?.verdict || 'Awaiting a fresh quote to execute the security exit')}">Security exit pending</span>` : '';
+            const macroWarning = h.pending_cross_chain_exit
+                ? '<br><span class="badge badge-red">SOL crash exit pending</span>' : '';
+            const blockedWarning = h.execution_blocked_reason
+                ? `<br><span class="badge badge-red" title="${escapeHtml(h.execution_blocked_reason)}">Execution blocked</span>` : '';
             return `<tr>
       <td class="mono">${symHtml}</td>
       <td class="mono">${fmtUsd(h.remaining_cost_usd)}</td>
       <td class="mono" title="$${escapeHtml(h.entry_px_usd)}">${escapeHtml(fmtPx(h.entry_px_usd))}</td>
-      <td class="mono" title="$${escapeHtml(h.current_px_usd)}">${escapeHtml(fmtPx(h.current_px_usd))}${quoteWarning}${securityWarning}</td>
+      <td class="mono" title="$${escapeHtml(h.current_px_usd)}">${escapeHtml(fmtPx(h.current_px_usd))}${quoteWarning}${securityWarning}${macroWarning}${blockedWarning}</td>
       <td class="mono pos" title="$${escapeHtml(h.target_wave_tp_px_usd)}">${escapeHtml(fmtPx(h.target_wave_tp_px_usd))}</td>
       <td class="mono neg" title="$${escapeHtml(h.stop_loss_px_usd)}">${escapeHtml(fmtPx(h.stop_loss_px_usd))}</td>
       <td class="mono ${gain >= 0 ? 'pos' : 'neg'}">${gain >= 0 ? '+' : ''}${escapeHtml(h.gain_pct)}% <span style="color:var(--muted);">(${peak >= 0 ? '+' : ''}${escapeHtml(h.peak_gain_pct)}%)</span></td>
@@ -673,7 +677,17 @@ export function applySnapshot(d) {
     const solMid = Number(sensor.sol_mid_px_usd || 0);
     const regBadge = document.getElementById('sensor-status-badge');
     if (regBadge) {
-        if (solImp <= -0.6 || solObi < -0.45) {
+        const age = Date.now() / 1000 - Number(sensor.updated_at_epoch);
+        const window = sensor.impulse_window_seconds;
+        if (!Number.isFinite(age) || age < -0.5 || age > 3.5) {
+            regBadge.textContent = 'SOL sensor stale — entries blocked';
+            regBadge.className = 'badge badge-red';
+        }
+        else if (typeof window !== 'number' || !Number.isFinite(window) || window < 3 || window > 4) {
+            regBadge.textContent = 'SOL sensor warming up — entries blocked';
+            regBadge.className = 'badge badge-blue';
+        }
+        else if (solImp <= -0.6 || solObi < -0.45) {
             regBadge.textContent = `SOL Veto (${solImp.toFixed(2)}% · OBI ${solObi.toFixed(2)})`;
             regBadge.className = 'badge badge-red';
         }

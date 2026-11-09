@@ -41,7 +41,7 @@ use crate::schema::{
 pub struct SecurityStatus {
     approved: bool,
     hard_failure: bool,
-    check: Option<crate::discovery::TokenSecurityVerdict>,
+    pub(crate) check: Option<crate::discovery::TokenSecurityVerdict>,
 }
 
 impl SecurityStatus {
@@ -330,6 +330,25 @@ impl HftExecutionEngine {
         sol_mid_usd: f64,
         observed_epoch: f64,
     ) {
+        self.update_cross_chain_sensor_observation(
+            impulse_3s_pct,
+            l2_obi,
+            sol_mid_usd,
+            observed_epoch,
+            Some(3.0),
+        );
+    }
+
+    /// Publish the measured impulse horizon; a missing baseline is unknown, not
+    /// an observed flat return. The price can still support USD conversion.
+    pub fn update_cross_chain_sensor_observation(
+        &self,
+        impulse_3s_pct: f64,
+        l2_obi: f64,
+        sol_mid_usd: f64,
+        observed_epoch: f64,
+        impulse_window_seconds: Option<f64>,
+    ) {
         if !impulse_3s_pct.is_finite()
             || !l2_obi.is_finite()
             || !observed_epoch.is_finite()
@@ -342,6 +361,8 @@ impl HftExecutionEngine {
                 updated_at_epoch: observed_epoch,
                 sol_perp_3s_impulse_pct: impulse_3s_pct,
                 sol_perp_l2_obi: l2_obi,
+                impulse_window_seconds: impulse_window_seconds
+                    .filter(|window| window.is_finite() && (3.0..=4.0).contains(window)),
                 sol_mid_px_usd: if sol_mid_usd.is_finite() && sol_mid_usd > 0.0 {
                     Some(sol_mid_usd)
                 } else {
@@ -451,8 +472,20 @@ impl HftExecutionEngine {
     }
 
     pub fn update_live_tape(&self, observations: HashMap<String, PoolTapeObservation>) {
+        // The tape has one quote per token. While a position is open, another
+        // pool for that mint must not evict the only executable exit quote.
+        // Keep the same state -> tape lock order as sync_portfolio_on_tick.
+        let state = self.state.read().expect("state lock poisoned");
         if let Ok(mut tape) = self.live_tape.write() {
             for (k, v) in observations {
+                if k != v.token_address
+                    || state
+                        .hft_positions
+                        .get(&k)
+                        .is_some_and(|position| position.pool_address != v.pool_address)
+                {
+                    continue;
+                }
                 if !v.updated_at_epoch.is_finite() || v.updated_at_epoch <= 0.0 {
                     continue;
                 }
@@ -480,23 +513,41 @@ impl HftExecutionEngine {
 
         // Begin hot-path in-memory decision timer
         let decision_start = Instant::now();
+        let mut invalid_position = false;
+        for (token, position) in state.hft_positions.iter_mut() {
+            position.execution_blocked_reason = position.validate_open_position(token).err();
+            invalid_position |= position.execution_blocked_reason.is_some();
+        }
+        if invalid_position {
+            // Preserve accounting and the last valid durable snapshot. A corrupt
+            // basis is not a price signal and must never be clamped into a trade.
+            return TickSyncOutcome::default();
+        }
         let idle_before = state.balances.hft_cash_usd.max(0.0);
 
         let sensor_age = now_epoch - state.cross_chain_sensor.updated_at_epoch;
-        let sensor_fresh = (-2.0..=15.0).contains(&sensor_age)
+        let sensor_observation_fresh = state.cross_chain_sensor.updated_at_epoch > 0.0
+            && (-0.5..=MAX_TAPE_STALENESS_SECONDS).contains(&sensor_age)
             && state.cross_chain_sensor.sol_perp_3s_impulse_pct.is_finite()
             && state.cross_chain_sensor.sol_perp_l2_obi.is_finite()
             && state.cross_chain_sensor.sol_perp_l2_obi.abs() <= 1.0;
+        let sensor_fresh = sensor_observation_fresh
+            && state
+                .cross_chain_sensor
+                .impulse_window_seconds
+                .is_some_and(|window| window.is_finite() && (3.0..=4.0).contains(&window));
         let sol_impulse = if sensor_fresh {
             state.cross_chain_sensor.sol_perp_3s_impulse_pct
         } else {
             0.0
         };
-        let sol_obi = if sensor_fresh {
+        let sol_obi = if sensor_observation_fresh {
             state.cross_chain_sensor.sol_perp_l2_obi
         } else {
             0.0
         };
+        let current_sensor = sensor_observation_fresh.then(|| state.cross_chain_sensor.clone());
+        let crash_triggered = sensor_fresh && sol_impulse <= -0.80 && sol_obi <= -0.55;
 
         let mut opened = Vec::new();
         let mut closed_or_trimmed = Vec::new();
@@ -532,11 +583,18 @@ impl HftExecutionEngine {
                         pos.pending_security_check = status.check.clone();
                     }
                 }
+                if crash_triggered && pos.pending_cross_chain_exit.is_none() {
+                    pos.pending_cross_chain_exit = current_sensor.clone();
+                }
                 let quote = tape
                     .get(&t_addr)
                     .filter(|obs| obs.pool_address == pos.pool_address);
                 pos.quote_age_seconds = quote.and_then(|obs| obs.age_seconds(now_epoch));
                 pos.quote_stale = quote.is_none_or(|obs| !obs.is_executable(now_epoch));
+                if quote.is_some_and(|obs| !obs.execution_liquidity_supported) {
+                    pos.execution_blocked_reason =
+                        Some("Pool execution liquidity model is unsupported".into());
+                }
                 pos.hold_seconds = round1((now_epoch - pos.opened_at_epoch).max(0.0));
                 // Keep the last valuation, explicitly marked stale, until a real
                 // executable quote arrives. Never manufacture a fill from that mark.
@@ -546,7 +604,7 @@ impl HftExecutionEngine {
                 let obs = quote.expect("fresh quote checked above");
                 let cur_px = obs.price_usd;
                 let cur_liq = obs.liquidity_usd;
-                let entry_px = pos.entry_px_usd.max(1e-12);
+                let entry_px = pos.entry_px_usd;
                 let peak_px = pos.peak_px_usd.max(entry_px).max(cur_px);
                 let hold_secs = (now_epoch - pos.opened_at_epoch).max(0.0);
 
@@ -562,7 +620,7 @@ impl HftExecutionEngine {
                     MAX_HOLD_SECONDS
                 };
 
-                let res = crate::hft_engine::evaluate_hft_scalp_tick_with_security(
+                let res = crate::hft_engine::evaluate_hft_scalp_tick_with_risk_exit(
                     crate::hft_engine::HftExitInput {
                         entry_px,
                         target_tp_px: pos.target_wave_tp_px_usd,
@@ -578,6 +636,7 @@ impl HftExecutionEngine {
                         sol_perp_l2_obi: sol_obi,
                     },
                     pos.security_exit_pending,
+                    pos.pending_cross_chain_exit.is_some(),
                 );
                 if res.action_code == -9 {
                     continue;
@@ -616,6 +675,8 @@ impl HftExecutionEngine {
                     }
                     diagnostics.cost_sold_usd = Some(cost_sold);
                     diagnostics.position_realized_pnl_usd = pos.realized_pnl_usd;
+                    diagnostics.cross_chain_sensor = current_sensor.clone();
+                    diagnostics.cross_chain_trigger = pos.pending_cross_chain_exit.clone();
                     diagnostics.security_check = if pos.security_exit_pending {
                         pos.pending_security_check.clone()
                     } else {
@@ -739,10 +800,11 @@ impl HftExecutionEngine {
         // ---------------------------------------------------------------------
         if sensor_fresh
             && state.hft_positions.len() < MAX_CONCURRENT_SCALPS
-            && !state
-                .hft_positions
-                .values()
-                .any(|pos| pos.quote_stale || pos.security_exit_pending)
+            && !state.hft_positions.values().any(|pos| {
+                pos.quote_stale
+                    || pos.security_exit_pending
+                    || pos.pending_cross_chain_exit.is_some()
+            })
         {
             for cand in candidates.iter() {
                 if state.hft_positions.len() >= MAX_CONCURRENT_SCALPS {
@@ -776,6 +838,19 @@ impl HftExecutionEngine {
                 {
                     continue;
                 }
+                if obs.slot == 0 {
+                    continue;
+                }
+                // Slot age belongs to this quote, not the most recent unrelated
+                // account event on the shared stream. None is an offline-fixture
+                // compatibility path; runtime telemetry publishes an explicit slot.
+                let quote_slot_lag = match state.ws_stream_telemetry.latest_solana_slot {
+                    Some(0) => continue,
+                    Some(current_slot) => {
+                        current_slot.saturating_sub(obs.slot).min(i32::MAX as u64) as i32
+                    }
+                    None => obs.cabal_slots_delta,
+                };
                 let liq = obs.liquidity_usd;
                 if liq < MIN_POOL_LIQUIDITY_USD {
                     continue;
@@ -798,7 +873,7 @@ impl HftExecutionEngine {
                     crate::hft_engine::evaluate_hft_slot0_entry(crate::hft_engine::HftEntryInput {
                         spot_px_usd: obs.price_usd,
                         pool_liquidity_usd: liq,
-                        cabal_slots_delta: obs.cabal_slots_delta,
+                        cabal_slots_delta: quote_slot_lag,
                         buy_sell_ratio_1m: obs.m5_bs_ratio,
                         price_impulse_10s_pct: obs.m5_chg_pct,
                         sol_perp_3s_impulse_pct: sol_impulse,
@@ -883,6 +958,8 @@ impl HftExecutionEngine {
                     quote_age_seconds: obs.age_seconds(now_epoch),
                     security_exit_pending: false,
                     pending_security_check: None,
+                    pending_cross_chain_exit: None,
+                    execution_blocked_reason: None,
                 };
                 state.hft_positions.insert(t_addr.clone(), pos);
                 state.balances.hft_cash_usd =
@@ -910,6 +987,7 @@ impl HftExecutionEngine {
                         stop_before_px_usd: decision.hard_scalp_sl_px,
                         stop_after_px_usd: decision.hard_scalp_sl_px,
                         security_check: sec_cache.get(t_addr).and_then(|s| s.check.clone()),
+                        cross_chain_sensor: current_sensor.clone(),
                         ..obs.diagnostics(now_epoch)
                     }),
                     ..Default::default()
@@ -1835,6 +1913,82 @@ mod tests {
     }
 
     #[test]
+    fn unsupported_liquidity_preserves_accounting_and_blocks_new_entries_until_supported() {
+        let (engine, dir) = execution_test_engine("unsupported-liquidity-block");
+        let now = 1_760_000_000.0;
+        seed_execution_position(&engine, now - 10.0);
+        engine.update_live_tape(HashMap::from([(
+            "mint".into(),
+            execution_quote("mint", "pool", 1.0, now),
+        )]));
+        engine.sync_portfolio_on_tick(now);
+        let before = engine.state.read().unwrap().clone();
+        engine.update_cross_chain_sensor(0.45, 0.35, 185.0, now + 1.0);
+        engine.update_discovery_and_security(
+            vec![execution_candidate("new-mint", "new-pool")],
+            HashMap::from([("new-mint".into(), true)]),
+        );
+        let mut unsupported = execution_quote("mint", "pool", 0.90, now + 1.0);
+        unsupported.execution_liquidity_supported = false;
+        engine.update_live_tape(HashMap::from([
+            ("mint".into(), unsupported),
+            (
+                "new-mint".into(),
+                execution_quote("new-mint", "new-pool", 1.0, now + 1.0),
+            ),
+        ]));
+        let result = engine.sync_portfolio_on_tick(now + 1.0);
+        assert!(result.opened.is_empty() && result.closed_or_trimmed.is_empty());
+        {
+            let state = engine.state.read().unwrap();
+            assert_eq!(state.balances, before.balances);
+            assert_eq!(state.trade_log, before.trade_log);
+            let pos = &state.hft_positions["mint"];
+            assert_eq!(pos.quote_age_seconds, Some(0.0));
+            assert!(pos.quote_stale);
+            assert_eq!(
+                pos.execution_blocked_reason.as_deref(),
+                Some("Pool execution liquidity model is unsupported")
+            );
+            assert_eq!(
+                pos.current_px_usd,
+                before.hft_positions["mint"].current_px_usd
+            );
+            assert_eq!(
+                pos.current_value_usd,
+                before.hft_positions["mint"].current_value_usd
+            );
+            assert_eq!(
+                pos.remaining_cost_usd,
+                before.hft_positions["mint"].remaining_cost_usd
+            );
+        }
+        let summary = engine.get_portfolio_summary();
+        assert!(summary.hft_positions[0].execution_blocked_reason.is_some());
+        let saved: PortfolioState =
+            serde_json::from_slice(&std::fs::read(&engine.state_path).unwrap()).unwrap();
+        assert!(saved.hft_positions["mint"]
+            .execution_blocked_reason
+            .is_some());
+        // A later executable quote clears the model block and permits the
+        // independently qualified candidate; the old position stays open.
+        engine.update_live_tape(HashMap::from([(
+            "mint".into(),
+            execution_quote("mint", "pool", 1.0, now + 2.0),
+        )]));
+        let result = engine.sync_portfolio_on_tick(now + 2.0);
+        assert_eq!(result.opened, ["new-mint"]);
+        assert!(result.closed_or_trimmed.is_empty());
+        let state = engine.state.read().unwrap();
+        assert!(!state.hft_positions["mint"].quote_stale);
+        assert!(state.hft_positions["mint"]
+            .execution_blocked_reason
+            .is_none());
+        drop(state);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn unexecutable_quotes_never_book_exits_and_fresh_gaps_are_not_price_capped() {
         let (engine, dir) = execution_test_engine("unexecutable-exit-quotes");
         let now = 1_760_000_000.0;
@@ -1961,6 +2115,308 @@ mod tests {
         assert_eq!(
             saved.hft_token_cooldowns["mint"],
             now + 2.0 + LOSS_QUARANTINE_SECONDS
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn macro_crash_exit_survives_quote_outage_sensor_recovery_and_restart() {
+        for security_failed in [false, true] {
+            let label = if security_failed {
+                "macro-latch-security-priority"
+            } else {
+                "macro-latch"
+            };
+            let (engine, dir) = execution_test_engine(label);
+            let now = 1_760_000_000.0;
+            seed_execution_position(&engine, now - 10.0);
+            engine.update_cross_chain_sensor_observation(-1.2, -0.8, 185.0, now, Some(3.2));
+            let trigger = engine.state.read().unwrap().cross_chain_sensor.clone();
+            engine.update_live_tape(HashMap::from([(
+                "mint".into(),
+                execution_quote("mint", "pool", 1.01, now - 30.0),
+            )]));
+            assert!(engine
+                .sync_portfolio_on_tick(now)
+                .closed_or_trimmed
+                .is_empty());
+            assert_eq!(
+                engine.state.read().unwrap().hft_positions["mint"]
+                    .pending_cross_chain_exit
+                    .as_ref(),
+                Some(&trigger)
+            );
+            drop(engine);
+
+            let engine = HftExecutionEngine::new_with_mirror(
+                dir.join("state.json"),
+                dir.join("mirror.json"),
+            );
+            engine.update_cross_chain_sensor_observation(0.0, 0.1, 186.0, now + 2.0, Some(3.4));
+            if security_failed {
+                engine.update_security_check(
+                    "mint".into(),
+                    security_check("mint", false, "UNLOCKED_LP (0.0%)", now + 2.0),
+                );
+            }
+            engine.update_live_tape(HashMap::from([(
+                "mint".into(),
+                execution_quote("mint", "pool", 1.01, now + 2.0),
+            )]));
+            assert_eq!(
+                engine.sync_portfolio_on_tick(now + 2.0).closed_or_trimmed,
+                ["mint"]
+            );
+            let state = engine.state.read().unwrap();
+            let exit = state.trade_log.last().unwrap();
+            assert_eq!(
+                exit.reason.as_deref(),
+                Some(if security_failed {
+                    "Security verification failed"
+                } else {
+                    "Cross-chain SOL crash"
+                })
+            );
+            let diagnostics = exit.diagnostics.as_ref().unwrap();
+            assert_eq!(diagnostics.cross_chain_trigger.as_ref(), Some(&trigger));
+            let execution_sensor = diagnostics.cross_chain_sensor.as_ref().unwrap();
+            assert_eq!(execution_sensor.sol_perp_3s_impulse_pct, 0.0);
+            assert_eq!(execution_sensor.impulse_window_seconds, Some(3.4));
+            // Original trigger persists, but current neutral conditions determine
+            // slippage. The old -1.2% impulse is not replayed as current market data.
+            assert_eq!(
+                exit.fee_paid_usd,
+                Some(if security_failed { 1.02 } else { 0.87 })
+            );
+            drop(state);
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn missing_impulse_horizon_blocks_entries_and_cannot_trigger_a_crash_exit() {
+        let (engine, dir) = execution_test_engine("unknown-impulse-horizon");
+        let now = 1_760_000_000.0;
+        let candidate = execution_candidate("mint", "pool");
+        engine
+            .update_discovery_and_security(vec![candidate], HashMap::from([("mint".into(), true)]));
+        engine.update_live_tape(HashMap::from([(
+            "mint".into(),
+            execution_quote("mint", "pool", 1.0, now),
+        )]));
+        for window in [None, Some(2.999), Some(4.001), Some(f64::NAN)] {
+            engine.update_cross_chain_sensor_observation(0.45, 0.35, 185.0, now, window);
+            assert!(engine.sync_portfolio_on_tick(now).opened.is_empty());
+        }
+        engine.update_cross_chain_sensor_observation(0.45, 0.35, 185.0, now, Some(3.2));
+        assert_eq!(engine.sync_portfolio_on_tick(now).opened, ["mint"]);
+        assert_eq!(
+            engine
+                .state
+                .read()
+                .unwrap()
+                .trade_log
+                .last()
+                .unwrap()
+                .diagnostics
+                .as_ref()
+                .unwrap()
+                .cross_chain_sensor
+                .as_ref()
+                .unwrap()
+                .impulse_window_seconds,
+            Some(3.2)
+        );
+        engine.update_cross_chain_sensor_observation(-2.0, -0.8, 180.0, now + 1.0, None);
+        assert!(engine
+            .sync_portfolio_on_tick(now + 1.0)
+            .closed_or_trimmed
+            .is_empty());
+        let state = engine.state.read().unwrap();
+        assert!(state.hft_positions["mint"]
+            .pending_cross_chain_exit
+            .is_none());
+        assert_eq!(state.cross_chain_sensor.sol_perp_l2_obi, -0.8);
+        drop(state);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn competing_pool_quotes_cannot_evict_an_open_positions_exit_quote() {
+        let (engine, dir) = execution_test_engine("held-pool-tape-identity");
+        let now = 1_760_000_000.0;
+        seed_execution_position(&engine, now - 10.0);
+        let held = execution_quote("mint", "pool", 1.01, now);
+        engine.update_live_tape(HashMap::from([("mint".into(), held.clone())]));
+        let mut competitor = execution_quote("mint", "other-pool", 9.0, now + 1.0);
+        competitor.slot += 1;
+        engine.update_live_tape(HashMap::from([("mint".into(), competitor.clone())]));
+        assert_eq!(engine.live_tape.read().unwrap()["mint"], held);
+        assert!(engine
+            .sync_portfolio_on_tick(now + 1.0)
+            .closed_or_trimmed
+            .is_empty());
+        assert!(!engine.state.read().unwrap().hft_positions["mint"].quote_stale);
+        // After closure, the token can legitimately move to another pool.
+        engine.state.write().unwrap().hft_positions.clear();
+        engine.update_live_tape(HashMap::from([("mint".into(), competitor.clone())]));
+        assert_eq!(engine.live_tape.read().unwrap()["mint"], competitor);
+        // Dictionary identity must also agree with the observation itself.
+        engine.update_live_tape(HashMap::from([("wrong-mint".into(), held)]));
+        assert!(!engine.live_tape.read().unwrap().contains_key("wrong-mint"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn startup_rejects_invalid_open_position_inputs_without_overwriting_history() {
+        let (engine, dir) = execution_test_engine("invalid-open-position-startup");
+        let now = 1_760_000_000.0;
+        seed_execution_position(&engine, now);
+        let valid = serde_json::to_value(&*engine.state.read().unwrap()).unwrap();
+        let path = engine.state_path.clone();
+        drop(engine);
+        for (field, value) in [
+            ("entry_px_usd", serde_json::json!(0)),
+            ("entry_px_usd", serde_json::json!(-1)),
+            ("entry_px_usd", serde_json::Value::Null),
+            ("entry_px_usd", serde_json::json!("NaN")),
+            ("remaining_cost_usd", serde_json::json!(0)),
+            ("remaining_cost_usd", serde_json::json!(100.01)),
+            ("initial_cost_usd", serde_json::json!(-1)),
+            ("current_value_usd", serde_json::json!(-1)),
+            ("fees_paid_usd", serde_json::json!(-1)),
+            ("token_address", serde_json::json!("different-mint")),
+            ("pool_address", serde_json::json!("")),
+        ] {
+            let mut broken = valid.clone();
+            broken["hft_positions"]["mint"][field] = value;
+            let bytes = serde_json::to_vec(&broken).unwrap();
+            std::fs::write(&path, &bytes).unwrap();
+            assert!(
+                std::panic::catch_unwind(|| HftExecutionEngine::load_or_init_state(&path)).is_err(),
+                "{field}"
+            );
+            assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        }
+        // Missing optional legacy fields must not reset or reject a known entry
+        // and remaining cost. Unknown initial cost/P&L remain unknown/defaulted.
+        let mut legacy = valid;
+        legacy["hft_positions"]["mint"] = serde_json::json!({
+            "token_address": "mint", "pool_address": "pool", "entry_px_usd": 1,
+            "remaining_cost_usd": 100
+        });
+        let bytes = serde_json::to_vec(&legacy).unwrap();
+        std::fs::write(&path, &bytes).unwrap();
+        let loaded = HftExecutionEngine::load_or_init_state(&path);
+        assert_eq!(loaded.hft_positions["mint"].entry_px_usd, 1.0);
+        assert_eq!(loaded.hft_positions["mint"].initial_cost_usd, 0.0);
+        assert_eq!(loaded.hft_positions["mint"].remaining_cost_usd, 100.0);
+        assert_eq!(loaded.hft_positions["mint"].realized_pnl_usd, None);
+        assert_eq!(loaded.balances.hft_cash_usd, 9899.50);
+        assert_eq!(loaded.trade_log.len(), 1);
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn malformed_in_memory_position_cannot_manufacture_profit_or_replace_good_state() {
+        let (engine, dir) = execution_test_engine("invalid-position-tick");
+        let now = 1_760_000_000.0;
+        seed_execution_position(&engine, now);
+        engine.update_live_tape(HashMap::from([(
+            "mint".into(),
+            execution_quote("mint", "pool", 1.0, now),
+        )]));
+        engine.sync_portfolio_on_tick(now);
+        let before = engine.state.read().unwrap().clone();
+        let valid_summary = engine.get_portfolio_summary();
+        let durable = std::fs::read(&engine.state_path).unwrap();
+        for entry in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            engine
+                .state
+                .write()
+                .unwrap()
+                .hft_positions
+                .get_mut("mint")
+                .unwrap()
+                .entry_px_usd = entry;
+            let result = engine.sync_portfolio_on_tick(now + 1.0);
+            assert!(result.opened.is_empty() && result.closed_or_trimmed.is_empty());
+            let state = engine.state.read().unwrap();
+            assert_eq!(state.balances, before.balances);
+            assert_eq!(state.trade_log, before.trade_log);
+            assert_eq!(state.hft_positions.len(), 1);
+            assert!(state.hft_positions["mint"]
+                .execution_blocked_reason
+                .as_deref()
+                .unwrap()
+                .contains("entry_px_usd"));
+            assert_eq!(std::fs::read(&engine.state_path).unwrap(), durable);
+            drop(state);
+            let summary = engine.get_portfolio_summary();
+            assert_eq!(summary.total_equity_usd, valid_summary.total_equity_usd);
+            assert_eq!(
+                summary.unrealized_hft_pnl_usd,
+                valid_summary.unrealized_hft_pnl_usd
+            );
+            assert!(summary.hft_positions[0]
+                .execution_blocked_reason
+                .as_deref()
+                .unwrap()
+                .contains("entry_px_usd"));
+        }
+        engine
+            .state
+            .write()
+            .unwrap()
+            .hft_positions
+            .get_mut("mint")
+            .unwrap()
+            .entry_px_usd = 1.0;
+        engine.sync_portfolio_on_tick(now + 1.0);
+        assert!(engine.state.read().unwrap().hft_positions["mint"]
+            .execution_blocked_reason
+            .is_none());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn unrelated_account_activity_cannot_authorize_an_old_pool_slot() {
+        let (engine, dir) = execution_test_engine("entry-quote-slot-lag");
+        let now = 1_760_000_000.0;
+        engine.update_cross_chain_sensor(0.45, 0.35, 185.0, now);
+        engine.update_discovery_and_security(
+            vec![execution_candidate("mint", "pool")],
+            HashMap::from([("mint".into(), true)]),
+        );
+        let mut quote = execution_quote("mint", "pool", 1.0, now);
+        quote.cabal_slots_delta = 0; // An unrelated account just changed.
+        let current_slot = quote.slot + 9;
+        engine
+            .state
+            .write()
+            .unwrap()
+            .ws_stream_telemetry
+            .latest_solana_slot = Some(current_slot);
+        engine.update_live_tape(HashMap::from([("mint".into(), quote.clone())]));
+        assert!(engine.sync_portfolio_on_tick(now).opened.is_empty());
+        quote.slot += 1; // The existing eight-slot policy is inclusive.
+        quote.updated_at_epoch = now + 1.0;
+        engine.update_live_tape(HashMap::from([("mint".into(), quote.clone())]));
+        assert_eq!(engine.sync_portfolio_on_tick(now + 1.0).opened, ["mint"]);
+        assert_eq!(
+            engine
+                .state
+                .read()
+                .unwrap()
+                .trade_log
+                .last()
+                .unwrap()
+                .diagnostics
+                .as_ref()
+                .unwrap()
+                .quote_slot,
+            quote.slot
         );
         std::fs::remove_dir_all(dir).unwrap();
     }

@@ -5,7 +5,7 @@ pub fn decode_pool(raw: &[u8], kind: i32) -> SolanaPool {
     let mut out = SolanaPool::default();
     let (length, disc, offsets) = match kind {
         1 => (
-            301,
+            211,
             [241, 154, 109, 4, 17, 177, 109, 188],
             [43, 75, 139, 171],
         ),
@@ -92,6 +92,49 @@ fn u64_at(raw: &[u8], offset: usize) -> u64 {
     u64::from_le_bytes(raw[offset..offset + 8].try_into().unwrap())
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PumpReserveAdjustment {
+    pub virtual_quote: i128,
+    pub fees_owed: u64,
+    pub boost: i128,
+}
+
+/// Pump's pinned public IDL (8cda1fa30ea658b20909d8aedf002047119388d2)
+/// appends signed virtual reserves at 245 and fee counters at 271/279.
+/// https://github.com/pump-fun/pump-public-docs/blob/main/docs/VIRTUAL_QUOTE_RESERVES_FEE_ADJUSTMENT.md
+/// Missing trailing fields on legacy pools are zero; partial fields are invalid.
+pub fn pump_reserve_adjustment(raw: &[u8]) -> Option<PumpReserveAdjustment> {
+    if decode_pool(raw, 1).status != 0 {
+        return None;
+    }
+    for (start, end) in [(211, 243), (245, 261), (261, 269), (271, 279), (279, 287)] {
+        if raw.len() > start && raw.len() < end {
+            return None;
+        }
+    }
+    let virtual_quote = if raw.len() >= 261 {
+        i128::from_le_bytes(raw[245..261].try_into().ok()?)
+    } else {
+        0
+    };
+    let protocol_fees = if raw.len() >= 279 {
+        u64_at(raw, 271)
+    } else {
+        0
+    };
+    let creator_fees = if raw.len() >= 287 {
+        u64_at(raw, 279)
+    } else {
+        0
+    };
+    let fees_owed = protocol_fees.checked_add(creator_fees)?;
+    Some(PumpReserveAdjustment {
+        virtual_quote,
+        fees_owed,
+        boost: virtual_quote.checked_add(i128::from(fees_owed))?,
+    })
+}
+
 pub fn price(
     raw: &[u8],
     kind: i32,
@@ -124,6 +167,23 @@ pub fn price(
             }
         }
     }
+    let mut spendable_reserves = reserves;
+    if kind == 1 {
+        let Some(adjustment) = pump_reserve_adjustment(raw) else {
+            return out;
+        };
+        let Some(spendable_quote) = reserves[1].checked_sub(adjustment.fees_owed) else {
+            return out;
+        };
+        let Some(effective_quote) = i128::from(reserves[1])
+            .checked_add(adjustment.virtual_quote)
+            .and_then(|value| u64::try_from(value).ok())
+        else {
+            return out;
+        };
+        reserves[1] = effective_quote;
+        spendable_reserves[1] = spendable_quote;
+    }
     if reserves.contains(&0) {
         return out;
     }
@@ -143,7 +203,11 @@ pub fn price(
         out.liquidity = 0.0;
     } else {
         out.price = out.quote_amount * quote_usd / out.token_amount;
-        out.liquidity = 2.0 * out.quote_amount * quote_usd;
+        // Virtual reserves affect price but are not withdrawable cash. Boosted
+        // pools are marked execution-unsupported by the oracle until its model
+        // carries both effective curve reserves and an available-output bound.
+        let spendable_quote = spendable_reserves[1 - ti] as f64 / 10f64.powi(decimals[1 - ti]);
+        out.liquidity = 2.0 * spendable_quote * quote_usd;
     }
     if out.price.is_finite() && out.price > 0.0 && out.liquidity.is_finite() {
         out.status = 0;
@@ -184,13 +248,111 @@ mod tests {
         for kind in 1..=3 {
             let mut r = pool(kind);
             assert_eq!(decode_pool(&r, kind).status, 0);
-            for n in 0..r.len() {
+            for n in 0..if kind == 1 { 211 } else { r.len() } {
                 assert_ne!(decode_pool(&r[..n], kind).status, 0);
             }
             r[0] ^= 1;
             assert_ne!(decode_pool(&r, kind).status, 0);
         }
     }
+    #[test]
+    fn pump_signed_virtual_reserves_and_fee_sweeps_preserve_price() {
+        let mut raw = pool(1);
+        raw[245..261].copy_from_slice(&(-30i128).to_le_bytes());
+        raw[271..279].copy_from_slice(&10u64.to_le_bytes());
+        raw[279..287].copy_from_slice(&20u64.to_le_bytes());
+        let before = price(&raw, 1, [100, 230], [0, 0], 0, 1.0, 100.0);
+        assert_eq!(before.status, 0);
+        assert_eq!(before.price, 2.0);
+        assert_eq!(before.quote_amount, 200.0);
+        assert_eq!(before.liquidity, 400.0);
+        assert_eq!(pump_reserve_adjustment(&raw).unwrap().boost, 0);
+        // Sweeping fees lowers the vault and increases signed virtual reserves.
+        raw[245..261].fill(0);
+        raw[271..287].fill(0);
+        let after = price(&raw, 1, [100, 200], [0, 0], 0, 1.0, 100.0);
+        assert_eq!(after.price, before.price);
+        assert_eq!(after.quote_amount, before.quote_amount);
+        assert_eq!(after.liquidity, before.liquidity);
+        // A boost changes the curve price but cannot add spendable quote depth.
+        raw[245..261].copy_from_slice(&50i128.to_le_bytes());
+        let boosted = price(&raw, 1, [100, 200], [0, 0], 0, 1.0, 100.0);
+        assert_eq!(boosted.price, 2.5);
+        assert_eq!(boosted.liquidity, 400.0);
+        // Positive boost can be hidden by a negative virtual field and unpaid fees.
+        raw[245..261].copy_from_slice(&(-10i128).to_le_bytes());
+        raw[271..279].copy_from_slice(&30u64.to_le_bytes());
+        assert_eq!(pump_reserve_adjustment(&raw).unwrap().boost, 20);
+    }
+
+    #[test]
+    fn pump_legacy_fields_and_malformed_adjustments_fail_safely() {
+        let mut raw = pool(1);
+        for len in [211, 243, 244, 245, 261, 269, 270, 271, 279, 287, 301] {
+            assert_eq!(
+                pump_reserve_adjustment(&raw[..len]).unwrap().virtual_quote,
+                0
+            );
+            assert_eq!(
+                price(&raw[..len], 1, [100, 200], [0, 0], 0, 1.0, 100.0).price,
+                2.0
+            );
+        }
+        for len in [212, 242, 246, 260, 262, 268, 272, 278, 280, 286] {
+            assert!(pump_reserve_adjustment(&raw[..len]).is_none());
+        }
+        for adjustment in [-201, -200, i128::MAX] {
+            raw[245..261].copy_from_slice(&adjustment.to_le_bytes());
+            assert_ne!(price(&raw, 1, [100, 200], [0, 0], 0, 1.0, 100.0).status, 0);
+        }
+        raw[245..261].fill(0);
+        raw[271..279].copy_from_slice(&201u64.to_le_bytes());
+        assert_ne!(price(&raw, 1, [100, 200], [0, 0], 0, 1.0, 100.0).status, 0);
+        raw[271..279].copy_from_slice(&u64::MAX.to_le_bytes());
+        raw[279..287].copy_from_slice(&1u64.to_le_bytes());
+        assert!(pump_reserve_adjustment(&raw).is_none());
+    }
+
+    #[test]
+    fn live_pump_accounts_match_pinned_idl_offsets_and_adjusted_price() {
+        use base64::Engine;
+        // Public getMultipleAccounts snapshot, processed slot 467179372,
+        // 2026-11-09. Layout cross-checked against official Pump IDL commit
+        // 8cda1fa30ea658b20909d8aedf002047119388d2, not inferred from prices.
+        let rows: serde_json::Value = serde_json::from_str(include_str!(
+            "../tests/fixtures/pump_coherent_slot_467179372.json"
+        ))
+        .unwrap();
+        for row in rows.as_array().unwrap() {
+            let decode = |key: &str| {
+                base64::engine::general_purpose::STANDARD
+                    .decode(row[key].as_str().unwrap())
+                    .unwrap()
+            };
+            let raw = decode("pool_base64");
+            let base = token(&decode("base_vault_base64"), 2, true);
+            let quote = token(&decode("quote_vault_base64"), 1, true);
+            let adjustment = pump_reserve_adjustment(&raw).unwrap();
+            assert_eq!(base.status, 0);
+            assert_eq!(quote.status, 0);
+            assert_eq!(
+                adjustment.virtual_quote,
+                i128::from(row["virtual_quote"].as_i64().unwrap())
+            );
+            assert_eq!(adjustment.boost, i128::from(row["boost"].as_i64().unwrap()));
+            assert_eq!(quote.amount, row["raw_quote"].as_u64().unwrap());
+            // Unit scaling is intentionally neutral: check the reserve ratio directly.
+            let result = price(&raw, 1, [base.amount, quote.amount], [0, 0], 0, 1.0, 100.0);
+            let expected = row["effective_quote"].as_u64().unwrap() as f64 / base.amount as f64;
+            assert_eq!(result.status, 0);
+            assert!((result.price / expected - 1.0).abs() < 1e-12);
+            assert_eq!(
+                result.liquidity,
+                2.0 * row["spendable_quote"].as_u64().unwrap() as f64
+            );
+        }
+    }
+
     #[test]
     fn cpmm_fees_status_and_open_time() {
         let mut r = pool(2);

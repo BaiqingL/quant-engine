@@ -269,7 +269,6 @@ pub struct MultiChainPushStreamer {
     pub solana_slot_events: AtomicU64,
     pub latest_solana_slot: AtomicU64,
     pub last_cabal_slot: AtomicU64,
-    pub sol_mid_usd: RwLock<f64>,
     pub sol_px_history: Mutex<Vec<(f64, f64)>>,
     pub started_at: Instant,
     pending_accounts: Mutex<HashMap<u64, String>>,
@@ -329,14 +328,6 @@ impl MultiChainPushStreamer {
         let security_shield = Arc::new(crate::discovery::ContractSecurityShield::new(Some(
             oracle.rpc_url.clone(),
         )));
-        let initial_sol_mid = engine
-            .state
-            .read()
-            .ok()
-            .and_then(|s| s.cross_chain_sensor.sol_mid_px_usd)
-            .filter(|px| px.is_finite() && *px > 0.0)
-            .unwrap_or(0.0);
-
         Self {
             engine,
             oracle,
@@ -351,7 +342,6 @@ impl MultiChainPushStreamer {
             solana_slot_events: AtomicU64::new(0),
             latest_solana_slot: AtomicU64::new(0),
             last_cabal_slot: AtomicU64::new(0),
-            sol_mid_usd: RwLock::new(initial_sol_mid),
             sol_px_history: Mutex::new(Vec::new()),
             started_at: Instant::now(),
             pending_accounts: Mutex::new(HashMap::new()),
@@ -420,20 +410,22 @@ impl MultiChainPushStreamer {
         for b in bids_arr.iter().take(5) {
             let px = parse_f64(b.get("px"));
             let sz = parse_f64(b.get("sz"));
-            if px > 0.0 && sz > 0.0 {
-                bp.push(px);
-                bs.push(sz);
+            if !px.is_finite() || !sz.is_finite() || px <= 0.0 || sz <= 0.0 {
+                return false;
             }
+            bp.push(px);
+            bs.push(sz);
         }
         let mut ap = Vec::with_capacity(5);
         let mut az = Vec::with_capacity(5);
         for a in asks_arr.iter().take(5) {
             let px = parse_f64(a.get("px"));
             let sz = parse_f64(a.get("sz"));
-            if px > 0.0 && sz > 0.0 {
-                ap.push(px);
-                az.push(sz);
+            if !px.is_finite() || !sz.is_finite() || px <= 0.0 || sz <= 0.0 {
+                return false;
             }
+            ap.push(px);
+            az.push(sz);
         }
         if bp.is_empty() || ap.is_empty() || bp.len() != bs.len() || ap.len() != az.len() {
             return false;
@@ -445,7 +437,8 @@ impl MultiChainPushStreamer {
         let observed_epoch = observed_ms / 1000.0;
         if !observed_epoch.is_finite()
             || observed_epoch <= 0.0
-            || !(-2.0..=5.0).contains(&(now_epoch - observed_epoch))
+            || !(-0.5..=crate::config::MAX_TAPE_STALENESS_SECONDS)
+                .contains(&(now_epoch - observed_epoch))
         {
             return false;
         }
@@ -455,6 +448,7 @@ impl MultiChainPushStreamer {
         }
 
         let mut impulse_3s = 0.0;
+        let mut impulse_window_seconds = None;
         {
             let mut hist = self.sol_px_history.lock().expect("sol_px_history lock");
             if hist.last().is_some_and(|x| observed_epoch < x.0) {
@@ -464,18 +458,22 @@ impl MultiChainPushStreamer {
                 hist.push((observed_epoch, sensor.mid));
             }
             hist.retain(|x| observed_epoch - x.0 <= 8.0);
-            if let Some(prior) = hist.iter().rev().find(|x| x.0 <= observed_epoch - 3.0) {
+            // The fast feed supplies five levels at subsecond cadence. Require
+            // an actual reference 3–4 seconds old; a reconnect/gap is unknown,
+            // not evidence of a flat three-second return.
+            if let Some(prior) = hist
+                .iter()
+                .rev()
+                .find(|x| (3.0..=4.0).contains(&(observed_epoch - x.0)))
+            {
                 if prior.1 > 0.0 {
                     impulse_3s = ((sensor.mid / prior.1 - 1.0) * 100.0 * 1000.0).round() / 1000.0;
+                    impulse_window_seconds = Some(observed_epoch - prior.0);
                 }
             }
         }
 
         self.l2_updates_received.fetch_add(1, Ordering::Relaxed);
-        if let Ok(mut mid_guard) = self.sol_mid_usd.write() {
-            *mid_guard = sensor.mid;
-        }
-
         // Mirror `/dev/shm/q5_live_l2_books.json`
         if std::path::Path::new("/dev/shm").is_dir() {
             let shm_payload = json!({
@@ -489,19 +487,12 @@ impl MultiChainPushStreamer {
             }
         }
 
-        let effective_obi = if impulse_3s >= -0.10 {
-            sensor
-                .obi_5
-                .max((sensor.obi_5 * 0.25 + impulse_3s * 1.5).clamp(-0.05, 0.95))
-        } else {
-            sensor.obi_5
-        };
-
-        self.engine.update_cross_chain_sensor(
+        self.engine.update_cross_chain_sensor_observation(
             impulse_3s,
-            effective_obi,
+            sensor.obi_5,
             sensor.mid,
             observed_epoch,
+            impulse_window_seconds,
         );
         self.refresh_ws_telemetry(now_epoch);
         self.engine.sync_portfolio_on_tick(now_epoch);
@@ -547,8 +538,8 @@ impl MultiChainPushStreamer {
                     .get(&id)
                     .cloned();
                 let Some(key) = key else { return false };
-                let sol_px = self.sol_mid_usd.read().map(|v| *v).unwrap_or(0.0);
-                if sol_px <= 0.0 {
+                let conversion = self.quote_conversion();
+                if conversion.price_usd <= 0.0 {
                     return false;
                 }
                 if let Some(slot) = msg
@@ -562,7 +553,7 @@ impl MultiChainPushStreamer {
                     &key,
                     &msg["params"]["result"],
                     &self.oracle_items(false),
-                    sol_px,
+                    conversion.price_usd,
                     self.cabal_slots_delta(),
                     now_epoch,
                 );
@@ -660,7 +651,7 @@ impl MultiChainPushStreamer {
                         }
                     }
                 }
-                let sol_px = self.sol_mid_usd.read().map(|v| *v).unwrap_or(0.0);
+                let conversion = self.quote_conversion();
                 // Publisher time prevents queued/replayed frames from looking fresh.
                 // Missing source time cannot authorize a paper fill; RPC is the fallback.
                 let Some(source_epoch) = created_at_epoch.filter(|time| {
@@ -671,7 +662,7 @@ impl MultiChainPushStreamer {
                 }) else {
                     return true;
                 };
-                let observations = self.oracle.ingest_versioned_account_update(
+                let observations = self.oracle.ingest_versioned_account_update_with_conversion(
                     &pubkey,
                     &owner,
                     &data,
@@ -679,7 +670,7 @@ impl MultiChainPushStreamer {
                     write_version,
                     txn_signature.as_deref(),
                     &self.oracle_items(false),
-                    sol_px,
+                    conversion,
                     self.cabal_slots_delta(),
                     source_epoch.min(now_epoch),
                 );
@@ -774,6 +765,14 @@ impl MultiChainPushStreamer {
         }
     }
 
+    fn quote_conversion(&self) -> crate::oracle::QuoteConversion {
+        let state = self.engine.state.read().expect("state lock poisoned");
+        crate::oracle::QuoteConversion {
+            price_usd: state.cross_chain_sensor.sol_mid_px_usd.unwrap_or(0.0),
+            observed_at_epoch: state.cross_chain_sensor.updated_at_epoch,
+        }
+    }
+
     fn oracle_items(&self, open_only: bool) -> Vec<DiscoveredTokenCandidate> {
         let all_cands = self
             .engine
@@ -788,6 +787,11 @@ impl MultiChainPushStreamer {
         };
         if let Ok(st) = self.engine.state.read() {
             for pos in st.hft_positions.values() {
+                // The tape is keyed by token: an alternate discovery pool must
+                // never crowd out the market of an existing position.
+                items.retain(|item| {
+                    item.token_address != pos.token_address || item.pool_address == pos.pool_address
+                });
                 if !items.iter().any(|i| {
                     i.token_address == pos.token_address && i.pool_address == pos.pool_address
                 }) {
@@ -803,10 +807,10 @@ impl MultiChainPushStreamer {
                             symbol: pos.symbol.clone(),
                             price_usd: pos.current_px_usd,
                             liquidity_usd: pos.liquidity_usd,
-                            price_change_5m_pct: 1.5,
-                            price_change_1h_pct: 3.0,
-                            buys_5m: 25,
-                            sells_5m: 10,
+                            price_change_5m_pct: 0.0,
+                            price_change_1h_pct: 0.0,
+                            buys_5m: 0,
+                            sells_5m: 0,
                         });
                     }
                 }
@@ -825,13 +829,8 @@ impl MultiChainPushStreamer {
         }
     }
 
-    fn refresh_oracle_and_sync(&self, now_epoch: f64) {
-        let sol_px = self.sol_mid_usd.read().map(|v| *v).unwrap_or(0.0);
-        if sol_px <= 0.0 {
-            self.refresh_ws_telemetry(now_epoch);
-            self.engine.sync_portfolio_on_tick(now_epoch);
-            return;
-        }
+    fn refresh_oracle_and_sync(&self, _now_epoch: f64) {
+        let conversion = self.quote_conversion();
         let items = self.oracle_items(false);
         let cur_slot = self.latest_solana_slot.load(Ordering::Relaxed);
         let cabal_slot = self.last_cabal_slot.load(Ordering::Relaxed);
@@ -840,9 +839,9 @@ impl MultiChainPushStreamer {
         } else {
             i32::MAX
         };
-        let observations = self
-            .oracle
-            .fetch_live_onchain_tape(&items, sol_px, slots_delta);
+        let observations =
+            self.oracle
+                .fetch_live_onchain_tape_with_conversion(&items, conversion, slots_delta);
         if !observations.is_empty() {
             self.engine.update_live_tape(observations);
         }
@@ -1027,18 +1026,19 @@ impl MultiChainPushStreamer {
                     .name(name.into())
                     .spawn(move || {
                         while !streamer.stop_flag.load(Ordering::Relaxed) {
-                            let sol_px = streamer.sol_mid_usd.read().map(|v| *v).unwrap_or(0.0);
+                            let conversion = streamer.quote_conversion();
                             let items = streamer.oracle_items(open_only);
-                            if sol_px > 0.0 && !items.is_empty() {
+                            if !items.is_empty() {
                                 if open_only {
                                     *streamer.last_open_refresh.lock().expect("refresh lock") =
                                         Some(Instant::now());
                                 }
-                                let observations = streamer.oracle.fetch_live_onchain_tape(
-                                    &items,
-                                    sol_px,
-                                    streamer.cabal_slots_delta(),
-                                );
+                                let observations =
+                                    streamer.oracle.fetch_live_onchain_tape_with_conversion(
+                                        &items,
+                                        conversion,
+                                        streamer.cabal_slots_delta(),
+                                    );
                                 streamer.engine.update_live_tape(observations);
                                 let now = now_epoch_seconds();
                                 streamer.refresh_ws_telemetry(now);
@@ -1111,7 +1111,7 @@ impl MultiChainPushStreamer {
                 Self::set_tcp_nodelay(&mut ws);
                 let sub = json!({
                     "method": "subscribe",
-                    "subscription": { "type": "l2Book", "coin": "SOL" }
+                    "subscription": { "type": "l2Book", "coin": "SOL", "fast": true }
                 });
                 let _ = ws.send(Message::Text(sub.to_string()));
                 while !self.stop_flag.load(Ordering::Relaxed) {
@@ -1444,7 +1444,9 @@ mod tests {
         let (cand, frames) = crate::oracle::tests::binary_push_fixture(&streamer.oracle);
         let owner = crate::oracle::tests::token_program_bytes();
         engine.candidates.write().unwrap().push(cand.clone());
-        *streamer.sol_mid_usd.write().unwrap() = 200.0;
+        streamer
+            .engine
+            .update_cross_chain_sensor(0.0, 0.0, 200.0, 1000.0);
         streamer.oracle.last_rtt_ms.store(431, Ordering::Relaxed);
         // Queued/replayed frames must not acquire a new receipt timestamp.
         for (key, raw) in &frames {
@@ -1459,6 +1461,18 @@ mod tests {
         }
         assert!(engine.live_tape.read().unwrap().is_empty());
         streamer.solana_slot_events.store(0, Ordering::Relaxed);
+        let (pool_key, pool_raw) =
+            crate::oracle::tests::binary_pool_update_fixture(&streamer.oracle, &cand);
+        assert!(streamer.handle_yellowstone_grpc_frame(
+            &versioned_account_payload(
+                &pool_key,
+                &crate::oracle::tests::pumpswap_program_bytes(),
+                &pool_raw,
+                100,
+                1000
+            ),
+            1000.0,
+        ));
         for (index, (key, raw)) in frames.iter().enumerate() {
             assert!(streamer.handle_yellowstone_grpc_frame(
                 &versioned_account_payload(key, &owner, raw, 100, 1000),
@@ -1478,7 +1492,7 @@ mod tests {
         assert!((observation.price_usd - 0.2).abs() < 1e-9);
         assert_eq!(streamer.latest_solana_slot.load(Ordering::Relaxed), 100);
         assert_eq!(streamer.last_cabal_slot.load(Ordering::Relaxed), 100);
-        assert_eq!(streamer.solana_slot_events.load(Ordering::Relaxed), 2);
+        assert_eq!(streamer.solana_slot_events.load(Ordering::Relaxed), 3);
         assert_eq!(streamer.oracle.last_rtt_ms.load(Ordering::Relaxed), 431);
         // Older binary updates cannot replace the complete snapshot.
         assert!(streamer.handle_yellowstone_grpc_frame(
@@ -1535,7 +1549,9 @@ mod tests {
             .to_string(),
             1000.0
         ));
-        *streamer.sol_mid_usd.write().unwrap() = 200.0;
+        streamer
+            .engine
+            .update_cross_chain_sensor(0.0, 0.0, 200.0, 1000.0);
         for (index, (key, frame)) in frames.iter().enumerate() {
             let id = 10_000 + index as u64;
             streamer
@@ -1578,7 +1594,9 @@ mod tests {
         let streamer = MultiChainPushStreamer::new(engine);
         streamer.latest_solana_slot.store(200, Ordering::Relaxed);
         streamer.last_cabal_slot.store(200, Ordering::Relaxed);
-        *streamer.sol_mid_usd.write().unwrap() = 180.0;
+        streamer
+            .engine
+            .update_cross_chain_sensor(0.0, 0.0, 180.0, 1000.0);
         *streamer.last_open_refresh.lock().unwrap() = Some(Instant::now());
         let slot = json!({"method":"slotNotification", "params":{"result":{"slot":100}}});
         let logs =
@@ -1595,6 +1613,104 @@ mod tests {
         assert!(streamer.handle_yellowstone_grpc_frame(&frame, 1000.0));
         assert_eq!(streamer.latest_solana_slot.load(Ordering::Relaxed), 200);
         assert_eq!(streamer.last_cabal_slot.load(Ordering::Relaxed), 200);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn raw_imbalance_is_not_softened_and_missing_impulse_horizon_stays_unknown() {
+        let dir = std::env::temp_dir().join(format!("raw-obi-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let engine = Arc::new(HftExecutionEngine::new_with_mirror(
+            dir.join("state.json"),
+            dir.join("mirror.json"),
+        ));
+        let streamer = MultiChainPushStreamer::new(Arc::clone(&engine));
+        let mut frame = json!({"channel":"l2Book", "data":{
+            "coin":"SOL", "time":1000000,
+            "levels":[[{"px":"100", "sz":"1"}], [{"px":"100.1", "sz":"19"}]]
+        }});
+        assert!(streamer.handle_hyperliquid_l2_msg(&frame.to_string(), 1000.0));
+        {
+            let state = engine.state.read().unwrap();
+            assert!(state.cross_chain_sensor.sol_perp_l2_obi < -0.89);
+            assert_eq!(state.cross_chain_sensor.impulse_window_seconds, None);
+        }
+        frame["data"]["time"] = json!(1003000);
+        assert!(streamer.handle_hyperliquid_l2_msg(&frame.to_string(), 1003.0));
+        {
+            let state = engine.state.read().unwrap();
+            assert_eq!(state.cross_chain_sensor.impulse_window_seconds, Some(3.0));
+            assert_eq!(state.cross_chain_sensor.sol_perp_3s_impulse_pct, 0.0);
+            assert!(state.cross_chain_sensor.sol_perp_l2_obi < -0.89);
+        }
+        // A fresh frame after a five-second outage is not a three-second return.
+        frame["data"]["time"] = json!(1008000);
+        assert!(streamer.handle_hyperliquid_l2_msg(&frame.to_string(), 1008.0));
+        assert_eq!(
+            engine
+                .state
+                .read()
+                .unwrap()
+                .cross_chain_sensor
+                .impulse_window_seconds,
+            None
+        );
+        let before = engine.state.read().unwrap().cross_chain_sensor.clone();
+        frame["data"]["levels"][0]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"px":"99", "sz":"bad"}));
+        assert!(!streamer.handle_hyperliquid_l2_msg(&frame.to_string(), 1008.0));
+        assert_eq!(engine.state.read().unwrap().cross_chain_sensor, before);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn oracle_refresh_prioritizes_the_held_pool_without_fabricated_flow() {
+        let dir = std::env::temp_dir().join(format!("held-oracle-items-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let engine = Arc::new(HftExecutionEngine::new_with_mirror(
+            dir.join("state.json"),
+            dir.join("mirror.json"),
+        ));
+        let streamer = MultiChainPushStreamer::new(Arc::clone(&engine));
+        engine
+            .candidates
+            .write()
+            .unwrap()
+            .push(DiscoveredTokenCandidate {
+                chain: "solana".into(),
+                token_address: "mint".into(),
+                pool_address: "alternate".into(),
+                symbol: "COIN".into(),
+                price_usd: 1.0,
+                liquidity_usd: 200000.0,
+                price_change_5m_pct: 4.0,
+                price_change_1h_pct: 5.0,
+                buys_5m: 30,
+                sells_5m: 2,
+            });
+        engine.state.write().unwrap().hft_positions.insert(
+            "mint".into(),
+            crate::schema::HftPosition {
+                token_address: "mint".into(),
+                pool_address: "held".into(),
+                symbol: "COIN".into(),
+                entry_px_usd: 1.0,
+                initial_cost_usd: 100.0,
+                remaining_cost_usd: 100.0,
+                current_px_usd: 1.0,
+                liquidity_usd: 200000.0,
+                ..Default::default()
+            },
+        );
+        for open_only in [false, true] {
+            let items = streamer.oracle_items(open_only);
+            assert_eq!(items.len(), 1);
+            assert_eq!(items[0].pool_address, "held");
+            assert_eq!(items[0].buys_5m, 0);
+            assert_eq!(items[0].price_change_5m_pct, 0.0);
+        }
         let _ = std::fs::remove_dir_all(dir);
     }
 

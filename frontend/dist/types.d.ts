@@ -46,6 +46,8 @@ export interface HftPosition {
     quote_age_seconds?: number | null;
     security_exit_pending?: boolean;
     pending_security_check?: TokenSecurityVerdict | null;
+    pending_cross_chain_exit?: CrossChainSensor | null;
+    execution_blocked_reason?: string | null;
 }
 export interface TokenSecurityVerdict {
     chain: string;
@@ -72,6 +74,8 @@ export interface TradeDiagnostics {
     cost_sold_usd?: number | null;
     position_realized_pnl_usd?: number | null;
     security_check?: TokenSecurityVerdict | null;
+    cross_chain_sensor?: CrossChainSensor | null;
+    cross_chain_trigger?: CrossChainSensor | null;
 }
 export interface TradeEvent {
     timestamp: string;
@@ -131,6 +135,7 @@ export interface CrossChainSensor {
     sol_perp_l2_obi?: number;
     sol_mid_px_usd?: number;
     veto_active?: boolean;
+    impulse_window_seconds?: number | null;
 }
 export interface WsStreamTelemetry {
     status?: string;

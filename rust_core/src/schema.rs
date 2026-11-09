@@ -239,6 +239,11 @@ pub struct HftPosition {
     pub security_exit_pending: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pending_security_check: Option<crate::discovery::TokenSecurityVerdict>,
+    /// Original crash signal that requested an exit while execution was unavailable.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pending_cross_chain_exit: Option<CrossChainSensor>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub execution_blocked_reason: Option<String>,
 }
 
 impl Default for HftPosition {
@@ -275,7 +280,67 @@ impl Default for HftPosition {
             quote_age_seconds: None,
             security_exit_pending: false,
             pending_security_check: None,
+            pending_cross_chain_exit: None,
+            execution_blocked_reason: None,
         }
+    }
+}
+
+impl HftPosition {
+    /// Validate financial identity and arithmetic inputs without inventing a
+    /// replacement entry or cost basis. Zero optional marks/targets remain valid
+    /// legacy defaults; the remaining open cost and entry price are indispensable.
+    pub fn validate_open_position(&self, token_key: &str) -> Result<(), String> {
+        if self.chain != "solana"
+            || token_key.is_empty()
+            || self.token_address != token_key
+            || self.pool_address.trim().is_empty()
+        {
+            return Err("invalid token/pool identity".into());
+        }
+        for (name, value) in [
+            ("entry_px_usd", self.entry_px_usd),
+            ("remaining_cost_usd", self.remaining_cost_usd),
+        ] {
+            if !value.is_finite() || value <= 0.0 {
+                return Err(format!("{name} must be finite and positive"));
+            }
+        }
+        for (name, value) in [
+            ("initial_cost_usd", self.initial_cost_usd),
+            ("current_px_usd", self.current_px_usd),
+            ("peak_px_usd", self.peak_px_usd),
+            ("current_value_usd", self.current_value_usd),
+            ("fees_paid_usd", self.fees_paid_usd),
+            ("liquidity_usd", self.liquidity_usd),
+            ("target_wave_tp_px_usd", self.target_wave_tp_px_usd),
+            ("stop_loss_px_usd", self.stop_loss_px_usd),
+            ("max_hold_seconds", self.max_hold_seconds),
+            ("hold_seconds", self.hold_seconds),
+            ("opened_at_epoch", self.opened_at_epoch),
+        ] {
+            if !value.is_finite() || value < 0.0 {
+                return Err(format!("{name} must be finite and nonnegative"));
+            }
+        }
+        // Unknown initial cost was historically represented by the default zero.
+        // Never infer it; only compare it when the original amount is available.
+        if self.initial_cost_usd > 0.0 && self.remaining_cost_usd - self.initial_cost_usd > 0.005 {
+            return Err("remaining cost exceeds initial cost".into());
+        }
+        for (name, value) in [
+            ("unrealized_pnl_usd", Some(self.unrealized_pnl_usd)),
+            ("realized_pnl_usd", self.realized_pnl_usd),
+            ("gain_pct", Some(self.gain_pct)),
+            ("peak_gain_pct", Some(self.peak_gain_pct)),
+            ("impulse_score", Some(self.impulse_score)),
+            ("quote_age_seconds", self.quote_age_seconds),
+        ] {
+            if value.is_some_and(|value| !value.is_finite()) {
+                return Err(format!("{name} must be finite when present"));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -301,6 +366,12 @@ pub struct TradeDiagnostics {
     pub position_realized_pnl_usd: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub security_check: Option<crate::discovery::TokenSecurityVerdict>,
+    /// Sensor at execution; None means unavailable/stale at that decision.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cross_chain_sensor: Option<CrossChainSensor>,
+    /// Persisted original crash trigger, which may precede the execution sensor.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cross_chain_trigger: Option<CrossChainSensor>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Default)]
@@ -376,6 +447,9 @@ pub struct CrossChainSensor {
     pub updated_at_epoch: f64,
     pub sol_perp_3s_impulse_pct: f64,
     pub sol_perp_l2_obi: f64,
+    /// Actual time between price samples; absent during warmup or data gaps.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub impulse_window_seconds: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sol_mid_px_usd: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -466,7 +540,11 @@ impl Default for PortfolioState {
 
 impl PortfolioState {
     pub fn refresh_position_marks(&mut self, now_epoch: f64) {
-        for pos in self.hft_positions.values_mut() {
+        for (token, pos) in self.hft_positions.iter_mut() {
+            if let Err(error) = pos.validate_open_position(token) {
+                pos.execution_blocked_reason = Some(error);
+                continue;
+            }
             let cost = pos.remaining_cost_usd;
             let entry = pos.entry_px_usd;
             let current = pos.current_px_usd;
@@ -593,7 +671,10 @@ pub fn normalize_portfolio_value(state: &mut Value) -> Result<(), String> {
             }
         }
     }
-    if let Some(hft_pos) = obj.get("hft_positions").and_then(Value::as_object) {
+    if let Some(value) = obj.get("hft_positions") {
+        let hft_pos = value
+            .as_object()
+            .ok_or("HFT positions must be a JSON object")?;
         for (k, p) in hft_pos {
             let chain = p.get("chain").and_then(Value::as_str).unwrap_or("solana");
             if chain != "solana" || k.starts_with("L2:") {
@@ -602,6 +683,11 @@ pub fn normalize_portfolio_value(state: &mut Value) -> Result<(), String> {
                         .to_string(),
                 );
             }
+            let position: HftPosition = serde_json::from_value(p.clone())
+                .map_err(|error| format!("Invalid open position {k}: {error}"))?;
+            position
+                .validate_open_position(k)
+                .map_err(|error| format!("Invalid open position {k}: {error}"))?;
         }
     }
 

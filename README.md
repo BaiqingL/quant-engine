@@ -25,6 +25,11 @@ New HFT positions require supported on-chain pool observations with matching
 pool addresses and usable execution liquidity. Existing decoders support Pump,
 Raydium CPMM, and Orca Whirlpool observations; Whirlpool has no execution depth
 model and is excluded from entries. Other pool layouts need dedicated support.
+Pump prices include signed virtual quote reserves and exclude accrued protocol/
+creator fees from spendable depth. Boosted Pump pools are observed but excluded
+from execution: the current symmetric-reserve fill model does not model their
+withdrawable-liquidity constraint. All Pump quotes include current mutable pool
+state with both vaults in one transaction or RPC response.
 
 Existing portfolios support cash-only migration to HFT. Retired exposure must
 be reconciled before startup. The sweep is an overlay on idle cash, not additional equity.
@@ -165,6 +170,21 @@ stale, and pause additional entries. A hard security failure latches a pending
 exit in persisted state; a later safe response does not cancel it. The exit books
 at the next fresh observed price, with its original security verdict. There is no
 fabricated fill during a quote outage and no guaranteed loss cap during a gap.
+Cross-chain crash exits also remain pending through a quote outage and restart;
+the original trigger is retained separately from current cost-model inputs.
+The held pool takes precedence over another discovery pool for the same token.
+Malformed open positions fail startup without replacing the state; invalid
+in-memory state blocks trading and preserves the last valid durable snapshot.
+
+The SOL sensor uses the documented five-level `fast` subscription. Measured
+book imbalance is not transformed optimistically by recent returns. A three-second
+impulse needs an actual preceding sample 3–4 seconds old; warmup or coverage gaps
+are unknown and block entries. Signal transport age uses the same 3.5-second
+bound as pool quotes. WSOL-converted quotes carry the older of the reserve and
+SOL/USD timestamps, so fresh vault traffic cannot revive an old exchange rate.
+Entry slot lag is measured against the actual pool quote, not unrelated account
+activity; the compatibility field name `cabal_slots_delta` does not establish
+wallet attribution.
 
 Pushed vault prices require matching transaction signatures and slots; write
 versions prevent older or duplicate same-slot updates from refreshing a quote.
@@ -194,6 +214,44 @@ proven causes of particular historical losses.
 | [Solana token-account creation](https://solana.com/docs/tokens/basics/create-token-account) requires a refundable storage deposit; [closure](https://solana.com/docs/tokens/basics/close-account) returns the balance. | Remove the fictional $0.37 account-creation charge on every security exit. The old model overcharged these three exits by $1.11. Existing ledger/history is preserved. |
 | The [constant-product invariant](https://developers.uniswap.org/docs/get-started/concepts/how-uniswap-works) gives average buy premium `q/y` and sell haircut `q/(y+q)` for quote reserve `y = liquidity/2`. | Separate buy and sell impact formulas. The previous buy underestimate was under 0.08 basis point at the sizing cap and does not explain the losses. |
 | [FINRA's stop-order guidance](https://www.finra.org/investors/insights/stop-orders-factors-consider-during-volatile-markets) explains that a trigger price is not an execution guarantee. The same distinction applies to this paper market-exit model. | Retain gap losses and execution costs, record actual trigger/quote data, and do not cap paper fills at the stop or tune thresholds to this seven-trade sample. |
+
+## Prospective research and continued audit
+
+`GET /api/research` uses the same authentication as status and returns a coherent,
+read-only snapshot of the current discovery shortlist, quotes, security checks,
+sensor, portfolio constraints, timestamp and deployed `RELEASE_REVISION`. It does
+not expose credentials. The shortlist is already filtered by discovery/security;
+it is not the full market universe. Capture every second without selecting tokens
+after seeing their outcomes.
+
+```sh
+cargo run --release --manifest-path rust_core/Cargo.toml --bin research_eval -- \
+  /path/to/research.jsonl EVALUATOR_REVISION > /path/to/evaluation.json
+```
+
+The evaluator fixes horizons at 10/30/60 seconds, requires fresh coherent start
+and end quotes, permits at most two seconds of endpoint sampling delay, reports
+missing endpoints, and groups results by code revision and five-minute blocks.
+Events do not overlap within a market/horizon; different markets and blocks can
+still be dependent. Entry/exit impact and costs use the same shared functions as
+the paper engine. This is a hypothetical opportunity study, not a strategy
+backtest: portfolio capacity, intervening stops/security exits and market impact
+feedback are omitted. Missing labels are not zero-return trades. No Sharpe,
+significance, optimal threshold or profitability claim follows from a short run.
+
+The continued audit corrected these independently reproducible issues:
+
+| Evidence | Decision |
+| --- | --- |
+| [Pump's reserve documentation](https://github.com/pump-fun/pump-public-docs/blob/8cda1fa30ea658b20909d8aedf002047119388d2/docs/VIRTUAL_QUOTE_RESERVES_FEE_ADJUSTMENT.md) specifies signed effective quote reserves and spendable fees; a coherent on-chain fixture at slot 467179372 contains nonzero adjustments in CBUCKS, KMifrk and DESSA. | Decode signed reserves/fees, require mutable pool-state coherence, and exclude unsupported boosted execution. At that snapshot, effective prices exceeded raw-vault prices by 2.46%, 1.70% and 0.48%; these are current observations, not historical trade attribution. |
+| [Hyperliquid's subscription specification](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/websocket/subscriptions) offers a five-level fast book. During the audit, the old subscription delivered 59 updates in 315 seconds, about 5.34 seconds per update. | Request the fast feed and record the actual impulse horizon. Use a shared freshness bound and retain raw imbalance; do not silently relabel a five-second return as three seconds. |
+| [Cont, Kukanov and Stoikov](https://arxiv.org/abs/1011.6402) study order-book event imbalance; [Gould and Bonart](https://arxiv.org/abs/1512.03492) study queue imbalance. | Distinguish measured book depth, reserve-change counts and indexed trade counts. These papers do not calibrate our AMM thresholds or support replacing measured −0.90 imbalance with −0.05 when SOL is flat. |
+| [Bailey et al.](https://www.davidhbailey.com/dhbpapers/backtest-prob.pdf) analyze selection from repeated strategy trials. | Fix evaluation horizons before capture, preserve missing data and chronological blocks, and avoid choosing thresholds from a handful of losses. Existing threshold values remain uncalibrated local policy. |
+| Positive-price ratios should be invariant to changing price units. | Remove artificial `1e-12` entry/peak floors; regression tests cover 1e-15 through 1e9 without changing dollar P&L or decisions. |
+
+Research citations in configuration describe only implemented behavior and its
+limits. Retired leverage/Kelly/regime claims and guaranteed net reward/risk or
+millisecond execution claims are not validation of this engine.
 
 `io_uring_flush_ns` measures publication of both the disk snapshot and mirror,
 including sync and rename; it may describe the fallback writer when io_uring is

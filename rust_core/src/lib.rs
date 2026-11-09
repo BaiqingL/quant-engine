@@ -6,6 +6,7 @@ pub mod engine;
 pub mod hft_engine;
 pub mod io_uring_writer;
 pub mod oracle;
+pub mod research;
 pub mod schema;
 pub mod server;
 pub mod solana_oracle;

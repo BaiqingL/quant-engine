@@ -85,7 +85,8 @@ test('stale positions and security diagnostics are visible, escaped, and absent 
   try {
     applySnapshot({
       hft_positions: [{ ...position, quote_stale: true, quote_age_seconds: 8.25,
-        security_exit_pending: true, pending_security_check: { verdict: malicious } }],
+        security_exit_pending: true, pending_security_check: { verdict: malicious },
+        pending_cross_chain_exit: { sol_perp_3s_impulse_pct: -1 }, execution_blocked_reason: malicious }],
       trade_log: [{ engine: 'HFT_ENGINE', action: 'HFT_SCALP_EXIT', timestamp: '2026-11-09T04:00:00Z',
         proceeds_usd: 98, diagnostics: { quote_age_seconds: 0.25, quote_source: malicious,
           quote_slot: 123, security_check: { verdict: malicious } } }],
@@ -94,6 +95,8 @@ test('stale positions and security diagnostics are visible, escaped, and absent 
     const trades = elements.get('trades-tbody').innerHTML;
     assert(positions.includes('Stale quote · 8.3s old'));
     assert(positions.includes('Security exit pending'));
+    assert(positions.includes('SOL crash exit pending'));
+    assert(positions.includes('Execution blocked'));
     assert(positions.includes(escapeHtml(malicious)));
     assert(!positions.includes(malicious));
     assert(trades.includes('Quote 0.25s old'));
@@ -104,5 +107,23 @@ test('stale positions and security diagnostics are visible, escaped, and absent 
     const legacy = elements.get('overview-hft-tbody').innerHTML;
     assert(!legacy.includes('Stale quote'));
     assert(!legacy.includes('Security exit pending'));
+  } finally { delete globalThis.document; }
+});
+
+
+test('sensor readiness distinguishes a measured horizon from warmup and stale data', () => {
+  const badge = { textContent: '', className: '' };
+  globalThis.document = { getElementById(id) { return id === 'sensor-status-badge' ? badge : null; }, querySelectorAll() { return []; } };
+  const now = Date.now() / 1000;
+  const sensor = { updated_at_epoch: now, sol_mid_px_usd: 100, sol_perp_3s_impulse_pct: 0, sol_perp_l2_obi: 0.1 };
+  try {
+    applySnapshot({ cross_chain_sensor: sensor });
+    assert.match(badge.textContent, /warming up/);
+    applySnapshot({ cross_chain_sensor: { ...sensor, impulse_window_seconds: 3.2 } });
+    assert.match(badge.textContent, /SOL \$100.00/);
+    applySnapshot({ cross_chain_sensor: { ...sensor, impulse_window_seconds: 3.2, sol_perp_l2_obi: -0.9 } });
+    assert.match(badge.textContent, /Veto/);
+    applySnapshot({ cross_chain_sensor: { ...sensor, impulse_window_seconds: 3.2, updated_at_epoch: now - 20 } });
+    assert.match(badge.textContent, /stale/);
   } finally { delete globalThis.document; }
 });
