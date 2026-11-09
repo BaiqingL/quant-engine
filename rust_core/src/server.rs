@@ -1078,7 +1078,19 @@ impl DashboardServer {
                 .unwrap_or_else(|_| "working-tree".into())
                 .trim()
                 .to_string();
-            let snapshot = crate::research::snapshot(&self.engine, revision);
+            let snapshot = match crate::research::snapshot(&self.engine, revision) {
+                Ok(snapshot) => snapshot,
+                Err(_) => {
+                    return write_http_response(
+                        &mut stream,
+                        503,
+                        "Service Unavailable",
+                        "application/json; charset=utf-8",
+                        b"{\"error\":\"Research snapshot unavailable: invalid portfolio state\"}",
+                        &[("Cache-Control", "no-store")],
+                    );
+                }
+            };
             let body = serde_json::to_vec(&snapshot).map_err(std::io::Error::other)?;
             return write_http_response(
                 &mut stream,
@@ -1178,11 +1190,19 @@ impl DashboardServer {
     }
 
     fn get_current_summary(&self) -> PortfolioSummary {
-        HftExecutionEngine::read_portfolio_summary_from_disk(
+        let mut summary = HftExecutionEngine::read_portfolio_summary_from_disk(
             &self.engine.state_path,
             &self.engine.equity_history_path,
         )
-        .unwrap_or_else(|_| self.engine.get_portfolio_summary())
+        .unwrap_or_else(|_| self.engine.get_portfolio_summary());
+        // Invalid in-memory state is deliberately not persisted. Keep durable
+        // balances visible while surfacing the current trading block.
+        let state = self.engine.state.read().expect("state lock poisoned");
+        summary.execution_blocked_reason = state
+            .validate_financial_state()
+            .err()
+            .or_else(|| state.execution_blocked_reason.clone());
+        summary
     }
 
     fn stream_websocket(
@@ -1588,6 +1608,34 @@ mod tests {
         assert!(metrics.contains("q5_io_uring_flush_ns"));
         assert!(metrics.contains("q5_portfolio_total_equity_usd"));
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn invalid_memory_is_visible_while_status_retains_valid_durable_balances() {
+        let dir =
+            std::env::temp_dir().join(format!("q5_http_blocked_state_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let engine = Arc::new(HftExecutionEngine::new_with_mirror(
+            dir.join("state.json"),
+            dir.join("mirror.json"),
+        ));
+        let server = DashboardServer::new(Arc::clone(&engine), &dir);
+        let valid_cash = server.get_current_summary().balances.hft_cash_usd;
+        engine.state.write().unwrap().balances.hft_cash_usd = f64::NAN;
+        assert!(crate::research::snapshot(&engine, "test".into()).is_err());
+        let blocked = server.get_current_summary();
+        assert_eq!(blocked.balances.hft_cash_usd, valid_cash);
+        assert!(blocked.execution_blocked_reason.is_some());
+        assert!(!serde_json::to_string(&blocked)
+            .unwrap()
+            .contains("\"hft_cash_usd\":null"));
+        engine.state.write().unwrap().balances.hft_cash_usd = valid_cash;
+        assert!(server
+            .get_current_summary()
+            .execution_blocked_reason
+            .is_none());
+        assert!(crate::research::snapshot(&engine, "test".into()).is_ok());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

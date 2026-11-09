@@ -322,7 +322,31 @@ impl SolanaOnChainOracle {
         Ok((owner, raw))
     }
 
-    fn rpc_snapshot(&self, pubkeys: &[String], min_slot: u64) -> Result<(u64, Vec<Value>), String> {
+    fn rpc_snapshot(
+        &self,
+        pubkeys: &[String],
+        min_slot: u64,
+    ) -> Result<(u64, Vec<Value>, f64), String> {
+        let mut endpoints: Vec<&str> = vec![self.rpc_url.as_str()];
+        if self.rpc_url.starts_with("https://") {
+            for fallback in [
+                DEFAULT_SOLANA_PUBLICNODE_RPC_URL,
+                "https://api.mainnet-beta.solana.com",
+            ] {
+                if !endpoints.contains(&fallback) {
+                    endpoints.push(fallback);
+                }
+            }
+        }
+        self.rpc_snapshot_from_endpoints(pubkeys, min_slot, &endpoints)
+    }
+
+    fn rpc_snapshot_from_endpoints(
+        &self,
+        pubkeys: &[String],
+        min_slot: u64,
+        endpoints: &[&str],
+    ) -> Result<(u64, Vec<Value>, f64), String> {
         if pubkeys.is_empty() || pubkeys.len() > 100 {
             return Err("snapshot requires 1..=100 accounts".to_string());
         }
@@ -340,28 +364,24 @@ impl SolanaOnChainOracle {
             "params": [pubkeys, opts]
         });
         let payload_str = payload.to_string();
-        let mut endpoints: Vec<&str> = vec![self.rpc_url.as_str()];
-        if self.rpc_url.starts_with("https://") {
-            for fallback in [
-                DEFAULT_SOLANA_PUBLICNODE_RPC_URL,
-                "https://api.mainnet-beta.solana.com",
-            ] {
-                if !endpoints.contains(&fallback) {
-                    endpoints.push(fallback);
-                }
-            }
-        }
         let mut last_err = "RPC snapshot failed".to_string();
         for url in endpoints {
+            let request_started_at = now_epoch_seconds();
             let t0 = Instant::now();
             let resp = match self
                 .agent
                 .post(url)
                 .set("Content-Type", "application/json")
                 .send_string(&payload_str)
-                .map_err(|e| e.to_string())
-                .and_then(|r| r.into_json::<Value>().map_err(|e| e.to_string()))
-            {
+                .map_err(|error| match error {
+                    ureq::Error::Status(status, _) => format!("HTTP {status}"),
+                    ureq::Error::Transport(error) => format!("transport {:?}", error.kind()),
+                })
+                .and_then(|response| {
+                    response
+                        .into_json::<Value>()
+                        .map_err(|_| "invalid RPC JSON".to_string())
+                }) {
                 Ok(v) => v,
                 Err(e) => {
                     last_err = e;
@@ -400,7 +420,7 @@ impl SolanaOnChainOracle {
             if rtt_hundredths > 0 {
                 self.last_rtt_ms.store(rtt_hundredths, Ordering::Relaxed);
             }
-            return Ok((slot, values));
+            return Ok((slot, values, request_started_at));
         }
         Err(last_err)
     }
@@ -408,7 +428,7 @@ impl SolanaOnChainOracle {
     fn discover_pool_vault_metadata(&self, items: &[DiscoveredTokenCandidate]) {
         for chunk in items.chunks(24) {
             let pool_keys: Vec<String> = chunk.iter().map(|c| c.pool_address.clone()).collect();
-            let (_, accounts) = match self.rpc_snapshot(&pool_keys, 0) {
+            let (_, accounts, _) = match self.rpc_snapshot(&pool_keys, 0) {
                 Ok(res) => res,
                 Err(_) => continue,
             };
@@ -475,7 +495,7 @@ impl SolanaOnChainOracle {
                     .collect()
             };
             if !mint_pubkeys.is_empty() {
-                let Ok((_, accounts)) = self.rpc_snapshot(&mint_pubkeys, 0) else {
+                let Ok((_, accounts, _)) = self.rpc_snapshot(&mint_pubkeys, 0) else {
                     continue;
                 };
                 let mut cache = self.mint_decimals_cache.write().expect("mint cache lock");
@@ -963,9 +983,12 @@ impl SolanaOnChainOracle {
             let cache = self.pool_meta_cache.read().expect("pool cache lock");
             items
                 .iter()
-                .filter_map(|c| cache.get(&c.pool_address).cloned().map(|m| (c, m)))
-                .filter(|(c, m)| {
-                    pubkey == c.pool_address || pubkey == m.keys[2] || pubkey == m.keys[3]
+                .filter_map(|cand| {
+                    let meta = cache.get(&cand.pool_address)?;
+                    (pubkey == cand.pool_address
+                        || pubkey == meta.keys[2]
+                        || pubkey == meta.keys[3])
+                        .then(|| (cand, meta.clone()))
                 })
                 .collect()
         };
@@ -1115,9 +1138,9 @@ impl SolanaOnChainOracle {
                     .map(|slot| slot.saturating_add(1))
                     .unwrap_or(0)
             };
-            // Start time intentionally includes RPC latency in quote age.
-            let snapshot_started_at = now_epoch_seconds();
-            let (slot, accounts) = match self.rpc_snapshot(&keys, min_slot) {
+            // Include the successful request's latency in quote age. Failed
+            // endpoints supplied no accepted reserve data and cannot age it.
+            let (slot, accounts, snapshot_started_at) = match self.rpc_snapshot(&keys, min_slot) {
                 Ok(snapshot) => snapshot,
                 Err(error) => {
                     let mut errors = self.last_errors.write().expect("errors lock");
@@ -1515,6 +1538,53 @@ pub(crate) mod tests {
             );
         });
         (url, thread)
+    }
+
+    #[test]
+    fn fallback_snapshot_uses_successful_request_start_not_failed_attempt_or_receipt() {
+        let oracle = SolanaOnChainOracle::new(Some("http://127.0.0.1:9".into()));
+        let keys = vec!["test-account".to_string()];
+        let values = vec![json!({"owner":SPL_TOKEN_PROGRAM,"data":["","base64"]})];
+        // Reject a slow primary's regressed context, then accept the fallback.
+        let (primary, primary_thread) = mock_rpc_contexts_with_delays(
+            vec![(keys.clone(), values.clone(), 99, Some(100))],
+            vec![Duration::from_millis(100)],
+        );
+        let (fallback, fallback_thread) = mock_rpc_contexts_with_delays(
+            vec![(keys.clone(), values, 100, Some(100))],
+            vec![Duration::from_millis(40)],
+        );
+        let before = now_epoch_seconds();
+        let (slot, _, request_started) = oracle
+            .rpc_snapshot_from_endpoints(&keys, 100, &[&primary, &fallback])
+            .unwrap();
+        let received = now_epoch_seconds();
+        primary_thread.join().unwrap();
+        fallback_thread.join().unwrap();
+        assert_eq!(slot, 100);
+        assert!(
+            request_started - before >= 0.09,
+            "failed primary latency must be excluded"
+        );
+        assert!(
+            received - request_started >= 0.035,
+            "accepted request latency must remain included"
+        );
+    }
+
+    #[test]
+    fn rpc_transport_errors_never_persist_credential_urls() {
+        let oracle = SolanaOnChainOracle::new(Some("http://127.0.0.1:9".into()));
+        let error = oracle
+            .rpc_snapshot_from_endpoints(
+                &["test-account".into()],
+                0,
+                &["http://user:supersecret@127.0.0.1:0/?api-key=supersecret"],
+            )
+            .unwrap_err();
+        assert!(error.starts_with("transport "));
+        assert!(!error.contains("supersecret"));
+        assert!(!error.contains("127.0.0.1"));
     }
 
     #[test]

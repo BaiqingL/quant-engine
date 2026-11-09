@@ -29,17 +29,18 @@ pub struct ResearchSnapshot {
     pub cooldowns: BTreeMap<String, f64>,
 }
 
-pub fn snapshot(engine: &HftExecutionEngine, revision: String) -> ResearchSnapshot {
+pub fn snapshot(engine: &HftExecutionEngine, revision: String) -> Result<ResearchSnapshot, String> {
     // Same acquisition order as the decision loop. Clone once while locked;
     // serialization and network I/O happen after release.
     let state = engine.state.read().expect("state lock poisoned");
+    state.validate_financial_state()?;
     let tape = engine.live_tape.read().expect("tape lock poisoned");
     let candidates = engine.candidates.read().expect("candidate lock poisoned");
     let security = engine
         .security_cache
         .read()
         .expect("security lock poisoned");
-    ResearchSnapshot {
+    Ok(ResearchSnapshot {
         schema_version: 1,
         captured_at_epoch: crate::util::now_epoch_seconds(),
         release_revision: revision,
@@ -64,5 +65,5 @@ pub fn snapshot(engine: &HftExecutionEngine, revision: String) -> ResearchSnapsh
         balances: state.balances.clone(),
         open_positions: state.hft_positions.clone(),
         cooldowns: state.hft_token_cooldowns.clone(),
-    }
+    })
 }

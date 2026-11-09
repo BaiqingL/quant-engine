@@ -183,6 +183,7 @@ export interface QuantScorecard {
     ema_tick_latency_us: number;
 }
 export interface PortfolioSummary {
+    execution_blocked_reason?: string | null;
     quant_scorecard: QuantScorecard;
     version: string;
     architecture: string;

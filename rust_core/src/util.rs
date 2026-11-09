@@ -63,18 +63,31 @@ pub(crate) fn load_dotenv_map() -> HashMap<String, String> {
 }
 
 #[inline]
+fn round_scaled(x: f64, factor: f64) -> f64 {
+    let scaled = x * factor;
+    if scaled.is_finite() {
+        scaled.round() / factor
+    } else {
+        // A finite value this large already has spacing much wider than the
+        // requested decimal precision. Preserve it, and leave NaN/Inf invalid
+        // inputs intact for the financial-state guards to reject.
+        x
+    }
+}
+
+#[inline]
 pub(crate) fn round1(x: f64) -> f64 {
-    (x * 10.0).round() / 10.0
+    round_scaled(x, 10.0)
 }
 
 #[inline]
 pub(crate) fn round2(x: f64) -> f64 {
-    (x * 100.0).round() / 100.0
+    round_scaled(x, 100.0)
 }
 
 #[inline]
 pub(crate) fn round4(x: f64) -> f64 {
-    (x * 10_000.0).round() / 10_000.0
+    round_scaled(x, 10_000.0)
 }
 
 pub(crate) fn parse_f64(v: Option<&Value>) -> f64 {
@@ -86,5 +99,28 @@ pub(crate) fn parse_f64(v: Option<&Value>) -> f64 {
             .filter(|x| x.is_finite())
             .unwrap_or(0.0),
         _ => 0.0,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decimal_rounding_preserves_large_finite_values_and_invalid_inputs() {
+        for round in [round1 as fn(f64) -> f64, round2, round4] {
+            for value in [f64::MAX, -f64::MAX, 1e307, -1e307] {
+                assert_eq!(round(value), value);
+            }
+            assert!(round(f64::NAN).is_nan());
+            assert_eq!(round(f64::INFINITY), f64::INFINITY);
+            assert_eq!(round(f64::NEG_INFINITY), f64::NEG_INFINITY);
+        }
+        assert_eq!(round1(1.25), 1.3);
+        assert_eq!(round1(-1.25), -1.3);
+        assert_eq!(round2(0.125), 0.13);
+        assert_eq!(round2(-0.125), -0.13);
+        assert_eq!(round4(0.03125), 0.0313);
+        assert_eq!(round4(-0.03125), -0.0313);
     }
 }

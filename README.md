@@ -181,6 +181,9 @@ the original trigger is retained separately from current cost-model inputs.
 The held pool takes precedence over another discovery pool for the same token.
 Malformed open positions fail startup without replacing the state; invalid
 in-memory state blocks trading and preserves the last valid durable snapshot.
+The same guard rejects nonfinite or invalid portfolio balances. Status displays
+the last known valid portfolio with a blocking reason; research snapshots return
+an error until state is valid rather than publishing null financial amounts.
 
 The SOL sensor uses the documented five-level `fast` subscription. Measured
 book imbalance is not transformed optimistically by recent returns. A three-second
@@ -199,7 +202,8 @@ quote age. Unversioned WebSocket account notifications cannot establish coherent
 reserve pairs, so they rely on RPC fallback. Each RPC price uses one complete
 `getMultipleAccounts` response, keeps each pool inside the 100-account batch cap,
 and requests an advancing context slot. RPC and pushed account caches are never
-mixed. Request time counts toward quote age. Dedicated RPC workers refresh open
+mixed. The successful endpoint's request time counts toward quote age; failed
+attempts do not backdate a later independent snapshot. Dedicated RPC workers refresh open
 positions and candidates without blocking WebSocket/Geyser readers.
 
 ## Trade diagnosis and research — 2026-11-09
@@ -248,6 +252,10 @@ feedback are omitted. Missing labels are not zero-return trades. Mean returns ar
 conditional on observed endpoints; disappearance from the discovery shortlist
 can make missingness informative. No Sharpe,
 significance, optimal threshold or profitability claim follows from a short run.
+USD returns also contain their conversion currency's movement. The current quote
+schema combines reserve/FX age and does not separately identify each component;
+it cannot establish SOL-to-token predictive lead/lag. That research needs native
+pair returns, separate conversion observations and common-factor controls.
 
 The continued audit corrected these independently reproducible issues:
 

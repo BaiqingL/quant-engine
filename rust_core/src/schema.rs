@@ -23,6 +23,7 @@ const STATE_FIELDS: &[&str] = &[
     "hft_token_strikes",
     "cross_chain_sensor",
     "ws_stream_telemetry",
+    "execution_blocked_reason",
 ];
 
 const BALANCE_FIELDS: &[&str] = &[
@@ -196,6 +197,35 @@ impl Default for Balances {
             last_ratchet_watermark_usd: DEFAULT_TOTAL_CAPITAL_USD,
             last_yield_accrual_epoch: None,
         }
+    }
+}
+
+impl Balances {
+    pub fn validate_financial_state(&self) -> Result<(), String> {
+        for (name, value) in [
+            ("hft_cash_usd", self.hft_cash_usd),
+            ("hft_invested_usd", self.hft_invested_usd),
+            ("sweep_cash_usd", self.sweep_cash_usd),
+            ("profit_reserve_usd", self.profit_reserve_usd),
+        ] {
+            if !value.is_finite() || value < 0.0 {
+                return Err(format!("{name} must be finite and nonnegative"));
+            }
+        }
+        for (name, value) in [
+            ("realized_pnl_usd", Some(self.realized_pnl_usd)),
+            ("accrued_yield_usd", Some(self.accrued_yield_usd)),
+            (
+                "last_ratchet_watermark_usd",
+                Some(self.last_ratchet_watermark_usd),
+            ),
+            ("last_yield_accrual_epoch", self.last_yield_accrual_epoch),
+        ] {
+            if value.is_some_and(|value| !value.is_finite()) {
+                return Err(format!("{name} must be finite when present"));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -527,6 +557,8 @@ pub struct PortfolioState {
     pub cross_chain_sensor: CrossChainSensor,
     #[serde(default)]
     pub ws_stream_telemetry: WsStreamTelemetry,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub execution_blocked_reason: Option<String>,
 }
 
 impl Default for PortfolioState {
@@ -547,11 +579,39 @@ impl Default for PortfolioState {
             hft_token_strikes: BTreeMap::new(),
             cross_chain_sensor: CrossChainSensor::default(),
             ws_stream_telemetry: WsStreamTelemetry::default(),
+            execution_blocked_reason: None,
         }
     }
 }
 
 impl PortfolioState {
+    pub fn validate_financial_state(&self) -> Result<(), String> {
+        self.balances.validate_financial_state()?;
+        for (token, position) in &self.hft_positions {
+            position
+                .validate_open_position(token)
+                .map_err(|reason| format!("Position {token}: {reason}"))?;
+        }
+        let unrealized_pnl: f64 = self
+            .hft_positions
+            .values()
+            .map(|p| p.unrealized_pnl_usd)
+            .sum();
+        let b = &self.balances;
+        let equity = b.hft_cash_usd
+            + b.hft_invested_usd
+            + unrealized_pnl
+            + b.sweep_cash_usd
+            + b.profit_reserve_usd;
+        if !unrealized_pnl.is_finite()
+            || !equity.is_finite()
+            || !(b.realized_pnl_usd + unrealized_pnl).is_finite()
+        {
+            return Err("portfolio financial totals overflow".into());
+        }
+        Ok(())
+    }
+
     pub fn refresh_position_marks(&mut self, now_epoch: f64) {
         for (token, pos) in self.hft_positions.iter_mut() {
             if let Err(error) = pos.validate_open_position(token) {
@@ -654,6 +714,8 @@ pub struct PortfolioSummary {
     pub cross_chain_sensor: CrossChainSensor,
     pub ws_stream_telemetry: WsStreamTelemetry,
     pub trade_log: Vec<TradeEvent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_blocked_reason: Option<String>,
 }
 
 fn is_nonempty_json_value(v: &Value) -> bool {
@@ -670,6 +732,16 @@ fn is_nonempty_json_value(v: &Value) -> bool {
 /// Normalizes a raw JSON portfolio snapshot in place, migrating legacy cash fields while
 /// failing closed on retired strategy positions or retired invested capital.
 pub fn normalize_portfolio_value(state: &mut Value) -> Result<(), String> {
+    let mut normalized = state.clone();
+    normalize_portfolio_value_inner(&mut normalized)?;
+    let parsed: PortfolioState = serde_json::from_value(normalized.clone())
+        .map_err(|error| format!("Invalid portfolio schema: {error}"))?;
+    parsed.validate_financial_state()?;
+    *state = normalized;
+    Ok(())
+}
+
+fn normalize_portfolio_value_inner(state: &mut Value) -> Result<(), String> {
     let Some(obj) = state.as_object() else {
         return Err("Portfolio state must be a JSON object".to_string());
     };

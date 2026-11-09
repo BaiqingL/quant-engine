@@ -42,6 +42,24 @@ test('untrusted trade reasons and timestamps remain text in HTML and SVG', () =>
   }
 });
 
+test('portfolio execution block stays visible as text and clears on recovery', () => {
+  const banner = { hidden: true, textContent: '' };
+  globalThis.document = {
+    getElementById(id) { return id === 'execution-status' ? banner : null; },
+    querySelectorAll() { return []; },
+  };
+  try {
+    const reason = 'Invalid cash <img src=x onerror=alert(1)>';
+    applySnapshot({ execution_blocked_reason: reason });
+    assert.equal(banner.hidden, false);
+    assert(banner.textContent.includes(reason));
+    assert(banner.textContent.includes('last valid portfolio'));
+    applySnapshot({});
+    assert.equal(banner.hidden, true);
+    assert.equal(banner.textContent, '');
+  } finally { delete globalThis.document; }
+});
+
 test('scorecard renders live values and clears stale values for older snapshots', () => {
   const ids = ['pf', 'wr', 'payoff', 'wavetp', 'feedrag', 'dd'];
   const elements = new Map(ids.map(id => [`sc-${id}`, { textContent: '' }]));
@@ -124,6 +142,10 @@ test('sensor readiness distinguishes a measured horizon from warmup and stale da
     assert.match(badge.textContent, /SOL \$100.00/);
     applySnapshot({ cross_chain_sensor: { ...sensor, impulse_window_seconds: 3.2, sol_perp_l2_obi: -0.9 } });
     assert.match(badge.textContent, /Veto/);
+    applySnapshot({ cross_chain_sensor: { ...sensor, impulse_window_seconds: 3.2, sol_perp_l2_obi: -0.2 } });
+    assert.match(badge.textContent, /alignment — entries blocked/);
+    applySnapshot({ cross_chain_sensor: { ...sensor, impulse_window_seconds: 3.2, sol_perp_l2_obi: -0.1 } });
+    assert.match(badge.textContent, /SOL \$100.00/);
     applySnapshot({ cross_chain_sensor: { ...sensor, impulse_window_seconds: 3.2, updated_at_epoch: now - 20 } });
     assert.match(badge.textContent, /stale/);
   } finally { delete globalThis.document; }

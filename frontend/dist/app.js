@@ -670,6 +670,12 @@ export function applySnapshot(d) {
     }
     const grossPnl = Number(d.gross_pnl_before_fees_usd ?? (pnl + Number(d.total_fees_paid_usd || 0)));
     setText('kpi-benchmark', `Gross: ${fmtUsd(grossPnl, true)} · Fees: -${fmtUsd(d.total_fees_paid_usd || 0)}`);
+    const executionStatus = document.getElementById('execution-status');
+    if (executionStatus) {
+        const blocked = d.execution_blocked_reason;
+        executionStatus.hidden = !blocked;
+        executionStatus.textContent = blocked ? `Trading blocked — ${blocked}. Showing the last valid portfolio.` : '';
+    }
     const hfts = d.hft_positions || [];
     const sensor = d.cross_chain_sensor || {};
     const solImp = Number(sensor.sol_perp_3s_impulse_pct || 0);
@@ -690,6 +696,10 @@ export function applySnapshot(d) {
         else if (solImp <= -0.6 || solObi < -0.45) {
             regBadge.textContent = `SOL Veto (${solImp.toFixed(2)}% · OBI ${solObi.toFixed(2)})`;
             regBadge.className = 'badge badge-red';
+        }
+        else if (solImp <= -0.35 || solObi < -0.10) {
+            regBadge.textContent = `SOL alignment — entries blocked (${solImp.toFixed(2)}% · OBI ${solObi.toFixed(2)})`;
+            regBadge.className = 'badge badge-blue';
         }
         else {
             regBadge.textContent = `SOL $${solMid > 0 ? solMid.toFixed(2) : '—'} · OBI ${solObi >= 0 ? '+' : ''}${solObi.toFixed(2)}`;

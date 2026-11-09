@@ -197,6 +197,7 @@ export interface QuantScorecard {
 }
 
 export interface PortfolioSummary {
+  execution_blocked_reason?: string | null;
   quant_scorecard: QuantScorecard;
   version: string;
   architecture: string;

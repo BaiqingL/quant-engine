@@ -230,6 +230,7 @@ impl Default for TelegramNotifier {
 
 pub struct HftExecutionEngine {
     publication_lock: Mutex<()>,
+    last_valid_state: RwLock<PortfolioState>,
     pub state_path: PathBuf,
     pub equity_history_path: PathBuf,
     pub shm_state_path: PathBuf,
@@ -275,6 +276,7 @@ impl HftExecutionEngine {
 
         let engine = Self {
             publication_lock: Mutex::new(()),
+            last_valid_state: RwLock::new(state.clone()),
             state_path,
             equity_history_path,
             shm_state_path,
@@ -526,12 +528,11 @@ impl HftExecutionEngine {
 
         // Begin hot-path in-memory decision timer
         let decision_start = Instant::now();
-        let mut invalid_position = false;
         for (token, position) in state.hft_positions.iter_mut() {
             position.execution_blocked_reason = position.validate_open_position(token).err();
-            invalid_position |= position.execution_blocked_reason.is_some();
         }
-        if invalid_position {
+        state.execution_blocked_reason = state.validate_financial_state().err();
+        if state.execution_blocked_reason.is_some() {
             // Preserve accounting and the last valid durable snapshot. A corrupt
             // basis is not a price signal and must never be clamped into a trade.
             return TickSyncOutcome::default();
@@ -1103,6 +1104,11 @@ impl HftExecutionEngine {
             est_annual_idle_sweep_yield_usd: round2(annual_after),
         };
 
+        state.execution_blocked_reason = state.validate_financial_state().err();
+        if state.execution_blocked_reason.is_some() {
+            return TickSyncOutcome::default();
+        }
+
         // End of in-memory in-memory Rust decision path
         let tick_processing_ns = decision_start.elapsed().as_nanos().max(1) as u64;
         GLOBAL_TICK_TELEMETRY.record_tick_processing_ns(tick_processing_ns);
@@ -1148,6 +1154,9 @@ impl HftExecutionEngine {
     fn maybe_record_equity_point(&self, now_epoch: f64) {
         let (equity, net_pnl) = {
             let st = self.state.read().expect("state lock poisoned");
+            if st.validate_financial_state().is_err() {
+                return;
+            }
             let upnl: f64 = round2(
                 st.hft_positions
                     .values()
@@ -1201,15 +1210,22 @@ impl HftExecutionEngine {
             .publication_lock
             .lock()
             .expect("publication lock poisoned");
-        let raw = {
+        let (raw, published_state) = {
             let mut st = self.state.write().expect("state lock poisoned");
+            st.execution_blocked_reason = st.validate_financial_state().err();
+            if let Some(reason) = &st.execution_blocked_reason {
+                return Err(format!("Portfolio publication blocked: {reason}"));
+            }
             st.ws_stream_telemetry.last_tick_processing_ns =
                 Some(GLOBAL_TICK_TELEMETRY.last_tick_processing_ns());
             st.ws_stream_telemetry.ema_tick_processing_ns =
                 Some(GLOBAL_TICK_TELEMETRY.ema_tick_processing_ns());
             st.ws_stream_telemetry.io_uring_flush_ns =
                 Some(GLOBAL_TICK_TELEMETRY.io_uring_flush_ns());
-            serde_json::to_vec(&*st).map_err(|e| e.to_string())?
+            (
+                serde_json::to_vec(&*st).map_err(|e| e.to_string())?,
+                st.clone(),
+            )
         };
         if let Some(parent) = self.state_path.parent() {
             let _ = std::fs::create_dir_all(parent);
@@ -1219,6 +1235,10 @@ impl HftExecutionEngine {
             &self.shm_state_path,
             &raw,
         )?;
+        *self
+            .last_valid_state
+            .write()
+            .expect("last valid state lock poisoned") = published_state;
         self.state
             .write()
             .expect("state lock poisoned")
@@ -1229,6 +1249,31 @@ impl HftExecutionEngine {
 
     pub fn get_portfolio_summary(&self) -> PortfolioSummary {
         let mut st = self.state.read().expect("state lock poisoned").clone();
+        if let Err(reason) = st.validate_financial_state() {
+            let invalid_positions: HashMap<_, _> = st
+                .hft_positions
+                .iter()
+                .filter_map(|(token, position)| {
+                    position
+                        .validate_open_position(token)
+                        .err()
+                        .map(|reason| (token.clone(), reason))
+                })
+                .collect();
+            st = self
+                .last_valid_state
+                .read()
+                .expect("last valid state lock poisoned")
+                .clone();
+            st.execution_blocked_reason = Some(reason);
+            for (token, reason) in invalid_positions {
+                if let Some(position) = st.hft_positions.get_mut(&token) {
+                    position.execution_blocked_reason = Some(reason);
+                }
+            }
+        } else {
+            st.execution_blocked_reason = None;
+        }
         let hist = self
             .equity_history
             .read()
@@ -1483,6 +1528,7 @@ fn build_portfolio_summary(
         cross_chain_sensor: state.cross_chain_sensor.clone(),
         ws_stream_telemetry: telemetry,
         trade_log: state.trade_log.clone(),
+        execution_blocked_reason: state.execution_blocked_reason.clone(),
     }
 }
 
@@ -1532,7 +1578,7 @@ fn compute_all_pod_metrics(
         winning_positions: hft_wins,
         losing_positions: hft_losses,
         win_rate_pct: hft_win_rate,
-        roi_pct: round2(100.0 * hft_net / DEFAULT_INITIAL_CAPITAL_USD),
+        roi_pct: round2(hft_net / DEFAULT_INITIAL_CAPITAL_USD * 100.0),
     });
 
     // Pod 2: CASH_SWEEP_OVERLAY
@@ -2493,6 +2539,157 @@ mod tests {
         assert_eq!(loaded.balances.hft_cash_usd, 9899.50);
         assert_eq!(loaded.trade_log.len(), 1);
         assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn summary_rounding_does_not_overflow_large_finite_balances() {
+        let (engine, dir) = execution_test_engine("finite-large-summary");
+        engine.state.write().unwrap().balances.hft_cash_usd = 1e307;
+        assert!(engine
+            .state
+            .read()
+            .unwrap()
+            .validate_financial_state()
+            .is_ok());
+        let summary = engine.get_portfolio_summary();
+        assert_eq!(summary.total_equity_usd, 1e307);
+        assert!(summary.net_pnl_usd.is_finite());
+        assert!(summary
+            .strategy_pods
+            .iter()
+            .all(|pod| pod.current_equity_usd.is_finite() && pod.roi_pct.is_finite()));
+        assert!(summary.execution_blocked_reason.is_none());
+        assert!(serde_json::to_value(summary).unwrap()["total_equity_usd"].is_number());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn invalid_balances_cannot_trade_publish_or_replace_known_good_summary() {
+        let (engine, dir) = execution_test_engine("invalid-financial-balances");
+        let now = 1_760_000_000.0;
+        {
+            let mut state = engine.state.write().unwrap();
+            state.balances.hft_cash_usd = 9374.25;
+            state.balances.realized_pnl_usd = -625.75;
+        }
+        engine.sync_portfolio_on_tick(now);
+        let good = engine.state.read().unwrap().clone();
+        let summary_before = engine.get_portfolio_summary();
+        let disk_before = std::fs::read(&engine.state_path).unwrap();
+        let mirror_before = std::fs::read(&engine.shm_state_path).unwrap();
+        let history_before = engine.equity_history.read().unwrap().clone();
+        for (field, value) in [
+            ("hft_cash_usd", f64::NAN),
+            ("hft_cash_usd", -0.01),
+            ("hft_invested_usd", f64::INFINITY),
+            ("hft_invested_usd", -0.01),
+            ("sweep_cash_usd", f64::NEG_INFINITY),
+            ("sweep_cash_usd", -0.01),
+            ("profit_reserve_usd", -0.01),
+            ("realized_pnl_usd", f64::NAN),
+            ("accrued_yield_usd", f64::INFINITY),
+            ("last_ratchet_watermark_usd", f64::NAN),
+            ("last_yield_accrual_epoch", f64::INFINITY),
+            ("overflow", f64::MAX),
+        ] {
+            {
+                let mut state = engine.state.write().unwrap();
+                *state = good.clone();
+                let b = &mut state.balances;
+                match field {
+                    "hft_cash_usd" => b.hft_cash_usd = value,
+                    "hft_invested_usd" => b.hft_invested_usd = value,
+                    "sweep_cash_usd" => b.sweep_cash_usd = value,
+                    "profit_reserve_usd" => b.profit_reserve_usd = value,
+                    "realized_pnl_usd" => b.realized_pnl_usd = value,
+                    "accrued_yield_usd" => b.accrued_yield_usd = value,
+                    "last_ratchet_watermark_usd" => b.last_ratchet_watermark_usd = value,
+                    "last_yield_accrual_epoch" => b.last_yield_accrual_epoch = Some(value),
+                    "overflow" => {
+                        b.hft_cash_usd = value;
+                        b.hft_invested_usd = value;
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            // Publication has its own guard, even when no tick ran first.
+            assert!(engine.save_state().unwrap_err().contains(field));
+            let outcome = engine.sync_portfolio_on_tick(now + 1.0);
+            assert!(outcome.opened.is_empty() && outcome.closed_or_trimmed.is_empty());
+            assert_eq!(std::fs::read(&engine.state_path).unwrap(), disk_before);
+            assert_eq!(
+                std::fs::read(&engine.shm_state_path).unwrap(),
+                mirror_before
+            );
+            assert_eq!(*engine.equity_history.read().unwrap(), history_before);
+            assert_eq!(engine.state.read().unwrap().trade_log, good.trade_log);
+            let summary = engine.get_portfolio_summary();
+            assert_eq!(summary.balances, good.balances);
+            assert_eq!(summary.total_equity_usd, summary_before.total_equity_usd);
+            assert!(summary
+                .execution_blocked_reason
+                .as_deref()
+                .unwrap()
+                .contains(field));
+            assert!(serde_json::to_value(summary).unwrap()["balances"]["hft_cash_usd"].is_number());
+        }
+        // A disk outage cannot make the fallback invent the default $10,000.
+        std::fs::remove_file(&engine.state_path).unwrap();
+        assert_eq!(
+            engine.get_portfolio_summary().balances.hft_cash_usd,
+            9374.25
+        );
+        *engine.state.write().unwrap() = good;
+        engine.sync_portfolio_on_tick(now + 1.0);
+        let summary = engine.get_portfolio_summary();
+        assert!(summary.execution_blocked_reason.is_none());
+        assert_eq!(summary.balances.realized_pnl_usd, -625.75);
+        assert!(engine
+            .state
+            .read()
+            .unwrap()
+            .execution_blocked_reason
+            .is_none());
+        assert!(std::fs::read_to_string(&engine.state_path)
+            .unwrap()
+            .contains("-625.75"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn startup_rejects_negative_financial_balances_without_rewriting_ledger() {
+        let (engine, dir) = execution_test_engine("negative-startup-balances");
+        let original = serde_json::to_value(&*engine.state.read().unwrap()).unwrap();
+        drop(engine);
+        let path = dir.join("state.json");
+        for field in [
+            "hft_cash_usd",
+            "hft_invested_usd",
+            "sweep_cash_usd",
+            "profit_reserve_usd",
+        ] {
+            let mut value = original.clone();
+            value["balances"][field] = serde_json::json!(-0.01);
+            let bytes = serde_json::to_vec(&value).unwrap();
+            std::fs::write(&path, &bytes).unwrap();
+            assert!(
+                std::panic::catch_unwind(|| HftExecutionEngine::load_or_init_state(&path)).is_err()
+            );
+            assert_eq!(std::fs::read(&path).unwrap(), bytes);
+            let before = value.clone();
+            assert!(crate::schema::normalize_portfolio_value(&mut value).is_err());
+            assert_eq!(value, before);
+        }
+        let mut value = original;
+        value["balances"]["realized_pnl_usd"] = serde_json::json!(-123.45);
+        std::fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+        assert_eq!(
+            HftExecutionEngine::load_or_init_state(&path)
+                .balances
+                .realized_pnl_usd,
+            -123.45
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 
