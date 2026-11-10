@@ -775,3 +775,74 @@ its held positions and controls with the same delayed execution policy.
 python3 -m unittest discover -s research/event_momentum/tests -v
 python3 -m research.event_momentum.replay /path/to/frozen-native-input-capture.jsonl
 ```
+
+## Existing Hyperliquid order-book research
+
+`research.hl_book.recorder` optionally journals the SOL L2 mirror already
+written by the streamer at `/dev/shm/q5_live_l2_books.json`. It reads a local
+file and creates a new private output file. It opens no network connection and
+sends no orders. Neither service starts this recorder automatically. Collection
+is bounded to one hour and 64MiB, with a reserved final integrity record. Decimal
+prices/sizes, aggregate order counts, source timestamps, local mirror timestamps
+and collector clocks are retained. Repeated books reference their original hash;
+gaps, stale data, clock regressions and invalid input remain visible. Polling an
+overwritten mirror cannot recover every publisher update.
+Recorder v2 tracks collector clocks even when a read fails, keeps malformed
+deeply nested input as a sanitized error observation, and distinguishes written
+polls from an attempted final poll rejected by the output-size limit. The
+original v1 capture remains unchanged and is supported by the offline reader.
+
+```sh
+python3 -m research.hl_book.recorder --output /path/to/new-book-capture.jsonl \
+  --duration-seconds 3600 --poll-seconds 0.25
+python3 -m research.hl_book.analyzer /path/to/completed-book-capture.jsonl \
+  --output /path/to/new-quote-report.json
+python3 -m unittest discover -s research/hl_book/tests -v
+```
+
+The offline analyzer checks an immutable regular file, record sequence, raw book
+hashes and final integrity/counter record. An unfinished frozen prefix requires
+`--allow-incomplete`; a corrupt final record is never treated as a valid prefix.
+Inputs, run length and analysis work are bounded. The report identifies its
+input, method and source hashes, and never overwrites an earlier result.
+
+The first exploratory method uses a 60-second common clock, holding horizons of
+1/5/30/60 seconds, the signs of top-level and five-level quantity imbalance, and
+always-long/always-short baselines. Every case is retained. Entry and exit quote
+comparisons each wait an assumed one-second outbound delay; timestamps remain
+causal and the first invalid endpoint cannot be replaced by a later favorable
+quote. Failed/invalid polls between a grid time and its first distinct decision
+book invalidate that decision; good duplicate polls are not new decisions. This
+conservative eligibility interpretation was documented separately before return
+inspection. Missing coverage, insufficient displayed depth and unknown funding
+across an hourly boundary remain excluded with explicit counts. Reported means
+condition on labeled windows, so these exclusions cannot be treated as zero
+losses. Shared observations and overlapping horizons are dependent.
+
+In the first frozen 10:47–11:00 UTC prefix on November 10, all eight imbalance
+scenario/horizon means were negative after modeled taker fees. The 1-second
+means were -9.44bps and -9.00bps; the 60-second means were -13.87bps and -13.14bps
+for top-level and five-level imbalance respectively. Each case had only 6–12
+labeled windows from 14 scheduled decisions. These small, conditional quote
+comparisons provide no reason to activate either signal or tune a winning
+horizon on the same data. They are not executed trades or portfolio P&L.
+
+The proposed whale strategy first needs an economic test. A large aggregated
+price level does not identify one trader, a pending private order or our queue
+position. At a one-tick spread, improving the best bid by one tick reaches the
+ask; a passive order cannot acquire that price without crossing. A deeper wall
+can still leave better-priced orders ahead. Hyperliquid documents
+[price-time priority](https://hyperliquid.gitbook.io/hyperliquid-docs/hypercore/order-book)
+and asset-dependent [tick/lot constraints](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/tick-and-lot-size).
+
+The [ordinary perpetual base fee schedule](https://hyperliquid.gitbook.io/hyperliquid-docs/trading/fees)
+lists 4.5bps taker and 1.5bps maker per fill. A taker round trip therefore starts
+with approximately 9bps in fees before spread, movement during execution and
+funding. No account discounts or rebates are assumed. Costs need subcent
+precision here; the Solana CPMM/Jito model and its cent rounding do not apply.
+[Gould and Bonart](https://arxiv.org/abs/1512.03492) motivate testing queue
+imbalance as a next-price-move predictor in their Nasdaq sample; they do not
+establish profitable SOL trades. Passive fill probabilities and adverse
+selection require richer order-event data and a separately validated execution
+model. A quote-price benchmark must not label book touches or disappearing
+liquidity as fills.
