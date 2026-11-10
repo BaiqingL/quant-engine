@@ -1,0 +1,117 @@
+{
+  "schema": "kraken-btcusd-source-research-summary-v1",
+  "reviewed_at_utc": "2026-11-10T15:25:12.594794+00:00",
+  "scope": "One independent-venue anonymous source-feasibility probe and offline engineering review; no new strategy returns.",
+  "market": "Kraken BTC/USD spot",
+  "cash": "USD",
+  "source_access_observed": true,
+  "source_admission_passed": false,
+  "capture": {
+    "path": "/home/seed/.codex/visualizations/2026/11/08/01a1bc70-6841-7ad3-8e86-a336e606f882/defi-kraken-btcusd-feasibility-capture-v2-20261110/manifest.json",
+    "sha256": "71d2ac8d3e8e168990c87d89a247b72267e01b02529b9f1f0cfd30e07587c5ae",
+    "status": "failed",
+    "stop_reason": "websocket_capture_deadline",
+    "duration_seconds": 35.199231164,
+    "attempts": 1,
+    "retries": 0,
+    "retained_messages": 3432,
+    "retained_payload_bytes": 1248220,
+    "possibly_unrecorded_dequeued_message": true,
+    "close_code": 1006,
+    "underlying_close_cause_established": false
+  },
+  "capture_plan": {
+    "path": "research/kraken_source/capture_plan_v2.json",
+    "sha256": "19289e2fe379f22765dd7e13dfc83c4f98082000321b0662726f2dc4d15a9006",
+    "superseded_v1_preserved": true
+  },
+  "launch_freeze": {
+    "path": "/home/seed/.codex/visualizations/2026/11/08/01a1bc70-6841-7ad3-8e86-a336e606f882/defi-kraken-btcusd-launch-freeze-v2-20261110/freeze.json",
+    "sha256": "d56c7e730cc4fa78c462afb740b44c64190f633f1573051d239a6170a1180137"
+  },
+  "independent_prelaunch_review": {
+    "path": "/home/seed/.codex/visualizations/2026/11/08/01a1bc70-6841-7ad3-8e86-a336e606f882/kraken_capture_independent_review_receipt_20261110.json",
+    "sha256": "b6cdefc51d7b59c2f51a6f38c0a1a6b360c6d349927351746d310eef7c89d516"
+  },
+  "offline_validator_freeze": {
+    "path": "/home/seed/.codex/visualizations/2026/11/08/01a1bc70-6841-7ad3-8e86-a336e606f882/defi-kraken-btcusd-validator-freeze-20261110/freeze.json",
+    "sha256": "ef2ec2230883c051a8d299d21fcc74e003c54dbb8bce8001b9897342fc10aa3b"
+  },
+  "formal_offline_audit": {
+    "path": "/home/seed/.codex/visualizations/2026/11/08/01a1bc70-6841-7ad3-8e86-a336e606f882/defi-kraken-btcusd-offline-audit-20261110.json",
+    "sha256": "972795f17bcd3886d6eca39634ec81f2790004ef16a46fb8910336d50baed4f9",
+    "status": "failed",
+    "reason": "capture_not_complete"
+  },
+  "independent_offline_review": {
+    "path": "/home/seed/.codex/visualizations/2026/11/08/01a1bc70-6841-7ad3-8e86-a336e606f882/kraken_failed_capture_independent_offline_review_receipt_20261110.json",
+    "sha256": "fd258d592405e565ec0cce1121e7f4d7145a1883ca1a7356bf7fe410e8f95083"
+  },
+  "retained_prefix_audit": {
+    "path": "/home/seed/.codex/visualizations/2026/11/08/01a1bc70-6841-7ad3-8e86-a336e606f882/kraken_independent_retained_prefix_facts_20261110.json",
+    "sha256": "1ba655646e589b60376baaf813de13ce369d5fa3c25be384386d4d01284e2e5e",
+    "overrides_capture_failure": false,
+    "bounded_facts": {
+      "applicable_fee_established": false,
+      "book_checksum_failures": 0,
+      "book_checksums_verified": 3355,
+      "http_200_requests": 4,
+      "live_trade_rows": 122,
+      "messages_retained": 3432,
+      "metadata_increment_and_minimum_agreement": true,
+      "required_daily_intervals_present_and_active": 200,
+      "required_recent_hourly_intervals_present_and_active": 48,
+      "rest_fee_schedules_empty": true,
+      "snapshot_trade_rows": 50,
+      "unique_trade_ids": 172,
+      "websocket_payload_bytes": 1248220
+    }
+  },
+  "tests": {
+    "passed": true,
+    "total": 38,
+    "capture": 23,
+    "validator": 15,
+    "log": {
+      "path": "/home/seed/.codex/visualizations/2026/11/08/01a1bc70-6841-7ad3-8e86-a336e606f882/defi-kraken-source-final-tests-20261110.txt",
+      "sha256": "f4d0a66f6e20bf849220429cb1ba86375776c504caf1469f6760f66266677213"
+    }
+  },
+  "source_sha256": {
+    "research/kraken_source/capture.py": "8dea362d4cd140a71b9ff6bdb811edb45d60221fbdd6d54d1590c1ee054e5749",
+    "research/kraken_source/capture_plan.json": "5c3ba1df4c48e7a380c95a4f0a6ed010683b618f600cce05bb91164d9e382a7d",
+    "research/kraken_source/capture_plan_v2.json": "19289e2fe379f22765dd7e13dfc83c4f98082000321b0662726f2dc4d15a9006",
+    "research/kraken_source/next_experiment_proposal.json": "a9811054edd728da531c2343475e1cd16319c890f345c915b99c43cfde8447a1",
+    "research/kraken_source/requirements.txt": "30c6b2c8974c57696c3c6120fd2e51a56f7f3163e0931701adc31db739baf59b",
+    "research/kraken_source/tests/fixtures/kraken_book_crc_reference.json": "f0ee123754ef7aad618c67f60ab37ab6da7d8dc83ab8ae64f377e30b573ff21e",
+    "research/kraken_source/tests/test_capture.py": "36fd9f489376c6997df3b0523c33fed4058c755185a01b383c170e8ed46165cc",
+    "research/kraken_source/tests/test_validate.py": "2cfd2378cefa08f9d33bee446c63b8763fcb4362062082fc53b08b56b1905442",
+    "research/kraken_source/validate.py": "e18c7d0d3f63bbef88ec7dcf2d04b00e5e7bfa89a3ac6fd1d29a48bf29f2e3c6"
+  },
+  "bugs_fixed_before_probe": [
+    "Malformed Content-Length fails after preserving the bounded HTTP body.",
+    "Partial response bytes from IncompleteRead are retained within the byte limit.",
+    "Retained WebSocket records must cover all stored bytes exactly.",
+    "An emergency interrupt can never become successful completion merely because retained records are internally consistent."
+  ],
+  "remaining_lifecycle_issue": "The normal receive cutoff and emergency alarm coincide. A future separately reviewed collector needs a distinct planned stop and emergency reserve, supported connection lifecycle, and explicit close diagnostics. The completed v2 capture stays failed and frozen.",
+  "next_experiment": {
+    "proposal": "research/kraken_source/next_experiment_proposal.json",
+    "sha256": "a9811054edd728da531c2343475e1cd16319c890f345c915b99c43cfde8447a1",
+    "status": "unregistered and inactive; conditional on source admission",
+    "fixed_public_fee_assumption_percent": "0.80",
+    "actual_account_fee_verified": false,
+    "historical_binance_profit_transferred": false
+  },
+  "primary_sources": [
+    "https://support.kraken.com/articles/cross-platform-fee-tier-changes",
+    "https://docs.kraken.com/api-reference/market-data/get-ohlc-data",
+    "https://docs.kraken.com/exchange/guides/websockets/book-checksum-v2",
+    "https://dirkgerritsen.nl/uploads/gerritsen_et_al_2020_bitcoin_trading_rules.pdf"
+  ],
+  "new_market_data_observed": true,
+  "strategy_or_returns_evaluated": false,
+  "production_changed": false,
+  "accounts_or_orders_created": false,
+  "goal_completed": false
+}

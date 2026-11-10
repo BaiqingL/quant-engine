@@ -1,0 +1,68 @@
+{
+  "additional_sources": [
+    {
+      "basis": "Official documentation read this turn; Tier 1 fees verified without a market request.",
+      "url": "https://support.kraken.com/articles/cross-platform-fee-tier-changes"
+    },
+    {
+      "basis": "Constraint documented in retained source-feasibility artifact.",
+      "url": "https://docs.kraken.com/api-reference/market-data/get-ohlc-data"
+    },
+    {
+      "basis": "Retained SOL weekly, HL follow-up and conditional carry findings.",
+      "path": "/home/seed/defi-copy-trader/README.md"
+    }
+  ],
+  "fixed_design": [
+    "First use the proposed bounded source-admission probe or its already retained result; never repeat a completed capture. Freeze the separate study and source/clock implementation before prospective inputs. Preserve the Binance evidence and existing harness identities.",
+    "One BTC/USD rule: 200 completed UTC native daily closes, strict 200*latest > sum, equality cash; 10,000 USD initial cash, no leverage/shorts, zero cash interest, state changes only, retained units. Require every exact prior daily identity, coherent finite OHLC, positive daily activity and exclusion of the uncommitted current candle. No buffers, stops, alternate assets or parameter search.",
+    "Source cutoff 00:00; first successful explicit decision tick before 00:01 after all closes arrive. Persist the decision before execution. Arm in [00:59,01:00); consume the irrevocable first LIVE trade candidate in [01:00,01:01), irrespective of target. Separate snapshots from updates and exchange/receipt/decision/append clocks. No backdating after outages.",
+    "Six funded proxy ledgers: SMA200/buy-and-hold/cash \u00d7 base/stress. Freeze 80bps commission each fill plus 5/25bps adverse prices respectively. Controls use identical clocks and costs. Separately audit checksum-validated book, BBO freshness, displayed size and current quantity constraints at every possible execution. Do not replace the proxy with a favorable later quote or claim guaranteed fills. Any executable quote/lot/fee model needs its own prior specification.",
+    "Start on the first future UTC day after admission/freeze. Observe exactly 90 calendar days, with a fixed day-30 operational report and final-day 23:00 terminal window. Report all fees, turnover, funded P&L, daily sampled drawdown, calendar returns, concentration, gaps and unresolved inventory; independently reconcile all six cases. No outcome-dependent restart or extension until profitable.",
+    "This is principally an operational/cost pilot. Slow turnover may produce few or no transitions; that is limited evidence, not permission to manufacture trades. Public observation and hypothetical accounting only: no accounts, funds, orders or production activation."
+  ],
+  "fundamental_limit": "The remaining bottleneck is timely admitted data and plausible execution under much higher costs, not more replay features. If those cannot be established, further strategy infrastructure is unhelpful. If the intended use requires reliably small losses or steady income, the observed 32\u201367% drawdowns already conflict with that use; infrastructure cannot remove that risk. No drawdown stop or new risk acceptance limit is invented here.",
+  "primary_research": [
+    {
+      "finding": "Gerritsen et al. (2020), Table 1/Appendix A: MA1\u2013200 is a documented conventional rule. Long-only daily Sharpe 0.066 versus buy-and-hold 0.056 had difference p=0.31; transaction costs were omitted. This supports testing, not net-alpha confirmation or switching to their better-performing rules.",
+      "url": "https://dirkgerritsen.nl/uploads/gerritsen_et_al_2020_bitcoin_trading_rules.pdf"
+    },
+    {
+      "finding": "Han, Kang and Ryu emphasize transaction costs, compounded wealth and interim valuation; significant mean returns need not imply profit. They acknowledge look-ahead bias from choosing horizons. Their results do not validate SMA200, Kraken costs or future profitability.",
+      "url": "https://acfr.aut.ac.nz/__data/assets/pdf_file/0009/918729/Time_Series_and_Cross_Sectional_Momentum_in_the_Cryptocurrency_Market_with_IA.pdf"
+    }
+  ],
+  "recommendation": "Advance the unchanged SMA200 hypothesis to ONE separately registered Kraken BTC/USD forward paper pilot, conditional on source admission. Do not transfer Binance profitability, lower fees, search parameters or build broader trading infrastructure first.",
+  "rejection_and_advancement": [
+    "Fail source admission for access denial, unresolved candle closure/required identities, wrong market identity, or failed declared book/trade integrity checks. An inconclusive probe is not success; do not bypass a denied route.",
+    "Missing necessary decisions/executions or unresolved terminal state prevent a complete validated model result. Preserve unknown inventory/equity. Missing or insufficient contemporaneous book evidence separately prevents an execution-feasibility claim, even if a proxy P&L is calculable.",
+    "At the fixed endpoint, net SMA200 P&L <=0 in either registered cost scenario fails advancement under the proposed positive-profit screen. Few/no trades cannot establish repeated economic performance. Do not extend the same experiment until a win appears.",
+    "Positive results in both scenarios plus complete evidence justify only another preregistered research decision. They do not establish alpha, complete the profit goal or authorize trading. Report benchmark opportunity cost and drawdown without adding an unregistered requirement to beat buy-and-hold, profit every year or achieve a chosen p-value."
+  ],
+  "retained_artifacts": [
+    {
+      "path": "/home/seed/.codex/visualizations/2026/11/08/01a1bc70-6841-7ad3-8e86-a336e606f882/defi-btc-independent-venue-source-feasibility-funding-agent-20261110.json",
+      "sha256": "d8ae97a97661a95f26215c752d32fee7de992b63dd9e9896dd84a2044bf6d7ee"
+    },
+    {
+      "path": "/home/seed/.codex/visualizations/2026/11/08/01a1bc70-6841-7ad3-8e86-a336e606f882/defi-btc-sma200-amended-results-20261110.json",
+      "sha256": "288cc07a88f06d10e12177bcce5ba4da4bd50fa7c95d89ad147994e00ee87717"
+    },
+    {
+      "path": "/home/seed/.codex/visualizations/2026/11/08/01a1bc70-6841-7ad3-8e86-a336e606f882/defi-btc-sma200-economic-review-and-paper-recommendation-20261110.json",
+      "sha256": "5ed16f59fa176b807069a45d88548816603969684000ea80be549e1611ce7e12"
+    }
+  ],
+  "retained_evidence": [
+    "The BTC screen passed: January 2022\u2013October 2026 net return +226.26% base/+204.81% stress, against buy-and-hold +65.71%/+65.05%, under Binance BTCUSDT assumptions. There were 34 fills/17 round trips, only six profitable, and 52.52% exposure. Low turnover is a reason to investigate higher-cost feasibility; it is not evidence that Kraken will be profitable.",
+    "Risk and concentration remain substantial: later sampled drawdown 32.07%/33.42%; 2025 loss 13.44%/16.33%; development drawdown 65.89%/67.10%. Development substantially trailed buy-and-hold, and a few trends dominate gains. Known-survivor and after-prior-failures selection remain limitations.",
+    "Keep earlier failures rejected: SOL weekly later history lost 58.63%/64.89%; completed HL momentum cohorts remained negative even gross; October SOL carry failed its optimistic conditional net bound. These do not logically disprove slow BTC trend, but do not justify tuning those samples."
+  ],
+  "schema": "btc-kraken-next-experiment-decision-memo-v1",
+  "status": "Read-only recommendation. No registration, market request, strategy evaluation or activation.",
+  "venue_and_cost": [
+    "Kraken\u2019s official page, updated October 30, 2026, confirms Tier 1 spot taker 0.80%. Freeze that public assumption without unverified discounts: eight times the historical 10bps commission. Entry plus exit commission is approximately 1.6% before spread/adverse execution. No historical portfolio has been repriced here.",
+    "BTC/USD changes venue, quote asset, liquidity, constraints and data semantics. Kraken\u2019s 720-row OHLC limit supports a possible 200-day native-daily warmup, not 200 historical closing-hour activity checks. Register that different quality gate explicitly. The retained feasibility document does not verify host access, midnight timeliness, account fees or trading eligibility; a short successful probe would establish only limited source feasibility."
+  ],
+  "work_performed": "Read retained evidence and primary papers; verified public fee documentation; wrote this memo. No market data, backtest/capture rerun, new strategy returns, code edits, parameter tuning or orders."
+}

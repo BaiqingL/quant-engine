@@ -1,0 +1,125 @@
+{
+  "cash": "USD",
+  "checks_deferred_until_offline_after_network_is_closed": [
+    "Verify all capture files, hashes, offsets, clocks, exact URLs and raw messages independently.",
+    "Validate native OHLC row shape, finite positive prices, grid/order/duplicates and complete 200-day daily coverage before the fixed boundary; exclude uncommitted rows. Check recent hourly coverage only.",
+    "Cross-check public REST and WebSocket instrument identities, current status, increments and minimums; preserve any metadata or fee conflict.",
+    "Reconstruct depth-10 book with exact decimal lexemes and verify official CRC32 for snapshot and every update. Check distinct live updates, trade identifiers, snapshots, timestamps and observed activity.",
+    "No further network request, reconnection, substitute source or expanded history is authorized by an offline failure. Report failures/inconclusive evidence without adaptive fetching."
+  ],
+  "clock_semantics": "Local wall and monotonic timestamps surround request and application recv/dequeue operations. Source exchange times, local dequeue times and durable evidence writes are distinct; precise physical socket receipt is not attested.",
+  "dependency": {
+    "origin": "https://pypi.org/project/websockets/17.4/",
+    "python_minimum": "3.11",
+    "review_environment": "/tmp/defi-kraken-probe-py313-20261110/bin/python",
+    "websockets": "17.4"
+  },
+  "global": {
+    "accounts_orders_payments_or_deployment": false,
+    "alternate_hosts_routes_or_venues": false,
+    "ambient_proxies": false,
+    "auth_credentials_cookies": false,
+    "final_evidence_persistence_after_deadline": true,
+    "header_framing_and_library_receive_buffers": "Additional to application payload limits; no claim of exact TLS wire-byte accounting.",
+    "network_and_processing_absolute_seconds": 120,
+    "private_endpoints": false,
+    "reconnections": 0,
+    "redirects": 0,
+    "retries": 0
+  },
+  "http": {
+    "error_body_bytes_max": 65536,
+    "exact_urls_in_order": [
+      "https://api.kraken.com/0/public/Time",
+      "https://api.kraken.com/0/public/AssetPairs?pair=XBTUSD",
+      "https://api.kraken.com/0/public/OHLC?pair=XBTUSD&interval=1440&since=1776902400",
+      "https://api.kraken.com/0/public/OHLC?pair=XBTUSD&interval=60&since=1794096000"
+    ],
+    "method": "GET",
+    "per_request_absolute_seconds": 10,
+    "requests_max": 4,
+    "spacing_seconds": 1,
+    "success_body_bytes_max": 524288
+  },
+  "immediate_capture_checks": [
+    "Exact request inventory, status/redirect/URL, declared body length, content encoding and bounded body. Reject malformed Content-Length after retaining bounded body; preserve IncompleteRead partial bytes within the bound.",
+    "Strict JSON object and REST error/result envelope only. Preserve HTTP bodies even on status, deadline, parser or schema failure.",
+    "WebSocket handshake status and bounded raw message capture; strict JSON, allowed channels, expected subscription acknowledgments and BTC/USD data symbols.",
+    "Every retained WebSocket byte must be covered exactly by message offsets, lengths and SHA256 hashes. A partially completed record or interrupted schema check cannot produce transport-complete status.",
+    "Stop at first transport/schema error, denial, redirect, bound exhaustion or deadline. Preserve failure manifest; never retry or substitute a route."
+  ],
+  "pair": "BTC/USD",
+  "primary_docs": [
+    "https://docs.kraken.com/api-reference/market-data/get-ohlc-data",
+    "https://docs.kraken.com/exchange/api-reference/spot-websocket-v2/book",
+    "https://docs.kraken.com/exchange/guides/websockets/book-checksum-v2",
+    "https://docs.kraken.com/exchange/api-reference/spot-websocket-v2/trade",
+    "https://docs.kraken.com/exchange/api-reference/spot-websocket-v2/instrument",
+    "https://www.kraken.com/pro/fees"
+  ],
+  "purpose": "One anonymous independent-venue source-feasibility capture. No strategy, SMA, signal, returns, funded portfolio, account, trading eligibility or profitability evaluation.",
+  "rest_pair_alias": "XBTUSD",
+  "schema": "kraken-btcusd-capture-only-plan-v1",
+  "source_files": {
+    "research/kraken_source/capture.py": "e667af1fdc4f2254782bf036f149bbfd4ce9f24d340167ec467b879d492dd6b7",
+    "research/kraken_source/requirements.txt": "30c6b2c8974c57696c3c6120fd2e51a56f7f3163e0931701adc31db739baf59b",
+    "research/kraken_source/tests/test_capture.py": "bcad9fc1dd5200042de98d8370ceb1fdfa6c1bcf0f358c26c9a3a6626134e5bb"
+  },
+  "status": "prepared_for_root_review_not_executed",
+  "study_limits": [
+    "Kraken BTC/USD is a different venue and USD cash identity from Binance BTCUSDT/USDT. No transfer of the Binance historical result.",
+    "The 720-recent-row hourly limit cannot establish the previous 200-closing-hour activity gate. Any future paper study needs a separately frozen data-quality rule and future start.",
+    "Published base Kraken spot taker 0.80% is a public assumption only. No account fee, pair discount or trading eligibility is established; do not choose favorable conflicting fee evidence."
+  ],
+  "success_definition": "Capture completion means transport_capture_complete_pending_offline_audit only; source_audit_passed remains false. No live-study or trading claim.",
+  "supersedes_proposal_scope": "Earlier documentation artifact d8ae97a97661a95f26215c752d32fee7de992b63dd9e9896dd84a2044bf6d7ee combined capture and acceptance. This exact plan separates immediate transport/schema checks from later offline CRC/OHLC checks.",
+  "utc_boundary": "2026-11-10T00:00:00Z",
+  "utc_boundary_seconds": 1794268800,
+  "venue": "Kraken spot",
+  "websocket": {
+    "application_messages_outbound_max": 3,
+    "capture_seconds_after_handshake": 30,
+    "captured_payload_bytes_max": 8388608,
+    "close_seconds_max": 2,
+    "compression": false,
+    "connections_max": 1,
+    "exact_url": "wss://ws.kraken.com/v2",
+    "handshake_absolute_seconds": 10,
+    "inbound_messages_max": 10000,
+    "keepalive_pings": false,
+    "message_payload_bytes_max": 2097152,
+    "subscriptions_in_order": [
+      {
+        "method": "subscribe",
+        "params": {
+          "channel": "instrument",
+          "snapshot": true
+        },
+        "req_id": 1
+      },
+      {
+        "method": "subscribe",
+        "params": {
+          "channel": "book",
+          "depth": 10,
+          "snapshot": true,
+          "symbol": [
+            "BTC/USD"
+          ]
+        },
+        "req_id": 2
+      },
+      {
+        "method": "subscribe",
+        "params": {
+          "channel": "trade",
+          "snapshot": true,
+          "symbol": [
+            "BTC/USD"
+          ]
+        },
+        "req_id": 3
+      }
+    ]
+  }
+}

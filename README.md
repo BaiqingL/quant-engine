@@ -1318,3 +1318,22 @@ equity must use the first price, not a later conflicting revision. The
 [valuation validation summary](research/btc_paper/valuation_validation_summary.json)
 records this separate milestone. These are engineering checks; no prospective
 profit has been established.
+
+### Independent Kraken source research
+
+The isolated [Kraken research package](research/kraken_source/README.md) examines
+BTC/USD and USD cash. Its single bounded public-data probe reached all four REST
+endpoints but **failed at the WebSocket hard deadline**, leaving a possible
+unrecorded message. The offline validator rejects it; no retry or paper study
+was started. Independent inspection of the retained prefix found 200 required
+daily candles, 48 recent hourly candles and 3,355 matching book checksums. These
+facts do not repair the capture failure or establish execution quality.
+
+The [next-experiment proposal](research/kraken_source/next_experiment_proposal.json)
+keeps the existing SMA200 hypothesis and six control/cost portfolios, with a
+separately registered 90-day paper study and Kraken's published 0.80% base taker
+fee assumption. It is inactive and conditional on source admission. This venue,
+cash asset, fee assumption and native-daily quality rule differ from the Binance
+historical study; its returns cannot be transferred. The research review keeps
+the earlier failures and substantial BTC drawdowns visible. No production
+strategy, funds or orders were changed.
