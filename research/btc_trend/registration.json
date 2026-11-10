@@ -1,0 +1,144 @@
+{
+  "acceptance": {
+    "historical_screen": "Advance the unchanged candidate only if later-period terminal net P&L is strictly positive in BOTH base and stress scenarios, mandatory coverage passes, independent reconciliation passes, and all prescribed results are reported. Report buy-and-hold differences, drawdown, adverse years and concentration; do not invent an additional requirement to beat buy-and-hold or profit every year.",
+    "not_goal_completion": "A positive historical screen does not establish future profitability or complete the user goal. The next step would be separately registered prospective PAPER execution/decision validation and dependence-aware performance analysis. This registration authorizes no production activation or real orders.",
+    "rejection": "If the historical economic gate fails, preserve that failure. Do not search lookbacks, costs, dates, assets or exit parameters on the resulting outcomes."
+  },
+  "accounting": {
+    "buy_fee": "Quantity * buy price * fee.",
+    "buy_price": "Raw hourly open * (1 + slippage).",
+    "buy_quantity": "Cash / [buy price * (1 + fee)].",
+    "cash_interest": "0",
+    "initial_cash_usdt": "10000",
+    "marking": "For a nonterminal hour, equity is cash plus units times that completed hour close. Terminal equity is net cash at 23:00 OPEN. Daily/year boundaries use the last completed close; terminal cash replaces the later close mark. Sampled drawdown provides no intrahour guarantee.",
+    "no_counterfactual_execution_proof": "Hourly opens are trade-price proxies, not observed bid/ask, guaranteed fills, exact historical fees or venue-access evidence.",
+    "precision": "Use at least 40-digit Decimal ledger arithmetic. Preserve unchanged units and every fill/fee. No cent rounding or assumed historical lot filter. Reconcile with independent arithmetic.",
+    "sell_net_proceeds": "Quantity * sell price * (1 - fee).",
+    "sell_price": "Raw hourly open * (1 - slippage).",
+    "terminal": "At each fixed terminal 23:00 UTC hourly OPEN, liquidate any units with the scenario adverse price and sell fee. Never use that bar's later close or allow post-terminal decisions. The final day's 00:00 decision and 01:00 execution remain eligible.",
+    "unit": "USDT, not guaranteedUSD"
+  },
+  "controls": {
+    "buy_hold": "Buy BTC at the period's first 01:00 execution reference with the same fees/slippage; retain units and sell at the identical fixed terminal reference.",
+    "cash": "Same 10,000 USDT, zero interest and identical period.",
+    "labels": "Profit relative to cash is profitable historical exposure under assumptions. Buy-and-hold differences are descriptive unless dependence-aware evidence supports alpha."
+  },
+  "cost_scenarios": [
+    {
+      "fee_bps_each_fill": "10",
+      "name": "base",
+      "slippage_bps_each_fill": "5"
+    },
+    {
+      "fee_bps_each_fill": "10",
+      "name": "stress",
+      "slippage_bps_each_fill": "25"
+    }
+  ],
+  "coverage_preflight_before_any_signals_or_returns": {
+    "identity": "Require unique, strictly increasing hourly open identities within each expected month and the prescribed native timestamp units. Duplicate/conflicting/out-of-range identities or wrong units fail globally. Never silently deduplicate.",
+    "interior_missing_marks": "Other missing/quarantined hourly marks are permitted only with a complete gap inventory. While long, retain units, exposure and occupied capital; equity is unknown and prices are not forward filled. Cash during a gap remains known cash. Mark drawdown as an observed lower bound on full-path loss magnitude. Report all gap times/counts, unknown held-equity hours, and annual/weekly path-completeness flags. An unknown return is not zero.",
+    "invalid_rows": "Require finite positive coherent OHLC, the exact canonical hourly close timestamp, finite nonnegative volumes, and integer nonnegative trade counts. Retain explicit row, time and reason for malformed/noncanonical rows. A row without an unambiguous hour identity fails globally. Otherwise quarantine its hour as missing; do not interpolate or substitute data.",
+    "mandatory": "Before calculating any signal or return, require every one of the 200 daily closing-hour references for every theoretical decision in both periods, every potential 01:00 execution bar regardless of later target, both terminal bars, and all prescribed daily/weekly/yearly reporting marks. Every required price row must be canonical and valid. All potential execution bars and signal closing-hour bars must also have positive volume and a positive integer trade count. Any required-coverage failure vetoes outcome analysis for BOTH periods; do not shorten dates or conditionally omit signals.",
+    "signal_day_reference": "The first 2019-01-01 decision requires closing-hour bars from 2018-06-15 23:00 UTC through 2018-12-31 23:00 UTC. Never use fewer than 200 closes. A daily close is the valid final hourly close, not an assertion that every earlier intraday hour is present.",
+    "transport": "Require every expected monthly archive/checksum, official digest, exact single CSV member and bounded CRC verification. Pin raw manifest and implementation hashes. An incomplete download fails; do not evaluate a selected prefix."
+  },
+  "created_at_utc": "2026-11-10T13:31:34.552356+00:00",
+  "download_limits": {
+    "alternate_hosts_or_routes": 0,
+    "checksum_bytes_each": 1024,
+    "csv_bytes_each": 2097152,
+    "elapsed_seconds": 600,
+    "fresh_exclusive_output_directory": true,
+    "no_price_aggregation_during_transport_validation": true,
+    "official_checksums_and_single_member_CRC_required": true,
+    "partial_runs_and_failures_preserved": true,
+    "redirects": 0,
+    "request_timeout_seconds": 20,
+    "requests": 202,
+    "retries": 0,
+    "total_bytes": 33554432,
+    "zip_bytes_each": 2097152
+  },
+  "freeze_gates": [
+    "Root and independent review of the registration before fetching prices.",
+    "Synthetic implementation tests and a source/test hash freeze before actual prices enter signals or returns.",
+    "Transport, schema and coverage validation with no signal or performance outputs first.",
+    "Only after those gates, evaluate both periods, both costs and all controls unchanged; independently audit the raw data and ledger."
+  ],
+  "input": {
+    "checksum_suffix": ".CHECKSUM",
+    "end_exclusive_utc": "2026-11-01T00:00:00Z",
+    "expected_month_count": 101,
+    "first_month": "2018-06",
+    "interval": "1h",
+    "last_month": "2026-10",
+    "native_timestamp_unit_before_2025": "milliseconds",
+    "native_timestamp_unit_from_2025": "microseconds",
+    "schema": "btcusdt-sma200-hourly-archives-v1",
+    "start_inclusive_utc": "2018-06-01T00:00:00Z",
+    "url_template": "https://data.binance.vision/data/spot/monthly/klines/BTCUSDT/1h/BTCUSDT-1h-{YYYY-MM}.zip"
+  },
+  "partition_semantics": "Each of the two preregistered periods has a separate 10,000 USDT ledger starting flat. Earlier bars provide warmup only. Fit no parameters to either period and report all scenarios. The later period is retrospective historical validation, not genuinely prospective evidence.",
+  "periods": [
+    {
+      "decision_start_utc": "2019-01-01T00:00:00Z",
+      "end_exclusive_utc": "2022-01-01T00:00:00Z",
+      "first_execution_utc": "2019-01-01T01:00:00Z",
+      "name": "historical_development",
+      "terminal_utc": "2021-12-31T23:00:00Z"
+    },
+    {
+      "decision_start_utc": "2022-01-01T00:00:00Z",
+      "end_exclusive_utc": "2026-11-01T00:00:00Z",
+      "first_execution_utc": "2022-01-01T01:00:00Z",
+      "name": "later_historical_validation",
+      "terminal_utc": "2026-10-31T23:00:00Z"
+    }
+  ],
+  "prior_selection_disclosure": "BTC and SMA200 selected after failed SOL weekly momentum, sampledL2 imbalance/momentum and OctoberSOLcarry. BTC is a known survivor and widely known history is not untouched. No new BTC archive/prices/returns inspected before registration. Prior failures remain recorded.",
+  "purpose": "Test one conventional lower-turnover BTC spot timing hypothesis after rejected SOL studies. A shared momentum mechanism is not itself disqualifying, but no parameter search or reinterpretation of previous failures is allowed. Profitable market exposure and incremental signal alpha are separate claims.",
+  "required_report": [
+    "Hashes of registration, implementation, tests, raw manifest, archives/checksums and timestamp-unit rules.",
+    "Every daily signal, target, action and fill, with cash, units and fees.",
+    "Both periods, both cost scenarios and all three policies (SMA200, buy-and-hold, cash): all 12 cases, without selecting the best.",
+    "Compounded return and net P&L, turnover, round trips, exposure hours, hourly/daily sampled drawdown, every calendar-year subdivision, weekly return intervals and worst complete week.",
+    "Every missing/quarantined hour, unknown held-equity marks, coverage limitation and execution assumption.",
+    "Independent ledger reconciliation and synthetic tests of costs, causality, missing coverage and terminal behavior."
+  ],
+  "revision_of": {
+    "path": "/home/seed/.codex/visualizations/2026/11/08/01a1bc70-6841-7ad3-8e86-a336e606f882/defi-btc-sma200-preregistration-20261110.json",
+    "reason": "Improve readability and make the already approved coverage and clock rules explicit. No dates, numerical parameters, costs, capital, signals, controls, acceptance rule or outcome-selected exceptions change. No BTC price fetch or outcome evaluation has occurred.",
+    "sha256": "bf243416d210b7c73f868c34e61392a9ba3cd4e3827151be9ae98959ecdff1ef"
+  },
+  "schema": "btcusdt-sma200-spot-preregistration-v2",
+  "signal": {
+    "decision_time_utc": "00:00:00",
+    "execution_time": "Use the hourly trade OPEN at d + 1 hour. This models a one-hour delay; the bar open is the first represented trade, not a proven fill exactly at 01:00.",
+    "lookback_days": 200,
+    "reference": "At UTC day boundary d, use the closes of hourly bars opening at d - 1 hour - k*24 hours for k=0,...,199. Include the just-completed daily close. Require all 200 closes; no next-day information.",
+    "target_cash": "Otherwise, including exact equality.",
+    "target_long": "200 * most recent daily close > sum of all 200 daily closes. Compare before dividing to avoid rounding the threshold.",
+    "turnover": "Trade only on cash/long state changes. Retain units on consecutive long targets. No daily rebalancing, shorts, leverage, volatility scaling, stops, profit targets, buffers or alternate lookbacks."
+  },
+  "sources": [
+    {
+      "support": "Documents the conventional MA1-200 rule and long-only Strategy 2; the 200-day SMA includes the current close. Reported daily Sharpe is 0.066 versus 0.056 for buy-and-hold, with difference p=0.31. Transaction costs were not modeled. This supports testing the rule, not a net-alpha claim.",
+      "url": "https://dirkgerritsen.nl/uploads/gerritsen_et_al_2020_bitcoin_trading_rules.pdf"
+    },
+    {
+      "support": "Explains the importance of compounded wealth, trading costs and interim losses. Its horizon selection has look-ahead limitations and does not validate MA200.",
+      "url": "https://acfr.aut.ac.nz/__data/assets/pdf_file/0009/918729/Time_Series_and_Cross_Sectional_Momentum_in_the_Cryptocurrency_Market_with_IA.pdf"
+    },
+    {
+      "support": "Documents official monthly spot archives, checksums and the 2025 timestamp-unit change. File integrity does not prove executable fills.",
+      "url": "https://github.com/binance/binance-public-data"
+    }
+  ],
+  "status": "Frozen before any BTC price-data fetch or outcome calculation. Offline paper research only.",
+  "universe": {
+    "market": "Binance spot",
+    "selection": "One fixed conventional research asset; no cross-sectional rankings, shorts, perpetuals, borrowing or funding.",
+    "symbol": "BTCUSDT"
+  }
+}

@@ -1,0 +1,108 @@
+{
+  "schema": "btc-sma200-original-v2-coverage-summary",
+  "registration_sha256": "dc60a76b5599da9ee4a81134a7ecbd3bd1d41d4dbeafdbff53120e3bcfb818fa",
+  "manifest_sha256": "b0bf4ef64720d462d57cecd6d27f82b03b268d5b59af433d1a97e27100b06aa5",
+  "coverage_report_path": "/home/seed/.codex/visualizations/2026/11/08/01a1bc70-6841-7ad3-8e86-a336e606f882/defi-btc-sma200-coverage-20261110.json",
+  "coverage_report_sha256": "e0d9cac235507cb05db010058ddb364e06ab512a61ce169abe6b9e5b847f0607",
+  "usable_candles": 73703,
+  "source_missing_hours": 87,
+  "quarantined_rows": [
+    {
+      "month": "2018-07",
+      "row_number": 73,
+      "hour_open_epoch": 1530662400,
+      "reason": "noncanonical_close_clock"
+    },
+    {
+      "month": "2019-06",
+      "row_number": 166,
+      "hour_open_epoch": 1559941200,
+      "reason": "noncanonical_close_clock"
+    },
+    {
+      "month": "2020-02",
+      "row_number": 443,
+      "hour_open_epoch": 1582110000,
+      "reason": "noncanonical_close_clock"
+    },
+    {
+      "month": "2020-03",
+      "row_number": 82,
+      "hour_open_epoch": 1583312400,
+      "reason": "noncanonical_close_clock"
+    },
+    {
+      "month": "2020-12",
+      "row_number": 495,
+      "hour_open_epoch": 1608559200,
+      "reason": "noncanonical_close_clock"
+    },
+    {
+      "month": "2021-02",
+      "row_number": 244,
+      "hour_open_epoch": 1613012400,
+      "reason": "noncanonical_close_clock"
+    },
+    {
+      "month": "2021-04",
+      "row_number": 579,
+      "hour_open_epoch": 1619323200,
+      "reason": "noncanonical_close_clock"
+    },
+    {
+      "month": "2021-08",
+      "row_number": 290,
+      "hour_open_epoch": 1628816400,
+      "reason": "noncanonical_close_clock"
+    },
+    {
+      "month": "2021-12",
+      "row_number": 557,
+      "hour_open_epoch": 1640318400,
+      "reason": "noncanonical_close_clock"
+    },
+    {
+      "month": "2023-03",
+      "row_number": 565,
+      "hour_open_epoch": 1679659200,
+      "reason": "noncanonical_close_clock"
+    }
+  ],
+  "coverage": {
+    "passed": false,
+    "periods": {
+      "historical_development": {
+        "passed": false,
+        "start_epoch": 1546300800,
+        "end_exclusive_epoch": 1640995200,
+        "theoretical_decision_count": 1096,
+        "mandatory_unique_hour_count": 2392,
+        "signal_reference_hour_count": 1295,
+        "potential_execution_hour_count": 1097,
+        "reporting_hour_count": 1096,
+        "missing_required_hour_epochs": [
+          1628816400
+        ],
+        "inactive_required_hour_epochs": []
+      },
+      "later_historical_validation": {
+        "passed": true,
+        "start_epoch": 1640995200,
+        "end_exclusive_epoch": 1793491200,
+        "theoretical_decision_count": 1765,
+        "mandatory_unique_hour_count": 3730,
+        "signal_reference_hour_count": 1964,
+        "potential_execution_hour_count": 1766,
+        "reporting_hour_count": 1765,
+        "missing_required_hour_epochs": [],
+        "inactive_required_hour_epochs": []
+      }
+    },
+    "scope": "Coverage and activity only; no signals, rankings, returns or price aggregates."
+  },
+  "recovery_assessment_path": "/home/seed/.codex/visualizations/2026/11/08/01a1bc70-6841-7ad3-8e86-a336e606f882/defi-btc-sma200-daily-recovery-assessment-20261110.json",
+  "recovery_assessment_sha256": "3adbc8d11f39443894ea3be87349f9e901feb080bfcfafd55d5cd1cbae770ea4",
+  "daily_recovery_succeeded": false,
+  "both_period_outcomes_calculated": false,
+  "decision": "Original v2 analysis remains vetoed by required coverage. This is not an economic rejection of the strategy."
+}

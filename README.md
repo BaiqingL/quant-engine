@@ -658,6 +658,18 @@ missing controls are never replaced using their subsequent returns. Releases
 and registration cutoffs are analyzed separately. Open matching hours are
 provisional because later starts may change the nearest available control.
 
+The November 10 review of segment 4's first full UTC entry hour (12:00–13:00)
+found eleven primary 900-second starts with eleven priced endpoints. None
+qualified for the registered 300-second momentum signal. Ten nonqualifying
+starts averaged -$3.076 in modeled net P&L per $100; the one with unknown
+history returned -$1.39. All were negative, and no matched pair existed. An
+independent calculation reproduced all 47 entry/flat-cost calculations and 43
+priced outcomes across the three horizons in the exported snapshot. This checks
+the recorded arithmetic, not completeness of the filtered export or original
+lookback/first-quote selection. The 300-second diagnostic had 32 priced endpoints
+and one missing endpoint; three 3600-second comparisons remained pending at the
+13:21 snapshot. These are opportunity comparisons, not funded trading returns.
+
 The reader freezes file byte ranges without locking, repairing or pruning the
 live journal. It rejects conflicting duplicates, changed entry facts and input
 limit overruns; an incomplete final JSONL line is counted explicitly. Supplied
@@ -862,6 +874,13 @@ ask; a passive order cannot acquire that price without crossing. A deeper wall
 can still leave better-priced orders ahead. Hyperliquid documents
 [price-time priority](https://hyperliquid.gitbook.io/hyperliquid-docs/hypercore/order-book)
 and asset-dependent [tick/lot constraints](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/tick-and-lot-size).
+Current [priority-fee rules](https://hyperliquid.gitbook.io/hyperliquid-docs/for-developers/api/priority-fees)
+qualify a simple FIFO model: ALO priority can reorder the newest 400ms of a price
+level's queue, and its fee is charged on placement even if the order never fills.
+The official order-book server uses `RawBookDiff::New.insertBefore` to preserve
+that order. Existing taker quote benchmarks assume no purchased priority and do
+not infer any associated latency benefit. A future passive replay must model
+these insertion rules and costs explicitly.
 
 The [ordinary perpetual base fee schedule](https://hyperliquid.gitbook.io/hyperliquid-docs/trading/fees)
 lists 4.5bps taker and 1.5bps maker per fill. A taker round trip therefore starts
@@ -1106,3 +1125,48 @@ could characterize the unchanged policy across all months, but cannot resolve
 archive semantics or verify execution. Source feasibility is therefore the next
 research priority. This does not advance the failed pilot into prospective
 strategy confirmation, reduce costs after seeing results, or authorize trades.
+
+## BTC daily SMA200 historical study
+
+`research.btc_trend` tests one separate unlevered BTCUSDT spot rule with a
+[frozen registration](research/btc_trend/registration.json). At each UTC midnight,
+it compares the just-completed daily close with the arithmetic mean of the last
+200 daily closes. The target is long only when the close is strictly above that
+mean; equality selects cash. A target change executes at the following 01:00
+hourly-open proxy with adverse costs. Consecutive long targets retain units.
+
+[Gerritsen et al.](https://dirkgerritsen.nl/uploads/gerritsen_et_al_2020_bitcoin_trading_rules.pdf)
+document this conventional rule and a long-only variant. Their reported
+MA1–200 Sharpe advantage over buy-and-hold was not statistically significant,
+and their results omitted transaction costs. This motivates a fixed test, not
+a claim of net alpha. BTC and this rule were selected after the earlier SOL
+failures; known history and survivor selection remain limitations.
+
+The 2019–2021 and January 2022–October 2026 periods each start with 10,000 USDT
+and have identically costed cash and buy-and-hold controls. Base costs are 10bps
+fees plus 5bps adverse prices per fill; stress uses 10bps plus 25bps. The study
+reports all twelve cases, all calendar subdivisions, turnover, exposure and
+sampled drawdown. It neither fits the lookback nor chooses dates from outcomes.
+
+All possible signal, execution and reporting references must validate before
+any signals or returns are calculated, even on days that would select cash.
+Noncritical missing intraday marks retain occupied capital and unknown held
+equity. Terminal liquidation uses the predetermined final 23:00 OPEN, never its
+later close. Archive checksums, bounded reads, source freezes and independent
+ledger reconciliation support reproducibility. Historical commissions, lot
+filters, executable quotes and fills remain unverified.
+
+Positive later-period net P&L under both cost scenarios is a historical screening
+criterion. It permits consideration of a separately registered prospective
+paper study and does not establish future profit, benchmark superiority or goal
+completion. No strategy activation follows automatically from this module.
+
+The original v2 coverage check failed before any return calculation: 101
+verified monthly archives contained 87 missing hours and ten noncanonical close
+timestamps. Only the 2021-08-13 01:00 execution hour was mandatory and unusable;
+its close timestamp is 999ms early. The later period passes coverage, but the
+registered joint veto blocks both periods. A separately frozen daily-archive
+recovery attempt returned the same timestamp and failed. The original inputs,
+failed [coverage summary](research/btc_trend/coverage_summary.json), and unchanged
+economic rules are retained. This is a data failure, not evidence of a losing
+BTC strategy.
