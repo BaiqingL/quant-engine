@@ -895,13 +895,8 @@ impl MultiChainPushStreamer {
         }
     }
 
-    /// Background 15-second Solana pool discovery & security pre-caching loop so the
-    /// WebSocket push path has zero discovery/security latency.
-    fn run_discovery_and_security_once(&self) {
-        let dex_markets = self.discovery.discover_dex_tokens_and_wallets();
-        let mut pools = dex_markets.solana_breakout_tokens;
-
-        // Merge full-chain Yellowstone Geyser hot pools discovered directly from on-chain swaps,
+    fn merge_geyser_candidates(&self, pools: &mut Vec<DiscoveredTokenCandidate>) {
+        // Merge pools identified by full-chain Yellowstone account-write activity,
         // decaying counts gradually across 15s cycles and evicting pools measured < $100k liquidity.
         let shallow_tokens: std::collections::HashSet<String> = self
             .engine
@@ -926,7 +921,7 @@ impl MultiChainPushStreamer {
                 *hits >= 1
             });
             geyser_list.sort_by_key(|a| std::cmp::Reverse(a.2));
-            for (pool_addr, tok_addr, hits) in geyser_list.into_iter().take(16) {
+            for (pool_addr, tok_addr, _) in geyser_list.into_iter().take(16) {
                 if !pools.iter().any(|p| p.token_address == tok_addr) {
                     let short_sym: String = tok_addr.chars().take(6).collect();
                     pools.push(DiscoveredTokenCandidate {
@@ -934,16 +929,27 @@ impl MultiChainPushStreamer {
                         pool_address: pool_addr,
                         token_address: tok_addr,
                         symbol: short_sym,
-                        price_usd: 0.001,
-                        liquidity_usd: 150_000.0,
+                        // Account writes identify an observation candidate. They
+                        // do not measure USD depth, five-minute buys/sells or an
+                        // hourly trend. Unknown values stay nonqualifying until
+                        // real indexed data arrives; the oracle supplies marks.
+                        price_usd: 0.0,
+                        liquidity_usd: 0.0,
                         price_change_5m_pct: 0.0,
-                        price_change_1h_pct: 4.0,
-                        buys_5m: (hits * 5).max(20),
-                        sells_5m: (hits * 2).max(8),
+                        price_change_1h_pct: 0.0,
+                        buys_5m: 0,
+                        sells_5m: 0,
                     });
                 }
             }
         }
+    }
+
+    /// Background discovery/security work stays off the WebSocket reader.
+    fn run_discovery_and_security_once(&self) {
+        let dex_markets = self.discovery.discover_dex_tokens_and_wallets();
+        let mut pools = dex_markets.solana_breakout_tokens;
+        self.merge_geyser_candidates(&mut pools);
 
         let open_tokens: Vec<String> = self
             .engine
@@ -1667,6 +1673,82 @@ mod tests {
         assert!(!streamer.handle_hyperliquid_l2_msg(&frame.to_string(), 1008.0));
         assert_eq!(engine.state.read().unwrap().cross_chain_sensor, before);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn geyser_activity_does_not_invent_entry_features_and_indexed_data_can_admit() {
+        let dir =
+            std::env::temp_dir().join(format!("geyser-entry-features-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let engine = Arc::new(HftExecutionEngine::new_with_mirror(
+            dir.join("state.json"),
+            dir.join("mirror.json"),
+        ));
+        let streamer = MultiChainPushStreamer::new(Arc::clone(&engine));
+        streamer
+            .geyser_hot_pools
+            .lock()
+            .unwrap()
+            .insert("pool".into(), ("mint".into(), 100));
+        let mut candidates = Vec::new();
+        streamer.merge_geyser_candidates(&mut candidates);
+        let unknown = candidates[0].clone();
+        assert_eq!((unknown.price_usd, unknown.liquidity_usd), (0.0, 0.0));
+        assert_eq!((unknown.buys_5m, unknown.sells_5m), (0, 0));
+        assert_eq!(unknown.price_change_1h_pct, 0.0);
+        let now = 1000.0;
+        engine.update_cross_chain_sensor(0.1, 0.1, 200.0, now);
+        engine.update_discovery_and_security(candidates, HashMap::from([("mint".into(), true)]));
+        // Real reserves can produce a valid mark and short-window buy impulse,
+        // but cannot supply the absent five-minute activity and hourly trend.
+        let mut quote = crate::engine::PoolTapeObservation {
+            updated_at_epoch: now,
+            token_address: "mint".into(),
+            pool_address: "pool".into(),
+            price_usd: 1.0,
+            liquidity_usd: 500_000.0,
+            m5_chg_pct: 2.4,
+            h1_chg_pct: unknown.price_change_1h_pct,
+            m5_buys: f64::from(unknown.buys_5m),
+            m5_sells: f64::from(unknown.sells_5m),
+            m5_bs_ratio: 3.15,
+            h1_bs_ratio: 2.2,
+            slot: 300_000_001,
+            cabal_slots_delta: 2,
+            source: "SOLANA_RPC_SNAPSHOT".into(),
+            execution_liquidity_supported: true,
+            trade_fee_bps: Some(25.0),
+        };
+        engine.update_live_tape(HashMap::from([("mint".into(), quote.clone())]));
+        engine.sync_portfolio_on_tick(now);
+        assert!(engine.state.read().unwrap().hft_positions.is_empty());
+        assert!(engine.state.read().unwrap().trade_log.is_empty());
+
+        let indexed = DiscoveredTokenCandidate {
+            price_usd: 1.0,
+            liquidity_usd: 500_000.0,
+            buys_5m: 40,
+            sells_5m: 12,
+            price_change_5m_pct: 2.4,
+            price_change_1h_pct: 5.0,
+            ..unknown
+        };
+        let mut candidates = vec![indexed.clone()];
+        streamer.merge_geyser_candidates(&mut candidates);
+        assert_eq!(candidates, vec![indexed.clone()]);
+        engine.update_discovery_and_security(candidates, HashMap::from([("mint".into(), true)]));
+        quote.updated_at_epoch = now + 1.0;
+        quote.slot += 1;
+        quote.m5_buys = f64::from(indexed.buys_5m);
+        quote.m5_sells = f64::from(indexed.sells_5m);
+        quote.h1_chg_pct = indexed.price_change_1h_pct;
+        engine.update_live_tape(HashMap::from([("mint".into(), quote)]));
+        engine.sync_portfolio_on_tick(now + 1.0);
+        assert_eq!(engine.state.read().unwrap().hft_positions.len(), 1);
+        assert_eq!(engine.state.read().unwrap().trade_log.len(), 1);
+        drop(streamer);
+        drop(engine);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

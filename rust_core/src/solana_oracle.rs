@@ -1,4 +1,5 @@
-//! Validated account decoding. Status 0 is success; -2 is an unsupported transfer fee.
+//! Validated account decoding. Status 0 is success; -1 is malformed data,
+//! -2 is an unsupported transfer fee, and -3 is another unsupported extension.
 use crate::types::{SolanaPool, SolanaPrice, SolanaToken};
 
 pub fn decode_pool(raw: &[u8], kind: i32) -> SolanaPool {
@@ -34,6 +35,18 @@ pub fn decode_pool(raw: &[u8], kind: i32) -> SolanaPool {
     out
 }
 
+/// Only neutral extensions whose complete representation is validated here may
+/// authorize a paper fill. MetadataPointer is mint-only and contains two 32-byte
+/// optional pubkeys; ImmutableOwner is account-only and has no payload.
+/// TokenMetadata is mint-only and its complete Borsh representation is checked
+/// below. Other extensions remain unsupported until their layout and execution
+/// implications are modeled. This intentionally
+/// rejects even benign extensions outside the allowlist, rather than treating
+/// unknown transfer behavior as an executable quote.
+///
+/// Layout/type source: solana-program/token-2022, pinned at
+/// f803823e3b4807b1387d67fba3185678eda4dd07, interface/src/extension/
+/// {mod.rs,metadata_pointer/mod.rs,immutable_owner.rs,transfer_fee/mod.rs}.
 fn extensions(raw: &[u8], token2022: bool, base: usize, typ: u8) -> i32 {
     if raw.len() == base {
         return 0;
@@ -61,13 +74,65 @@ fn extensions(raw: &[u8], token2022: bool, base: usize, typ: u8) -> i32 {
         if kind == 0 || seen.contains(&kind) || len > tail.len() - 4 {
             return -1;
         }
-        if kind == 1 {
-            return -2;
+        match kind {
+            // TransferFeeConfig: two optional pubkeys, withheld u64, and two
+            // packed TransferFee values (u64 epoch, u64 maximum, u16 bps).
+            1 => return if typ == 1 && len == 108 { -2 } else { -1 },
+            // ImmutableOwner applies only to token holding accounts.
+            7 if typ == 2 && len == 0 => {}
+            // MetadataPointer applies only to mints.
+            18 if typ == 1 && len == 64 => {}
+            19 if typ == 1 && valid_token_metadata(&tail[4..4 + len]) => {}
+            7 | 18 | 19 => return -1,
+            _ => return -3,
         }
         seen.push(kind);
         offset += 4 + len;
     }
     0
+}
+
+/// TokenMetadata's Borsh payload has two 32-byte pubkeys (the first nullable),
+/// name/symbol/URI strings, then a vector of string pairs. Metadata authority is
+/// not a mint/freeze authority and does not affect transfer eligibility.
+/// Source: solana-program/token-metadata, pinned at
+/// c6fa3f8ff6ba90d27697039f6ea6a199cbfa5b2b, interface/src/state.rs.
+/// Unlike its unchecked deserializer, this policy also rejects trailing bytes.
+/// Parsing borrows slices, never allocates from an attacker-controlled length,
+/// and bounds the pair count by the bytes remaining in the u16-sized TLV.
+fn valid_token_metadata(payload: &[u8]) -> bool {
+    fn read_length(bytes: &mut &[u8]) -> Option<usize> {
+        let length = u32::from_le_bytes(bytes.get(..4)?.try_into().ok()?);
+        *bytes = &bytes[4..];
+        usize::try_from(length).ok()
+    }
+    fn read_string(bytes: &mut &[u8]) -> Option<()> {
+        let length = read_length(bytes)?;
+        std::str::from_utf8(bytes.get(..length)?).ok()?;
+        *bytes = &bytes[length..];
+        Some(())
+    }
+    let Some(mut fields) = payload.get(64..) else {
+        return false;
+    };
+    for _ in 0..3 {
+        if read_string(&mut fields).is_none() {
+            return false;
+        }
+    }
+    let Some(count) = read_length(&mut fields) else {
+        return false;
+    };
+    // Even a pair of empty strings requires two u32 lengths.
+    if count > fields.len() / 8 {
+        return false;
+    }
+    for _ in 0..count {
+        if read_string(&mut fields).is_none() || read_string(&mut fields).is_none() {
+            return false;
+        }
+    }
+    fields.is_empty()
 }
 
 pub fn token(raw: &[u8], owner: i32, vault: bool) -> SolanaToken {
@@ -458,7 +523,8 @@ mod tests {
         r[44] = 6;
         r[45] = 1;
         r[165] = 1;
-        r.extend([18, 0, 1, 0, 42]);
+        r.extend([18, 0, 64, 0]);
+        r.extend([42; 64]);
         assert_eq!(token(&r, 2, false).status, 0);
         let mut bad = r.clone();
         bad.push(1);
@@ -469,7 +535,8 @@ mod tests {
         bad = r.clone();
         bad.extend([18, 0, 0, 0]);
         assert_ne!(token(&bad, 2, false).status, 0);
-        r.extend([1, 0, 0, 0]);
+        r.extend([1, 0, 108, 0]);
+        r.extend([0; 108]);
         assert_eq!(token(&r, 2, false).status, -2);
     }
 }
@@ -491,7 +558,12 @@ mod framing_regressions {
             }
             raw.resize(166, 0);
             raw[165] = if vault { 2 } else { 1 };
-            raw.extend([18, 0, 2, 0, 4, 5]);
+            if vault {
+                raw.extend([7, 0, 0, 0]);
+            } else {
+                raw.extend([18, 0, 64, 0]);
+                raw.extend([4; 64]);
+            }
             assert_eq!(token(&raw, 2, vault).status, 0);
             assert_ne!(token(&raw, 1, vault).status, 0);
             let mut bad = raw.clone();
@@ -507,6 +579,163 @@ mod framing_regressions {
                 raw[100] = 1;
                 assert_ne!(token(&raw, 2, vault).status, 0);
             }
+        }
+    }
+
+    fn extended_token(vault: bool, kind: u16, payload: &[u8]) -> Vec<u8> {
+        let mut raw = vec![0; 166];
+        raw[if vault { 108 } else { 45 }] = 1;
+        raw[165] = if vault { 2 } else { 1 };
+        raw.extend(kind.to_le_bytes());
+        raw.extend((payload.len() as u16).to_le_bytes());
+        raw.extend(payload);
+        raw
+    }
+
+    #[test]
+    fn neutral_extensions_require_exact_lengths_and_correct_account_types() {
+        for (kind, vault, length) in [(7, true, 0), (18, false, 64)] {
+            let valid = extended_token(vault, kind, &vec![7; length]);
+            assert_eq!(token(&valid, 2, vault).status, 0);
+            // The same TLV on the other base account type is malformed.
+            let wrong_type = extended_token(!vault, kind, &vec![7; length]);
+            assert_eq!(token(&wrong_type, 2, !vault).status, -1);
+            for wrong_length in [0, 1, 63, 64, 65, 108] {
+                if wrong_length != length {
+                    let invalid = extended_token(vault, kind, &vec![7; wrong_length]);
+                    assert_eq!(token(&invalid, 2, vault).status, -1);
+                }
+            }
+            let mut padded = valid.clone();
+            padded.extend([0; 8]);
+            assert_eq!(token(&padded, 2, vault).status, 0);
+            let mut duplicate = valid.clone();
+            duplicate.extend(&valid[166..]);
+            assert_eq!(token(&duplicate, 2, vault).status, -1);
+            let mut truncated = valid;
+            truncated.pop();
+            assert_eq!(token(&truncated, 2, vault).status, -1);
+        }
+    }
+
+    #[test]
+    fn transfer_affecting_and_unknown_extensions_cannot_authorize_a_fill() {
+        // Frozen counterexamples from the audit, plus other unmodeled behavior.
+        // A zeroed payload does not make an unsupported extension acceptable:
+        // authorities and optional programs may subsequently be changed.
+        for (kind, vault, length) in [
+            (14, false, 64), // TransferHook
+            (9, false, 0),   // NonTransferable
+            (12, false, 32), // PermanentDelegate
+            (26, false, 33), // Pausable
+            (6, false, 1),   // DefaultAccountState
+            (8, true, 1),    // MemoTransfer
+            (11, true, 1),   // CpiGuard
+            (15, true, 1),   // TransferHookAccount
+            (27, true, 0),   // PausableAccount
+            (2, true, 8),    // TransferFeeAmount, not a validated fee schedule
+            (u16::MAX, false, 0),
+        ] {
+            for byte in [0, 7] {
+                let raw = extended_token(vault, kind, &vec![byte; length]);
+                assert_eq!(token(&raw, 2, vault).status, -3, "kind {kind}");
+            }
+        }
+        let mut combined = extended_token(false, 18, &[7; 64]);
+        combined.extend(&extended_token(false, 14, &[7; 64])[166..]);
+        assert_eq!(token(&combined, 2, false).status, -3);
+    }
+
+    #[test]
+    fn only_a_well_formed_transfer_fee_config_has_transfer_fee_status() {
+        let valid = extended_token(false, 1, &[0; 108]);
+        assert_eq!(token(&valid, 2, false).status, -2);
+        for length in [0, 1, 107, 109] {
+            let invalid = extended_token(false, 1, &vec![0; length]);
+            assert_eq!(token(&invalid, 2, false).status, -1);
+        }
+        let wrong_type = extended_token(true, 1, &[0; 108]);
+        assert_eq!(token(&wrong_type, 2, true).status, -1);
+    }
+
+    fn metadata_payload(fields: [&str; 3], pairs: &[(&str, &str)]) -> Vec<u8> {
+        fn write_string(out: &mut Vec<u8>, value: &str) {
+            out.extend((value.len() as u32).to_le_bytes());
+            out.extend(value.as_bytes());
+        }
+        let mut payload = vec![7; 64]; // A present metadata authority is permitted.
+        for value in fields {
+            write_string(&mut payload, value);
+        }
+        payload.extend((pairs.len() as u32).to_le_bytes());
+        for (key, value) in pairs {
+            write_string(&mut payload, key);
+            write_string(&mut payload, value);
+        }
+        payload
+    }
+
+    #[test]
+    fn token_metadata_accepts_complete_empty_and_utf8_borsh_payloads() {
+        for payload in [
+            metadata_payload(["", "", ""], &[]),
+            metadata_payload(
+                ["Token 🌱", "TKN", "https://example.invalid/token"],
+                &[("description", "méta"), ("image", "")],
+            ),
+        ] {
+            let raw = extended_token(false, 19, &payload);
+            assert_eq!(token(&raw, 2, false).status, 0);
+            let wrong_type = extended_token(true, 19, &payload);
+            assert_eq!(token(&wrong_type, 2, true).status, -1);
+            let mut combined = extended_token(false, 18, &[7; 64]);
+            combined.extend(&raw[166..]);
+            assert_eq!(token(&combined, 2, false).status, 0);
+            combined.extend(&extended_token(false, 14, &[7; 64])[166..]);
+            assert_eq!(token(&combined, 2, false).status, -3);
+        }
+        let mut no_authority = metadata_payload(["", "", ""], &[]);
+        no_authority[..32].fill(0);
+        assert!(valid_token_metadata(&no_authority));
+    }
+
+    #[test]
+    fn token_metadata_rejects_truncation_bogus_lengths_counts_and_trailing_bytes() {
+        let payload = metadata_payload(["n", "s", "u"], &[("k", "v")]);
+        for end in 0..payload.len() {
+            let raw = extended_token(false, 19, &payload[..end]);
+            assert_eq!(token(&raw, 2, false).status, -1, "end {end}");
+        }
+        // u32 lengths must not allocate or iterate before checking available bytes.
+        for offset in [64, 68, 72, 76] {
+            let mut invalid = metadata_payload(["", "", ""], &[]);
+            invalid[offset..offset + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+            assert!(!valid_token_metadata(&invalid));
+        }
+        for extra in [0, 1] {
+            let mut trailing = payload.clone();
+            trailing.push(extra);
+            assert!(!valid_token_metadata(&trailing));
+        }
+        let mut too_many_pairs = payload.clone();
+        too_many_pairs[79..83].copy_from_slice(&2u32.to_le_bytes());
+        assert!(!valid_token_metadata(&too_many_pairs));
+        let mut too_few_pairs = payload;
+        too_few_pairs[79..83].copy_from_slice(&0u32.to_le_bytes());
+        assert!(!valid_token_metadata(&too_few_pairs));
+    }
+
+    #[test]
+    fn token_metadata_rejects_invalid_utf8_in_every_string_field() {
+        // One ASCII byte per string makes each Borsh field offset unambiguous.
+        let payload = metadata_payload(["n", "s", "u"], &[("k", "v")]);
+        for offset in [68, 73, 78, 87, 92] {
+            let mut invalid = payload.clone();
+            invalid[offset] = 0xff;
+            assert_eq!(
+                token(&extended_token(false, 19, &invalid), 2, false).status,
+                -1
+            );
         }
     }
 }

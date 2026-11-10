@@ -1,8 +1,9 @@
 # Web3 Quant — Native Rust Backend + TypeScript Frontend
 
-The runtime and tests are Python-free. `rust_core/` implements the daemon,
+The trading daemon runs without Python. `rust_core/` implements the daemon,
 strategy decisions, account decoding, persistence, HTTP and WebSocket serving.
 `frontend/` contains strict TypeScript compiled to browser ES modules.
+The separate read-only research observer and its tests use Python's standard library.
 
 Default base capital is $10,000, allocated entirely to Solana DEX HFT. Perp and
 Spot Swing allocations are $0. Active scalps may use all available HFT cash,
@@ -69,7 +70,8 @@ Build and verify:
 (cd frontend && npm ci && npx tsc)
 /home/seed/.cargo/bin/cargo test --manifest-path rust_core/Cargo.toml
 /home/seed/.cargo/bin/cargo build --release --manifest-path rust_core/Cargo.toml
-find . -name '*.py' # no results
+python3 -m unittest discover -s research/whale_flow/tests
+python3 -m unittest discover -s research/policy_panel/tests
 ```
 
 ## Data model
@@ -601,4 +603,69 @@ cargo build --release --manifest-path rust_core/Cargo.toml --bin research_policy
 python3 -m unittest discover -s research/policy_panel/tests -v
 python3 -m research.whale_flow.collector --root "$PWD" --policy-panel
 python3 -m research.policy_panel.report --data-dir data/whale-research
+```
+
+## Universe coverage and observable entry features
+
+A November 10 read-only scan of Raydium's official top-100 Standard pools by
+liquidity and 24-hour volume found eligible CPMM identities absent from the
+successful existing discovery responses. Security checks excluded several of
+these tokens. PURPE passed the existing checks at the observation time, and the
+native oracle verified a 25 bps fee and about $347,259 of execution liquidity.
+Its indexed five-minute activity was zero, so this was evidence of missing
+universe coverage, not a trading recommendation or demonstrated signal.
+
+Discovery now adds those two bounded Raydium pages, retains at most 30 exact
+CPMM pool identities with a WSOL/USDC counter-mint, and retrieves their actual
+five-minute/hourly fields through one DexScreener pair lookup. Both pool and
+mint identities must agree between sources. The existing $120,000–$2.5 million
+liquidity bounds, token deduplication, security verification, observed-fee
+requirements and entry gates remain in force. Raydium's 24-hour volume ranks
+metadata candidates only; it never substitutes for five-minute activity or an
+hourly return. Provider responses are limited to 2 MiB. The official
+[Raydium API types](https://github.com/raydium-io/raydium-sdk-V2/blob/master/src/api/type.ts)
+and [DexScreener API reference](https://docs.dexscreener.com/api/reference)
+define the separate metadata and market-data roles.
+
+Unindexed Geyser account-write hits prioritize pools for observation. They no
+longer manufacture a +4% hourly trend, five-minute buy/sell counts, USD price or
+liquidity. These unavailable candidate fields remain zero and cannot satisfy the
+positive activity/trend gates. Coherent on-chain observations can supply actual
+marks and depth, while later indexed data can supply the missing activity and
+trend. A financial regression verifies both the initial veto and admission once
+valid indexed observations arrive.
+
+Token-2022 decoding now uses an explicit extension policy. Valid mint
+MetadataPointer/TokenMetadata and vault ImmutableOwner are supported; metadata
+has strict Borsh length, UTF-8, count and trailing-byte validation. Hooks,
+nontransferable tokens, permanent delegates, pausable tokens, unknown extensions
+and other unmodeled transfer behavior cannot authorize execution, even if an
+external security summary passes. A metadata update authority remains permitted
+because it is not a mint or freeze authority. These rules follow pinned
+[Token-2022 extension definitions](https://github.com/solana-program/token-2022/tree/f803823e3b4807b1387d67fba3185678eda4dd07/interface/src/extension)
+and the [TokenMetadata layout](https://github.com/solana-program/token-metadata/blob/c6fa3f8ff6ba90d27697039f6ea6a199cbfa5b2b/interface/src/state.rs).
+The guard changes execution eligibility, not modeled fees or signal thresholds.
+
+## Offline matched-control analysis
+
+`research.policy_panel.analysis` applies the existing registration's primary
+900-second matching rule to immutable start/outcome events. Qualifying starts
+are paired chronologically with the nearest unused nonqualifying start from the
+same pool/token, UTC entry hour, exact observed fee and 25 bps flat-cost bucket.
+Assignments use entry information only. Unknown histories, unmatched starts,
+missing endpoints, open/overdue samples and orphan outcomes remain visible;
+missing controls are never replaced using their subsequent returns. Releases
+and registration cutoffs are analyzed separately. Open matching hours are
+provisional because later starts may change the nearest available control.
+
+The reader freezes file byte ranges without locking, repairing or pruning the
+live journal. It rejects conflicting duplicates, changed entry facts and input
+limit overruns; an incomplete final JSONL line is counted explicitly. Supplied
+files can still omit entire samples, so no-orphan output is not proof of complete
+coverage. Results are descriptive pilot evidence, not significance tests or a
+portfolio backtest. Use an export's original capture time when analyzing it:
+
+```sh
+python3 -m research.policy_panel.analysis --data-dir data/whale-research
+python3 -m research.policy_panel.analysis --journal /path/to/frozen-events.jsonl --as-of-epoch CAPTURE_EPOCH
 ```

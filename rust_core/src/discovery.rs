@@ -1,25 +1,29 @@
 //! Bounded, concurrent Solana DEX pool discovery & SPL/Token-2022 + RugCheck contract security shield (`discovery.rs`).
 //!
 //! - `AutoDiscoveryEngine`: Concurrently polls GeckoTerminal's 5m/1h/6h (pages 1 & 2) + `h6_tx_count_desc`
-//!   Solana pools plus DexScreener searches across scoped worker threads.
+//!   Solana pools plus DexScreener searches and bounded Raydium CPMM enrichment.
 //! - `ContractSecurityShield`: Concurrently verifies SPL/Token-2022 `mintAuthority == None`,
 //!   `freezeAuthority == None`, and RugCheck summary with a bounded 512-entry FIFO cache.
 
 use crate::config::AppConfig;
 use crate::engine::DiscoveredTokenCandidate;
 use crate::oracle::{
-    b58encode, BoundedFifoCache, DEFAULT_SOLANA_PUBLICNODE_RPC_URL, SPL_TOKEN_PROGRAM,
-    TOKEN_2022_PROGRAM,
+    b58encode, BoundedFifoCache, DEFAULT_SOLANA_PUBLICNODE_RPC_URL, RAYDIUM_CPMM_PROGRAM,
+    SPL_TOKEN_PROGRAM, TOKEN_2022_PROGRAM, USDC_MINT, WSOL_MINT,
 };
 use crate::util::load_dotenv_map;
 use crate::util::{now_epoch_seconds, parse_f64};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
+use std::io::Read;
 use std::sync::RwLock;
 use std::time::Duration;
 
 const GECKOTERMINAL_BASE: &str = "https://api.geckoterminal.com/api/v2";
+const RAYDIUM_POOL_LIST: &str = "https://api-v3.raydium.io/pools/info/list";
+const MAX_RAYDIUM_ENRICHMENT_POOLS: usize = 30;
+const MAX_DISCOVERY_PAGE_BYTES: u64 = 2 * 1024 * 1024;
 const RUGCHECK_SUMMARY_URL_TEMPLATE: &str =
     "https://api.rugcheck.xyz/v1/tokens/{mint}/report/summary";
 /// Bounds local reuse, not the age of RugCheck's own cached upstream report.
@@ -74,6 +78,15 @@ pub struct AutoDiscoveryEngine {
     pub base_url: String,
 }
 
+#[derive(Clone, Debug)]
+struct RaydiumPoolIdentity {
+    pool_address: String,
+    token_address: String,
+    quote_address: String,
+    liquidity_usd: f64,
+    volume_24h_usd: f64,
+}
+
 impl AutoDiscoveryEngine {
     pub fn new(config: Option<AppConfig>) -> Self {
         let agent = ureq::AgentBuilder::new()
@@ -103,7 +116,7 @@ impl AutoDiscoveryEngine {
     }
 
     fn build_discovery_urls(&self) -> Vec<String> {
-        let mut urls = Vec::with_capacity(10);
+        let mut urls = Vec::with_capacity(12);
         if self.base_url == GECKOTERMINAL_BASE {
             for query in [
                 "pumpswap",
@@ -117,6 +130,13 @@ impl AutoDiscoveryEngine {
         }
         // Keep all three DexScreener searches in the same concurrent worker batch.
         urls.extend(self.build_solana_pool_urls());
+        if self.base_url == GECKOTERMINAL_BASE {
+            for sort in ["liquidity", "volume24h"] {
+                urls.push(format!(
+                    "{RAYDIUM_POOL_LIST}?poolType=standard&poolSortField={sort}&sortType=desc&pageSize=100&page=1"
+                ));
+            }
+        }
         urls
     }
 
@@ -130,9 +150,31 @@ impl AutoDiscoveryEngine {
         else {
             return Vec::new();
         };
-        let Ok(body) = resp.into_json::<Value>() else {
+        let mut bytes = Vec::new();
+        if resp
+            .into_reader()
+            .take(MAX_DISCOVERY_PAGE_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .is_err()
+            || bytes.len() as u64 > MAX_DISCOVERY_PAGE_BYTES
+        {
+            return Vec::new();
+        }
+        let Ok(body) = serde_json::from_slice::<Value>(&bytes) else {
             return Vec::new();
         };
+        // Raydium's paginated response wraps rows in {success:true,data:{data:[]}}.
+        // Its metadata is only a pool-identity seed; fees are verified on chain.
+        if body.get("success").is_some() {
+            if body.get("success").and_then(Value::as_bool) != Some(true) {
+                return Vec::new();
+            }
+            return body
+                .pointer("/data/data")
+                .and_then(Value::as_array)
+                .map(|rows| rows.iter().take(100).cloned().collect())
+                .unwrap_or_default();
+        }
         body.get("data")
             .or_else(|| body.get("pairs"))
             .and_then(Value::as_array)
@@ -140,7 +182,114 @@ impl AutoDiscoveryEngine {
             .unwrap_or_default()
     }
 
-    /// Parses both providers, keeping the deepest eligible pool per token and ranking breakouts first.
+    fn valid_pool_address(value: &str) -> bool {
+        const BASE58: &[u8] = b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+        (32..=44).contains(&value.len()) && value.bytes().all(|byte| BASE58.contains(&byte))
+    }
+
+    /// Seed only the modeled CPMM program and an independently supported quote
+    /// currency. Standard pools also include legacy AMMs, which remain excluded.
+    fn raydium_pool_identities(&self, pages: &[Vec<Value>]) -> Vec<RaydiumPoolIdentity> {
+        let mut by_pool: HashMap<String, RaydiumPoolIdentity> = HashMap::new();
+        let mut conflicting = std::collections::HashSet::new();
+        for row in pages.iter().flatten() {
+            if row.get("programId").and_then(Value::as_str) != Some(RAYDIUM_CPMM_PROGRAM)
+                || row.get("type").and_then(Value::as_str) != Some("Standard")
+            {
+                continue;
+            }
+            let Some(pool) = row.get("id").and_then(Value::as_str) else {
+                continue;
+            };
+            let Some(a) = row.pointer("/mintA/address").and_then(Value::as_str) else {
+                continue;
+            };
+            let Some(b) = row.pointer("/mintB/address").and_then(Value::as_str) else {
+                continue;
+            };
+            if ![pool, a, b].iter().all(|v| Self::valid_pool_address(v)) || a == b {
+                continue;
+            }
+            let is_quote = |mint: &str| mint == WSOL_MINT || mint == USDC_MINT;
+            let (token, quote) = match (is_quote(a), is_quote(b)) {
+                (true, false) => (b, a),
+                (false, true) => (a, b),
+                _ => continue,
+            };
+            let liquidity_usd = parse_f64(row.get("tvl"));
+            let volume_24h_usd = parse_f64(row.pointer("/day/volume"));
+            if !liquidity_usd.is_finite()
+                || !(self.config.hft.min_pool_liquidity_usd..=2_500_000.0).contains(&liquidity_usd)
+                || !volume_24h_usd.is_finite()
+                || volume_24h_usd < 0.0
+                || conflicting.contains(pool)
+            {
+                continue;
+            }
+            if by_pool.get(pool).is_some_and(|existing| {
+                existing.token_address != token || existing.quote_address != quote
+            }) {
+                by_pool.remove(pool);
+                conflicting.insert(pool.to_owned());
+                continue;
+            }
+            by_pool
+                .entry(pool.to_owned())
+                .or_insert_with(|| RaydiumPoolIdentity {
+                    pool_address: pool.to_owned(),
+                    token_address: token.to_owned(),
+                    quote_address: quote.to_owned(),
+                    liquidity_usd,
+                    volume_24h_usd,
+                });
+        }
+        let mut identities: Vec<_> = by_pool.into_values().collect();
+        identities.sort_by(|a, b| {
+            b.volume_24h_usd
+                .total_cmp(&a.volume_24h_usd)
+                .then_with(|| b.liquidity_usd.total_cmp(&a.liquidity_usd))
+                .then_with(|| a.pool_address.cmp(&b.pool_address))
+        });
+        identities.truncate(MAX_RAYDIUM_ENRICHMENT_POOLS);
+        identities
+    }
+
+    fn raydium_enrichment_url(&self, identities: &[RaydiumPoolIdentity]) -> Option<String> {
+        if self.base_url != GECKOTERMINAL_BASE || identities.is_empty() {
+            return None;
+        }
+        Some(format!(
+            "https://api.dexscreener.com/latest/dex/pairs/solana/{}",
+            identities
+                .iter()
+                .take(MAX_RAYDIUM_ENRICHMENT_POOLS)
+                .map(|row| row.pool_address.as_str())
+                .collect::<Vec<_>>()
+                .join(",")
+        ))
+    }
+
+    fn verified_raydium_pairs(identities: &[RaydiumPoolIdentity], pairs: Vec<Value>) -> Vec<Value> {
+        pairs
+            .into_iter()
+            .filter(|pair| {
+                let Some(identity) = identities.iter().find(|identity| {
+                    pair.get("pairAddress").and_then(Value::as_str)
+                        == Some(identity.pool_address.as_str())
+                }) else {
+                    return false;
+                };
+                pair.get("chainId").and_then(Value::as_str) == Some("solana")
+                    && pair.get("dexId").and_then(Value::as_str) == Some("raydium")
+                    && pair.pointer("/baseToken/address").and_then(Value::as_str)
+                        == Some(identity.token_address.as_str())
+                    && pair.pointer("/quoteToken/address").and_then(Value::as_str)
+                        == Some(identity.quote_address.as_str())
+            })
+            .collect()
+    }
+
+    /// Parses market observations, keeping the deepest eligible pool per token and ranking breakouts first.
     fn parse_pool_pages(&self, pages: &[Vec<Value>]) -> Vec<DiscoveredTokenCandidate> {
         let mut pools = Vec::new();
         let min_liq = self.config.hft.min_pool_liquidity_usd;
@@ -282,7 +431,7 @@ impl AutoDiscoveryEngine {
         let urls = self.build_discovery_urls();
         let mut pages = vec![Vec::new(); urls.len()];
 
-        // Poll both providers concurrently in bounded batches of at most four workers.
+        // Poll discovery sources concurrently in bounded batches of at most four workers.
         for chunk_start in (0..urls.len()).step_by(4) {
             let end = (chunk_start + 4).min(urls.len());
             let slice_urls = &urls[chunk_start..end];
@@ -298,6 +447,16 @@ impl AutoDiscoveryEngine {
                     }
                 }
             });
+        }
+
+        let identities = self.raydium_pool_identities(&pages);
+        if let Some(url) = self.raydium_enrichment_url(&identities) {
+            // The official list has 24h statistics, not the m5/h1 inputs used
+            // here. Obtain those from the existing pair provider and require
+            // exact pool/mint orientation. Missing windows retain the existing
+            // parser's conservative zero; never manufacture positive momentum.
+            let pairs = self.fetch_page(&url);
+            pages.push(Self::verified_raydium_pairs(&identities, pairs));
         }
 
         DexMarketsDiscovery {
@@ -361,7 +520,7 @@ impl ContractSecurityShield {
 
     /// Decodes binary SPL Token (`Tokenkeg...`) or Token-2022 (`TokenzQd...`) mint layout (82+ bytes)
     /// to extract `mintAuthority` (`COption<Pubkey>` at `0..36`), `freezeAuthority` (`COption<Pubkey>` at `46..82`),
-    /// and verify Token-2022 TLV extensions (rejecting `TransferFeeConfig`).
+    /// and verify Token-2022 TLV extensions (rejecting unmodeled behavior).
     fn decode_binary_mint_authorities(
         owner: &str,
         raw: &[u8],
@@ -374,6 +533,9 @@ impl ContractSecurityShield {
         let tok = crate::solana_oracle::token(raw, owner_code, false);
         if tok.status == -2 {
             return Err("RUGCHECK_DANGER (TransferFeeConfig)".to_string());
+        }
+        if tok.status == -3 {
+            return Err("UNSUPPORTED_TOKEN_EXTENSION".to_string());
         }
         if tok.status != 0 || raw.len() < 82 {
             return Err("invalid SPL/Token-2022 mint layout".to_string());
@@ -444,6 +606,7 @@ impl ContractSecurityShield {
                 Ok((mint_auth, freeze_auth)) => return (mint_auth, freeze_auth, None),
                 Err(err) => {
                     if err.contains("TransferFeeConfig")
+                        || err == "UNSUPPORTED_TOKEN_EXTENSION"
                         || err.contains("mint layout")
                         || err.contains("COption tag")
                         || err.contains("unsupported token program")
@@ -1208,7 +1371,12 @@ mod tests {
         use std::io::{Read, Write};
         let mut engine = AutoDiscoveryEngine::new(None);
         let urls = engine.build_discovery_urls();
-        assert_eq!(urls.len(), 10);
+        assert_eq!(urls.len(), 12);
+        for sort in ["liquidity", "volume24h"] {
+            assert!(urls.contains(&format!(
+                "{RAYDIUM_POOL_LIST}?poolType=standard&poolSortField={sort}&sortType=desc&pageSize=100&page=1"
+            )));
+        }
         for query in [
             "pumpswap",
             "raydium",
@@ -1244,6 +1412,220 @@ mod tests {
         assert_eq!(candidates.len(), 1);
         assert_eq!(candidates[0].token_address, "mint");
         assert_eq!(candidates[0].buys_5m, 15);
+    }
+
+    fn raydium_metadata_fixture(pool_byte: u8, token_byte: u8) -> Value {
+        json!({
+            "id": b58encode(&[pool_byte; 32]), "programId": RAYDIUM_CPMM_PROGRAM,
+            "type": "Standard", "mintA": {"address": b58encode(&[token_byte; 32])},
+            "mintB": {"address": WSOL_MINT}, "tvl": 350_000.0,
+            "day": {"volume": 10_000.0, "priceChange": 50.0}, "feeRate": 0.0025
+        })
+    }
+
+    #[test]
+    fn raydium_identity_seeds_are_bounded_and_require_supported_program_quote_and_depth() {
+        let engine = AutoDiscoveryEngine::new(None);
+        let valid = raydium_metadata_fixture(1, 2);
+        let mut reverse = raydium_metadata_fixture(3, 4);
+        reverse["mintA"]["address"] = json!(USDC_MINT);
+        reverse["mintB"]["address"] = json!(b58encode(&[4; 32]));
+        let mut rows = vec![valid.clone(), valid.clone(), reverse];
+        for (path, value) in [
+            ("/programId", json!(SPL_TOKEN_PROGRAM)),
+            ("/type", json!("Concentrated")),
+            ("/mintB/address", json!(b58encode(&[5; 32]))),
+            ("/mintA/address", json!(USDC_MINT)),
+            ("/id", json!("invalid/address?query")),
+            ("/tvl", json!(119_999.0)),
+            ("/tvl", json!(2_500_000.01)),
+            ("/tvl", json!("NaN")),
+            ("/day/volume", json!(-1.0)),
+        ] {
+            let mut invalid = raydium_metadata_fixture(6, 7);
+            *invalid.pointer_mut(path).unwrap() = value;
+            rows.push(invalid);
+        }
+        let identities = engine.raydium_pool_identities(&[rows]);
+        assert_eq!(identities.len(), 2);
+        assert!(identities
+            .iter()
+            .any(|row| row.token_address == b58encode(&[2; 32]) && row.quote_address == WSOL_MINT));
+        assert!(identities
+            .iter()
+            .any(|row| row.token_address == b58encode(&[4; 32]) && row.quote_address == USDC_MINT));
+
+        let mut conflict = valid.clone();
+        conflict["mintA"]["address"] = json!(b58encode(&[8; 32]));
+        assert!(engine
+            .raydium_pool_identities(&[vec![valid.clone(), conflict, valid]])
+            .is_empty());
+
+        let rows: Vec<_> = (10..50)
+            .map(|i| {
+                let mut row = raydium_metadata_fixture(i, 100);
+                row["day"]["volume"] = json!(i as f64);
+                row
+            })
+            .collect();
+        let identities = engine.raydium_pool_identities(&[rows]);
+        assert_eq!(identities.len(), MAX_RAYDIUM_ENRICHMENT_POOLS);
+        assert_eq!(identities.first().unwrap().volume_24h_usd, 49.0);
+        assert_eq!(identities.last().unwrap().volume_24h_usd, 20.0);
+        let url = engine.raydium_enrichment_url(&identities).unwrap();
+        assert_eq!(url.rsplit('/').next().unwrap().split(',').count(), 30);
+        assert!(engine.raydium_enrichment_url(&[]).is_none());
+        let mut mock = engine;
+        mock.base_url = "http://localhost".into();
+        assert!(mock.raydium_enrichment_url(&identities).is_none());
+    }
+
+    #[test]
+    fn raydium_enrichment_requires_exact_identity_and_actual_short_window_observations() {
+        let engine = AutoDiscoveryEngine::new(None);
+        let metadata = raydium_metadata_fixture(1, 2);
+        let identities = engine.raydium_pool_identities(&[vec![metadata.clone()]]);
+        let pair = json!({
+            "chainId": "solana", "dexId": "raydium", "pairAddress": b58encode(&[1; 32]),
+            "baseToken": {"address": b58encode(&[2; 32]), "symbol": "TEST"},
+            "quoteToken": {"address": WSOL_MINT}, "priceUsd": "0.1",
+            "liquidity": {"usd": 350_000}, "priceChange": {"m5": 0.7, "h1": -2.0},
+            "txns": {"m5": {"buys": 7, "sells": 9}}
+        });
+        let mut rows = vec![pair.clone()];
+        for (path, value) in [
+            ("/chainId", json!("ethereum")),
+            ("/dexId", json!("orca")),
+            ("/pairAddress", json!(b58encode(&[3; 32]))),
+            ("/baseToken/address", json!(WSOL_MINT)),
+            ("/quoteToken/address", json!(USDC_MINT)),
+        ] {
+            let mut invalid = pair.clone();
+            *invalid.pointer_mut(path).unwrap() = value;
+            rows.push(invalid);
+        }
+        let verified = AutoDiscoveryEngine::verified_raydium_pairs(&identities, rows);
+        assert_eq!(verified.len(), 1);
+        let candidates = engine.parse_pool_pages(&[vec![metadata.clone()], verified]);
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].price_change_5m_pct, 0.7);
+        assert_eq!(candidates[0].price_change_1h_pct, -2.0);
+        assert_eq!((candidates[0].buys_5m, candidates[0].sells_5m), (7, 9));
+        assert!(engine
+            .parse_pool_pages(&[vec![metadata.clone()]])
+            .is_empty());
+
+        let mut missing_windows = pair.clone();
+        missing_windows
+            .as_object_mut()
+            .unwrap()
+            .remove("priceChange");
+        missing_windows.as_object_mut().unwrap().remove("txns");
+        let verified =
+            AutoDiscoveryEngine::verified_raydium_pairs(&identities, vec![missing_windows]);
+        let candidates = engine.parse_pool_pages(&[vec![metadata], verified]);
+        // Preserve the existing conservative parser defaults; never substitute 24h metadata.
+        assert_eq!(candidates[0].price_change_5m_pct, 0.0);
+        assert_eq!(candidates[0].price_change_1h_pct, 0.0);
+        assert_eq!(candidates[0].buys_5m, 0);
+        for liquidity in [119_999.0, 2_500_000.01] {
+            let mut changed_depth = pair.clone();
+            changed_depth["liquidity"]["usd"] = json!(liquidity);
+            let verified =
+                AutoDiscoveryEngine::verified_raydium_pairs(&identities, vec![changed_depth]);
+            assert!(engine.parse_pool_pages(&[verified]).is_empty());
+        }
+    }
+
+    #[test]
+    fn raydium_response_envelope_requires_success_and_caps_rows() {
+        use std::io::Write;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            for body in [
+                json!({"success": true, "data": {"data": vec![raydium_metadata_fixture(1, 2); 101]}}),
+                json!({"success": false, "data": {"data": [raydium_metadata_fixture(1, 2)]}}),
+                json!({"success": true, "data": [raydium_metadata_fixture(1, 2)]}),
+            ] {
+                let (mut socket, _) = listener.accept().unwrap();
+                socket
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n\r\n") {
+                    let mut byte = [0];
+                    socket.read_exact(&mut byte).unwrap();
+                    request.push(byte[0]);
+                    assert!(request.len() < 4096);
+                }
+                let body = body.to_string();
+                write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body).unwrap();
+            }
+        });
+        let engine = AutoDiscoveryEngine::new(None);
+        assert_eq!(engine.fetch_page(&url).len(), 100);
+        assert!(engine.fetch_page(&url).is_empty());
+        assert!(engine.fetch_page(&url).is_empty());
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn unsupported_mint_extension_remains_hard_failure_with_clean_rugcheck() {
+        use base64::Engine;
+        use std::io::Write;
+        let mut raw = vec![0u8; 166];
+        raw[45] = 1;
+        raw[165] = 1;
+        raw.extend([255, 255, 0, 0]);
+        assert_eq!(
+            ContractSecurityShield::decode_binary_mint_authorities(TOKEN_2022_PROGRAM, &raw),
+            Err("UNSUPPORTED_TOKEN_EXTENSION".into())
+        );
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut socket, _) = listener.accept().unwrap();
+                socket
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n\r\n") {
+                    let mut byte = [0];
+                    socket.read_exact(&mut byte).unwrap();
+                    request.push(byte[0]);
+                    assert!(request.len() < 8192);
+                }
+                let content_length = String::from_utf8_lossy(&request)
+                    .lines()
+                    .filter_map(|line| line.split_once(':'))
+                    .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+                    .map(|(_, value)| value.trim().parse::<usize>().unwrap())
+                    .unwrap_or(0);
+                assert!(content_length < 8192);
+                socket.read_exact(&mut vec![0; content_length]).unwrap();
+                let body = if request.starts_with(b"POST ") {
+                    json!({"result": {"value": {"owner": TOKEN_2022_PROGRAM,
+                        "data": [base64::engine::general_purpose::STANDARD.encode(&raw), "base64"]}}})
+                } else {
+                    json!({"score_normalised": 1, "lpLockedPct": 85.0, "risks": []})
+                }.to_string();
+                write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body).unwrap();
+            }
+        });
+        let mut shield = ContractSecurityShield::new(Some(url.clone()));
+        shield.rugcheck_url_template = url;
+        let verdict = shield.reverify_solana_token("mint");
+        server.join().unwrap();
+        assert!(!verdict.is_safe);
+        assert!(!verdict.is_transient_failure());
+        assert_eq!(
+            verdict.verdict,
+            "RPC_MINT_HARD_FAIL (UNSUPPORTED_TOKEN_EXTENSION)"
+        );
+        assert_eq!(verdict.rugcheck_normalised_score, 1);
+        assert_eq!(verdict.lp_locked_pct, 85.0);
     }
 
     #[test]
