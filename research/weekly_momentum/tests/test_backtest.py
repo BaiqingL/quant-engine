@@ -185,6 +185,63 @@ class AccountingTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "registration_manifest_mismatch"):
             b.analyze({}, {"registration_sha256": "changed"}, "changed")
 
+    def test_amended_interior_gap_preserves_inventory_and_exposure(self):
+        data = bars()
+        qualifying(data)
+        full = b.simulate(data, MONDAY, MONDAY+b.WEEK, "momentum", b.SLIPPAGE["base"])
+        del data[MONDAY+20*b.HOUR]
+        sparse = b.simulate(data, MONDAY, MONDAY+b.WEEK, "momentum", b.SLIPPAGE["base"], allow_missing_marks=True)
+        self.assertEqual(full["ledger"], sparse["ledger"])
+        self.assertEqual(full["exposed_hours"], sparse["exposed_hours"])
+        self.assertEqual(sparse["unknown_equity_hours"], 1)
+        self.assertIsNone(sparse["missing_hour_records"][0]["equity"])
+        self.assertIsNone(sparse["missing_hour_records"][0]["price"])
+        self.assertFalse(sparse["hourly_price_path_complete"])
+
+    def test_amended_cash_gap_has_known_equity_but_no_invented_price(self):
+        data = bars()
+        del data[MONDAY+20*b.HOUR]
+        result = b.simulate(data, MONDAY, MONDAY+b.WEEK, "cash", Decimal(0), allow_missing_marks=True)
+        self.assertEqual(result["missing_price_hours"], 1)
+        self.assertEqual(result["unknown_equity_hours"], 0)
+        self.assertEqual(result["missing_hour_records"][0]["equity"], "10000")
+        self.assertIsNone(result["missing_hour_records"][0]["price"])
+
+    def test_amended_coverage_records_reason_and_cash_vs_held_counts(self):
+        data = bars()
+        qualifying(data)
+        missing, invalid = MONDAY+20*b.HOUR, MONDAY+21*b.HOUR
+        del data[missing]
+        del data[invalid]
+        provenance = dict(source_missing_hour_epochs=[missing], quarantined_invalid_clock_hour_epochs=[invalid])
+        for policy, unknown in (("momentum", 2), ("cash", 0)):
+            result = b.annotate_coverage(b.simulate(data, MONDAY, MONDAY+b.WEEK, policy, Decimal(0), allow_missing_marks=True), provenance)
+            self.assertEqual(result["missing_price_hours_by_kind"], dict(source_missing=1, quarantined_invalid_close_clock=1))
+            self.assertEqual(result["unknown_equity_hours"], unknown)
+            self.assertEqual(result["known_cash_gap_hours"], 2-unknown)
+            self.assertEqual(result["usable_price_mark_hours"]+result["missing_price_hours"], result["modeled_hours"])
+            self.assertEqual(result["equity_path_complete"], unknown == 0)
+            self.assertEqual([row["reason"] for row in result["missing_hour_records"]], ["source_missing", "quarantined_invalid_close_clock"])
+
+    def test_amended_missing_daily_mark_is_still_rejected(self):
+        data = bars()
+        del data[MONDAY+23*b.HOUR]
+        with self.assertRaisesRegex(ValueError, "missing_required_bar"):
+            b.simulate(data, MONDAY, MONDAY+b.WEEK, "cash", Decimal(0), allow_missing_marks=True)
+
+    def test_amended_potential_execution_required_even_when_signal_cash(self):
+        data = bars()
+        del data[MONDAY+b.HOUR]
+        with self.assertRaisesRegex(ValueError, "missing_required_bar"):
+            b.simulate(data, MONDAY, MONDAY+b.WEEK, "momentum", Decimal(0), allow_missing_marks=True)
+
+    def test_amended_signal_reference_and_terminal_remain_required(self):
+        for stamp in (MONDAY-b.HOUR-b.WEEK, MONDAY+b.WEEK-b.HOUR):
+            data = bars()
+            del data[stamp]
+            with self.subTest(stamp=stamp), self.assertRaisesRegex(ValueError, "missing_required_bar"):
+                b.simulate(data, MONDAY, MONDAY+b.WEEK, "momentum", Decimal(0), allow_missing_marks=True)
+
 
 class ArchiveTests(unittest.TestCase):
     def test_millisecond_and_microsecond_months(self):
@@ -210,6 +267,33 @@ class ArchiveTests(unittest.TestCase):
         rows.pop(100)
         with self.assertRaisesRegex(ValueError, "incomplete_month"):
             b.decode_archive(zipped(rows), "2024-12")
+
+    def test_amended_exact_missing_and_invalid_clock_inventory(self):
+        rows = archive_rows("2024-12")
+        bad_stamp = int(rows[10][0])//1000
+        missing_stamp = int(rows[20][0])//1000
+        rows[10][6] = str(int(rows[10][6])+476)
+        rows.pop(20)
+        result = b.decode_archive(zipped(rows), "2024-12", [missing_stamp], [bad_stamp])
+        self.assertEqual(len(result), 31*24-2)
+        self.assertNotIn(bad_stamp, result)
+        self.assertNotIn(missing_stamp, result)
+        with self.assertRaises(ValueError):
+            b.decode_archive(zipped(rows), "2024-12", [missing_stamp], [])
+
+    def test_quarantined_clock_cannot_be_silently_repaired(self):
+        rows = archive_rows("2024-12")
+        stamp = int(rows[10][0])//1000
+        with self.assertRaisesRegex(ValueError, "changed_quarantine"):
+            b.decode_archive(zipped(rows), "2024-12", [], [stamp])
+
+    def test_extra_gap_is_not_admitted_by_amendment(self):
+        rows = archive_rows("2024-12")
+        stamp = int(rows[10][0])//1000
+        rows.pop(10)
+        rows.pop(20)
+        with self.assertRaisesRegex(ValueError, "incomplete_month"):
+            b.decode_archive(zipped(rows), "2024-12", [stamp], [])
 
     def test_invalid_ohlc_rejected(self):
         rows = archive_rows("2024-12")

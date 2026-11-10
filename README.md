@@ -960,3 +960,28 @@ python3 -m research.weekly_momentum.backtest /path/to/archive-directory/manifest
   --output /path/to/new-weekly-report.json
 python3 -m unittest discover -s research/weekly_momentum/tests -v
 ```
+
+The original strict archive check failed before producing returns: 18 hourly
+rows were missing and six had noncanonical closing timestamps. Matching official
+daily archives recovered none of the missing hours. The original registration,
+raw archives and failed validation remain preserved. A separately frozen
+[coverage amendment](research/weekly_momentum/coverage_amendment.json), declared
+before performance inspection, permits only this exact missing/quarantined
+inventory against the original manifest hash. It changes no signal, date, cost,
+position or terminal rule. Strict full-grid validation remains the default.
+
+In amended mode all potential signal references, trade times and daily calendar
+marks must still exist, regardless of whether a later signal targets cash. The
+six malformed rows are discarded whole; no timestamp or price is repaired.
+Units and exposure continue through missing interior hours. Cash equity remains
+known, while held-position equity is explicitly unknown. Hourly drawdown uses
+observed marks and is only a lower bound on full-path loss magnitude. Period and
+weekly/yearly reports retain path-completeness flags. Use the explicit amendment
+only for this pinned study:
+
+```sh
+python3 -m research.weekly_momentum.backtest /path/to/original-archive-directory/manifest.json \
+  --registration research/weekly_momentum/registration.json \
+  --coverage-amendment research/weekly_momentum/coverage_amendment.json \
+  --output /path/to/new-amended-weekly-report.json
+```

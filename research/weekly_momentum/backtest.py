@@ -24,6 +24,7 @@ WEEK = 7 * DAY
 CAPITAL = Decimal("10000")
 FEE = Decimal("0.001")
 REGISTRATION_SHA256 = "310221013f34dd5958cb366ccd5742d7e3d8b0e00e590583a291c9eefe26cef4"
+AMENDMENT_SHA256 = "ddba67cd781d65950491e30eaad603266722a9b022637d5b5af15266170ce958"
 SLIPPAGE = {"base": Decimal("0.0005"), "stress": Decimal("0.0025")}
 ARCHIVE_START = 1606780800  # 2020-12-01 UTC
 ARCHIVE_END = 1793491200  # 2026-11-01 UTC
@@ -108,7 +109,7 @@ def months():
                 yield f"{year:04d}-{month:02d}"
 
 
-def decode_archive(raw, month):
+def decode_archive(raw, month, missing_hours=(), invalid_clock_hours=()):
     year, month_number = map(int, month.split("-"))
     start = calendar.timegm((year, month_number, 1, 0, 0, 0))
     count = calendar.monthrange(year, month_number)[1] * 24
@@ -120,17 +121,22 @@ def decode_archive(raw, month):
             raise ValueError("invalid_archive_members")
         content = archive.read(entries[0]).decode("utf-8")
     rows = list(csv.reader(io.StringIO(content)))
-    if len(rows) != count:
+    complete = set(range(start, start+count*HOUR, HOUR))
+    expected = sorted(complete-set(missing_hours))
+    allowed_invalid = complete & set(invalid_clock_hours)
+    if len(rows) != len(expected):
         raise ValueError("incomplete_month")
     result = {}
     for index, row in enumerate(rows):
         if len(row) != 12:
             raise ValueError("invalid_candle_columns")
-        stamp = start + index * HOUR
+        stamp = expected[index]
         if (not row[0].isdigit() or not row[6].isdigit()
-                or int(row[0]) != stamp * multiplier
-                or int(row[6]) != (stamp + HOUR) * multiplier - 1):
+                or int(row[0]) != stamp * multiplier):
             raise ValueError("candle_clock_gap_duplicate_or_unit_mismatch")
+        clock_valid = int(row[6]) == (stamp+HOUR)*multiplier-1
+        if clock_valid == (stamp in allowed_invalid):
+            raise ValueError("unexpected_close_clock_or_changed_quarantine")
         op, high, low, close = (number(value, positive=True) for value in row[1:5])
         volume, quote_volume, taker_volume, taker_quote = (number(row[i]) for i in (5, 7, 9, 10))
         if not low <= min(op, close) <= max(op, close) <= high:
@@ -139,13 +145,33 @@ def decode_archive(raw, month):
             raise ValueError("invalid_trade_volume")
         if (volume == 0) != (int(row[8]) == 0):
             raise ValueError("inconsistent_trade_count")
-        result[stamp] = dict(open=op, high=high, low=low, close=close, volume=volume)
+        if stamp not in allowed_invalid:
+            result[stamp] = dict(open=op, high=high, low=low, close=close, volume=volume)
     return result
 
 
-def load_manifest(path):
+def load_amendment(path):
+    raw = read_regular(path, 1024*1024)
+    if sha(raw) != AMENDMENT_SHA256:
+        raise ValueError("amendment_hash_mismatch")
+    amendment = strict_json(raw)
+    amendment["_artifact_sha256"] = sha(raw)
+    return amendment
+
+
+def load_manifest(path, amendment=None):
     raw = read_regular(path, 1024 * 1024)
     manifest = strict_json(raw)
+    missing, invalid = set(), set()
+    if amendment is not None:
+        if (amendment.get("_artifact_sha256") != AMENDMENT_SHA256
+                or amendment.get("original_manifest_sha256") != sha(raw)
+                or amendment.get("original_registration_sha256") != REGISTRATION_SHA256):
+            raise ValueError("amended_input_identity_mismatch")
+        missing = set(amendment["missing_hour_epochs"])
+        invalid = set(amendment["invalid_close_clock_hour_epochs"])
+        if missing & invalid:
+            raise ValueError("overlapping_missing_and_invalid_inventory")
     if manifest.get("schema") != "solusdt-hourly-archives-v1":
         raise ValueError("invalid_manifest_schema")
     if (manifest.get("complete") is not True or manifest.get("status") != "complete"
@@ -167,16 +193,20 @@ def load_manifest(path):
                 or len(parts) != 2 or parts[0].lower() != sha(zipped)
                 or parts[1].lstrip("*") != f"SOLUSDT-1h-{row['month']}.zip"):
             raise ValueError("archive_checksum_mismatch")
-        decoded = decode_archive(zipped, row["month"])
+        decoded = decode_archive(zipped, row["month"], missing, invalid)
         if bars.keys() & decoded.keys():
             raise ValueError("overlapping_archives")
         bars.update(decoded)
         identities.append(dict(month=row["month"], zip_sha256=sha(zipped), checksum_sha256=sha(checksum)))
-    if sorted(bars) != list(range(ARCHIVE_START, ARCHIVE_END, HOUR)):
+    if set(bars) != set(range(ARCHIVE_START, ARCHIVE_END, HOUR))-missing-invalid:
         raise ValueError("incomplete_full_grid")
     return bars, dict(manifest_sha256=sha(raw), files=identities,
                       candle_count=len(bars), start_epoch=ARCHIVE_START,
                       end_exclusive_epoch=ARCHIVE_END,
+                      coverage_mode="explicit_v3_amendment" if amendment else "strict_original_v2",
+                      coverage_amendment_sha256=amendment["_artifact_sha256"] if amendment else None,
+                      source_missing_hour_epochs=sorted(missing),
+                      quarantined_invalid_clock_hour_epochs=sorted(invalid),
                       registration_sha256=manifest.get("registration_sha256"))
 
 
@@ -189,7 +219,19 @@ def schedule(start, end):
     return list(range(day, end - HOUR, WEEK))
 
 
-def _simulate(bars, start, end, policy, slippage, fee):
+def preflight_period(bars, start, end, allow_missing_marks=False):
+    decisions = schedule(start, end)
+    required = set(range(start, end, HOUR)) if not allow_missing_marks else {
+        at for at in range(start, end, HOUR) if (at+HOUR) % DAY == 0}
+    required.add(end-HOUR)
+    required.update(t-HOUR for t in decisions)
+    required.update(t-HOUR-WEEK for t in decisions)
+    required.update(t+HOUR for t in decisions if t+HOUR < end-HOUR)
+    if not required.issubset(bars):
+        raise ValueError("missing_required_bar")
+
+
+def _simulate(bars, start, end, policy, slippage, fee, allow_missing_marks=False):
     if policy not in {"momentum", "buy_hold", "cash"}:
         raise ValueError("invalid_policy")
     if start % HOUR or end % HOUR or end <= start + HOUR:
@@ -198,12 +240,7 @@ def _simulate(bars, start, end, policy, slippage, fee):
         raise ValueError("invalid_cost")
     decisions = schedule(start, end)
     terminal = end - HOUR
-    # A missing held-period price is unknown, never a fabricated flat return.
-    required = set(range(start, end, HOUR))
-    required.update(t - HOUR for t in decisions)
-    required.update(t - HOUR - WEEK for t in decisions)
-    if not required.issubset(bars):
-        raise ValueError("missing_required_bar")
+    preflight_period(bars, start, end, allow_missing_marks)
     plans = {}
     for decision in decisions:
         execution = decision + HOUR
@@ -225,6 +262,7 @@ def _simulate(bars, start, end, policy, slippage, fee):
     entry_cost = None
     roundtrips = []
     held_hours = 0
+    missing_marks = []
 
     def trade(at, buy, reason):
         nonlocal cash, units, fees, turnover, entry_cost
@@ -257,6 +295,11 @@ def _simulate(bars, start, end, policy, slippage, fee):
                            cash_after=str(cash), units_after=str(units)))
 
     for at in range(start, end, HOUR):
+        if at not in bars:
+            held_hours += bool(units)
+            missing_marks.append(dict(hour_open_epoch=at, units=str(units), cash=str(cash),
+                                      equity=None if units else str(cash), price=None))
+            continue
         if at == terminal:
             if units:
                 trade(at, False, "predetermined_terminal_liquidation")
@@ -295,6 +338,7 @@ def _simulate(bars, start, end, policy, slippage, fee):
             continue
         weekly.append(dict(start_epoch=previous_at, end_epoch=stamp,
                            complete_calendar_week=stamp-previous_at == WEEK,
+                           hourly_price_path_complete=not any(previous_at <= row["hour_open_epoch"] < stamp for row in missing_marks),
                            return_fraction=str(equity/previous_equity-1)))
         previous_at, previous_equity = stamp, equity
     annual_last = {}
@@ -312,6 +356,7 @@ def _simulate(bars, start, end, policy, slippage, fee):
         next_year = calendar.timegm((year+1, 1, 1, 0, 0, 0))
         annual.append(dict(year=year, start_epoch=prior_stamp, final_mark_epoch=mark["epoch"],
                            complete_calendar_year=prior_stamp == year_start and mark["epoch"] == next_year,
+                           hourly_price_path_complete=not any(prior_stamp <= row["hour_open_epoch"] < mark["epoch"] for row in missing_marks),
                            starting_equity=str(prior_equity), ending_equity=str(equity),
                            return_fraction=str(equity/prior_equity-1)))
         prior_equity, prior_stamp = equity, mark["epoch"]
@@ -324,6 +369,11 @@ def _simulate(bars, start, end, policy, slippage, fee):
                 closed_roundtrips=len(roundtrips), positive_roundtrips=sum(Decimal(t["net_pnl"]) > 0 for t in roundtrips),
                 sampled_max_drawdown_fraction=str(max_drawdown),
                 daily_marked_max_drawdown_fraction=str(daily_drawdown),
+                hourly_price_path_complete=not missing_marks,
+                missing_price_hours=len(missing_marks),
+                unknown_equity_hours=sum(row["equity"] is None for row in missing_marks),
+                missing_hour_records=missing_marks,
+                sampled_drawdown_interpretation="Observed marks only; unknown held-price hours are omitted without carrying prices forward. Loss magnitude is a lower bound on full-path drawdown; no intrahour risk guarantee.",
                 exposed_hours=held_hours, modeled_hours=(end-start)//HOUR-1,
                 terminal_units=str(units), signals=signals, ledger=ledger,
                 roundtrips=roundtrips, daily_marks=marks, calendar_years=annual,
@@ -331,20 +381,54 @@ def _simulate(bars, start, end, policy, slippage, fee):
                 worst_calendar_week_return_fraction=str(min(complete_week_returns)) if complete_week_returns else None)
 
 
-def simulate(bars, start, end, policy, slippage, fee=FEE):
+def simulate(bars, start, end, policy, slippage, fee=FEE, *, allow_missing_marks=False):
     with localcontext() as context:
         context.prec = 40
-        return _simulate(bars, start, end, policy, slippage, fee)
+        return _simulate(bars, start, end, policy, slippage, fee, allow_missing_marks)
+
+
+def annotate_coverage(result, provenance):
+    source_missing = set(provenance.get("source_missing_hour_epochs", []))
+    quarantined = set(provenance.get("quarantined_invalid_clock_hour_epochs", []))
+    counts = {"source_missing": 0, "quarantined_invalid_close_clock": 0}
+    for row in result["missing_hour_records"]:
+        stamp = row["hour_open_epoch"]
+        if stamp in source_missing:
+            reason = "source_missing"
+        elif stamp in quarantined:
+            reason = "quarantined_invalid_close_clock"
+        else:
+            raise ValueError("unregistered_missing_mark")
+        row["reason"] = reason
+        counts[reason] += 1
+    result.update(missing_price_hours_by_kind=counts,
+                  usable_price_mark_hours=result["modeled_hours"]-result["missing_price_hours"],
+                  known_cash_only_equity_hours=result["modeled_hours"]-result["exposed_hours"],
+                  known_cash_gap_hours=result["missing_price_hours"]-result["unknown_equity_hours"],
+                  equity_path_complete=result["unknown_equity_hours"] == 0,
+                  mark_count_definition="Hourly holding marks exclude the separately reported terminal liquidation mark.")
+    for row in result["weekly_return_intervals"]+result["calendar_years"]:
+        right = row.get("end_epoch", row.get("final_mark_epoch"))
+        row["equity_path_complete"] = not any(row["start_epoch"] <= item["hour_open_epoch"] < right
+            and item["equity"] is None for item in result["missing_hour_records"])
+    return result
 
 
 def analyze(bars, provenance, registration_hash):
     if registration_hash != REGISTRATION_SHA256 or provenance.get("registration_sha256") != registration_hash:
         raise ValueError("registration_manifest_mismatch")
     periods = {}
+    amended = provenance.get("coverage_mode") == "explicit_v3_amendment"
+    if amended and provenance.get("coverage_amendment_sha256") != AMENDMENT_SHA256:
+        raise ValueError("amendment_provenance_mismatch")
+    # Check BOTH periods and ALL possible execution/reference/calendar marks
+    # before computing any signal, including times when a later target is cash.
+    for start, end in PERIODS.values():
+        preflight_period(bars, start, end, amended)
     for name, (start, end) in PERIODS.items():
         scenarios = {}
         for cost_name, slippage in SLIPPAGE.items():
-            policies = {policy: simulate(bars, start, end, policy, slippage)
+            policies = {policy: annotate_coverage(simulate(bars, start, end, policy, slippage, allow_missing_marks=amended), provenance)
                         for policy in ("momentum", "buy_hold", "cash")}
             momentum = Decimal(policies["momentum"]["total_return_fraction"])
             benchmark = Decimal(policies["buy_hold"]["total_return_fraction"])
@@ -352,6 +436,9 @@ def analyze(bars, provenance, registration_hash):
                                        momentum_minus_buy_hold_terminal_return=str(momentum-benchmark))
         periods[name] = scenarios
     return dict(method=METHOD, method_sha256=sha(canonical(METHOD)),
+                original_method_retained_verbatim=True,
+                coverage_amendment_sha256=provenance.get("coverage_amendment_sha256"),
+                coverage_interpretation="Original full-grid v2 validation failed. Explicit v3 amendment permits only the pinned missing/invalid interior marks; fixed strategy, execution and calendar endpoints remain mandatory." if amended else "Original strict full-grid contract.",
                 registration_sha256=registration_hash,
                 implementation_sha256=sha(Path(__file__).read_bytes()),
                 provenance=provenance, periods=periods,
@@ -363,10 +450,12 @@ def main(argv=None):
     parser.add_argument("manifest", type=Path)
     parser.add_argument("--registration", required=True, type=Path)
     parser.add_argument("--output", required=True, type=Path)
+    parser.add_argument("--coverage-amendment", type=Path)
     args = parser.parse_args(argv)
     try:
         registration_hash = sha(read_regular(args.registration, 1024*1024))
-        bars, provenance = load_manifest(args.manifest)
+        amendment = load_amendment(args.coverage_amendment) if args.coverage_amendment else None
+        bars, provenance = load_manifest(args.manifest, amendment)
         report = analyze(bars, provenance, registration_hash)
         with args.output.open("x", encoding="utf-8") as output:
             json.dump(report, output, indent=2, allow_nan=False)
