@@ -985,3 +985,22 @@ python3 -m research.weekly_momentum.backtest /path/to/original-archive-directory
   --coverage-amendment research/weekly_momentum/coverage_amendment.json \
   --output /path/to/new-amended-weekly-report.json
 ```
+
+The November 10 historical pilot **failed its promotion rule**. In the later
+January 2024–October 2026 period, the weekly rule returned -58.63% under base
+costs and -64.89% under stress costs, versus -6.61% and -6.98% for buy-and-hold.
+The rule completed 41 hypothetical round trips; its base daily sampled maximum
+drawdown was 73.51%. This period has no missing hourly marks. An independent
+CSV reader and funded-ledger calculation reproduced all twelve period/cost/policy
+cases and 96,136 field comparisons.
+
+| Historical period | Weekly base | Weekly stress | Buy-and-hold base | Buy-and-hold stress |
+| --- | ---: | ---: | ---: | ---: |
+| 2021–2023 development | +9,284.56% | +8,124.07% | +4,412.98% | +4,394.97% |
+| January 2024–October 2026 later history | -58.63% | -64.89% | -6.61% | -6.98% |
+
+The development result is dominated by SOL's early market episode and did not
+persist: its base 2022 subdivision lost 49.21%, and development has 17 unknown
+held-equity hourly marks. No strategy activation, threshold change or reinterpretation
+of these historical partitions as prospective proof follows from the results.
+The failed original data check and the amended analysis are both retained.
