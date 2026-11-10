@@ -1,0 +1,131 @@
+{
+  "actions_and_limits": {
+    "account_or_order_actions": false,
+    "code_or_parameter_changes": false,
+    "evidence": "Existing retained requirements/contracts and deterministic calendar arithmetic only; no new literature-derived acceptance condition.",
+    "historical_reruns": false,
+    "market_requests": false,
+    "new_return_evaluation": false,
+    "new_strategy_search": false
+  },
+  "date_check": {
+    "clock_check_utc": "2026-11-10T16:47:05Z",
+    "day30_reporting": "Operational checkpoint at the elapsed 30-day boundary; retain actual report as_of and distinguish due, pending and elapsed counts. It authorizes no extra market request or adaptive change.",
+    "elapsed_30_day_boundary_utc": "2026-12-11T00:00:00Z",
+    "final_calendar_day_utc": "2027-02-08",
+    "first_daily_rest_job_utc": "2026-11-11T00:00:05Z",
+    "first_execution_window_start_utc": "2026-11-11T01:00:00Z",
+    "first_warmup_last_open_utc": "2026-11-10T00:00:00Z",
+    "first_warmup_open_utc": "2026-04-25T00:00:00Z",
+    "last_ordinary_mark_boundary_utc": "2027-02-08T00:00:00Z",
+    "start_was_future_at_review": true,
+    "study_end_exclusive_utc": "2027-02-09T00:00:00Z",
+    "study_start_inclusive_utc": "2026-11-11T00:00:00Z",
+    "terminal_candidate_window_end_exclusive_utc": "2027-02-08T23:01:00Z",
+    "terminal_candidate_window_start_inclusive_utc": "2027-02-08T23:00:00Z",
+    "terminal_connection_start_utc": "2027-02-08T22:58:45Z",
+    "terminal_convention": "Final wealth uses modeled net cash from the fixed final day 23:00 window, not a later midnight close. The end-exclusive calendar boundary is unchanged; no last-hour price substitution or horizon extension.",
+    "terminal_emergency_cutoff_utc": "2027-02-08T23:01:05Z",
+    "terminal_local_archive_cutoff_utc": "2027-02-08T23:01:07Z"
+  },
+  "duration_and_dependence": "Ninety prospective days can meaningfully test real publication timing, source reliability, durable decisions, turnover/cost handling and one fixed future economic episode. It can yield few or no trades. The 200-day warmup is historical information, not prospective performance. Six model ledgers share one BTC path; two scenarios and controls do not multiply independent strategy trials. Prior candidate selection and one asset/period limit generalization without invalidating this fixed test. Report cumulative funded outcomes, opportunity cost, exposure/spell concentration and sampled risk; do not manufacture short-sample inferential certainty.",
+  "evaluation": {
+    "book_price_separation": "Worker protocol clarification governs: a valid durably selected trade price may support determinate proxy accounting even when its required book audit fails; that window retains coverage_valid=false. Book-size/quantity and execution-feasibility findings remain separate from the price-proxy arithmetic. Do not turn adequate displayed size into guaranteed fills, invent partial fills or substitute another trade. No verified lot-fill requirement is newly added to the registered price-proxy economic screen.",
+    "coverage_eligibility": "Eligibility for a complete-evidence positive screen also requires the registered mandatory evidence: all 90 timely valid decisions, all 91 first-selected reference windows including terminal with their required metadata/book/clock/lifecycle and durable-completion checks, and all 89 valid nonrevised daily price identities. The counts are the existing schedule, not newly introduced thresholds. Independently reconcile source evidence and all six ledgers; the top-level coverage flag alone does not authenticate source clocks or prove admission.",
+    "financial_determinacy": "Known terminal cash and correctly funded prior transitions are required for terminal P&L. Missing needed transition or terminal liquidation leaves null results and retained last-known inventory. A missing unused reference may leave cash or retained units financially known while source coverage fails.",
+    "known_endpoint_with_unknown_path": "Known terminal P&L may coexist with missing/revised interior held marks. Report that number descriptively with incomplete coverage/path; it is not a complete-evidence success. Adjacent/weekly/year returns need known endpoints and never bridge an unknown endpoint. Sampled drawdown remains a lower-bound magnitude on the continuous path.",
+    "late_marks": "Late valid first evidence can reveal a historical model value and can satisfy the registered price-identity coverage rule; lateness and first availability remain explicit. No new zero-late-mark veto is introduced. A late source response cannot make a previously missed decision timely.",
+    "no_added_acceptance_gates": [
+      "No requirement to outperform buy-and-hold",
+      "No minimum trade-count or win-rate threshold",
+      "No every-year-profit or drawdown-cap gate",
+      "No post hoc p-value or annualized Sharpe test",
+      "No alpha claim required to pass the registered net-positive screen"
+    ],
+    "registered_economic_screen": "SMA200 terminal_net_cash minus 10000 must be strictly positive in BOTH fixed cost scenarios. Zero and negative values fail this economic screen. All six models must still be reported.",
+    "source_status": "Keep source_mode=unverified_external, source_admission=false and contemporaneous_validation=false in automated outputs. Launching or obtaining positive proxy P&L does not promote those flags. Independent review may describe which frozen evidence checks passed; any stronger admission claim must be justified separately from the economic number."
+  },
+  "goal_interpretation": "Launching is practical progress, not profit-goal completion. A positive eligible endpoint supports the exact limited prospective paper claim and completes this fixed experiment. It does not claim actual earned money or guaranteed future profit. The existing screen does not require alpha or benchmark superiority. Any later follow-up must be separately fixed in advance, not an extension until the current study wins.",
+  "input_bindings": [
+    {
+      "path": "/home/seed/defi-copy-trader/research/kraken_paper/evidence_requirements.json",
+      "sha256": "4b40417340ab177b09baf7b19f3df2306b080fd32e49db38386e709de5514d3f"
+    },
+    {
+      "path": "/home/seed/defi-copy-trader/research/kraken_paper/worker_protocol.json",
+      "sha256": "c8b2482779cee1442c81b93c59da6e3077b39a747cfaae9c9e8372798bd9fd25"
+    },
+    {
+      "path": "/home/seed/defi-copy-trader/research/kraken_paper/paper_study_draft.json",
+      "sha256": "fcee73703be4797a5dd33cde5694304bf2df5c93c512920f8ba186d51b8b106b"
+    },
+    {
+      "path": "/home/seed/defi-copy-trader/research/kraken_paper/ledger.py",
+      "sha256": "26e3b479a4bfe010c5133654e90497c89f228d2e160eb9b32aa7e8fd8efd2d92"
+    },
+    {
+      "path": "/home/seed/.codex/visualizations/2026/11/08/01a1bc70-6841-7ad3-8e86-a336e606f882/kraken_paper_ledger_contract_20261110.json",
+      "sha256": "f19a452c5c88b4a632cc201d23b97675845e4aca1ea44af63530c76719ba3b5d"
+    },
+    {
+      "path": "/home/seed/.codex/visualizations/2026/11/08/01a1bc70-6841-7ad3-8e86-a336e606f882/kraken_paper_ledger_coverage_clarification_20261110.json",
+      "sha256": "6fef88f48194bbe6363da69d85f19660baa873357b63a156d56f8d1affd32270"
+    }
+  ],
+  "outcome_interpretations": [
+    {
+      "interpretation": "This fixed prospective paper price-proxy experiment made money under its registered assumptions. Report both controls and risks. This passes the existing limited screen; it does not establish actual earned cash, alpha, dependable future profit or live readiness.",
+      "outcome": "Complete required evidence and both SMA200 scenarios strictly positive"
+    },
+    {
+      "interpretation": "Fails the registered economic screen. Retain all results; do not change costs/rule or extend the horizon.",
+      "outcome": "Known results, but either SMA200 scenario nonpositive"
+    },
+    {
+      "interpretation": "Descriptive model result with incomplete evidence; not an eligible complete-evidence success. Distinguish validity failure from an economic loss.",
+      "outcome": "Positive proxy numbers with mandatory coverage failure"
+    },
+    {
+      "interpretation": "Affected model P&L is indeterminate, not zero or hypothetical cash liquidation.",
+      "outcome": "Unresolved needed transition or terminal state"
+    },
+    {
+      "interpretation": "Zero return under the fixed cash model. It may demonstrate operational discipline or avoid a market decline but fails the positive-profit screen.",
+      "outcome": "SMA200 stays entirely in cash"
+    },
+    {
+      "interpretation": "One observed paper exposure episode, if evidence is complete. It is not repeated validation of natural signal exits or a stable return distribution.",
+      "outcome": "One profitable holding ending at forced terminal liquidation"
+    }
+  ],
+  "recommendation": "Launch the separately registered unverified prospective observational study if the frozen worker can be started on schedule. This coherently advances the profit research goal by collecting the missing future evidence. No fundamental reason in the retained evidence makes this fixed candidate untestable. Do not substitute further generic engineering for this observation, or reinterpret the failed prior probe as passed.",
+  "schema": "kraken-20261111-prospective-study-evaluation-interpretation-v1",
+  "status": "Frozen interpretation before the proposed study start; no source observation, return calculation or dated registration performed by this reviewer.",
+  "unchanged_design": {
+    "adverse_bps_each_fill": {
+      "base": "5",
+      "stress": "25"
+    },
+    "behavior": "Funded long/cash only; no leverage, interest, daily rebalancing, alternative rule, lookback, stop, buffer, parameter search or price substitution.",
+    "capital_per_model_usd": "10000",
+    "fee_bps_each_fill": "80",
+    "fixed_denominators": {
+      "daily_rest_jobs": 90,
+      "execution_windows_including_terminal": 91,
+      "ordinary_daily_marks": 89,
+      "scheduled_days": 90,
+      "valuation_slots_including_initial_and_terminal": 91
+    },
+    "market": "Kraken spot BTC/USD; distinct venue/quote/native daily source from earlier Binance historical evidence",
+    "model_keys": [
+      "sma200/base",
+      "sma200/stress",
+      "buy_hold/base",
+      "buy_hold/stress",
+      "cash/base",
+      "cash/stress"
+    ],
+    "no_adaptation": "No retry/backfill of missed decisions or consumed execution windows, price-driven start move, shortened sample, dropped losses or extension until profitable. Late historical marks remain separately labeled and cannot repair decisions.",
+    "signal": "Exactly 200 prior committed calendar days, excluding the final uncommitted response row; strict 200 * latest > sum; equality cash."
+  }
+}

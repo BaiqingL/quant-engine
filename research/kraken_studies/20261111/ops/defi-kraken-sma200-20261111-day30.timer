@@ -1,0 +1,12 @@
+[Unit]
+Description=Fixed day30 report schedule for registered Kraken paper study
+
+[Timer]
+OnCalendar=2026-12-11 02:00:00 UTC
+AccuracySec=1s
+RandomizedDelaySec=0
+Persistent=false
+Unit=defi-kraken-sma200-20261111-day30.service
+
+[Install]
+WantedBy=timers.target

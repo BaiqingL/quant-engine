@@ -1,0 +1,17 @@
+[Unit]
+Description=Fixed day30 offline report for registered Kraken paper study
+
+[Service]
+WorkingDirectory=/home/seed/.local/share/defi-paper-studies/kraken-btcusd-sma200-20261111/source
+UMask=0077
+NoNewPrivileges=yes
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=PYTHONUNBUFFERED=1
+TimeoutStopSec=10
+KillMode=control-group
+StandardOutput=append:/home/seed/.local/share/defi-paper-studies/kraken-btcusd-sma200-20261111/worker.log
+StandardError=append:/home/seed/.local/share/defi-paper-studies/kraken-btcusd-sma200-20261111/worker.log
+Type=oneshot
+ExecStart=/home/seed/.local/share/defi-paper-studies/kraken-btcusd-sma200-20261111/runtime/bin/python -B -u -s /home/seed/.local/share/defi-paper-studies/kraken-btcusd-sma200-20261111/ops/report_checkpoint.py day30
+TimeoutStartSec=600
+Restart=no

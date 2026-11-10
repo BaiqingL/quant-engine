@@ -1,0 +1,100 @@
+{
+  "acceptance": "Known terminal SMA200 net P&L strictly positive in BOTH fixed cost scenarios, with complete mandatory evidence and independent reconciliation. Report all controls/failures. A positive eligible paper result is limited to this registered model and episode; it does not establish dependable future profit or actual fills.",
+  "contemporaneous_validation": false,
+  "dates": {
+    "end_exclusive_utc": "2027-02-09T00:00:00Z",
+    "first_public_get_utc": "2026-11-11T00:00:05Z",
+    "first_websocket_connection_utc": "2026-11-11T00:58:45Z",
+    "start_utc": "2026-11-11T00:00:00Z",
+    "terminal_window_utc": [
+      "2027-02-08T23:00:00Z",
+      "2027-02-08T23:01:00Z"
+    ]
+  },
+  "frozen_at_utc": "2026-11-10T17:01:40.509644+00:00",
+  "interpretation_sha256": "346e903390476c998b245d99cb7d8a2e081eeef99ef71e46896dc72a681e0992",
+  "live_orders": false,
+  "market_requests_at_freeze": 0,
+  "network_scope": {
+    "credentials_required": false,
+    "evidence_bytes_cap": 4294967296,
+    "max_claimed_jobs": 181,
+    "max_public_gets": 270,
+    "max_public_websocket_connections": 91,
+    "orders": false,
+    "prior_failed_v2_capture_unchanged": true,
+    "private_endpoints": false,
+    "retry_or_backfill": false
+  },
+  "ops_sha256": {
+    "defi-kraken-sma200-20261111-day30.service": "2c03330ff3e1ecc692ce87108c42d0ce6effaf8b59aab8d92a78f31a960957fb",
+    "defi-kraken-sma200-20261111-day30.timer": "c2a54b2e5adba325605d8cb1710320986d081faf58cdcfebc2d67ab816817a1a",
+    "defi-kraken-sma200-20261111-final.service": "e73c883c5f7a470726e79ad7688f12bdeef34c53659885cf3d9447d7eb99fe66",
+    "defi-kraken-sma200-20261111-final.timer": "cf21cdad5cfe61e753bacc57dc4d2761bc67cf686d283e254e6d92f6a11bc45a",
+    "defi-kraken-sma200-20261111.service": "eb64c6df81577f065aa4cb8a75cac3518da77a9c29c4ecdd0cf27150a0ee2872",
+    "report_checkpoint.py": "cc3cedc7d2f43fd70889eab872b10316b1f2ec21809b100d27865ddd3f7a2a04"
+  },
+  "policy": {
+    "adverse_bps_each_fill": [
+      "5",
+      "25"
+    ],
+    "fee_bps_each_fill": "80",
+    "initial_cash_per_model_usd": "10000",
+    "leverage": false,
+    "models": [
+      "sma200/base",
+      "sma200/stress",
+      "buy_hold/base",
+      "buy_hold/stress",
+      "cash/base",
+      "cash/stress"
+    ],
+    "parameter_or_end_date_tuning": false,
+    "retained_units": true,
+    "signal": "strict SMA200 on the required prior native daily closes; equality cash"
+  },
+  "preflight": {
+    "checkpoint_mock_cases_passed": 13,
+    "disk_available_bytes": 1344031584256,
+    "ntp_synchronized": true,
+    "source_archive_files": 33,
+    "source_registered_files": 32,
+    "unit_verify_passed": true,
+    "user_linger_enabled": true,
+    "user_manager_running": true
+  },
+  "production_trader_changed": false,
+  "purpose": "One fixed prospective public-data paper observation; not a real-money deployment or a retry of the failed v2 probe.",
+  "registration_sha256": "680aca6167dc768580d8a389cf58b80c011bbca120f61adf2d0559cecd222ed0",
+  "reporting": {
+    "day30_as_of_utc": "2026-12-11T02:00:00Z",
+    "day30_label": "S+30 days+2 hours; may include31 daily windows (indices0..30)",
+    "day30_procedure": "Require running worker; stop idle process, verify retained invocation/PID/start and clean exit; create durable offline report, then resume same registration/journal only on success. No revival of prior/during-stop failures.",
+    "final_as_of_utc": "2027-02-09T00:00:00Z",
+    "final_procedure": "Stop only if still running, produce fixed-as-of offline report, never restart.",
+    "launch_allowance_seconds": 600,
+    "overwrite_or_retry_checkpoint": false,
+    "timer_catchup": false
+  },
+  "runtime": {
+    "implementation": "CPython",
+    "python": "3.13.11 (main, Dec  6 2025, 08:52:52) [GCC 13.3.0]",
+    "websockets": "17.4"
+  },
+  "runtime_dependency_limit": "The read-only copied virtualenv still uses system /usr/bin/python3.13, standard library and shared libraries. Exact Python build and websockets version are checked on process startup; this is not continuous integrity enforcement.",
+  "runtime_python": "/home/seed/.local/share/defi-paper-studies/kraken-btcusd-sma200-20261111/runtime/bin/python",
+  "schema": "kraken-sma200-prospective-launch-v1",
+  "service": {
+    "enabled_for_user_default_target": true,
+    "reboot_semantics": "A new process validates the same registration/journal and may attempt only future unclaimed jobs; that day loses prior-process clock qualification. No claimed job is retried.",
+    "restart": "no",
+    "unit": "defi-kraken-sma200-20261111.service"
+  },
+  "source_admission": false,
+  "source_archive_sha256": "4b48c2328b6db08cd95d332dbdd48d0376d0c634ccc890cae3323cbb70fab67f",
+  "source_commit": "247958c354d664af862cfa38c1272f5a5523de39",
+  "source_root": "/home/seed/.local/share/defi-paper-studies/kraken-btcusd-sma200-20261111/source",
+  "study_id": "kraken-btcusd-sma200-20261111",
+  "study_root": "/home/seed/.local/share/defi-paper-studies/kraken-btcusd-sma200-20261111"
+}
