@@ -917,6 +917,22 @@ identities. Capture gaps, invalid first endpoints, insufficient depth and unknow
 funding remain explicit. Follow-up observations and the second standalone study
 share data and cannot be counted as independent trades.
 
+The second fixed capture (November 10, 11:47:33–12:47:33 UTC) again produced
+negative mean returns for all eight imbalance configurations, ranging from
+-8.28 to -9.32bps after modeled fees. Its slower momentum screen had four
+labeled outcomes averaging -20.22bps and one unmatured tail. All four labeled
+intervals overlap, so their count must not be interpreted as four independent
+trades. Independent arithmetic checks covered every labeled selected endpoint.
+
+The separately registered first-capture follow-up included all 14 control tails
+and four candidate tails. All four new candidate labels were positive, improving
+that capture's mean from -28.97bps across seven labels to -14.40bps across eleven.
+Two original funding-unknown candidates remain excluded. First-capture controls
+increased from 23 to 33 labels, averaging -2.31bps; five unresolved endpoints and
+eight funding-unknown outcomes remain explicit. An independent raw-record audit
+verified preserved starts, first-candidate selection, fees and denominators.
+Neither experiment establishes a profitable strategy or activates trading.
+
 ## Weekly spot momentum pilot
 
 `research.weekly_momentum` is a separate offline study of lower turnover. The
