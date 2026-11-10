@@ -209,7 +209,15 @@ def schedule(start, end):
     return range(start, end, DAY)
 
 
-def preflight_period(bars, start, end):
+def execution_lookup(bars, references):
+    if references is None:
+        return {}
+    from research.btc_trend.execution_reference import validate_lookup
+    return validate_lookup(bars, references)
+
+
+def preflight_period(bars, start, end, *, execution_references=None):
+    overrides = execution_lookup(bars, execution_references)
     references, executions = set(), {end - HOUR}
     for decision in schedule(start, end):
         references.update(decision - HOUR - k * DAY for k in range(LOOKBACK))
@@ -217,7 +225,10 @@ def preflight_period(bars, start, end):
     # Every daily close includes all Monday/week and year boundary marks.
     reports = set(range(start + DAY - HOUR, end, DAY))
     required = references | executions | reports
-    missing = sorted(required - bars.keys())
+    # A separate minute OPEN may satisfy an execution role only. Signals and
+    # reporting marks still require the original valid hourly series.
+    missing = sorted(((references | reports) - bars.keys())
+                     | (executions - bars.keys() - overrides.keys()))
     inactive = sorted(at for at in (references | executions) & bars.keys()
                       if bars[at]["volume"] <= 0 or bars[at]["trades"] <= 0)
     return dict(passed=not missing and not inactive, start_epoch=start, end_exclusive_epoch=end,
@@ -227,8 +238,8 @@ def preflight_period(bars, start, end):
                 missing_required_hour_epochs=missing, inactive_required_hour_epochs=inactive)
 
 
-def preflight(bars, periods=None):
-    checks = {name: preflight_period(bars, start, end)
+def preflight(bars, periods=None, *, execution_references=None):
+    checks = {name: preflight_period(bars, start, end, execution_references=execution_references)
               for name, (start, end) in (PERIODS if periods is None else periods).items()}
     return dict(passed=all(r["passed"] for r in checks.values()), periods=checks,
                 scope="Coverage and activity only; no signals, rankings, returns or price aggregates.")
@@ -248,20 +259,21 @@ def signal(bars, decision):
                 sum_daily_closes=str(total), signal_target_long=target)
 
 
-def simulate(bars, start, end, policy, slippage, fee=FEE, *, gap_reasons=None):
+def simulate(bars, start, end, policy, slippage, fee=FEE, *, gap_reasons=None, execution_references=None):
     """Pure synthetic-testable ledger; actual-data CLI uses the separate freeze gate."""
     if policy not in {"sma200", "buy_hold", "cash"}:
         raise ValueError("invalid_policy")
     if not Decimal(0) <= slippage < 1 or not Decimal(0) <= fee < 1:
         raise ValueError("invalid_cost")
-    if not preflight_period(bars, start, end)["passed"]:
+    overrides = execution_lookup(bars, execution_references)
+    if not preflight_period(bars, start, end, execution_references=overrides)["passed"]:
         raise ValueError("required_coverage_failed")
     with localcontext() as context:
         context.prec = 50
-        return _simulate(bars, start, end, policy, slippage, fee, gap_reasons or {})
+        return _simulate(bars, start, end, policy, slippage, fee, gap_reasons or {}, overrides)
 
 
-def _simulate(bars, start, end, policy, slippage, fee, gap_reasons):
+def _simulate(bars, start, end, policy, slippage, fee, gap_reasons, execution_references):
     terminal = end - HOUR
     plans = {}
     for decision in schedule(start, end):
@@ -276,7 +288,7 @@ def _simulate(bars, start, end, policy, slippage, fee, gap_reasons):
 
     def trade(at, buy, reason):
         nonlocal cash, units, fees, turnover, entry_cost
-        reference = bars[at]["open"]
+        reference = execution_references[at]["open"] if at in execution_references else bars[at]["open"]
         price = reference * (1 + slippage if buy else 1 - slippage)
         if buy:
             entry_cost = cash
@@ -298,6 +310,8 @@ def _simulate(bars, start, end, policy, slippage, fee, gap_reasons):
         ledger.append(dict(epoch=at, side="buy" if buy else "sell", reason=reason,
                            reference_open=str(reference), assumed_price=str(price), quantity=str(quantity),
                            notional=str(notional), fee=str(cost), cash_after=str(cash), units_after=str(units)))
+        if at in execution_references:
+            ledger[-1]["execution_reference_source"] = "canonical_minute_open_only"
 
     for at in range(start, end, HOUR):
         if at == terminal:
@@ -389,10 +403,21 @@ def _simulate(bars, start, end, policy, slippage, fee, gap_reasons):
                 mark_count_definition="Holding-hour counters exclude the separately reported terminal OPEN liquidation.")
 
 
-def analyze(bars, provenance):
+def analyze(bars, provenance, *, execution_references=None, execution_reference_provenance=None):
     if provenance.get("registration_sha256") != REGISTRATION_SHA256:
         raise ValueError("registration_manifest_mismatch")
-    coverage = preflight(bars)  # BOTH periods before any signal or return.
+    overrides = execution_lookup(bars, execution_references)
+    if overrides:
+        from research.btc_trend.execution_reference import AMENDMENT_SHA256
+        proof = execution_reference_provenance or {}
+        if (proof.get("verified") is not True or proof.get("amendment_sha256") != AMENDMENT_SHA256
+                or proof.get("original_monthly_manifest_sha256") != provenance.get("manifest_sha256")
+                or proof.get("original_v2_mandatory_coverage_passed") is not False
+                or proof.get("hourly_mark_repaired") is not False):
+            raise ValueError("execution_reference_provenance_required")
+    elif execution_reference_provenance is not None:
+        raise ValueError("execution_reference_provenance_without_override")
+    coverage = preflight(bars, execution_references=overrides)  # BOTH periods before any signal or return.
     if not coverage["passed"]:
         raise ValueError("required_coverage_failed")
     reasons = {at: "source_missing" for at in provenance["source_missing_hour_epochs"]}
@@ -403,17 +428,22 @@ def analyze(bars, provenance):
     for name, (start, end) in PERIODS.items():
         periods[name] = {}
         for cost_name, slippage in SLIPPAGE.items():
-            policies = {p: simulate(bars, start, end, p, slippage, gap_reasons=reasons)
+            policies = {p: simulate(bars, start, end, p, slippage, gap_reasons=reasons,
+                                    execution_references=overrides)
                         for p in ("sma200", "buy_hold", "cash")}
             with localcontext() as context:
                 context.prec = 50
                 difference = Decimal(policies["sma200"]["total_return_fraction"]) - Decimal(policies["buy_hold"]["total_return_fraction"])
             periods[name][cost_name] = dict(policies=policies, sma200_minus_buy_hold_terminal_return=str(difference))
     later = periods["later_historical_validation"]
-    return dict(schema="btcusdt-sma200-study-report-v1", registration_sha256=REGISTRATION_SHA256,
+    report = dict(schema="btcusdt-sma200-study-report-v1", registration_sha256=REGISTRATION_SHA256,
                 source_sha256=source_hashes(), provenance=provenance, coverage=coverage, periods=periods,
                 later_period_positive_in_both_scenarios=all(Decimal(r["policies"]["sma200"]["net_pnl_quote_units"]) > 0 for r in later.values()),
                 interpretation="Historical funded spot ledgers in USDT. Costs and hourly opens are assumptions, not actual fills. Positive returns do not establish alpha or future profitability. Independent reconciliation and prospective work remain required; no activation.")
+    if overrides:
+        report.update(schema="btcusdt-sma200-amended-study-report-v1",
+                      original_v2_coverage=preflight(bars), execution_reference=execution_reference_provenance)
+    return report
 
 
 def source_hashes():
@@ -422,17 +452,23 @@ def source_hashes():
             for p in sorted(Path(__file__).resolve().parent.rglob("*.py"))}
 
 
-def verify_freeze(path, registration, manifest):
+def verify_freeze(path, registration, manifest, *, execution_reference_amendment=None, minute_manifest=None):
     if path is None:
         raise ValueError("reviewed_freeze_required")
     if sha(read_regular(registration, 65536)) != REGISTRATION_SHA256:
         raise ValueError("registration_hash_mismatch")
     receipt_raw = read_regular(path, 65536)
     receipt = strict_json(receipt_raw)
+    if bool(execution_reference_amendment) != bool(minute_manifest):
+        raise ValueError("both_execution_amendment_and_minute_manifest_required")
+    amendment_hash = sha(read_regular(execution_reference_amendment, 65536)) if execution_reference_amendment else None
+    minute_hash = sha(read_regular(minute_manifest, 65536)) if minute_manifest else None
     if (receipt.get("schema") != "btcusdt-sma200-source-freeze-v1"
             or receipt.get("plan_sha256") != REGISTRATION_SHA256
             or receipt.get("source_sha256") != source_hashes()
             or receipt.get("manifest_sha256") != sha(read_regular(manifest, 2 * 1024 * 1024))
+            or receipt.get("execution_reference_amendment_sha256") != amendment_hash
+            or receipt.get("minute_manifest_sha256") != minute_hash
             or receipt.get("independent_review_passed") is not True
             or receipt.get("synthetic_tests_passed") is not True):
         raise ValueError("invalid_or_stale_freeze")
@@ -446,6 +482,8 @@ def main(argv=None):
     parser.add_argument("--registration", type=Path)
     parser.add_argument("--freeze", type=Path)
     parser.add_argument("--output", type=Path)
+    parser.add_argument("--execution-reference-amendment", type=Path)
+    parser.add_argument("--minute-manifest", type=Path)
     args = parser.parse_args(argv)
     if args.mode == "fingerprint":
         print(json.dumps(dict(plan_sha256=REGISTRATION_SHA256, source_sha256=source_hashes()), indent=2))
@@ -453,15 +491,28 @@ def main(argv=None):
     if not args.manifest or not args.registration or not args.output:
         parser.error("validate/evaluate require --manifest, --registration and --output")
     try:
-        freeze = verify_freeze(args.freeze, args.registration, args.manifest)
+        freeze = verify_freeze(args.freeze, args.registration, args.manifest,
+                               execution_reference_amendment=args.execution_reference_amendment,
+                               minute_manifest=args.minute_manifest)
         bars, provenance = load_manifest(args.manifest)
         if provenance["manifest_sha256"] != freeze["manifest_sha256"]:
             raise ValueError("manifest_changed_after_freeze_check")
-        coverage = preflight(bars)
+        overrides, reference_proof = None, None
+        original_coverage = preflight(bars)
+        if args.execution_reference_amendment:
+            from research.btc_trend.execution_reference import load_reference
+            overrides, reference_proof = load_reference(args.execution_reference_amendment,
+                args.minute_manifest, args.manifest, bars, provenance)
+            if reference_proof["minute_manifest_sha256"] != freeze["minute_manifest_sha256"]:
+                raise ValueError("minute_manifest_changed_after_freeze_check")
+        coverage = preflight(bars, execution_references=overrides)
         report = dict(schema="btcusdt-sma200-coverage-report-v1", registration_sha256=REGISTRATION_SHA256,
                       implementation_freeze=freeze, provenance=provenance, coverage=coverage)
+        if overrides:
+            report.update(original_v2_coverage=original_coverage, execution_reference=reference_proof)
         if args.mode == "evaluate" and coverage["passed"]:
-            report = analyze(bars, provenance)
+            report = analyze(bars, provenance, execution_references=overrides,
+                             execution_reference_provenance=reference_proof)
             report["implementation_freeze"] = freeze
         with args.output.open("x", encoding="utf-8") as out:
             json.dump(report, out, indent=2, allow_nan=False)

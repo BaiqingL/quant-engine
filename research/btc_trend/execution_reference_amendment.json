@@ -1,0 +1,72 @@
+{
+  "all_economic_sections_unchanged": true,
+  "created_at_utc": "2026-11-10T13:54:59.486266+00:00",
+  "execution_channel": [
+    "The verified minute OPEN may satisfy ONLY the potential execution reference for epoch1628816400. It is the same scheduled hourly first-trade price proxy; it does not prove our fill or a trade ID.",
+    "Keep the original hour absent from the usable hourly marking/signal series. Never insert minute close/high/low or fabricate a corrected hourly row.",
+    "At that hour apply any originally scheduled action using the separate execution lookup. Then mark retained BTC equity unknown and retain quantity/exposure/capital; a cash state has known cash equity.",
+    "All other 200-day signal references, potential execution bars, reporting marks, costs, periods, controls, terminal rules, gaps and original quarantine inventory remain unchanged. Any other mandatory failure vetoes both periods."
+  ],
+  "failed_daily_recovery_path": "/home/seed/.codex/visualizations/2026/11/08/01a1bc70-6841-7ad3-8e86-a336e606f882/defi-btc-sma200-daily-recovery-assessment-20261110.json",
+  "failed_daily_recovery_sha256": "3adbc8d11f39443894ea3be87349f9e901feb080bfcfafd55d5cd1cbae770ea4",
+  "original_coverage_path": "/home/seed/.codex/visualizations/2026/11/08/01a1bc70-6841-7ad3-8e86-a336e606f882/defi-btc-sma200-coverage-20261110.json",
+  "original_coverage_sha256": "e0d9cac235507cb05db010058ddb364e06ab512a61ce169abe6b9e5b847f0607",
+  "original_implementation_commit": "259b833",
+  "original_monthly_manifest_path": "/home/seed/.codex/visualizations/2026/11/08/01a1bc70-6841-7ad3-8e86-a336e606f882/defi-btc-sma200-raw-20261110T1340Z/manifest.json",
+  "original_monthly_manifest_sha256": "b0bf4ef64720d462d57cecd6d27f82b03b268d5b59af433d1a97e27100b06aa5",
+  "original_registration_sha256": "dc60a76b5599da9ee4a81134a7ecbd3bd1d41d4dbeafdbff53120e3bcfb818fa",
+  "original_v2_mandatory_coverage_passed": false,
+  "purpose": "Verify the unchanged scheduled opening-price reference using a canonical same-venue first-minute bar. Keep the malformed hourly bar quarantined for valuation; do not correct its clock or replace its mark. This is a pre-outcome change to evidence accepted for one execution reference, not to the economic strategy.",
+  "report_contract": [
+    "Report original v2 coverage failed and amended execution-reference coverage separately.",
+    "Link the minute reference, original row, parent plan, failed coverage and failed daily recovery by immutable hashes.",
+    "Retain the source-missing87 and quarantined10 hourly records, including the target, in original provenance and path-risk reporting.",
+    "Passing coverage only enables the same12-case hypothetical historical analysis after code/test freeze and independent review; it neither verifies executions nor completes the goal."
+  ],
+  "review_before_outcomes": [
+    "Freeze this amendment before minute fetch.",
+    "Independently review the transport protocol and target validation, then assess metadata/identity/open-price equality only.",
+    "If verification passes, implement separate execution lookup and tests for entry, exit, held-long and held-cash states at the quarantined hour. No performance values before revised source/test freeze.",
+    "Use independent raw reader and ledger reconciliation for all12cases; preserve original v2 failure and default behavior without the amendment."
+  ],
+  "schema": "btc-sma200-execution-reference-amendment-v1",
+  "status": "Frozen before minute fetch and before all BTC signals/returns. The new reference may fail; no outcome is presumed.",
+  "target": {
+    "date_utc": "2021-08-13",
+    "hour_epoch": 1628816400,
+    "market": "Binance spot",
+    "minute_close_ms": 1628816459999,
+    "minute_open_ms": 1628816400000,
+    "monthly_archive_sha256": "5cadb462255761842326a2c4b5fe2a91c8a2135c3ba6dd5f0969877f0722f4be",
+    "monthly_csv_sha256": "ac5b8a62e1db1c4ca074f5b3a7f9005279590e4581266b22a4f9ebcd7d72716c",
+    "original_close_ms": 1628819999000,
+    "original_row_sha256": "28f210febfa52387e0f6b24c0518b9b3db445f59d99c8c8aa6e52c23a5096db2",
+    "required_hour_close_ms": 1628819999999,
+    "symbol": "BTCUSDT"
+  },
+  "transport": {
+    "alternate_routes": 0,
+    "checksum_bytes": 1024,
+    "expected_member": "BTCUSDT-1m-2021-08-13.csv",
+    "inflated_csv_bytes": 2097152,
+    "max_requests": 2,
+    "output_directory": "/home/seed/.codex/visualizations/2026/11/08/01a1bc70-6841-7ad3-8e86-a336e606f882/defi-btc-sma200-minute-reference-raw-20261110",
+    "redirects": 0,
+    "request_wall_seconds": 20,
+    "retries": 0,
+    "total_bytes": 2098176,
+    "total_wall_seconds": 60,
+    "urls": [
+      "https://data.binance.vision/data/spot/daily/klines/BTCUSDT/1m/BTCUSDT-1m-2021-08-13.zip.CHECKSUM",
+      "https://data.binance.vision/data/spot/daily/klines/BTCUSDT/1m/BTCUSDT-1m-2021-08-13.zip"
+    ],
+    "zip_bytes": 2097152
+  },
+  "validation": [
+    "Require successful bounded responses, official checksum filename and digest, one exact member and bounded CRC. Preserve raw files and failed responses with hashes.",
+    "Every minute row must have an unambiguous unique strictly increasing open identity in expected UTC day and millisecond units; ambiguous/duplicate/out-of-range identities fail. Record non-target row defects and gaps without using their prices.",
+    "Require target 01:00 row exactly once, with the exact canonical minute close, finite positive coherent OHLC, finite nonnegative volume fields, integer nonnegative trade count, and strictly positive base volume and trade count.",
+    "Require exact Decimal equality between target minute OPEN and the pinned original hourly OPEN, without tolerance or choosing a favorable value. Equivalent decimal formatting is allowed; no other minute field becomes an hourly value.",
+    "Validate the minute before signal evaluation regardless of eventual target/position. No alternate minute, later quote, date change or additional recovery source is allowed by this amendment."
+  ]
+}

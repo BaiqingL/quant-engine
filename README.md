@@ -667,8 +667,12 @@ independent calculation reproduced all 47 entry/flat-cost calculations and 43
 priced outcomes across the three horizons in the exported snapshot. This checks
 the recorded arithmetic, not completeness of the filtered export or original
 lookback/first-quote selection. The 300-second diagnostic had 32 priced endpoints
-and one missing endpoint; three 3600-second comparisons remained pending at the
-13:21 snapshot. These are opportunity comparisons, not funded trading returns.
+and one missing endpoint. A follow-up restricted to the three previously pending
+3600-second comparisons closed at -$3.22, -$4.47 and -$1.80 per $100. An independent
+calculation reproduced each result and verified the original starts and outcomes
+were unchanged. All 46 priced outcomes were negative; one endpoint remains
+missing and none are pending. These are opportunity comparisons, not funded
+trading returns.
 
 The reader freezes file byte ranges without locking, repairing or pruning the
 live journal. It rejects conflicting duplicates, changed entry facts and input
@@ -1170,3 +1174,55 @@ recovery attempt returned the same timestamp and failed. The original inputs,
 failed [coverage summary](research/btc_trend/coverage_summary.json), and unchanged
 economic rules are retained. This is a data failure, not evidence of a losing
 BTC strategy.
+
+A [separate amendment](research/btc_trend/execution_reference_amendment.json),
+frozen before fetching additional data or calculating any returns, verified the
+same scheduled OPEN against the canonical 01:00 one-minute record. The prices
+agree exactly. This reference can supply that execution only; the original hour
+remains quarantined for valuation. All 87 missing hours and ten quarantines
+remain in the evidence. The default original path still fails coverage; only the
+explicit amendment enables the jointly validated study.
+
+The amended [results summary](research/btc_trend/results_summary.json) passes the
+registered historical screen. Values below are cumulative net returns from
+separate 10,000 USDT portfolios, not annualized returns:
+
+| Period | SMA200 base | SMA200 stress | Buy-and-hold base | Buy-and-hold stress |
+| --- | ---: | ---: | ---: | ---: |
+| 2019–2021 | +225.95% | +208.20% | +1,147.64% | +1,142.66% |
+| January 2022–October 2026 | +226.26% | +204.81% | +65.71% | +65.05% |
+
+Cash returns zero in all cases. The later SMA200 portfolio has 17 round trips,
+only six profitable, and 52.52% exposure. Base sampled hourly drawdown is 32.07%
+(33.42% stress); the 2019–2021 drawdown is 65.89% (67.10% stress). The later base
+calendar returns are 0% in 2022, +87.19% in 2023, +80.79% in 2024, -13.44% in
+2025 and +11.37% through the fixed October 2026 terminal. The stress loss in 2025
+is 16.33%. A few large trends drive the aggregate result; the earlier period
+substantially trails buy-and-hold. There are still 47 unknown held-equity hours
+in development and two in the later period, so sampled drawdown understates any
+larger loss hidden in missing or intrahour observations.
+
+All 65 synthetic tests passed. An independently written raw reader and ledger
+saved its actual results before reading the main report, then reconciled all
+twelve cases across 293,106 field comparisons. The summary links the frozen
+inputs, complete results and audit receipts. This is a costed historical
+candidate for prospective paper testing, with no production activation or
+claim of future profit. The rule and costs remain unchanged after evaluation.
+
+Prospective execution remains a separate step. Binance's [archive
+documentation](https://github.com/binance/binance-public-data) publishes daily
+files the following day and monthly files on the first Monday, with no promised
+delivery before this rule's decision or execution times. Files may also be
+corrected later. These archives can support a frozen future-period evaluation
+after publication, but cannot establish contemporaneous decisions or executable
+bid/ask quotes. The next paper harness must retain actual receipt times,
+decision deadlines, quote size, missing events and occupied capital. Live-feed
+access, applicable fees and quantity filters need verification before connecting
+it. No denied API route has been retried or bypassed for this study.
+
+The proposed next observation is 90 days, with an operational report after 30
+days and all six strategy/control/cost ledgers retained. These are reporting
+checkpoints, not guarantees of enough trades or profitability thresholds. Start
+and end times must be frozen after source feasibility is established and before
+collecting outcomes. A short pilot may contain few position changes. No new
+lookback, buffer, cost reduction or exit rule is justified by these results.
