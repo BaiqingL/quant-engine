@@ -1,0 +1,199 @@
+{
+  "charge_boundary_rules": {
+    "ambiguous": "Any overlap or boundary touch with E or X leaves total funding, total net bounds and margin survival unknown. No favorable inclusion, exclusion, prorating or fill-time assumption. Apply these checks to every source row; do not assume an8hour schedule.",
+    "excluded": "An event is outside the hold only if max(I_i)<start(E) or min(I_i)>end(X).",
+    "held": "An event is guaranteed held only if min(I_i)>end(E) and max(I_i)<start(X).",
+    "mark_windows": "For each guaranteed-held event, use ALL hourly bars whose closed interval [hour_open,hour_open+3600000ms] intersects I_i. This intentionally includes both adjacent bars at an exact hour boundary. Require all such bars and complete canonical coverage of I_i; never use only the nearest hour, a close, interpolation or forward filling.",
+    "windows": "For raw timestamp t_i define closed I_i=[t_i-15000ms,t_i+15000ms], without rounding or snapping. Treat entry and exit execution minutes as closed conservative uncertainty intervals E=[Te,Te+60000ms] and X=[Tx,Tx+60000ms]."
+  },
+  "conditional_funding_bounds": {
+    "aggregate": "Funding_lower=sum(a_i), Funding_upper=sum(b_i) over every guaranteed-held event, preserving negative/zero rates. These are deterministic conditional algebraic bounds, not confidence or probability intervals.",
+    "basis_and_costs": "Retain v2 adverse-adjusted trade prices, q by each cost scenario, spot q*(S_exit-S_entry), short q*(F_entry-F_exit), raw basis identity and all four fee notionals. Conditional_net_lower=spot_pnl+perp_pnl-four_fees+Funding_lower; conditional_net_upper uses Funding_upper. Divide by full10000USDT only. No annualization or midpoint-as-exact-result.",
+    "mark_range": "For every guaranteed-held event, m_low=min(low of every intersecting hourly mark bar), m_high=max(high of every intersecting hourly mark bar).",
+    "negative_rate": "r<0: a_i=q*r*m_high, b_i=q*r*m_low. The lower bound becomes more negative at the larger mark.",
+    "positive_rate": "r>0: a_i=q*r*m_low, b_i=q*r*m_high.",
+    "unknown": "Missing required endpoint, mark coverage, invalid funding record, failed necessary clock check or ambiguous boundary prevents a total interval. Report validated components separately without assigning zero to the unknown remainder.",
+    "zero_rate": "r=0: a_i=b_i=0, retaining the same identity, clock and coverage checks."
+  },
+  "conditional_separate_wallet_margin_bound": {
+    "conservatism": "Positive lower credits not yet guaranteed are omitted. Negative lower debits possibly received by the end are included even if the adverse mark occurred earlier. Enclosing partial boundary-hour extrema may be outside the hold. These choices deliberately lower the bound without assuming favorable event ordering.",
+    "reports": "Minimum L_h, minimum L_h/(q*mark_high_h), every hour where L_h fails10percent notional plus hypothetical closing-fee reserve, complete mark coverage and funding timing assumptions. Negative L_h or a breached stress lower bound means survival is not certified, not proof of actual liquidation.",
+    "timing_safe_hour_bound": "For enclosing holding hour h with start h0 and end h1, start M=7500-entry_perp_fee. Add a_i for positive-rate held events only when max(I_i)<=h0, so their credit is definitely available before the hour. Add a_i for negative-rate held events whenever min(I_i)<=h1, allowing every debit that could occur by the worst point in the hour. Then L_h=M+q*(F_entry-mark_high_h). No excluded or boundary-ambiguous event enters any wallet.",
+    "unchanged": "Spot gains and unused spot cash never fund the perpetual wallet. Initial perpetual cash is7500 minus its opening fee; short-sale notional is not cash proceeds. Initial admission,10percent notional maintenance stress and closing futures-fee reserve are unchanged from v2.",
+    "unresolved": "Historical maintenance tiers, liquidation fees/process, ADL, account adjustments, actual commissions and paired execution remain unknown. A positive conservative margin bound under the declared stress scenario is not certified venue survival or funded realized profit."
+  },
+  "created_at_utc": "2026-11-10T12:56:29.259006+00:00",
+  "decision_rules": {
+    "all_conditions_unverified": "The archive semantic and execution conditions remain visible even when all numerical validation passes. No outcome can retrospectively verify them.",
+    "inconclusive": "If a conditional interval straddles zero, scenarios disagree, a margin stress is breached, or coverage is unresolved, report the stated limitation. Do not optimize dates, quantity, cost rates, entry filters or funding signs on this history.",
+    "negative": "If valid conditional optimistic net<=0 for a given cost scenario, reject that scenario economic case for this fixed period under its declared conditions. If even the base optimistic net<=0, reject the current pilot economics. This is not a proof about all future carry.",
+    "positive": "Only if pessimistic conditional net>0 in BOTH unchanged cost scenarios, required range checks pass and the declared margin-stress bound has no breach, consider a separately frozen prospective data/execution feasibility study. This does not authorize trading or establish profitability."
+  },
+  "input_validation_before_any_outcome": {
+    "canonical_candles": "Require deterministic venue timestamp units, exact expected interval open and close, coherent finite positive OHLC, unique increasing opens. All needed hourly mark windows and the full enclosing holding path must have gap-free hourly coverage. Endpoint1minute trade activity and price checks remain exactly v2. Spot2026timestamps are microseconds; futures timestamps milliseconds.",
+    "funding_schema": "Exact expected header; calc_time strictly increasing distinct integer milliseconds; finite signed Decimal rate; funding_interval_hours finite positive integer; all rows within October UTC. Conflicting or repeated charge identities fail. Preserve original values and row numbers.",
+    "no_returns_during_validation": "Validation emits identities, schema/timestamp coverage and failures only. No funding aggregation, rate-sign summaries, price returns or outcome selection until implementation is frozen.",
+    "provenance": "Verify frozen plan and both manifest hashes, all referenced raw hashes and official checksums, single expected archive members and bounded inflation. No substitute file, price or venue."
+  },
+  "interval_coverage_conditions": {
+    "head": "Require an observed event with its whole I strictly before E and use the last such event plus the following observed event to bracket entry. No invented head record.",
+    "limits": "Even passing all necessary checks leaves source charge semantics, archive completeness and possible omitted schedule changes conditional. A record count of93, a default8hour schedule, current fundingInfo or matching file checksums cannot prove historical completeness.",
+    "necessary_dual_check": "For each adjacent pair relevant from the last observed pre-entry event through the last source event, require abs((t_i-t_(i-1))-3600000*interval_(i-1))<=30000ms AND abs((t_i-t_(i-1))-3600000*interval_i)<=30000ms. This conservative stable-cadence check admits neither a missing charge nor an unexplained cadence transition. A failure makes total bounds unknown; do not pick the better interval interpretation.",
+    "no_primary_resolution": "The inspected primary documentation does not establish whether funding_interval_hours points backward or forward. Neither interpretation is chosen from the resulting profitability.",
+    "tail": "Prefer an observed post-exit event with its whole I after X, checking the adjacent gap. If none exists, require C6 explicitly and require the synthetic next-time window [last_calc_time+last_interval_ms-15000,last_calc_time+last_interval_ms+15000] wholly after X. Label it assumed_tail_coverage, not an observed event; assign it no rate, mark or cashflow. If this fails, total bounds are unknown."
+  },
+  "lineage": {
+    "carry_raw_manifest": {
+      "path": "/home/seed/.codex/visualizations/2026/11/08/01a1bc70-6841-7ad3-8e86-a336e606f882/defi-sol-carry-raw-20261110T1245Z/manifest.json",
+      "sha256": "b757b415b1702a8697c1fcc07f8d3d0cab7ebc75b227656347e38b382083dfc8"
+    },
+    "existing_fetch_metadata": "Exactly17 unauthenticated GETs;14HTTP200 and3HTTP451; no retries, redirects, alternate hosts or proxies. Funding archive93records is observed file metadata, not a completeness guarantee.",
+    "preservation": "Retain v1, v2, original raw archives/checksums, request identities and all HTTP451 response bodies unchanged. v3 neither repairs nor passes the failed v2 exact-data requirements.",
+    "spot_hourly_raw_manifest": {
+      "path": "/home/seed/.codex/visualizations/2026/11/08/01a1bc70-6841-7ad3-8e86-a336e606f882/defi-sol-weekly-raw-20261110T1221Z/manifest.json",
+      "sha256": "a32e168b480c940582771fb95407b1d6571a23876d2c33c5affb1bd3413ed6ae"
+    },
+    "v2_failures": [
+      "Funding-history API HTTP451: associated funding-charge markPrice unavailable.",
+      "Spot and perpetual exchangeInfo HTTP451: requested public instrument identity unavailable.",
+      "Funding archive has calc_time, funding_interval_hours, last_funding_rate, but no associated funding mark. Exact field semantics are not established by inspected primary documentation."
+    ],
+    "v2_plan": {
+      "path": "/home/seed/.codex/visualizations/2026/11/08/01a1bc70-6841-7ad3-8e86-a336e606f882/defi-sol-carry-feasibility-plan-v2-20261110.json",
+      "sha256": "371720080a67857999cc6976f18501fdef7604cb52c864b8762834b3075a5d1f"
+    }
+  },
+  "next_steps_before_outcomes": [
+    "Parent review this v3 conditional scope and preserve v2 failure artifacts.",
+    "Implement a separate offline evaluator; independent review of sign reversal, intersecting adjacent hours, closed boundary touches, missing ranges, duplicate records, cadence transitions, tail assumption and timed margin credits/debits.",
+    "Use synthetic tests only, then freeze evaluator/test/source hashes before reading funding values into any aggregate.",
+    "Run deterministic schema/coverage validation, retaining failures; no further data requests or substitutions.",
+    "Only after those gates calculate the declared conditional report from the preserved inputs; unresolved identity, historical fees and maintenance remain blockers to executable-profit claims."
+  ],
+  "primary_evidence": [
+    {
+      "finding": "REST history documents fundingTime, fundingRate and markPrice associated with the funding charge. It does not establish the archive calc_time or last_funding_rate meanings.",
+      "url": "https://developers.binance.com/docs/derivatives/usds-margined-futures/market-data/rest-api/Get-Funding-Rate-History"
+    },
+    {
+      "finding": "Funding cashflow depends on signed rate, mark price and contract quantity. Funding intervals can change. The FAQ describes a15second transaction-time deviation. Symmetric plus/minus15seconds around calc_time is our conditional conservative construction, not a documented equivalence of archive and charge clocks.",
+      "url": "https://www.binance.com/en/support/faq/detail/360033525031"
+    },
+    {
+      "finding": "Official archive provenance and checksums support file integrity, not economic field semantics or complete settlement history.",
+      "url": "https://github.com/binance/binance-public-data"
+    },
+    {
+      "finding": "An open user-authored question in the official repository explicitly asks whether calc_time/last_funding_rate equal REST settlement fields and whether funding_interval_hours refers backward or forward. No authoritative answer was visible in the inspected thread. The issue is evidence of an unresolved question, not authority for either interpretation.",
+      "url": "https://github.com/binance/binance-public-data/issues/519"
+    },
+    {
+      "finding": "Hourly mark OHLC are documented. The inspected documentation does not independently prove that archive extremes enclose every mark used for each funding charge.",
+      "url": "https://developers.binance.com/docs/derivatives/usds-margined-futures/market-data/rest-api/Mark-Price-Kline-Candlestick-Data"
+    }
+  ],
+  "report_contract": {
+    "no_funded_curve": "Do not publish a realized funded equity curve, Sharpe, a certified profitable strategy or account balance from conditional mark bounds. Historical liquidation survival and executable fills are unresolved.",
+    "required_outputs": "Per scenario: raw paired trade PnL and basis change, adverse-price drag, four fees, conditional funding lower/upper, conditional net lower/upper, full-capital return interval, coverage status and conditional margin diagnostics. Each numeric bound must be visibly labeled contingent on C1-C6 where applicable. Preserve provenance and all validation failures.",
+    "required_status_flags": {
+      "exact_v2_requirements_met": false,
+      "executable_profit_verified": false,
+      "funding_archive_charge_semantics_verified": false,
+      "funding_interval_orientation_verified": false,
+      "historical_commissions_verified": false,
+      "historical_liquidation_survival_verified": false,
+      "instrument_identity_verified": false
+    }
+  },
+  "schema": "sol-spot-perpetual-carry-conditional-funding-bounds-plan-v3",
+  "scope": "Separate conditional offline economic bound study using only already retained archives. No exact funding or executable profit claim. No additional market-data requests, account access, orders, deployment or production changes.",
+  "status": "Frozen plan only. No funding totals, funding sign summaries, returns, carry outcomes or execution implementation inspected or computed. Parent review and independent implementation review required before outcomes.",
+  "unchanged_section_interpretation": "These sections are copied byte-value-equivalent from v2. Its actual fundingTime requirement and identity requirements remain unmet. The conditional rules below are a separate analytic exercise, not a claim that calc_time satisfies v2. No dates, capital, costs, quantity policy, endpoint trade-activity tests, wallet separation, replication window or execution assumptions are relaxed.",
+  "unchanged_v2_economic_and_execution_sections": {
+    "capital": {
+      "fractional_quantity": "Decimal hypothetical quantity; historical lot/notional filters are unresolved execution constraints, never a claimed actual order.",
+      "initial_margin_admission": "Perpetual margin after its entry fee must be at least q*F_entry; otherwise no funded label. Normally the25%spot cap binds and short margin is approximately3times initial short notional.",
+      "initial_total_usdt": "10000",
+      "perpetual_cash_budget_usdt": "7500",
+      "quantity_formula": "q=min(2500/[S_entry*(1+spot_fee)],7500/[F_entry*(1+perp_fee)]). Spot buy consumes q*S_entry plus spot fee; perp short consumes fee but its notional is not cash revenue. Reserve the entire remaining7500USDT-side wallet as margin.",
+      "spot_cash_budget_usdt": "2500",
+      "wallet_separation": "Unused spot cash stays in the spot wallet. Spot SOL appreciation is not collateral in the perpetual wallet. No automatic sales, cross-wallet transfers, cross-asset collateral, portfolio margin or liquidation bailouts are assumed."
+    },
+    "cost_scenarios": [
+      {
+        "adverse_price_bps_per_fill": "5",
+        "name": "base_assumptions",
+        "perp_fee_bps_per_fill": "5",
+        "spot_fee_bps_per_fill": "10"
+      },
+      {
+        "adverse_price_bps_per_fill": "25",
+        "name": "stress_assumptions",
+        "perp_fee_bps_per_fill": "10",
+        "spot_fee_bps_per_fill": "10"
+      }
+    ],
+    "execution_reference": {
+      "directions": "Buy spot at Sraw*(1+s), short perp at Fraw*(1-s); sell spot at Sraw_exit*(1-s), buy perp back at Fraw_exit*(1+s).",
+      "endpoint_trade_activity": "Both exact1minute endpoint bars for each leg require strictly positive finite base volume and positive integer trade count, coherent finite positiveOHLC, exact expected timestamp units and canonical interval boundaries. Otherwise no execution-price or total-net label. Positive activity is necessary for a trade-price proxy, not proof of our fill.",
+      "entry": "The two markets first trade-price OPENs in their exact scheduled1minute bars, adjusted against the position. This models a pair of fills; does not prove simultaneous executable quotes or leg completion.",
+      "exit": "The two markets exact scheduled1minute bar OPENs, adjusted against each position. No replacement with a later favorable bar or midpoint.",
+      "funding_boundary": "Use actual fundingTime records. Treat a funding event within15seconds of the entire entry or exit minute as ambiguous and leave total funding/net unknown.01:01/23:01 are chosen in advance to be away from typical top-of-hour settlement; do not assume8hour intervals.",
+      "gaps": "Missing/noncanonical entry or exit minute vetoes a total net label. Missing holding-path mark data leaves margin survival unknown even if endpoint algebra is available. No forward fill or substituted venue.",
+      "price_source": "Each leg own venue trade candle. Mark or index prices never stand in for trade execution."
+    },
+    "fee_limit": "Spot10bps is current documented regular-user rate, not historical account reconstruction. Futures fee FAQ uses5bps as an explicitly hypothetical example; the current futures fee table returned No records found. Both perp5/10bps are therefore unverified scenarios. No discounts/rebates/promotional fees. This alone precludes an exact executable profitability claim.",
+    "longer_research_windows": {
+      "historical_replication": {
+        "final_exit_utc": "2026-09-30T23:01:00Z",
+        "interpretation": "Its spot history has also already been inspected. This is predeclared historical replication of a different economic hypothesis, not untouched confirmation. No replication data fetched now.",
+        "rule": "All12fixed calendar months, each entryday1at01:01 and exitlastday23:01; identical policy and costs, no best-month selection. A single10000USDT funded ledger rolls liquidated capital into the next month with25%spot/75%margin budgets; incomplete exposure blocks further funded labels.",
+        "start_utc": "2025-10-01T01:01:00Z"
+      },
+      "prospective_confirmation": "Required before claiming a profitable strategy. Any prospective window, execution model and decision date must be separately fixed before observing its funding outcomes; this artifact does not launch future collection or trading."
+    },
+    "market": {
+      "base": "SOL",
+      "identity_requirement": "Verify public instrument metadata: baseAsset SOL, quoteAsset USDT, marginAsset USDT, perpetual contract type and multiplier/quantity units. Current metadata does not prove historical filters or availability.",
+      "perpetual": "SOLUSDT USD\u24c8-M linear perpetual",
+      "quote_and_margin": "USDT",
+      "spot": "SOLUSDT spot",
+      "venue": "Binance"
+    },
+    "pilot": {
+      "calendar_span_interpretation": "October1through31inclusive spans31calendar dates; declared01:01entry to23:01exit is742hours, not744hours.",
+      "entry_filter": "None. Always evaluate the predeclared matched pair if all required evidence exists. Negative funding is paid, not filtered away.",
+      "entry_minute_open_utc": "2026-10-01T01:01:00Z",
+      "exact_holding_hours": 742,
+      "exit_minute_open_utc": "2026-10-31T23:01:00Z",
+      "fixed_quantity": "Constant matched SOL units through the hold; no reinvestment, daily resize, leverage increase, dynamic hedge, stop or early exit. Missing evidence does not create an exit.",
+      "selection_reason": "Latest fully completed calendar month at declaration, fixed before funding outcomes. Its spot prices were already inspected in the failed weekly study; this is explicitly exploratory, not an untouched holdout."
+    }
+  },
+  "unverified_conditions_required_for_any_numeric_bound": [
+    {
+      "condition": "Each calc_time is a funding-charge center in Unix milliseconds; actual charge time lies within calc_time minus15seconds to calc_time plus15seconds.",
+      "id": "C1"
+    },
+    {
+      "condition": "Each last_funding_rate is the signed rate actually settled at that charge, with positive rate paying the short and negative rate debiting it.",
+      "id": "C2"
+    },
+    {
+      "condition": "All charges that can affect the held position are represented in the archive. Necessary cadence and boundary checks below do not establish this from an independent source.",
+      "id": "C3"
+    },
+    {
+      "condition": "The actual mark used for each charge is enclosed by the minimum low and maximum high of every hourly mark bar intersecting its full possible charge-time window. This enclosure is an assumption about provider mark sampling and archive finality.",
+      "id": "C4"
+    },
+    {
+      "condition": "The paths named SOLUSDT identify the intended same-base SOL spot and linear SOL-per-unit USDT perpetual throughout the period. Public identity verification failed; current and historical contract, lot/notional and availability constraints remain unresolved.",
+      "id": "C5"
+    },
+    {
+      "condition": "When the October file has no observed post-exit charge, the final reported interval persists until the next charge and that next possible charge lies wholly after the exit minute. This explicit tail assumption is never reported as an observed successor.",
+      "id": "C6"
+    }
+  ]
+}

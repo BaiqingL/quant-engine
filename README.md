@@ -933,6 +933,29 @@ eight funding-unknown outcomes remain explicit. An independent raw-record audit
 verified preserved starts, first-candidate selection, fees and denominators.
 Neither experiment establishes a profitable strategy or activates trading.
 
+`research.hl_book.followup_bc` closes the second capture's separately frozen
+inventory using a final 15-minute capture. It preserves all 55 original starts
+and considers only 11 control tails plus the single candidate tail. Its own
+plan and launch hashes are checked without rewriting the first follow-up's
+provenance. Four exit windows fall in the gap between captures and cannot be
+recovered by choosing a later quote. This finite follow-up creates no new
+strategy starts.
+
+The final follow-up resolved candidate 57 at +9.75bps, leaving five second-capture
+candidate labels with a mean of -14.23bps. Controls have 31 labels averaging
+-3.65bps, ten funding-unknown outcomes and six unresolved exits (four capture
+gaps and two depth failures). The first shallow exit for control 55 was retained
+without retry. Independent raw-JSON reconstruction checked all 12 follow-up
+endpoints, and a separate cohort calculation checked every reported denominator.
+These results remain overlapping quote comparisons, not portfolio returns.
+Mean gross quote returns also remained negative: -5.40bps for the first capture
+and -5.23bps for the second. Removing fees alone would not repair these observed
+candidate results. Further threshold tuning on these samples is not justified.
+A future execution study would need separately registered measurement of net
+markouts at measured receipt/decision/execution latency, verified fees and funding,
+and adequate order/trade-event coverage across distinct chronological sessions.
+Passive execution additionally needs independently validated queue and fill evidence.
+
 ## Weekly spot momentum pilot
 
 `research.weekly_momentum` is a separate offline study of lower turnover. The
@@ -1020,3 +1043,66 @@ persist: its base 2022 subdivision lost 49.21%, and development has 17 unknown
 held-equity hourly marks. No strategy activation, threshold change or reinterpretation
 of these historical partitions as prospective proof follows from the results.
 The failed original data check and the amended analysis are both retained.
+
+## Conditional spot/perpetual carry study
+
+`research.carry_bounds.evaluator` tests one frozen October 2026 SOL spot-long,
+equal-quantity perpetual-short hypothesis offline. Its [registration](research/carry_bounds/registration.json)
+and [pilot summary](research/carry_bounds/pilot_summary.json) retain the assumptions
+and result identities. [BIS research on BTC/ETH
+carry](https://www.bis.org/publications/working-paper-1087-crypto-carry) motivates
+examining the price difference while accounting for margin and liquidation risk;
+it does not establish a SOL edge. The pilot reserves 2,500 of 10,000 USDT for
+spot and 7,500 for a separate perpetual wallet, with constant matched quantity,
+four actual-notional fees and adverse execution prices. Spot gains cannot rescue
+the short wallet, and short notional is never treated as cash proceeds.
+
+Exact funding-history and instrument-identity requests returned HTTP 451.
+The retained official funding archive has no settlement mark price, unlike the
+documented [funding-history response](https://developers.binance.com/en/docs/catalog/core-trading-derivatives-trading-usd-s-m-futures/api/rest-api/market-data#get-funding-rate-history).
+The separate conditional study assumes the archive's charge semantics and bounds
+each payment with every intersecting hourly mark range. Negative rates reverse
+the range endpoints. Boundary ambiguity, cadence failures and missing required
+mark coverage prevent total bounds; they are never assigned zero. Margin bounds
+credit positive funding only after its latest possible settlement and debit
+negative funding as soon as it could occur.
+
+Source and synthetic-test hashes are frozen before actual-data evaluation.
+All raw hashes, failed responses and unverified assumptions remain in the output.
+Even a positive conditional interval would not verify fills, historical fees,
+instrument identity or liquidation survival. The evaluator sends no requests or
+orders and cannot activate trading. It is specific to the pinned local pilot
+artifacts and requires the separate reviewed freeze receipt:
+
+```sh
+python3 -m unittest discover -s research/carry_bounds/tests -v
+python3 -m research.carry_bounds.evaluator validate --freeze /path/to/reviewed-freeze.json
+python3 -m research.carry_bounds.evaluator evaluate --freeze /path/to/reviewed-freeze.json
+```
+
+The frozen October pilot failed even the optimistic conditional bound:
+
+| Cost scenario | Funding interval (USDT) | Net interval (USDT) | Return on full 10,000 USDT |
+| --- | ---: | ---: | ---: |
+| Base | +8.07357 to +8.20551 | -2.15605 to -2.02411 | -0.02156% to -0.02024% |
+| Stress | +8.05746 to +8.18914 | -22.42513 to -22.29346 | -0.22425% to -0.22293% |
+
+Base raw basis P&L was +1.05747 USDT, against 4.51443 adverse-price drag and
+6.77266 fees. All 92 held funding records were included. The 743 required holding
+mark hours are complete; the unused hourly trade corroboration archive lacks
+October 28's 24 hours. Exact endpoint minute prices and funding/margin mark
+ranges do not use that missing dataset. The next post-exit funding event remains
+an explicit assumed continuation of the last interval, not an observed record.
+Neither scenario breached the declared margin stress, which does not certify
+historical liquidation survival. Both negative upper bounds reject this fixed
+pilot's economics under its stated conditions; no trading is activated.
+An independent raw-archive reader reproduced all exact components and funding
+events, and all 1,486 scenario-hour margin records, without importing the evaluator.
+
+The uncertainty in the base funding interval is only 0.13194 USDT, versus a
+2.02411 USDT optimistic loss; recovering an exact mark inside that interval
+cannot change the pilot's rejection. The already declared 12-month replication
+could characterize the unchanged policy across all months, but cannot resolve
+archive semantics or verify execution. Source feasibility is therefore the next
+research priority. This does not advance the failed pilot into prospective
+strategy confirmation, reduce costs after seeing results, or authorize trades.

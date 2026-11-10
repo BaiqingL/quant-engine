@@ -1,0 +1,79 @@
+{
+  "output": "/home/seed/.codex/visualizations/2026/11/08/01a1bc70-6841-7ad3-8e86-a336e606f882/defi-sol-carry-conditional-results-20261110.json",
+  "sha256": "efcc9d995c171bcbd2c29ac818d87829d96e04e26b11df8e9d0766f4a620760c",
+  "exit_code": 0,
+  "decision": "reject_current_pilot_conditional_economics",
+  "failure": null,
+  "scenarios": [
+    {
+      "scenario": "base_assumptions",
+      "conditional_label": "CONDITIONAL on UNVERIFIED C1-C6 where applicable; not executable profit or certified survival",
+      "decision": "reject_this_fixed_period_scenario_conditional_economics",
+      "economics": {
+        "quantity_sol_constant": "21.149321107492492019664170265985345906200525912613",
+        "raw_paired_trade_pnl": "1.0574660553746246009832085132992672953100262956307",
+        "adverse_price_drag": "4.5144283369998098840574154641259020104080332586769",
+        "four_fees_total": "6.7726601579581045960708793869016265654936914918210",
+        "nonfunding_net": "-10.229622439583289879145086337728261280591698454867"
+      },
+      "funding": {
+        "lower": "8.0735700392436054385643854232443950124294904882667",
+        "upper": "8.2055074496064816735202545432226829772571008536098"
+      },
+      "net": {
+        "lower": "-2.1560524003396844405807009144838662681622079666004",
+        "upper": "-2.0241149899768082056248317945055783033345976012574"
+      },
+      "return": {
+        "annualized": false,
+        "denominator_usdt": 10000,
+        "lower": "-0.00021560524003396844405807009144838662681622079666004",
+        "upper": "-0.00020241149899768082056248317945055783033345976012574"
+      },
+      "margin_status": "conditional_stress_lower_bound_pass",
+      "minimum_margin": "7375.3515565562867791064037768271858123484034666375",
+      "minimum_margin_ratio": "2.8180006419169006755555555555555555555555555555556",
+      "breaches": 0,
+      "held_events": 92
+    },
+    {
+      "scenario": "stress_assumptions",
+      "conditional_label": "CONDITIONAL on UNVERIFIED C1-C6 where applicable; not executable profit or certified survival",
+      "decision": "reject_this_fixed_period_scenario_conditional_economics",
+      "economics": {
+        "quantity_sol_constant": "21.107127948175798768752122046003330253519826609047",
+        "raw_paired_trade_pnl": "1.0553563974087899384376061023001665126759913304524",
+        "adverse_price_drag": "22.527109980889325630919921056648204296325372944171",
+        "four_fees_total": "9.0108413539647367303931223286440259681138674876900",
+        "nonfunding_net": "-30.482594937445272422875437282992063751763249101408"
+      },
+      "funding": {
+        "lower": "8.0574631663473588441732345296319373665194067167191",
+        "upper": "8.1891373599314562736728325890217399688236702284655"
+      },
+      "net": {
+        "lower": "-22.425131771097913578702202753360126385243842384689",
+        "upper": "-22.293457577513816149202604693970323782939578872943"
+      },
+      "return": {
+        "annualized": false,
+        "denominator_usdt": 10000,
+        "lower": "-0.0022425131771097913578702202753360126385243842384689",
+        "upper": "-0.0022293457577513816149202604693970323782939578872943"
+      },
+      "margin_status": "conditional_stress_lower_bound_pass",
+      "minimum_margin": "7369.3808145628003367666748399868577480972824901405",
+      "minimum_margin_ratio": "2.8213479438360925947474747474747474747474747474747",
+      "breaches": 0,
+      "held_events": 92
+    }
+  ],
+  "plan_sha256": "b03113e0849f509cf68b0eeafc6648892e81d78c62a33606f211a415f565a047",
+  "source_sha256": "d9a9b8c46c2bcde5b66d28f066ca9c472451ac26e3a0cf85801d37fee1e5b55b",
+  "independent_exact_reconciliation_passed": true,
+  "independent_component_event_status_checks": 428,
+  "independent_hourly_checks": 10412,
+  "profitable_strategy_established": false,
+  "executable_profit_verified": false,
+  "interpretation": "Conditional fixed-period study under unverified archive charge semantics, identity, historical commissions and liquidation rules. Both optimistic bounds negative. No annualization, parameter tuning, strategy activation or account action."
+}
