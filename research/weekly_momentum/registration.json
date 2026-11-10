@@ -1,0 +1,121 @@
+{
+  "accounting": {
+    "buy_fee": "quantity*buy_price*fee_bps/10000",
+    "buy_price": "bar_open*(1+slippage_bps/10000)",
+    "buy_quantity": "cash/(buy_price*(1+fee_bps/10000))",
+    "cash_interest": 0,
+    "fees_on_every_transition_and_terminal_liquidation": true,
+    "initial_cash_usdt": "10000",
+    "rounding": "Full Decimal precision; no assumed historical lot filter. Quantities are hypothetical and not an executable-lot claim.",
+    "sell_net_proceeds": "quantity*sell_price*(1-fee_bps/10000)",
+    "sell_price": "bar_open*(1-slippage_bps/10000)",
+    "terminal": "Liquidate any remaining units at the OPEN of the last included hourly bar of each defined period (23:00UTC on2023-12-31 or2026-10-31), adversely adjusted and charged sellfee. Predetermined terminal time; still a trade-price proxy, not an observed executable bid or guaranteed fill.",
+    "unit": "USDT; no claim that USDT is exactlyUSD"
+  },
+  "controls": {
+    "buy_hold": "Buy SOL at same period first execution reference and costs regardless of signal, retain units and liquidate at same terminal reference/costs",
+    "cash": "10000USDT cash with zero interest, identical period",
+    "same_cost_scenarios": true
+  },
+  "cost_interpretation": "10bps is the currently documented regular-user spot maker/taker fee, applied as a constant scenario to all historical dates; not a reconstruction of historical account commissions.5/25bps price adjustments are declared assumptions, not calibrated bounds. No discounts/rebates/zero-fee promotions.",
+  "cost_scenarios": [
+    {
+      "fee_bps_each_fill": "10",
+      "name": "base",
+      "slippage_bps_each_fill": "5"
+    },
+    {
+      "fee_bps_each_fill": "10",
+      "name": "stress",
+      "slippage_bps_each_fill": "25"
+    }
+  ],
+  "created_at_utc": "2026-11-10T12:16:23.723279+00:00",
+  "input": {
+    "checksum_suffix": ".CHECKSUM",
+    "end_exclusive_utc": "2026-11-01T00:00:00Z",
+    "first_month": "2020-12",
+    "interval": "1h",
+    "last_month": "2026-10",
+    "native_timestamp_unit_before_2025": "milliseconds",
+    "native_timestamp_unit_from_2025": "microseconds",
+    "required_continuity": "Every hourly open timestamp exactly once; all month boundaries, OHLC finite positive and coherent, volume/trade counts finite nonnegative; reject unknown/gapped/conflicting or incomplete input; no interval shortening or data-source substitutions.",
+    "schema": "solusdt-hourly-archives-v1",
+    "start_inclusive_utc": "2020-12-01T00:00:00Z",
+    "url_template": "https://data.binance.vision/data/spot/monthly/klines/SOLUSDT/1h/SOLUSDT-1h-{YYYY-MM}.zip"
+  },
+  "limits": [
+    "No historical bid/ask, depth, queue, lot/notional filters, transfer frictions, outages, venue access or actual fills proved byOHLCV.",
+    "Public Binance historical data does not imply executable Hyperliquid or Solana AMM returns; no production universe/entry change follows automatically.",
+    "Funding does not apply to this modeled unlevered spot ledger; this must never be silently relabeled as perpetual futures.",
+    "No source archive, market prices or new return outcomes inspected before this registration."
+  ],
+  "partition_semantics": "Each period is a separate hypothetical10000USDT funded ledger starting flat. Prior bars supply warmup only. Earlier-period results cannot change the rule. Later-period return outputs remain unread until evaluator source and synthetic tests are frozen. No fitted parameters or optimization. These are chronological historical partitions, not genuinely untouched future validation; widely known market history and current surviving asset choice remain limitations.",
+  "periods": [
+    {
+      "decision_start_utc": "2021-01-04T00:00:00Z",
+      "first_execution_utc": "2021-01-04T01:00:00Z",
+      "name": "historical_pilot",
+      "terminal_utc": "2023-12-31T23:00:00Z"
+    },
+    {
+      "decision_start_utc": "2024-01-01T00:00:00Z",
+      "first_execution_utc": "2024-01-01T01:00:00Z",
+      "name": "later_historical_validation",
+      "terminal_utc": "2026-10-31T23:00:00Z"
+    }
+  ],
+  "promotion_rule": "Historical profitability alone does not complete the user goal. Advance this unchanged candidate to a venue-specific prospective PAPER feasibility test only if later-period net return is positive in both base and stress scenarios. Compare drawdown/exposure to buy-hold and retain all adverse subperiods. A profitable beta exposure is not established signal alpha. Do not change the rule after a failed pilot; any new idea needs separately disclosed registration.",
+  "purpose": "Test whether a simple weekly direction signal on the existing SOL research asset can overcome materially lower turnover; not parameter search or a reversal of the failed intraday sample.",
+  "required_report": [
+    "Raw archive/checksum/manifest/registration/evaluator SHA256 provenance",
+    "All chronological decisions, targets, transition fills, cash, quantity, fees and terminal liquidation",
+    "Net portfolio returns, daily marked equity/drawdown, turnover, closed trades, time exposed, annual subdivisions and worst week",
+    "Cash and buy-hold comparisons on identical capital/clocks/costs",
+    "Both cost scenarios and both fixed historical periods, including failures; no selection of best period or scenario",
+    "Missing/unavailable inputs and failed execution assumptions explicitly, never zero-loss fills",
+    "No summation of overlapped comparisons; this is a single-position funded hypothetical ledger"
+  ],
+  "revision_of": {
+    "path": "/home/seed/.codex/visualizations/2026/11/08/01a1bc70-6841-7ad3-8e86-a336e606f882/defi-sol-weekly-momentum-preregistration-20261110.json",
+    "reason": "Specify predetermined terminal at last included hourly OPEN rather than final close; root review requested this before any price fetch. All other strategy choices unchanged.",
+    "sha256": "f3423204afa3963eba358d18236aa05c6d3c7d26c264755f8df155fc4bf00448"
+  },
+  "schema": "solusdt-weekly-spot-preregistration-v2",
+  "signal": {
+    "decision_time_utc": "00:00:00",
+    "decision_weekday_utc": "Monday",
+    "execution_delay_hours": 1,
+    "execution_reference": "Open of hourly bar starting t+1h; an observed trade-price proxy with adverse modeled price adjustment, not an executable quote or actual fill",
+    "feature": "close of hourly bar opening t-1h divided by close of hourly bar opening t-169h, minus1",
+    "lookback_hours": 168,
+    "missing_history": "unknown; cannot create or close a position using invented data",
+    "target_cash": "feature less than or equal to0",
+    "target_long": "feature strictly greater than0",
+    "turnover_rule": "Buy only on cash-to-long transition, sell only on long-to-cash transition. Retain units when target stays long, no forced weekly round trip or target-weight rebalance. No shorts, leverage, borrowing, funding, stops, take-profits, volatility fitting or parameter grid."
+  },
+  "sources": [
+    {
+      "support": "Authors report weekly momentum in their historical BTC/ETH/XRP research; motivates a weekly test but does not validate thisSOL sign rule or current alpha.",
+      "url": "https://cepr.org/voxeu/columns/risks-and-returns-cryptocurrencies"
+    },
+    {
+      "support": "Official monthly kline archives, checksum files and2025spot timestamp unit change; archives can later be revised.",
+      "url": "https://github.com/binance/binance-public-data"
+    },
+    {
+      "support": "Current regular-user spot fee0.100% per fill; noaccount discount assumption.",
+      "url": "https://www.binance.com/en/fee/trading"
+    },
+    {
+      "support": "Real execution also needs symbol price/quantity/notional filters absent from historical candles.",
+      "url": "https://developers.binance.com/docs/binance-spot-api-docs/filters"
+    }
+  ],
+  "status": "Fixed historical pilot before raw-price fetch or return inspection; no production activation",
+  "universe": {
+    "market": "Binance spot",
+    "selection": "SOL fixed because it is the existing project research market; no asset ranking or alternate winners. Conditional single-survivor study, not an unbiased cryptocurrency-universe backtest.",
+    "symbol": "SOLUSDT"
+  }
+}

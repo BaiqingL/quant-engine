@@ -907,3 +907,56 @@ position or network connection.
 python3 -m research.hl_book.momentum /path/to/completed-book-capture.jsonl \
   --output /path/to/new-momentum-report.json
 ```
+
+`research.hl_book.followup` resolves only the original study's unmatured
+endpoints from a second completed capture. It preserves all original decisions,
+entries and reports, includes all 14 eligible control tails and four candidate
+tails, and writes a separate supplemental report. The frozen design, original
+report, launch record and both completed captures must match their pinned
+identities. Capture gaps, invalid first endpoints, insufficient depth and unknown
+funding remain explicit. Follow-up observations and the second standalone study
+share data and cannot be counted as independent trades.
+
+## Weekly spot momentum pilot
+
+`research.weekly_momentum` is a separate offline study of lower turnover. The
+[frozen registration](research/weekly_momentum/registration.json) selects one
+SOLUSDT spot rule before retrieving historical prices: a positive prior weekly
+return targets long, otherwise cash. Monday 00:00 UTC decisions use only the
+completed week's hourly closes; modeled execution occurs at Monday 01:00's open.
+Positions retain their units across consecutive long targets. A single funded
+ledger pays fees on transitions and on predetermined terminal liquidation.
+
+[Liu and Tsyvinski](https://www.nber.org/papers/w24877) motivate testing weekly
+crypto momentum; their assets and sample do not validate this SOL sign rule.
+Official [Binance public archives](https://github.com/binance/binance-public-data)
+provide the hourly spot candles, raw checksum files and the documented 2025
+timestamp-unit change. Downloading these public research files creates no account
+or exchange connection for trading. The downloader preserves all 71 monthly
+archives from December 2020 through October 2026, or reports an explicit failure;
+the evaluator requires the complete hourly grid and validates prices and volumes.
+
+Separate hypothetical 10,000 USDT ledgers cover 2021–2023 and January 2024–October
+2026. Cash and buy-and-hold use identical clocks, capital and costs. Both a base
+scenario (10bps fee plus 5bps adverse price adjustment per fill) and a stress
+scenario (10bps plus 25bps) are reported without parameter selection. These are
+declared cost scenarios, not reconstructed historical fees or guaranteed slippage
+bounds. Final liquidation uses the predetermined final included hour's open,
+never its later closing price. Reports retain every decision, modeled transition,
+annual subdivision, complete/partial weekly interval and sampled drawdown.
+
+The later period is historical validation, not untouched prospective evidence.
+Today's surviving asset selection, missing historical depth/lot rules and assumed
+execution limit its interpretation. USDT is the accounting unit, not guaranteed
+USD. No perpetual funding, AMM execution, leverage or actual fills are inferred.
+Neither service runs this study or activates its strategy automatically.
+
+```sh
+python3 -m research.weekly_momentum.download \
+  --registration research/weekly_momentum/registration.json \
+  --output-dir /path/to/new-archive-directory
+python3 -m research.weekly_momentum.backtest /path/to/archive-directory/manifest.json \
+  --registration research/weekly_momentum/registration.json \
+  --output /path/to/new-weekly-report.json
+python3 -m unittest discover -s research/weekly_momentum/tests -v
+```
