@@ -1,9 +1,12 @@
 {
   "schema": "btc-paper-source-status-v1",
-  "reviewed_at_utc": "2026-11-10T14:23:00Z",
+  "reviewed_at_utc": "2026-11-10T15:09:25.025362+00:00",
   "live_source_verified": false,
   "production_activation": false,
-  "accepted_offline_labels": ["synthetic", "unverified_external"],
+  "accepted_offline_labels": [
+    "synthetic",
+    "unverified_external"
+  ],
   "prior_spot_metadata_response": {
     "attempted_at_utc": "2026-11-10T12:46:30.834325+00:00",
     "url": "https://api.binance.com/api/v3/exchangeInfo?symbol=SOLUSDT",
@@ -16,7 +19,6 @@
     "A permitted contemporaneous source and explicit market identity; no alternate route around a denied service.",
     "Actual receipt-clock capture, connection and gap handling, and durable signal output before the execution reference.",
     "Current quantity filters and applicable commission currency/rates for any execution-realism claim. The existing model fees remain assumptions.",
-    "Sampled daily valuations using inventory as of each source close, with missing/late/revised marks preserved; the first offline harness has no equity path or drawdown calculation.",
     "A separately frozen study start/end and independently reviewed collector, before collecting prospective outcomes."
   ],
   "limitations": [
@@ -30,5 +32,18 @@
     "https://github.com/binance/binance-spot-api-docs/blob/master/web-socket-streams.md",
     "https://github.com/binance/binance-spot-api-docs/blob/master/faqs/commission_faq.md",
     "https://github.com/binance/binance-spot-api-docs/blob/master/filters.md"
-  ]
+  ],
+  "offline_valuation_addon": {
+    "implemented": true,
+    "optional_cli_flag": "--with-valuations",
+    "protocol_sha256": "ab0a63f7f4047b71a926a263e300ba37b5a3d71a07ca5ee1f1d9fa1f8d437c52",
+    "scope": "Synthetic/offline sampled valuations only; no contemporaneous market or continuous-path guarantee."
+  },
+  "independent_venue_research": {
+    "package": "research/kraken_source",
+    "market": "Kraken BTC/USD, cash USD",
+    "separate_from_binance_btcusdt": true,
+    "transfers_historical_performance": false,
+    "note": "A bounded source-feasibility probe is separate from a paper study; inspect its own evidence and validation status. The Binance adapter remains unverified."
+  }
 }

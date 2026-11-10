@@ -1,0 +1,87 @@
+{
+  "addon_api": {
+    "binding": "The runner supplies the core report created from the same validated ordered payloads. The add-on checks parent schema/protocol, source mode, event count/as-of clock, study grid, and all six model identities; it does not authenticate market sources or silently reconstruct a different core result.",
+    "evidence": "Use original ordered first daily_close payloads and core invalid_daily_close/revised_daily_close issue identities to preserve the already-frozen source-validation semantics. A previously valid first observation remains historical evidence after the core marks its identity revised.",
+    "function": "value_report(events, core_report) -> valuation_report",
+    "inputs": "Root runner validates one journal and invokes unchanged replay once; pass the exact same ordered payloads and its resulting report to the add-on. The add-on does not mutate either input, fabricate events, rerun decisions, or open files/network.",
+    "output": "schema, add-on and core protocol hashes, unchanged asserted-clock/source labels, as_of_ms, daily_path_computed=true, model-specific valuation slots/adjacent returns/weekly/year/elapsed/full-period summaries and sampled drawdown. Parent core daily_path_computed=false remains truthful to the unchanged core calculation."
+  },
+  "clarification_of": {
+    "path": "/home/seed/.codex/visualizations/2026/11/08/01a1bc70-6841-7ad3-8e86-a336e606f882/defi-btc-paper-valuation-addon-protocol-20261110.json",
+    "reason": "Define coverage/count universes after independent review, before implementation or any new outcomes. No economic or numerical rule changes.",
+    "sha256": "0dbe8208e767c195f158617c785dd748fb06a20421e86d992494146a5c8adfcf"
+  },
+  "derived_metrics": {
+    "calendar_weeks": "UTC Monday00:00 boundaries. Partition the elapsed sample horizon from initial capital through the most recent scheduled/matured slot into calendar-week subdivisions. At an interior midnight boundary use its immediately preceding source-close slot. Clip first and last intervals to study start and last matured slot, labeling complete_calendar_week only when both actual calendar boundaries are covered. Terminal ends at its fixed23:00 slot, so it is partial unless boundaries actually match.",
+    "calendar_years": "Same endpoint construction using January1 UTC boundaries. Clip and label partial first/last calendar years. Do not annualize short subperiod returns.",
+    "daily_adjacent_returns": "For each adjacent scheduled slot, calculate end_effective_equity/start_effective_equity-1 only when both are known and start is positive. Otherwise null. Never skip an unknown slot to manufacture an adjacent return. Initial-to-first-close and last-close-to-terminal are explicitly partial-day intervals where applicable.",
+    "drawdown": "Compute min(effective_equity/running_known_peak-1) in chronological slot order over known effective samples, retaining the prior known peak across gaps. Report null with fewer than two known samples. Report sample count, unknown-slot count, revised-held count and late count. This is sampled drawdown only; its loss magnitude is a conditional lower bound on loss over unobserved intraday/missing samples under valid retained prices. Do not claim a complete continuous path or guaranteed maximum loss even when every daily slot is known.",
+    "endpoint_returns": "Weekly/year/elapsed-period endpoint return and P&L require known effective equity at both exact scheduled endpoints. A missing interior mark does not erase known endpoint returns, but path completeness and unknown/tainted/late counts must accompany them. Never move an endpoint to the nearest known mark. Full-period return remains null before a known terminal slot; elapsed-period return is separately labeled and ends at the latest matured slot, even if that slot is unknown.",
+    "precision": "Use at least50digit Decimal arithmetic, matching existing ledger precision, without cent rounding. Metrics do not alter or round the existing fills/state."
+  },
+  "frozen_at_utc": "2026-11-10T14:52:18.590945+00:00",
+  "parent_protocol_sha256": "ffa17b2deeb497cdfde7c0bb3b2ffe31f7ba38c6127ad5209e31b20292c2295c",
+  "price_evidence_and_revisions": {
+    "first": "Retain the first daily-close payload, parsed first price if initially valid, event ID and asserted receipt time, independently of later validity changes. Retain every conflicting revision without overwriting first evidence. Existing duplicate/revision signal semantics are unchanged.",
+    "observed_vs_effective": "first_observed_price and first_observed_equity preserve the original valid observation and historical inventory calculation. effective_price is null for absent, initially invalid or subsequently revised identity. effective_equity is cash+units*effective_price only with known inventory and usable price, except known zero units require no price and yield known cash. A revision taints held-price valuation but never rewrites causal signals, fills or realized terminal cash. A corrected/revised price is not substituted into the original series.",
+    "provenance": "All times and prices remain caller assertions. Journal append clocks are not source receipt proof; contemporaneous_validation remains false.",
+    "receipt_timing": "Reuse the existing next-day00:01 exclusive decision deadline as the reporting receipt deadline; introduce no new economic clock. First receipt before that deadline is on_time; at/after it is late. An elapsed source slot before that deadline with no usable first observation is awaiting_receipt; afterwards it is missing or invalid. A late first-valid observation may reveal historical effective equity in later reports but remains late, with its original receipt time and unavailable_by_deadline flag; it does not repair an earlier missed decision or claim timely publication.",
+    "unknown": "Missing/invalid/revised price while held means null effective equity. Known cash while flat remains known with price-quality flags. Unknown inventory dominates every price and cash label. No forward fill, interpolation, stale-price substitution or zero return for unknown equity."
+  },
+  "reporting": {
+    "coverage_universes": {
+      "all_daily_slots_known": "Matured ordinary daily slots only.",
+      "all_sample_slots_known": "Initial plus every matured ordinary daily slot plus terminal if matured.",
+      "late_revised_price_counts": "Matured ordinary daily slots only.",
+      "on_time_price_coverage_complete": "Valid unrevised first price observed before its deadline for each matured ordinary daily slot only.",
+      "source_price_coverage_complete": "Valid unrevised price for every matured ordinary daily slot only; known cash does not hide absent prices.",
+      "terminal": "Reference coverage remains the separate core observation field; terminal financial determinacy and sample known state are reported separately."
+    },
+    "horizon": "Report expected/matured slot counts and whether the complete planned sample grid has matured. An empty or short path must not be presented as a completed90day observation; full-period returns require a known terminal endpoint.",
+    "per_model": [
+      "daily_valuation_slots with inventory, first/effective price and equity, provenance and timing/status fields",
+      "adjacent_sample_return_intervals",
+      "calendar_week_intervals and calendar_year_intervals with exact endpoint-slot identities and endpoint/path flags",
+      "elapsed_period and full_period returns/P&L",
+      "sampled_daily_max_drawdown and completeness/counts"
+    ],
+    "root_changes": "Root owns separate valuation_protocol.json/hash, optional --with-valuations CLI wrapper, source_status and docs. Existing v1 replay.py/protocol.json/journals/default reports stay intact. A wrapper contains the unchanged core replay plus a separately identified valuation extension. Quant agent owns valuation.py and its focused unit tests after approval; independent auditor owns a separate synthetic oracle.",
+    "top_level": "daily_path_computed=true means this sampled reporting calculation exists, not that every slot is known. Keep explicit all_daily_slots_known, source_price_coverage_complete, on_time_price_coverage_complete, source_revision flags and contemporaneous_validation=false. Preserve existing observation coverage and model financial determinacy as separate concepts."
+  },
+  "required_synthetic_cases": [
+    "late mark received after entry/exit uses prior source-time units",
+    "missing held mark vs missing flat mark",
+    "unknown state at/after unresolved boundary while earlier marks remain known",
+    "initial and terminal cash, terminal fees and absence of final later-close substitution",
+    "first invalid then apparently corrected close remains unusable",
+    "valid-first then conflicting revision preserves first values/fills while tainting effective held valuation",
+    "cash valuation survives price revision with source flag",
+    "missing adjacent endpoint yields null without bridging; known weekly endpoints survive interior missing slots with incomplete-path flag",
+    "exact Monday/January1 boundaries and partial first/final intervals",
+    "drawdown retains peak across gaps and is null for insufficient samples",
+    "first receipt deadline equality/late receipt known-at status",
+    "all six model ledgers remain byte-value identical in existing financial fields"
+  ],
+  "reviewed_draft": {
+    "path": "/home/seed/.codex/visualizations/2026/11/08/01a1bc70-6841-7ad3-8e86-a336e606f882/defi-btc-paper-valuation-addon-protocol-draft-20261110.json",
+    "sha256": "e6d42b3761184a93fa960a6d35bf77f7c06bde3b259551bd9ab15d174c99a7ea"
+  },
+  "revision_of": {
+    "changes": [
+      "Separate optional valuation add-on; no core replay/protocol edits",
+      "Inventory effective at asserted_observed_at_ms, matching causal replay state"
+    ],
+    "path": "/home/seed/.codex/visualizations/2026/11/08/01a1bc70-6841-7ad3-8e86-a336e606f882/defi-btc-paper-valuation-protocol-draft-20261110.json",
+    "sha256": "6600cce8274d70bbab8b9e26f8fcb5badfbf4597758e1aa862cf0a25c81667d7"
+  },
+  "sample_grid": {
+    "daily": "For every source day starting at study_start_ms whose next UTC midnight is <= supplied as_of_ms and <= terminal_start_ms, include one slot with mark_time_ms=day_open_ms+86400000-1 and boundary_ms=day_open_ms+86400000. This yields 89 daily slots in a completed90day study. Slots exist even if no close event was supplied.",
+    "future": "Future daily slots are absent and never counted missing. A currently elapsed daily slot before its next-day00:01 receipt deadline may be awaiting_receipt; once the deadline has passed it remains missing unless a first valid late observation is supplied. A terminal slot can be pending while its fixed observation window is not resolved. Report has no system-clock dependency.",
+    "initial": "One 10,000 USDT sample at study_start_ms once supplied processing time reaches start. Before start the sampled path is empty, with the initial-capital assumption still stated.",
+    "inventory": "For each ordinary source-close sample, reconstruct state from initial cash using only recorded fills whose asserted_observed_at_ms <= source_close_ms, reading their cash_after/units_after. This is when the existing replay changes model holdings; never use current units, mark-receipt-time units, or an earlier asserted exchange timestamp. If unresolved_since <= source_close_ms, inventory/equity is unknown regardless of apparently flat last-known cash. Retain last-known balances only as diagnostic evidence. Earlier slots remain recoverable when they precede the unresolved boundary.",
+    "terminal": "Include a separate terminal slot once as_of_ms reaches the fixed terminal_start_ms=end_exclusive_ms-3600000. This replaces the final day later close. It becomes known only under the existing terminal_status=known_cash rule; use unchanged terminal net cash, including the terminal reference-window fill and all costs. Keep scheduled terminal slot time, selected trade source time and receipt/known-at time distinct. Pending or unresolved terminal state stays null. Never use a later daily close to liquidate or value terminal inventory."
+  },
+  "schema": "btc-paper-valuation-addon-protocol-v1",
+  "status": "Frozen reporting-only add-on contract before implementation and synthetic reconciliation. Existing v1 core protocol/replay and financial results remain unchanged. No actual prospective study is started.",
+  "unchanged": "All six portfolios, initial capital, duration, economic rule, costs, input validation, explicit tick deadlines, execution references, financial uncertainty, live-as-observed decisions/fills, journal identity and offline/unverified-source labels remain unchanged. No new price inputs, accounts, network or orders."
+}

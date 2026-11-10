@@ -1,0 +1,87 @@
+{
+  "schema": "btc-paper-valuation-validation-summary-v1",
+  "scope": "Separate optional sampled-valuation add-on; all performance inputs fabricated or caller-asserted. No new market outcomes.",
+  "reviewed_at_utc": "2026-11-10T15:09:26.667817+00:00",
+  "parent_milestone": {
+    "commit": "4e10a9c99ae106dc34c85bdbba90b3d4c5d858a6",
+    "summary": "research/btc_paper/validation_summary.json",
+    "preserved_unchanged": true
+  },
+  "core_protocol_sha256": "ffa17b2deeb497cdfde7c0bb3b2ffe31f7ba38c6127ad5209e31b20292c2295c",
+  "valuation_protocol_sha256": "ab0a63f7f4047b71a926a263e300ba37b5a3d71a07ca5ee1f1d9fa1f8d437c52",
+  "source_sha256": {
+    "research/btc_paper/__init__.py": "89b3871e6290b505afc331f95a3b13e751d37770c0d989705433bd13d9e28dee",
+    "research/btc_paper/__main__.py": "dd4c85dbbb38baaf428e0cf7faae69ac1274ea7857192a397b4057b06bd9fa44",
+    "research/btc_paper/journal.py": "07a5d137114593b33947f76f1b5d370d9a3871a61f06d4a15e7c6e0936813ded",
+    "research/btc_paper/replay.py": "c4dbb892b56a99626a0909d9406b1acbc9915885124c647acc603992e86fcd23",
+    "research/btc_paper/tests/test_cli.py": "c0404f38e0358be07abb6a7b9ac0264c2338977b56d0eaffe38dc28f3fc0444d",
+    "research/btc_paper/tests/test_journal.py": "15847bb4a38a310a447068921ded2440420f9c09ff292369441f0f30927cfed9",
+    "research/btc_paper/tests/test_replay.py": "0b535fcf73a2332cb69651e18e4f9aac8900e1d862baf7c16dc5af51008f6d2e",
+    "research/btc_paper/tests/test_valuation.py": "c995eb4bd816bd2b11ba15b26397349b5c3e7fdaea33505b80adc86d504b0a5d",
+    "research/btc_paper/valuation.py": "d7ec888da6a7af94eb8e88682393ce12b47963fe3b0b8a645d61517dd62afa1d"
+  },
+  "tests": {
+    "passed": true,
+    "total": 76,
+    "replay": 30,
+    "journal": 20,
+    "cli": 8,
+    "valuation": 18,
+    "log": "/home/seed/.codex/visualizations/2026/11/08/01a1bc70-6841-7ad3-8e86-a336e606f882/btc-paper-valuation-final-tests-20261110.txt",
+    "log_sha256": "64b28e52690bc271329b7ef7c16cb6788f3784312a3c64606626054e9c135b17"
+  },
+  "independent_review": {
+    "path": "/home/seed/.codex/visualizations/2026/11/08/01a1bc70-6841-7ad3-8e86-a336e606f882/btc_paper_valuation_independent_review_receipt_20261110.json",
+    "sha256": "1d2fccc19d9e37a86cda3b11fa3ec4b8c6aa9e345f53c1fdd323a52775888eef",
+    "passed": true
+  },
+  "independent_valuation_comparison": {
+    "path": "/home/seed/.codex/visualizations/2026/11/08/01a1bc70-6841-7ad3-8e86-a336e606f882/btc_paper_independent_valuation_comparison_v2_20261110.json",
+    "sha256": "3ed2ce9b743733a291655d366cde27969fe5e58ff6472d736de40f3cce4e8ec1",
+    "scenarios": 27,
+    "model_cases": 162,
+    "field_checks": 176493,
+    "passed": true
+  },
+  "journal_cli_integration": {
+    "path": "/home/seed/.codex/visualizations/2026/11/08/01a1bc70-6841-7ad3-8e86-a336e606f882/btc-paper-valuation-cli-integration-20261110/integration-review.json",
+    "sha256": "9391bdf862499096908ea78cd2a563eb62556b036b91aa29c49a67abfa083fe2",
+    "fixtures": 2,
+    "model_cases": 12,
+    "field_checks": 13110,
+    "passed": true,
+    "note": "Existing synthetic fixtures, not additional market observations. Original journals and core financial outputs preserved."
+  },
+  "oracle_correction": {
+    "economic_or_signal_or_fill_or_effective_equity_change": false,
+    "expected_fields_changed": [
+      "edge[4].expectations.buy_hold/base.slots[89].first_observed_equity",
+      "edge[4].expectations.buy_hold/stress.slots[89].first_observed_equity",
+      "edge[4].expectations.sma200/base.slots[89].first_observed_equity",
+      "edge[4].expectations.sma200/stress.slots[89].first_observed_equity",
+      "edge[5].expectations.buy_hold/base.slots[89].first_observed_equity",
+      "edge[5].expectations.buy_hold/stress.slots[89].first_observed_equity"
+    ],
+    "original_comparison_preserved": true,
+    "original_failed_field_count": 6,
+    "production_defect": false,
+    "reason": "Oracle v1 dictionary comprehension incorrectly kept the latest conflicting price when computing first_observed_equity. v2 uses earliest payload via setdefault, as the frozen protocol already requires. Implementation correctly retained first evidence throughout."
+  },
+  "core_replay_journal_protocol_unchanged": {
+    "research/btc_paper/journal.py": "07a5d137114593b33947f76f1b5d370d9a3871a61f06d4a15e7c6e0936813ded",
+    "research/btc_paper/protocol.json": "ffa17b2deeb497cdfde7c0bb3b2ffe31f7ba38c6127ad5209e31b20292c2295c",
+    "research/btc_paper/replay.py": "c4dbb892b56a99626a0909d9406b1acbc9915885124c647acc603992e86fcd23"
+  },
+  "default_v1_report_retained": true,
+  "optional_daily_path_computed": true,
+  "continuous_path_complete": false,
+  "contemporaneous_validation": false,
+  "live_source_verified": false,
+  "production_changed": false,
+  "goal_completed": false,
+  "remaining": [
+    "Permitted contemporaneous source and independently reviewed durable live adapter.",
+    "Applicable fees, commission asset, lot filters, executable fill assumptions.",
+    "A separately frozen prospective study and observed outcomes."
+  ]
+}

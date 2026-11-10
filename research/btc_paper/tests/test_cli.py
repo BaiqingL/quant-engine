@@ -7,7 +7,7 @@ import unittest
 from unittest.mock import patch
 
 from research.btc_paper import __main__ as cli
-from research.btc_paper.journal import read_journal
+from research.btc_paper.journal import Journal, read_journal
 
 
 class OfflineCliTests(unittest.TestCase):
@@ -98,6 +98,37 @@ class OfflineCliTests(unittest.TestCase):
         code, _, _ = self.run_cli("report", "--journal", self.journal, "--output", output)
         self.assertEqual(code, 2)
         self.assertFalse(output.exists())
+
+    def test_optional_valuation_wrapper_preserves_same_core_financial_fields(self):
+        from research.btc_paper.tests.test_replay import START, fixture
+        with Journal.create(self.journal, protocol_sha256=cli.PROTOCOL_SHA256,
+                            source_mode="synthetic", study_start_ms=START) as writer:
+            for event in fixture(90).ordered():
+                writer.append(event)
+        base, extended = self.root / "base.json", self.root / "values.json"
+        self.assertEqual(self.run_cli("report", "--journal", self.journal, "--output", base)[0], 0)
+        code, _, error = self.run_cli("report", "--journal", self.journal,
+                                      "--output", extended, "--with-valuations")
+        self.assertEqual(code, 0, error)
+        original = json.loads(base.read_text())
+        result = json.loads(extended.read_text())
+        self.assertEqual(result["core_replay"], original)
+        self.assertFalse(result["contemporaneous_validation"])
+        self.assertTrue(result["daily_path_computed"])
+        self.assertFalse(result["core_replay"]["daily_path_computed"])
+        self.assertEqual(result["valuation_protocol_sha256"], cli.VALUATION_PROTOCOL_SHA256)
+        self.assertTrue(result["valuation"]["daily_path_computed"])
+
+    def test_valuation_binding_failure_preserves_default_v1_compatibility(self):
+        self.initialize()
+        output = self.root / "with-values.json"
+        with patch.object(cli, "VALUATION_PROTOCOL_SHA256", "0" * 64):
+            code, _, _ = self.run_cli("report", "--journal", self.journal,
+                                      "--output", output, "--with-valuations")
+            self.assertEqual(code, 2)
+            self.assertFalse(output.exists())
+            self.assertEqual(self.run_cli("report", "--journal", self.journal,
+                                          "--output", self.root / "base.json")[0], 0)
 
 
 if __name__ == "__main__":

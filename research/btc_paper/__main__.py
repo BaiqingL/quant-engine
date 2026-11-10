@@ -15,6 +15,7 @@ from .journal import Journal, JournalError, MAX_LINE_BYTES, _decode, read_journa
 
 
 PROTOCOL_SHA256 = "ffa17b2deeb497cdfde7c0bb3b2ffe31f7ba38c6127ad5209e31b20292c2295c"
+VALUATION_PROTOCOL_SHA256 = "ab0a63f7f4047b71a926a263e300ba37b5a3d71a07ca5ee1f1d9fa1f8d437c52"
 PACKAGE = Path(__file__).resolve().parent
 
 
@@ -52,7 +53,7 @@ def utc_start(value):
         raise argparse.ArgumentTypeError("start must be YYYY-MM-DD in UTC, from 1970 onward") from None
 
 
-def report_snapshot(snapshot):
+def report_snapshot(snapshot, *, with_valuations=False):
     from .replay import replay
 
     header = snapshot["header"]
@@ -74,6 +75,22 @@ def report_snapshot(snapshot):
         "last_appended_ns": records[-1]["appended_ns"] if records else None,
         "interpretation": "Append clocks describe local storage time. Payload observation clocks and source identities are assertions. A valid retained hash chain does not attest external origin, historical truth or contemporaneous decisions.",
     }
+    if with_valuations:
+        raw = read_input(PACKAGE / "valuation_protocol.json")
+        if hashlib.sha256(raw).hexdigest() != VALUATION_PROTOCOL_SHA256:
+            raise JournalError("valuation protocol changed without a new implementation binding")
+        from .valuation import value_report
+        values = value_report([record["payload"] for record in records], result)
+        return {
+            "schema": "btc-paper-valuation-wrapper-v1",
+            "source_mode": header["source_mode"],
+            "parent_protocol_sha256": PROTOCOL_SHA256,
+            "valuation_protocol_sha256": VALUATION_PROTOCOL_SHA256,
+            "contemporaneous_validation": False,
+            "daily_path_computed": True,
+            "core_replay": result,
+            "valuation": values,
+        }
     return result
 
 
@@ -90,6 +107,8 @@ def main(argv=None):
     report = commands.add_parser("report", help="reconstruct asserted events into an offline model report")
     report.add_argument("--journal", type=Path, required=True)
     report.add_argument("--output", type=Path, required=True)
+    report.add_argument("--with-valuations", action="store_true",
+                        help="add separately identified daily valuations; keep the v1 core replay intact")
     args = parser.parse_args(argv)
     try:
         protocol()
@@ -109,7 +128,7 @@ def main(argv=None):
             result = {"journal": str(args.journal), "sequence": record["sequence"],
                       "sha256": record["sha256"], "status": "retained_not_market_validated"}
         else:
-            result = report_snapshot(read_journal(args.journal))
+            result = report_snapshot(read_journal(args.journal), with_valuations=args.with_valuations)
             # Exclusive creation preserves earlier reports and ambiguous failures.
             with args.output.open("x", encoding="utf-8") as output:
                 json.dump(result, output, indent=2, allow_nan=False)

@@ -1273,17 +1273,32 @@ python3 -m research.btc_paper append --journal /tmp/btc-paper-events.jsonl \
   --event-json /path/to/synthetic-event.json
 python3 -m research.btc_paper report --journal /tmp/btc-paper-events.jsonl \
   --output /tmp/btc-paper-report.json
+python3 -m research.btc_paper report --journal /tmp/btc-paper-events.jsonl \
+  --with-valuations --output /tmp/btc-paper-valuation-report.json
 ```
 
 Every report says `contemporaneous_validation=false`. There is no network
-collector, order interface or production activation. Daily equity paths and
-drawdown are explicitly unimplemented, not reported as zero. The [source status
+collector, order interface or production activation in this package. The optional
+`--with-valuations` wrapper retains the v1 `core_replay` and adds a separately
+versioned `valuation` report. Inventory is reconstructed at each source close
+using the recorded observation time of fills. Late prices may reveal a prior
+value; they never repair a missed decision. Conflicting prices retain their
+first observation and make affected valuations unknown. Missing marks or
+uncertain holdings produce null returns, and adjacent returns never bridge gaps.
+Known cash stays valued without a price. The 90-day grid has an initial sample,
+89 ordinary daily samples and the core's fixed terminal cash observation.
+
+Weekly/yearly endpoint returns include coverage counts. Sampled drawdown retains
+known peaks across missing samples; it is a conditional lower bound on loss
+magnitude, not proof of a complete or intraday path. Future samples are not yet
+missing, and full-period return remains unknown until terminal cash is known.
+The default v1 report still has no daily valuation fields. The [source status
 record](research/btc_paper/source_status.json) lists the remaining work before a
 complete prospective study, including permitted feed access and applicable
-fees/quantity rules. The prior SOLUSDT spot metadata request returned HTTP 451; this
-work did not retry or bypass it.
+fees/quantity rules. The prior SOLUSDT spot metadata request returned HTTP 451;
+this work did not retry or bypass it.
 
-All 56 harness tests passed. An independently written Fraction/Decimal oracle
+The initial 56 harness tests passed. An independently written Fraction/Decimal oracle
 checked 17 fabricated 90-day scenarios across 102 model cases and 4,448 fields.
 Review caught and fixed an outage-ordering bug that recorded a later failure
 before an earlier missed execution, and a quote-size audit that initially used
@@ -1292,4 +1307,14 @@ are accounting and timing checks, not evidence of profitable live trading.
 Two of those fixtures also passed through the durable journal and CLI, with all
 twelve model outputs reconciled against the independent expectations. The
 [validation summary](research/btc_paper/validation_summary.json) links the source
-pins and review artifacts.
+pins and review artifacts for that initial milestone.
+
+With the valuation add-on, all 76 tests pass. An independent valuation oracle
+checked 27 fabricated scenarios across 162 model cases and 176,493 fields. Two
+existing synthetic journals also passed 13,110 comparisons through the optional
+CLI, with their original financial results and journal bytes preserved. The
+review retained an initial oracle failure and its correction: first-observed
+equity must use the first price, not a later conflicting revision. The
+[valuation validation summary](research/btc_paper/valuation_validation_summary.json)
+records this separate milestone. These are engineering checks; no prospective
+profit has been established.
