@@ -705,6 +705,34 @@ pool, versus zero of 21 in the earlier cached-only run. The remaining gaps staye
 unknown. The probe preserved legacy candidate provenance, service PIDs, trading
 balances and history. This measures data availability, not trading profitability.
 
+The deployed one-minute audit still saw quote gaps up to 12.33 seconds. A
+separate 18-request native probe isolated a plausible cause: the same 38-account
+batch succeeded on all six unconstrained reads and all six reads requiring a
+newer slot than the published quote, but failed on all six reads requiring a
+slot newer than the live WebSocket slot. Those failures were RPC `-32016`
+(minimum context slot not reached), not another three-second authorization
+delay. The probe's WebSocket slot was a diagnostic stress constraint; it did not
+observe the daemon's private account watermark or establish the cause of every
+earlier gap. The [official RPC contract](https://solana.com/docs/rpc/http/getmultipleaccounts)
+and [Agave bank-selection implementation](https://github.com/anza-xyz/agave/blob/v3.1.8/rpc/src/rpc.rs)
+explain this response without implying finality for processed data.
+
+RPC batches now request the minimum of their pools' individual slot requirements
+and validate each pool against its own frozen requirement. An advanced update
+in one pool cannot suppress an otherwise valid quieter pool. Both vaults, the
+pool and any CPMM fee config remain in one coherent response, within the same
+100-key request limit; no additional requests or immediate retries are added.
+At commit, the RPC quote must also strictly exceed the current rolling and
+required-account slots. Those checks and the state update share one critical
+section, closing preexisting races with concurrent same-slot RPCs and newly
+received partial pushes. Push observations retain their transaction-based
+same-slot behavior. A genuinely newer shared config still blocks every
+dependent pool, and a hot pool can remain unavailable until the RPC catches up.
+RPC telemetry reports fixed failure categories and numeric protocol/slot fields,
+never provider messages or credentials. A successful batch response does not
+mean every pool passed its individual checks; quote coverage is measured
+separately.
+
 Metadata hydration also runs in the existing discovery cycle; the candidate
 quote worker snapshots cached identities independently. This removes an
 independent source of blocking; the endpoint probe attributed the measured delay

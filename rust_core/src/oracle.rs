@@ -266,16 +266,34 @@ struct RpcRoutingState {
     preferred: Option<String>,
 }
 
-/// Endpoint indexes refer to the configured fallback list, never URLs/keys.
-/// Total timing includes failed attempts; accepted-attempt timing does not.
+/// Fixed categories and numeric protocol fields only; never response messages,
+/// provider URLs, headers, or credentials.
+#[derive(Clone, Debug, Serialize)]
+pub struct RpcFailureDiagnostic {
+    pub endpoint_index: usize,
+    pub category: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub http_status: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rpc_error_code: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub returned_slot: Option<u64>,
+}
+
+/// Endpoint indexes refer to the configured fallback list. Total timing includes
+/// failed attempts; accepted-attempt timing does not. Failures remain visible
+/// even when a later endpoint supplies a validated snapshot.
 #[derive(Clone, Debug, Serialize)]
 pub struct RpcSnapshotTiming {
     pub account_count: usize,
+    pub minimum_context_slot: u64,
     pub attempted_endpoints: usize,
     pub skipped_endpoints: usize,
     pub total_elapsed_ms: f64,
     pub successful_attempt_ms: Option<f64>,
     pub successful_endpoint_index: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_failure: Option<RpcFailureDiagnostic>,
 }
 
 /// Processed-Commitment Solana On-Chain Pool Vault Oracle (`SolanaOnChainOracle`).
@@ -309,6 +327,22 @@ pub struct PoolObservationInput<'a> {
     pub cabal_slots_delta: i32,
     pub now: f64,
     pub received_at_epoch: f64,
+}
+
+/// A pool's complete coherent snapshot group and its frozen pre-request
+/// watermark. Keeping the watermark (rather than only +1) also rejects the
+/// unrepresentable strictly-newer-than-u64::MAX boundary.
+struct RpcPoolRequirement {
+    keys: Vec<String>,
+    observed_slot: Option<u64>,
+}
+
+impl RpcPoolRequirement {
+    fn minimum_slot(&self) -> u64 {
+        self.observed_slot
+            .map(|slot| slot.saturating_add(1))
+            .unwrap_or(0)
+    }
 }
 
 impl SolanaOnChainOracle {
@@ -405,6 +439,17 @@ impl SolanaOnChainOracle {
         Ok((owner, raw))
     }
 
+    /// Read-only diagnostics use the same configured routing and complete
+    /// snapshot validation. A caller-supplied watermark does not create a quote
+    /// or alter the pool/account history used by trading.
+    pub fn diagnostic_rpc_snapshot(
+        &self,
+        pubkeys: &[String],
+        min_slot: u64,
+    ) -> Result<(u64, Vec<Value>, f64), String> {
+        self.rpc_snapshot(pubkeys, min_slot)
+    }
+
     fn rpc_snapshot(
         &self,
         pubkeys: &[String],
@@ -479,11 +524,13 @@ impl SolanaOnChainOracle {
         let snapshot_started = Instant::now();
         let mut timing = RpcSnapshotTiming {
             account_count: pubkeys.len(),
+            minimum_context_slot: min_slot,
             attempted_endpoints: 0,
             skipped_endpoints: 0,
             total_elapsed_ms: 0.0,
             successful_attempt_ms: None,
             successful_endpoint_index: None,
+            last_failure: None,
         };
         let mut opts = json!({
             "encoding": "base64",
@@ -524,6 +571,13 @@ impl SolanaOnChainOracle {
             let request_started_at = now_epoch_seconds();
             let t0 = Instant::now();
             let mut authorization_denied = false;
+            let mut failure = RpcFailureDiagnostic {
+                endpoint_index: index,
+                category: "transport",
+                http_status: None,
+                rpc_error_code: None,
+                returned_slot: None,
+            };
             // Routing locks never span HTTP or JSON parsing. Only a complete,
             // validated RPC response can become the preferred endpoint.
             let result = (|| {
@@ -535,33 +589,56 @@ impl SolanaOnChainOracle {
                     .map_err(|error| match error {
                         ureq::Error::Status(status, _) => {
                             authorization_denied = matches!(status, 401 | 403);
+                            failure.category = "http_status";
+                            failure.http_status = Some(status);
                             format!("HTTP {status}")
                         }
                         ureq::Error::Transport(error) => format!("transport {:?}", error.kind()),
                     })?;
-                let resp = response
-                    .into_json::<Value>()
-                    .map_err(|_| "invalid RPC JSON".to_string())?;
-                if resp.get("error").is_some() {
+                let resp = response.into_json::<Value>().map_err(|_| {
+                    failure.category = "invalid_json";
+                    "invalid RPC JSON".to_string()
+                })?;
+                if let Some(error) = resp.get("error") {
+                    failure.category = "rpc_error";
+                    failure.rpc_error_code = error.get("code").and_then(Value::as_i64);
+                    // Agave's MinContextSlotNotReached exposes only a numeric
+                    // bank context here. Never retain arbitrary provider data.
+                    if failure.rpc_error_code == Some(-32016) {
+                        failure.returned_slot = error
+                            .get("data")
+                            .and_then(|data| data.get("contextSlot"))
+                            .and_then(Value::as_u64);
+                    }
                     return Err("RPC snapshot returned error".to_string());
                 }
-                let result = resp
-                    .get("result")
-                    .ok_or_else(|| "missing RPC result".to_string())?;
+                let result = resp.get("result").ok_or_else(|| {
+                    failure.category = "missing_result";
+                    "missing RPC result".to_string()
+                })?;
                 let slot = result
                     .get("context")
                     .and_then(|c| c.get("slot"))
                     .and_then(Value::as_u64)
-                    .ok_or_else(|| "missing RPC slot".to_string())?;
+                    .ok_or_else(|| {
+                        failure.category = "missing_context_slot";
+                        "missing RPC slot".to_string()
+                    })?;
                 if slot < min_slot {
+                    failure.category = "context_slot_regressed";
+                    failure.returned_slot = Some(slot);
                     return Err("RPC slot regressed".to_string());
                 }
                 let values = result
                     .get("value")
                     .and_then(Value::as_array)
                     .cloned()
-                    .ok_or_else(|| "missing RPC account values".to_string())?;
+                    .ok_or_else(|| {
+                        failure.category = "missing_account_values";
+                        "missing RPC account values".to_string()
+                    })?;
                 if values.len() != pubkeys.len() {
+                    failure.category = "account_count_mismatch";
                     return Err("RPC account count mismatch".to_string());
                 }
                 Ok((slot, values))
@@ -580,7 +657,10 @@ impl SolanaOnChainOracle {
                     *self.last_snapshot_timing.write().expect("RPC timing lock") = Some(timing);
                     return Ok((slot, values, request_started_at));
                 }
-                Err(error) => last_err = error,
+                Err(error) => {
+                    timing.last_failure = Some(failure);
+                    last_err = error;
+                }
             }
         }
         timing.total_elapsed_ms = snapshot_started.elapsed().as_secs_f64() * 1000.0;
@@ -696,6 +776,14 @@ impl SolanaOnChainOracle {
         &self,
         input: PoolObservationInput<'_>,
     ) -> Result<PoolTapeObservation, String> {
+        self.record_pool_observation_guarded(input, None)
+    }
+
+    fn record_pool_observation_guarded(
+        &self,
+        input: PoolObservationInput<'_>,
+        rpc_requirement: Option<&RpcPoolRequirement>,
+    ) -> Result<PoolTapeObservation, String> {
         let PoolObservationInput {
             cand,
             meta,
@@ -712,6 +800,11 @@ impl SolanaOnChainOracle {
             now,
             received_at_epoch,
         } = input;
+        if rpc_requirement
+            .is_some_and(|requirement| requirement.observed_slot.is_some_and(|seen| slot <= seen))
+        {
+            return Err("RPC snapshot below pool slot requirement".into());
+        }
         if !now.is_finite()
             || !received_at_epoch.is_finite()
             || now <= 0.0
@@ -792,9 +885,28 @@ impl SolanaOnChainOracle {
             return Err("invalid pool price calculation".to_string());
         }
 
+        // Lock order is always rolling -> account cache when both are held.
+        // RPC checks and mutation are atomic against both other RPC commits
+        // and newly received partial pushes. Push observations retain their
+        // transaction-based same-slot semantics.
         let mut rolling = self.rolling_tape.lock().expect("rolling_tape lock");
-        rolling.retain(|_, rec| now - rec.time <= 300.0);
         let key = (cand.pool_address.clone(), cand.token_address.clone());
+        let rpc_cache =
+            rpc_requirement.map(|_| self.account_raw_cache.read().expect("account cache lock"));
+        if let Some(requirement) = rpc_requirement {
+            if rolling.get(&key).is_some_and(|rec| slot <= rec.slot) {
+                return Err("RPC snapshot not newer than current pool observation".into());
+            }
+            let cache = rpc_cache.as_ref().expect("RPC cache guard");
+            if requirement
+                .keys
+                .iter()
+                .any(|key| cache.get(key).is_some_and(|account| account.slot >= slot))
+            {
+                return Err("RPC snapshot overtaken by account updates".into());
+            }
+        }
+        rolling.retain(|_, rec| now - rec.time <= 300.0);
         let rec = rolling.entry(key).or_insert_with(|| RollingPoolRecord {
             samples: Vec::new(),
             events: Vec::new(),
@@ -817,6 +929,7 @@ impl SolanaOnChainOracle {
         rec.token_ui = price_c.token_amount;
         rec.time = now;
         rec.slot = slot;
+        drop(rpc_cache);
 
         let momentum_10s = price_time_valid
             .then(|| rec.momentum_10s(quote_observed_at, price_c.price))
@@ -1279,6 +1392,7 @@ impl SolanaOnChainOracle {
         // getMultipleAccounts has one response context and a 100-key limit.
         // Keep every pool's complete reserve/state group inside one response.
         let mut batches: Vec<(Vec<String>, Vec<usize>)> = Vec::new();
+        let mut pool_keys = Vec::with_capacity(cached_items.len());
         let mut keys: Vec<String> = Vec::new();
         let mut indices = Vec::new();
         for (index, (cand, meta)) in cached_items.iter().enumerate() {
@@ -1290,6 +1404,7 @@ impl SolanaOnChainOracle {
             if meta.kind == 2 {
                 required.push(b58encode(&meta.pool_raw[8..40]));
             }
+            pool_keys.push(required.clone());
             let additional = required.iter().filter(|key| !keys.contains(key)).count();
             if keys.len() + additional > 100 {
                 batches.push((std::mem::take(&mut keys), std::mem::take(&mut indices)));
@@ -1305,25 +1420,41 @@ impl SolanaOnChainOracle {
             batches.push((keys, indices));
         }
         for (keys, indices) in batches {
-            let min_slot = {
+            let requirements: Vec<_> = {
                 let rolling = self.rolling_tape.lock().expect("rolling_tape lock");
                 let cache = self.account_raw_cache.read().expect("account cache lock");
-                let observed_slot = indices
+                indices
                     .iter()
-                    .filter_map(|&i| {
+                    .map(|&i| {
                         let cand = &cached_items[i].0;
-                        rolling
+                        let observed_slot = rolling
                             .get(&(cand.pool_address.clone(), cand.token_address.clone()))
                             .map(|r| r.slot)
+                            .into_iter()
+                            .chain(
+                                pool_keys[i]
+                                    .iter()
+                                    .filter_map(|key| cache.get(key).map(|a| a.slot)),
+                            )
+                            .max();
+                        (
+                            i,
+                            RpcPoolRequirement {
+                                keys: pool_keys[i].clone(),
+                                observed_slot,
+                            },
+                        )
                     })
-                    .chain(keys.iter().filter_map(|key| cache.get(key).map(|a| a.slot)))
-                    .max();
-                // A same-slot response cannot be ordered relative to already
-                // observed pushed writes. Request a strictly newer bank context.
-                observed_slot
-                    .map(|slot| slot.saturating_add(1))
-                    .unwrap_or(0)
+                    .collect()
             };
+            // A hot pool must not force unrelated pools to wait for its bank.
+            // Request a context usable by at least one group, then enforce each
+            // pool's own strictly-newer watermark before committing its quote.
+            let min_slot = requirements
+                .iter()
+                .map(|(_, r)| r.minimum_slot())
+                .min()
+                .unwrap_or(0);
             // Include the successful request's latency in quote age. Failed
             // endpoints supplied no accepted reserve data and cannot age it.
             let (slot, accounts, snapshot_started_at) = match self.rpc_snapshot(&keys, min_slot) {
@@ -1347,7 +1478,7 @@ impl SolanaOnChainOracle {
                         .map(|value| (key, value))
                 })
                 .collect();
-            for index in indices {
+            for (index, requirement) in requirements {
                 let (cand, meta) = &cached_items[index];
                 let result = (|| {
                     let (v0_owner, v0_raw) =
@@ -1371,30 +1502,25 @@ impl SolanaOnChainOracle {
                     } else {
                         None
                     };
-                    let cache = self.account_raw_cache.read().expect("account cache lock");
-                    if [&meta.keys[2], &meta.keys[3], &cand.pool_address]
-                        .iter()
-                        .any(|key| cache.get(key).is_some_and(|account| account.slot >= slot))
-                    {
-                        return Err("RPC snapshot overtaken by account updates".to_string());
-                    }
-                    drop(cache);
-                    let mut obs = self.record_pool_observation(PoolObservationInput {
-                        cand,
-                        meta,
-                        pool_raw,
-                        fee_config_raw,
-                        v0_raw,
-                        v0_owner: Self::token_owner_code(v0_owner),
-                        v1_raw,
-                        v1_owner: Self::token_owner_code(v1_owner),
-                        sol_price_usd: conversion.price_usd,
-                        sol_price_observed_at_epoch: conversion.observed_at_epoch,
-                        slot,
-                        cabal_slots_delta,
-                        now: snapshot_started_at,
-                        received_at_epoch,
-                    })?;
+                    let mut obs = self.record_pool_observation_guarded(
+                        PoolObservationInput {
+                            cand,
+                            meta,
+                            pool_raw,
+                            fee_config_raw,
+                            v0_raw,
+                            v0_owner: Self::token_owner_code(v0_owner),
+                            v1_raw,
+                            v1_owner: Self::token_owner_code(v1_owner),
+                            sol_price_usd: conversion.price_usd,
+                            sol_price_observed_at_epoch: conversion.observed_at_epoch,
+                            slot,
+                            cabal_slots_delta,
+                            now: snapshot_started_at,
+                            received_at_epoch,
+                        },
+                        Some(&requirement),
+                    )?;
                     obs.source = "SOLANA_RPC_SNAPSHOT".to_string();
                     Ok(obs)
                 })();
@@ -1692,6 +1818,15 @@ pub(crate) mod tests {
         delays: Vec<Duration>,
         statuses: Vec<u16>,
     ) -> (String, std::thread::JoinHandle<()>) {
+        mock_rpc_contexts_with_statuses_and_bodies(batches, delays, statuses, Vec::new())
+    }
+
+    fn mock_rpc_contexts_with_statuses_and_bodies(
+        batches: Vec<MockRpcBatch>,
+        delays: Vec<Duration>,
+        statuses: Vec<u16>,
+        bodies: Vec<String>,
+    ) -> (String, std::thread::JoinHandle<()>) {
         use std::io::{BufRead, Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
@@ -1738,7 +1873,7 @@ pub(crate) mod tests {
                 if let Some(delay) = delays.get(index) {
                     std::thread::sleep(*delay);
                 }
-                let response = json!({"jsonrpc":"2.0","id":1,"result":{"context":{"slot":slot},"value":values}}).to_string();
+                let response = bodies.get(index).cloned().unwrap_or_else(|| json!({"jsonrpc":"2.0","id":1,"result":{"context":{"slot":slot},"value":values}}).to_string());
                 let status = statuses.get(index).copied().unwrap_or(200);
                 write!(stream, "HTTP/1.1 {status} Mock\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", response.len(), response).unwrap();
             }
@@ -1993,6 +2128,136 @@ pub(crate) mod tests {
         assert!(error.starts_with("transport "));
         assert!(!error.contains("supersecret"));
         assert!(!error.contains("127.0.0.1"));
+        let timing = oracle.last_snapshot_timing.read().unwrap().clone().unwrap();
+        assert_eq!(timing.last_failure.as_ref().unwrap().category, "transport");
+        let serialized = serde_json::to_string(&timing).unwrap();
+        assert!(!serialized.contains("supersecret"));
+        assert!(!serialized.contains("127.0.0.1"));
+    }
+
+    #[test]
+    fn rpc_failure_diagnostics_preserve_rejections_and_never_copy_provider_messages() {
+        let secret = "https://private.invalid/?api-key=supersecret";
+        let cases = [
+            (
+                403,
+                json!({"message":secret}).to_string(),
+                "http_status",
+                Some(403),
+                None,
+                None,
+            ),
+            (
+                429,
+                json!({"message":secret}).to_string(),
+                "http_status",
+                Some(429),
+                None,
+                None,
+            ),
+            (
+                200,
+                json!({"error":{"code":-32016,"message":secret,"data":{"contextSlot":99,"credential":secret}}})
+                    .to_string(),
+                "rpc_error",
+                None,
+                Some(-32016),
+                Some(99),
+            ),
+            (
+                200,
+                json!({"error":{"code":-32016,"message":secret,"data":{"contextSlot":secret}}})
+                    .to_string(),
+                "rpc_error",
+                None,
+                Some(-32016),
+                None,
+            ),
+            (
+                200,
+                json!({"error":{"code":-32005,"message":secret,"data":{"contextSlot":99}}})
+                    .to_string(),
+                "rpc_error",
+                None,
+                Some(-32005),
+                None,
+            ),
+            (
+                200,
+                json!({"error":{"code":secret,"message":secret}}).to_string(),
+                "rpc_error",
+                None,
+                None,
+                None,
+            ),
+            (200, secret.to_string(), "invalid_json", None, None, None),
+            (
+                200,
+                json!({"private":secret}).to_string(),
+                "missing_result",
+                None,
+                None,
+                None,
+            ),
+            (
+                200,
+                json!({"result":{"context":{"slot":secret}}}).to_string(),
+                "missing_context_slot",
+                None,
+                None,
+                None,
+            ),
+            (
+                200,
+                json!({"result":{"context":{"slot":99},"value":[null]}}).to_string(),
+                "context_slot_regressed",
+                None,
+                None,
+                Some(99),
+            ),
+            (
+                200,
+                json!({"result":{"context":{"slot":100}}}).to_string(),
+                "missing_account_values",
+                None,
+                None,
+                None,
+            ),
+            (
+                200,
+                json!({"result":{"context":{"slot":100},"value":[]}}).to_string(),
+                "account_count_mismatch",
+                None,
+                None,
+                None,
+            ),
+        ];
+        for (status, body, category, http_status, rpc_error_code, returned_slot) in cases {
+            let (url, server) = mock_rpc_contexts_with_statuses_and_bodies(
+                vec![(vec!["account".into()], vec![Value::Null], 100, Some(100))],
+                Vec::new(),
+                vec![status],
+                vec![body],
+            );
+            let oracle = SolanaOnChainOracle::new(Some(url));
+            assert!(oracle
+                .diagnostic_rpc_snapshot(&["account".into()], 100)
+                .is_err());
+            let timing = oracle.last_snapshot_timing.read().unwrap().clone().unwrap();
+            assert_eq!(timing.minimum_context_slot, 100);
+            assert_eq!(timing.successful_endpoint_index, None);
+            let failure = timing.last_failure.as_ref().unwrap();
+            assert_eq!(failure.endpoint_index, 0);
+            assert_eq!(failure.category, category);
+            assert_eq!(failure.http_status, http_status);
+            assert_eq!(failure.rpc_error_code, rpc_error_code);
+            assert_eq!(failure.returned_slot, returned_slot);
+            let serialized = serde_json::to_string(&timing).unwrap();
+            assert!(!serialized.contains("supersecret"));
+            assert!(!serialized.contains("private.invalid"));
+            assert!(oracle.rpc_routing.lock().unwrap().preferred.is_none());
+            server.join().unwrap();
+        }
     }
 
     #[test]
@@ -2140,6 +2405,268 @@ pub(crate) mod tests {
         let cache = oracle.account_raw_cache.read().unwrap();
         assert_eq!(cache.get(&b58encode(&frames[0].0)).unwrap().slot, 99);
         assert_eq!(cache.get(&b58encode(&frames[1].0)).unwrap().slot, 98);
+    }
+
+    fn cpmm_batch_fixture(
+        oracle: &SolanaOnChainOracle,
+        config_ids: &[u8],
+    ) -> (Vec<DiscoveredTokenCandidate>, Vec<String>, Vec<Value>) {
+        let quote = b58decode_32(WSOL_MINT).unwrap();
+        let mut items = Vec::new();
+        let mut keys = Vec::new();
+        let mut values = Vec::new();
+        for (index, &config_id) in config_ids.iter().enumerate() {
+            let index = index as u8;
+            let token = [index + 1; 32];
+            let raw_keys = [token, quote, [index + 60; 32], [index + 120; 32]];
+            let mut pool_raw = synthetic_pool_raw(2, raw_keys);
+            pool_raw[8..40].copy_from_slice(&[config_id; 32]);
+            let meta = CachedPoolMetadata {
+                kind: 2,
+                keys: raw_keys.map(|key| b58encode(&key)),
+                decimals: [6, 9],
+                pool_raw,
+            };
+            let cand = DiscoveredTokenCandidate {
+                discovery_source: crate::engine::DiscoverySource::DexScreener,
+                chain: "solana".into(),
+                pool_address: b58encode(&[index + 180; 32]),
+                token_address: meta.keys[0].clone(),
+                symbol: format!("FIXTURE{index}"),
+                price_usd: 0.2,
+                liquidity_usd: 400_000.0,
+                price_change_5m_pct: 0.0,
+                price_change_1h_pct: 0.0,
+                buys_5m: 0,
+                sells_5m: 0,
+            };
+            keys.extend([
+                meta.keys[2].clone(),
+                meta.keys[3].clone(),
+                cand.pool_address.clone(),
+            ]);
+            for mint in [token, quote] {
+                values.push(json!({"owner":SPL_TOKEN_PROGRAM,"data":[BASE64_STD.encode(synthetic_vault_raw(mint, 1_000_000_000_000)),"base64"]}));
+            }
+            values.push(json!({"owner":RAYDIUM_CPMM_PROGRAM,"data":[BASE64_STD.encode(&meta.pool_raw),"base64"]}));
+            let config_key = b58encode(&[config_id; 32]);
+            if !keys.contains(&config_key) {
+                keys.push(config_key);
+                values.push(json!({"owner":RAYDIUM_CPMM_PROGRAM,"data":[BASE64_STD.encode(synthetic_cpmm_config()),"base64"]}));
+            }
+            oracle
+                .pool_meta_cache
+                .write()
+                .unwrap()
+                .insert(cand.pool_address.clone(), meta);
+            items.push(cand);
+        }
+        (items, keys, values)
+    }
+
+    #[test]
+    fn rpc_batch_keeps_pool_floors_independent_and_shared_config_floors_common() {
+        for shared_config_slot in [97, 100] {
+            let mut oracle = SolanaOnChainOracle::new(Some("http://127.0.0.1:9".into()));
+            let (items, keys, values) = cpmm_batch_fixture(&oracle, &[90, 90, 91, 92]);
+            assert_eq!(keys.len(), 15); // Four complete pools, three configs, one RPC.
+            let now = now_epoch_seconds();
+            {
+                let mut rolling = oracle.rolling_tape.lock().unwrap();
+                for (cand, slot) in items.iter().zip([95, 95, 110, 80]) {
+                    rolling.insert(
+                        (cand.pool_address.clone(), cand.token_address.clone()),
+                        RollingPoolRecord {
+                            samples: Vec::new(),
+                            events: Vec::new(),
+                            quote_ui: 1000.0,
+                            token_ui: 1_000_000.0,
+                            time: now - 1.0,
+                            slot,
+                        },
+                    );
+                }
+            }
+            assert!(oracle.cache_versioned_account(
+                &b58encode(&[90; 32]),
+                RAYDIUM_CPMM_PROGRAM,
+                &synthetic_cpmm_config(),
+                shared_config_slot,
+                1,
+                &[1; 64],
+                now,
+            ));
+            // The quiet independent pool needs81, even when another pool needs111.
+            let (url, server) = mock_rpc_contexts(vec![
+                (keys.clone(), values.clone(), 100, Some(81)),
+                (keys, values, 111, Some(101)),
+            ]);
+            oracle.rpc_url = url;
+            let out = oracle.fetch_cached_onchain_tape_with_conversion_provider(
+                &items,
+                || QuoteConversion {
+                    price_usd: 200.0,
+                    observed_at_epoch: now_epoch_seconds(),
+                },
+                0,
+            );
+            for cand in &items[..2] {
+                assert_eq!(
+                    out.contains_key(&cand.token_address),
+                    shared_config_slot < 100
+                );
+            }
+            assert!(!out.contains_key(&items[2].token_address));
+            assert!(out.contains_key(&items[3].token_address));
+            assert!(out.values().all(|obs| obs.slot == 100
+                && obs.source == "SOLANA_RPC_SNAPSHOT"
+                && obs.trade_fee_bps == Some(30.0)));
+            let rolling = oracle.rolling_tape.lock().unwrap();
+            let hot = &rolling[&(
+                items[2].pool_address.clone(),
+                items[2].token_address.clone(),
+            )];
+            assert_eq!(hot.slot, 110);
+            assert_eq!(hot.time, now - 1.0);
+            assert!(hot.samples.is_empty());
+            drop(rolling);
+            // The next normal cycle admits every pool once the bank exceeds
+            // their own floors. A rejected hot pool is never permanently cached.
+            let recovered = oracle.fetch_cached_onchain_tape_with_conversion_provider(
+                &items,
+                || QuoteConversion {
+                    price_usd: 200.0,
+                    observed_at_epoch: now_epoch_seconds(),
+                },
+                0,
+            );
+            server.join().unwrap();
+            assert_eq!(recovered.len(), items.len());
+            assert!(recovered.values().all(|obs| obs.slot == 111));
+        }
+    }
+
+    #[test]
+    fn rpc_pool_checks_new_pushes_and_keeps_frozen_floor_after_cache_eviction() {
+        for required_index in 0..4 {
+            for evict_frozen_write in [false, true] {
+                let mut oracle = SolanaOnChainOracle::new(Some("http://127.0.0.1:9".into()));
+                let (items, keys, values) = cpmm_batch_fixture(&oracle, &[90, 91]);
+                let watched = keys[required_index].clone();
+                if evict_frozen_write {
+                    assert!(oracle.cache_versioned_account(
+                        &watched,
+                        RAYDIUM_CPMM_PROGRAM,
+                        &[],
+                        100,
+                        1,
+                        &[1; 64],
+                        now_epoch_seconds(),
+                    ));
+                }
+                // The second pool has no watermark, so no batch minimum is sent.
+                let (url, server) = mock_rpc_contexts(vec![(keys, values, 100, None)]);
+                oracle.rpc_url = url;
+                let out = oracle.fetch_cached_onchain_tape_with_conversion_provider(
+                    &items,
+                    || {
+                        // This callback runs after the response, before commit.
+                        if evict_frozen_write {
+                            oracle.account_raw_cache.write().unwrap().remove(&watched);
+                        } else {
+                            assert!(oracle.cache_versioned_account(
+                                &watched,
+                                RAYDIUM_CPMM_PROGRAM,
+                                &[],
+                                100,
+                                1,
+                                &[1; 64],
+                                now_epoch_seconds(),
+                            ));
+                        }
+                        QuoteConversion {
+                            price_usd: 200.0,
+                            observed_at_epoch: now_epoch_seconds(),
+                        }
+                    },
+                    0,
+                );
+                server.join().unwrap();
+                assert!(!out.contains_key(&items[0].token_address));
+                assert!(out.contains_key(&items[1].token_address));
+                assert!(!oracle.rolling_tape.lock().unwrap().contains_key(&(
+                    items[0].pool_address.clone(),
+                    items[0].token_address.clone(),
+                )));
+            }
+        }
+    }
+
+    #[test]
+    fn concurrent_rpc_same_slot_can_commit_only_once() {
+        use std::sync::mpsc;
+        let mut oracle = SolanaOnChainOracle::new(Some("http://127.0.0.1:9".into()));
+        let (items, keys, values) = cpmm_batch_fixture(&oracle, &[90]);
+        let (url, server) = mock_rpc_contexts(vec![
+            (keys.clone(), values.clone(), 100, None),
+            (keys, values, 100, None),
+        ]);
+        oracle.rpc_url = url;
+        let (first_response_tx, first_response_rx) = mpsc::channel();
+        let (second_response_tx, second_response_rx) = mpsc::channel();
+        let (first_committed_tx, first_committed_rx) = mpsc::channel();
+        std::thread::scope(|scope| {
+            let oracle = &oracle;
+            let items = &items;
+            let first = scope.spawn(move || {
+                let out = oracle.fetch_cached_onchain_tape_with_conversion_provider(
+                    items,
+                    || {
+                        first_response_tx.send(()).unwrap();
+                        second_response_rx
+                            .recv_timeout(Duration::from_secs(2))
+                            .unwrap();
+                        QuoteConversion {
+                            price_usd: 200.0,
+                            observed_at_epoch: now_epoch_seconds(),
+                        }
+                    },
+                    0,
+                );
+                assert_eq!(out.len(), 1);
+                first_committed_tx.send(()).unwrap();
+            });
+            first_response_rx
+                .recv_timeout(Duration::from_secs(2))
+                .unwrap();
+            let second = scope.spawn(move || {
+                let out = oracle.fetch_cached_onchain_tape_with_conversion_provider(
+                    items,
+                    || {
+                        second_response_tx.send(()).unwrap();
+                        first_committed_rx
+                            .recv_timeout(Duration::from_secs(2))
+                            .unwrap();
+                        QuoteConversion {
+                            price_usd: 200.0,
+                            observed_at_epoch: now_epoch_seconds(),
+                        }
+                    },
+                    0,
+                );
+                assert!(out.is_empty());
+            });
+            first.join().unwrap();
+            second.join().unwrap();
+        });
+        server.join().unwrap();
+        let rolling = oracle.rolling_tape.lock().unwrap();
+        let rec = &rolling[&(
+            items[0].pool_address.clone(),
+            items[0].token_address.clone(),
+        )];
+        assert_eq!(rec.slot, 100);
+        assert_eq!(rec.samples.len(), 1);
     }
 
     #[test]
