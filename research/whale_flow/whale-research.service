@@ -1,0 +1,24 @@
+[Unit]
+Description=Read-only whale flow observation and prospective cost study
+After=network-online.target web3-quant.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/defi-copy-trader
+ExecStart=/usr/bin/python3 -m research.whale_flow.collector --root /opt/defi-copy-trader --data-dir /opt/defi-copy-trader/data/whale-research
+Restart=on-failure
+RestartSec=30
+TimeoutStopSec=20
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/opt/defi-copy-trader/data/whale-research
+MemoryMax=512M
+CPUQuota=25%
+TasksMax=16
+
+[Install]
+WantedBy=multi-user.target

@@ -10,3 +10,5 @@ data/watchlist.json
 data/*.lock
 reports/latest_discovery_report.md
 frontend/node_modules/
+data/whale-research/
+WHALE_RELEASE_REVISION

@@ -346,3 +346,100 @@ Audit sign-off is limited to the native build and offline functional evidence.
 Execution remains PAPER. Signed trading, live RPC compatibility, browser visual
 validation, sustained load and production security certification are not established
 by these tests.
+
+## Whale-flow observation and prospective study
+
+`research/whale_flow` runs as a separate, read-only observer. It detects completed
+PumpSwap and Raydium CPMM buys and sells, measures their size relative to observed
+pool depth, and studies subsequent returns. It does not observe pending orders,
+front-run transactions, sign swaps, or change the paper engine's entry policy.
+
+The transaction parser authenticates the swap program and instruction layout,
+reconciles pool vault balance changes against SPL transfers, and rejects failed,
+non-swap, multi-swap, and otherwise ambiguous transactions. Wallet attribution
+requires a signer who owns the token account and whose net token change matches
+the swap; an aggregator or fee payer is not automatically a whale. Exact atomic
+amounts are retained. Quote-vault flow is explicitly not the trader's total SOL
+cash expenditure, which can include fees and account rent. The public FLOAT
+fixture is a real version-1 transaction with a routed Raydium swap.
+
+The registered study compares all observed buys with two overlapping cohorts:
+buys at least 1% of the observed quote reserve, and at least two attributed buys
+with positive net accumulation of at least 1% over the preceding 60 seconds of
+observer time. These thresholds are research choices, not validated trading rules
+or evidence about a wallet's wealth. Sells reduce accumulation; unavailable wallet
+identity remains unknown. Classification uses the first subsequent eligible
+quote's liquidity and FX, not reconstructed historical USD execution value.
+
+Each hypothetical $100 purchase waits up to five seconds for a fresh, supported
+matching-pool quote with verified fees, an observation time at or after detection,
+and a slot at least as recent as the swap. Its 10/30/60-second holding periods start
+when that quote is received. Endpoints allow two seconds of sampling delay;
+missing endpoints are recorded as missing, never zero-return wins/losses. Both
+legs include the current paper model's pool fees, impact, 18 bps slippage and
+$0.20 fixed costs. Samples do not overlap within a pool and horizon; cohorts,
+markets and horizons remain dependent. Security and portfolio admission, stop
+exits, and feedback into pool reserves are not simulated. This is an opportunity
+study, not a portfolio backtest or a profitability forecast.
+
+The observer polls a deterministic cohort of up to eight security-shortlisted
+markets with matching, execution-supported quotes and verified fees at admission.
+This avoids spending the collection budget on unrecognized addresses and
+non-swap activity that cannot be priced. It skips existing history on first discovery and keeps market
+cursors across restarts. Signature pages are capped at 50 and pending transaction
+fetches at 256; truncation, queue saturation, failed requests and expired fetches
+are recorded. RPC requests are serial and limited to at most one per second by
+default. Confirmation and polling delays are included in detection latency; the
+sample is incomplete and does not represent all Solana activity. The Rust
+`research_quote` helper refreshes active study markets and keeps removed shortlist members under observation for up
+to 120 seconds, or until their pending study finishes, using the existing coherent
+oracle and genuine FX timestamps. Follow-up reads can add one bounded RPC batch
+every two seconds plus metadata/fallback requests. Missing quotes remain missing.
+
+JSONL inputs and outputs are fsynced before checkpointing, with stable IDs for
+crash replay and deduplication. Checkpoints are published every 30 seconds while
+active and at shutdown. Large public input payloads are losslessly compressed
+inside the JSONL envelope; `unpack_input` restores them for replay. Only
+observer-owned files are pruned: seven UTC dates are retained by default, with
+a 4 GiB storage ceiling. At the ceiling the observer
+stops rather than silently dropping current evidence. These limits do not delete
+portfolio/trade files. The service has separate memory/CPU limits and never needs
+to restart the trading daemon.
+
+```sh
+python3 -m unittest discover -s research/whale_flow/tests -v
+cargo build --release --manifest-path rust_core/Cargo.toml --bin research_quote
+python3 -m research.whale_flow.collector --root "$PWD" --duration 120
+python3 -m research.whale_flow.report --data-dir data/whale-research
+```
+
+Credentials are read from `.dashboard_credentials` and `.env` in memory. An
+optional `WHALE_RPC_URL` overrides the read endpoint; otherwise the observer uses
+the configured Helius endpoint/key, then the generic RPC configuration. Provider
+errors persist only types/codes, never credential-bearing URLs. Rate limits and
+transport errors trigger bounded per-provider backoff (including `Retry-After`),
+with the existing official mainnet/PublicNode read endpoints as fallbacks.
+The local snapshot API's transient 503 publication boundary gets two short
+retries; unavailable or blocked data is never replaced with a stale snapshot.
+The source
+revision is recorded separately in `WHALE_RELEASE_REVISION`; the trading daemon's
+`RELEASE_REVISION` retains its actual deployed version. The provided
+`research/whale_flow/whale-research.service` runs the observer on the existing host;
+create its data directory before starting the unit. The report exposes collection
+coverage, missing observations, delayed/stale data, and net hypothetical returns.
+
+Source rationale:
+
+- [Solana getSignaturesForAddress](https://solana.com/docs/rpc/http/getsignaturesforaddress)
+  returns confirmed signatures newest-first; this is not a pending-order feed.
+- [Solana getTransaction](https://solana.com/docs/rpc/http/gettransaction) and
+  [versioned transactions](https://solana.com/docs/core/transactions/versioned-transactions)
+  specify confirmed metadata and version-1 compatibility. Requests use
+  `maxSupportedTransactionVersion: 1`, verified against the mainnet fixture.
+- [Pump's pinned IDL](https://github.com/pump-fun/pump-public-docs/blob/8cda1fa30ea658b20909d8aedf002047119388d2/idl/pump_amm.json)
+  and [Raydium's pinned swap implementation](https://github.com/raydium-io/raydium-cp-swap/tree/b3187ae53a1b95a201f855a59024a12ca8f5b51a/programs/cp-swap/src/instructions)
+  define program-specific instruction identities and account roles.
+- [Bailey et al., The Probability of Backtest Overfitting](https://scholarworks.wmich.edu/math_pubs/42/)
+  motivates registering a small set of hypotheses and preserving later evaluation
+  periods rather than searching thresholds on the recent losses. The observer
+  does not calculate PBO or claim that this paper validates whale-following.
