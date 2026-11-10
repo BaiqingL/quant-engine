@@ -6,10 +6,11 @@
 //!     via `crate::solana_oracle::{decode_pool, token, price}`, maintaining the 5-minute rolling
 //!     reserve & swap delta tape.
 
-use crate::engine::{DiscoveredTokenCandidate, PoolTapeObservation};
+use crate::engine::{DiscoveredTokenCandidate, ObservedMomentum10s, PoolTapeObservation};
 use crate::util::{load_dotenv_map, now_epoch_seconds};
 use base64::engine::general_purpose::STANDARD as BASE64_STD;
 use base64::Engine;
+use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::Hash;
@@ -176,12 +177,61 @@ pub struct CachedPoolMetadata {
 
 #[derive(Clone, Debug, Default)]
 pub struct RollingPoolRecord {
+    /// USD prices timestamped by the older reserve/FX observation, not receipt.
     pub samples: Vec<(f64, f64)>,
     pub events: Vec<(f64, i32)>,
     pub quote_ui: f64,
     pub token_ui: f64,
     pub time: f64,
     pub slot: u64,
+}
+
+impl RollingPoolRecord {
+    fn remember_price(&mut self, observed_at: f64, price: f64) -> bool {
+        if !observed_at.is_finite()
+            || observed_at <= 0.0
+            || !price.is_finite()
+            || price <= 0.0
+            || self
+                .samples
+                .last()
+                .is_some_and(|point| observed_at < point.0)
+        {
+            return false;
+        }
+        self.samples
+            .retain(|point| (0.0..=300.0).contains(&(observed_at - point.0)));
+        if let Some(point) = self
+            .samples
+            .last_mut()
+            .filter(|point| point.0 == observed_at)
+        {
+            // A newer reserve slot can retain the same oldest FX timestamp.
+            // It is one price observation time, not additional elapsed history.
+            point.1 = price;
+        } else {
+            self.samples.push((observed_at, price));
+        }
+        true
+    }
+
+    fn momentum_10s(&self, observed_at: f64, price: f64) -> Option<ObservedMomentum10s> {
+        let target = observed_at - ObservedMomentum10s::LOOKBACK_SECONDS;
+        let &(reference_at, reference_price) = self
+            .samples
+            .iter()
+            .rev()
+            .find(|(stamp, _)| *stamp <= target)?;
+        if !reference_price.is_finite() || reference_price <= 0.0 {
+            return None;
+        }
+        let measured = ObservedMomentum10s {
+            return_pct: (price / reference_price - 1.0) * 100.0,
+            reference_observed_at_epoch: reference_at,
+            actual_span_seconds: observed_at - reference_at,
+        };
+        measured.validated_return_pct(observed_at).map(|_| measured)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -202,6 +252,32 @@ pub struct QuoteConversion {
     pub observed_at_epoch: f64,
 }
 
+const RPC_AUTH_COOLDOWN: Duration = Duration::from_secs(300);
+
+#[derive(Clone, Default)]
+struct RpcEndpointState {
+    validated: bool,
+    auth_cooldown_until: Option<Instant>,
+    probe_in_flight: bool,
+}
+
+struct RpcRoutingState {
+    endpoints: BoundedFifoCache<String, RpcEndpointState>,
+    preferred: Option<String>,
+}
+
+/// Endpoint indexes refer to the configured fallback list, never URLs/keys.
+/// Total timing includes failed attempts; accepted-attempt timing does not.
+#[derive(Clone, Debug, Serialize)]
+pub struct RpcSnapshotTiming {
+    pub account_count: usize,
+    pub attempted_endpoints: usize,
+    pub skipped_endpoints: usize,
+    pub total_elapsed_ms: f64,
+    pub successful_attempt_ms: Option<f64>,
+    pub successful_endpoint_index: Option<usize>,
+}
+
 /// Processed-Commitment Solana On-Chain Pool Vault Oracle (`SolanaOnChainOracle`).
 pub struct SolanaOnChainOracle {
     pub rpc_url: String,
@@ -212,6 +288,8 @@ pub struct SolanaOnChainOracle {
     pub rolling_tape: Mutex<HashMap<(String, String), RollingPoolRecord>>,
     pub last_errors: RwLock<BoundedFifoCache<String, String>>,
     pub last_rtt_ms: AtomicU64, // scaled by 100 (e.g. 431 = 4.31ms)
+    rpc_routing: Mutex<RpcRoutingState>,
+    pub last_snapshot_timing: RwLock<Option<RpcSnapshotTiming>>,
 }
 
 /// Named inputs for `record_pool_observation`.
@@ -270,6 +348,11 @@ impl SolanaOnChainOracle {
             rolling_tape: Mutex::new(HashMap::new()),
             last_errors: RwLock::new(BoundedFifoCache::new(512)),
             last_rtt_ms: AtomicU64::new(431),
+            rpc_routing: Mutex::new(RpcRoutingState {
+                endpoints: BoundedFifoCache::new(8),
+                preferred: None,
+            }),
+            last_snapshot_timing: RwLock::new(None),
         }
     }
 
@@ -341,6 +424,49 @@ impl SolanaOnChainOracle {
         self.rpc_snapshot_from_endpoints(pubkeys, min_slot, &endpoints)
     }
 
+    fn begin_rpc_attempt(&self, url: &str) -> bool {
+        let mut routing = self.rpc_routing.lock().expect("RPC routing lock");
+        let key = url.to_string();
+        let mut state = routing.endpoints.get(&key).cloned().unwrap_or_default();
+        if state
+            .auth_cooldown_until
+            .is_some_and(|until| Instant::now() < until)
+            || (!state.validated && state.probe_in_flight)
+        {
+            return false;
+        }
+        // Only unknown or recovering endpoints need a single-flight probe.
+        // Already validated healthy endpoints retain normal worker concurrency.
+        if !state.validated {
+            state.probe_in_flight = true;
+        }
+        routing.endpoints.insert(key, state);
+        true
+    }
+
+    fn finish_rpc_attempt(&self, url: &str, accepted: bool, authorization_denied: bool) {
+        let mut routing = self.rpc_routing.lock().expect("RPC routing lock");
+        let key = url.to_string();
+        let mut state = routing.endpoints.get(&key).cloned().unwrap_or_default();
+        state.probe_in_flight = false;
+        let now = Instant::now();
+        if authorization_denied {
+            state.validated = false;
+            state.auth_cooldown_until = Some(now + RPC_AUTH_COOLDOWN);
+            if routing.preferred.as_deref() == Some(url) {
+                routing.preferred = None;
+            }
+        } else if accepted && state.auth_cooldown_until.is_none_or(|until| until <= now) {
+            // An older in-flight success must not clear a newer explicit denial.
+            state.validated = true;
+            state.auth_cooldown_until = None;
+            routing.preferred = Some(key.clone());
+        }
+        // Transport, malformed responses and slot errors retain their previous
+        // retry semantics; only explicit HTTP401/403 receive this cooldown.
+        routing.endpoints.insert(key, state);
+    }
+
     fn rpc_snapshot_from_endpoints(
         &self,
         pubkeys: &[String],
@@ -350,6 +476,15 @@ impl SolanaOnChainOracle {
         if pubkeys.is_empty() || pubkeys.len() > 100 {
             return Err("snapshot requires 1..=100 accounts".to_string());
         }
+        let snapshot_started = Instant::now();
+        let mut timing = RpcSnapshotTiming {
+            account_count: pubkeys.len(),
+            attempted_endpoints: 0,
+            skipped_endpoints: 0,
+            total_elapsed_ms: 0.0,
+            successful_attempt_ms: None,
+            successful_endpoint_index: None,
+        };
         let mut opts = json!({
             "encoding": "base64",
             "commitment": "processed"
@@ -364,64 +499,92 @@ impl SolanaOnChainOracle {
             "params": [pubkeys, opts]
         });
         let payload_str = payload.to_string();
-        let mut last_err = "RPC snapshot failed".to_string();
-        for url in endpoints {
+        let preferred = self
+            .rpc_routing
+            .lock()
+            .expect("RPC routing lock")
+            .preferred
+            .clone();
+        let mut order: Vec<usize> = (0..endpoints.len()).collect();
+        if let Some(index) = preferred
+            .as_deref()
+            .and_then(|url| endpoints.iter().position(|entry| *entry == url))
+        {
+            order.remove(index);
+            order.insert(0, index);
+        }
+        let mut last_err = "RPC endpoints cooling down or probing".to_string();
+        for index in order {
+            let url = endpoints[index];
+            if !self.begin_rpc_attempt(url) {
+                timing.skipped_endpoints += 1;
+                continue;
+            }
+            timing.attempted_endpoints += 1;
             let request_started_at = now_epoch_seconds();
             let t0 = Instant::now();
-            let resp = match self
-                .agent
-                .post(url)
-                .set("Content-Type", "application/json")
-                .send_string(&payload_str)
-                .map_err(|error| match error {
-                    ureq::Error::Status(status, _) => format!("HTTP {status}"),
-                    ureq::Error::Transport(error) => format!("transport {:?}", error.kind()),
-                })
-                .and_then(|response| {
-                    response
-                        .into_json::<Value>()
-                        .map_err(|_| "invalid RPC JSON".to_string())
-                }) {
-                Ok(v) => v,
-                Err(e) => {
-                    last_err = e;
-                    continue;
+            let mut authorization_denied = false;
+            // Routing locks never span HTTP or JSON parsing. Only a complete,
+            // validated RPC response can become the preferred endpoint.
+            let result = (|| {
+                let response = self
+                    .agent
+                    .post(url)
+                    .set("Content-Type", "application/json")
+                    .send_string(&payload_str)
+                    .map_err(|error| match error {
+                        ureq::Error::Status(status, _) => {
+                            authorization_denied = matches!(status, 401 | 403);
+                            format!("HTTP {status}")
+                        }
+                        ureq::Error::Transport(error) => format!("transport {:?}", error.kind()),
+                    })?;
+                let resp = response
+                    .into_json::<Value>()
+                    .map_err(|_| "invalid RPC JSON".to_string())?;
+                if resp.get("error").is_some() {
+                    return Err("RPC snapshot returned error".to_string());
                 }
-            };
-            if resp.get("error").is_some() {
-                last_err = "RPC snapshot returned error".to_string();
-                continue;
+                let result = resp
+                    .get("result")
+                    .ok_or_else(|| "missing RPC result".to_string())?;
+                let slot = result
+                    .get("context")
+                    .and_then(|c| c.get("slot"))
+                    .and_then(Value::as_u64)
+                    .ok_or_else(|| "missing RPC slot".to_string())?;
+                if slot < min_slot {
+                    return Err("RPC slot regressed".to_string());
+                }
+                let values = result
+                    .get("value")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .ok_or_else(|| "missing RPC account values".to_string())?;
+                if values.len() != pubkeys.len() {
+                    return Err("RPC account count mismatch".to_string());
+                }
+                Ok((slot, values))
+            })();
+            self.finish_rpc_attempt(url, result.is_ok(), authorization_denied);
+            match result {
+                Ok((slot, values)) => {
+                    let attempt_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                    let rtt_hundredths = (attempt_ms * 100.0).round() as u64;
+                    if rtt_hundredths > 0 {
+                        self.last_rtt_ms.store(rtt_hundredths, Ordering::Relaxed);
+                    }
+                    timing.total_elapsed_ms = snapshot_started.elapsed().as_secs_f64() * 1000.0;
+                    timing.successful_attempt_ms = Some(attempt_ms);
+                    timing.successful_endpoint_index = Some(index);
+                    *self.last_snapshot_timing.write().expect("RPC timing lock") = Some(timing);
+                    return Ok((slot, values, request_started_at));
+                }
+                Err(error) => last_err = error,
             }
-            let Some(result) = resp.get("result") else {
-                last_err = "missing RPC result".to_string();
-                continue;
-            };
-            let Some(slot) = result
-                .get("context")
-                .and_then(|c| c.get("slot"))
-                .and_then(Value::as_u64)
-            else {
-                last_err = "missing RPC slot".to_string();
-                continue;
-            };
-            if slot < min_slot {
-                last_err = "RPC slot regressed".to_string();
-                continue;
-            }
-            let Some(values) = result.get("value").and_then(Value::as_array).cloned() else {
-                last_err = "missing RPC account values".to_string();
-                continue;
-            };
-            if values.len() != pubkeys.len() {
-                last_err = "RPC account count mismatch".to_string();
-                continue;
-            }
-            let rtt_hundredths = (t0.elapsed().as_secs_f64() * 100_000.0).round() as u64;
-            if rtt_hundredths > 0 {
-                self.last_rtt_ms.store(rtt_hundredths, Ordering::Relaxed);
-            }
-            return Ok((slot, values, request_started_at));
         }
+        timing.total_elapsed_ms = snapshot_started.elapsed().as_secs_f64() * 1000.0;
+        *self.last_snapshot_timing.write().expect("RPC timing lock") = Some(timing);
         Err(last_err)
     }
 
@@ -649,19 +812,15 @@ impl SolanaOnChainOracle {
         if dq * dt < 0.0 && (dq * quote_usd).abs() >= 5.0 {
             rec.events.push((now, if dq > 0.0 { 1 } else { -1 }));
         }
-        rec.samples.retain(|s| (0.0..=300.0).contains(&(now - s.0)));
-        rec.samples.push((now, price_c.price));
+        let price_time_valid = rec.remember_price(quote_observed_at, price_c.price);
         rec.quote_ui = price_c.quote_amount;
         rec.token_ui = price_c.token_amount;
         rec.time = now;
         rec.slot = slot;
 
-        let drift_pct = rec
-            .samples
-            .first()
-            .filter(|first| first.1 > 0.0)
-            .map(|first| (price_c.price / first.1 - 1.0) * 100.0)
-            .unwrap_or(0.0);
+        let momentum_10s = price_time_valid
+            .then(|| rec.momentum_10s(quote_observed_at, price_c.price))
+            .flatten();
         let b5 = cand.buys_5m as f64;
         let s5 = cand.sells_5m as f64;
         let dex_bs5 = if b5 > 0.0 || s5 > 0.0 {
@@ -679,49 +838,50 @@ impl SolanaOnChainOracle {
                 hawkes_sell += w;
             }
         }
-        let is_unindexed_geyser = cand.price_change_5m_pct == 0.0;
+        let is_unindexed = !cand.discovery_source.has_indexed_market_data();
         let hawkes_ratio = (hawkes_buy + 1.0) / (hawkes_sell + 1.0);
-        let w_chain = if is_unindexed_geyser {
+        let w_chain = if is_unindexed {
             1.0
         } else {
             (rec.events.len() as f64 * 0.15).min(0.60)
         };
         let bs5 = dex_bs5 * (1.0 - w_chain) + hawkes_ratio * w_chain;
-        let short_drift_pct = rec
-            .samples
-            .iter()
-            .rev()
-            .find(|(time, price)| (10.0..=60.0).contains(&(now - time)) && *price > 0.0)
-            .map(|(_, price)| (price_c.price / price - 1.0) * 100.0)
-            .unwrap_or(0.0);
+        let short_drift_pct = momentum_10s.map(|measured| measured.return_pct);
         let peak_60s = rec
             .samples
             .iter()
-            .filter(|(time, _)| (0.0..=60.0).contains(&(now - time)))
+            .filter(|(time, _)| (0.0..=60.0).contains(&(quote_observed_at - time)))
             .map(|(_, price)| *price)
             .fold(price_c.price, f64::max);
         let peak_60s_dd_pct = (price_c.price / peak_60s - 1.0) * 100.0;
         let sample_span_secs = rec
             .samples
             .first()
-            .map(|(t, _)| (now - *t).max(0.0))
+            .map(|(t, _)| (quote_observed_at - *t).max(0.0))
             .unwrap_or(0.0);
-        let geyser_flow_confirmed = !is_unindexed_geyser
+        let geyser_flow_confirmed = !is_unindexed
             || (rec.events.len() >= 3
                 && sample_span_secs >= 12.0
                 && hawkes_buy >= hawkes_sell * 1.8);
-        let micro_reversal = short_drift_pct < -0.45 || peak_60s_dd_pct < -1.20;
+        let micro_reversal =
+            short_drift_pct.is_some_and(|change| change < -0.45) || peak_60s_dd_pct < -1.20;
         let last_event_is_buy = rec.events.last().is_none_or(|&(_, side)| side > 0);
-        let near_recent_high = short_drift_pct >= 0.0 && peak_60s_dd_pct >= -0.35;
-        let m5_chg = if micro_reversal {
-            short_drift_pct.min(peak_60s_dd_pct)
-        } else if rec.samples.len() >= 2
+        let near_recent_high =
+            short_drift_pct.is_some_and(|change| change >= 0.0) && peak_60s_dd_pct >= -0.35;
+        let entry_flow_confirmed = !micro_reversal
             && hawkes_buy > hawkes_sell
             && last_event_is_buy
             && near_recent_high
-            && geyser_flow_confirmed
-        {
-            drift_pct.max(short_drift_pct)
+            && geyser_flow_confirmed;
+        // Compatibility display only; the explicit optional measurement and
+        // flow flag are authoritative for entries. No old multi-minute drift
+        // may inflate the ten-second return, and missing history remains None.
+        let m5_chg = if micro_reversal {
+            short_drift_pct
+                .unwrap_or(peak_60s_dd_pct)
+                .min(peak_60s_dd_pct)
+        } else if entry_flow_confirmed {
+            short_drift_pct.expect("confirmed flow requires observed momentum")
         } else {
             // Indexed momentum cannot confirm a swap on a newly observed pool.
             // Wait for on-chain buy flow even when discovery reports a breakout.
@@ -743,6 +903,8 @@ impl SolanaOnChainOracle {
             price_usd: price_c.price,
             liquidity_usd: price_c.liquidity,
             m5_chg_pct: m5_chg,
+            momentum_10s,
+            entry_flow_confirmed,
             h1_chg_pct: cand.price_change_1h_pct,
             m5_buys: b5,
             m5_sells: s5,
@@ -1064,22 +1226,46 @@ impl SolanaOnChainOracle {
         conversion_provider: impl Fn() -> QuoteConversion,
         cabal_slots_delta: i32,
     ) -> HashMap<String, PoolTapeObservation> {
-        let mut out = HashMap::new();
-        if items.is_empty() {
-            return out;
-        }
+        self.hydrate_missing_pool_metadata(items);
+        self.fetch_cached_onchain_tape_with_conversion_provider(
+            items,
+            conversion_provider,
+            cabal_slots_delta,
+        )
+    }
+
+    /// Hydrate missing identities separately from the recurring candidate quote
+    /// path. Unsupported or unavailable pools remain uncached and are retried by
+    /// the discovery worker on its next cycle, without delaying known markets.
+    /// The combined API retains immediate bootstrap for held positions/helpers.
+    pub fn hydrate_missing_pool_metadata(&self, items: &[DiscoveredTokenCandidate]) {
         let missing: Vec<DiscoveredTokenCandidate> = {
             let cache = self.pool_meta_cache.read().expect("pool_meta_cache lock");
+            let mut seen = HashSet::new();
             items
                 .iter()
-                .filter(|c| !cache.contains_key(&c.pool_address))
+                .filter(|c| {
+                    !cache.contains_key(&c.pool_address)
+                        && seen.insert((c.pool_address.clone(), c.token_address.clone()))
+                })
                 .cloned()
                 .collect()
         };
         if !missing.is_empty() {
             self.discover_pool_vault_metadata(&missing);
         }
+    }
 
+    /// Snapshot only already hydrated pools. This never performs metadata RPCs;
+    /// an unknown candidate cannot hold a known market behind discovery latency.
+    /// Every accepted reserve snapshot still includes its actual request age.
+    pub fn fetch_cached_onchain_tape_with_conversion_provider(
+        &self,
+        items: &[DiscoveredTokenCandidate],
+        conversion_provider: impl Fn() -> QuoteConversion,
+        cabal_slots_delta: i32,
+    ) -> HashMap<String, PoolTapeObservation> {
+        let mut out = HashMap::new();
         let cached_items: Vec<(DiscoveredTokenCandidate, CachedPoolMetadata)> = {
             let cache = self.pool_meta_cache.read().expect("pool_meta_cache lock");
             let mut seen = HashSet::new();
@@ -1340,6 +1526,7 @@ pub(crate) mod tests {
             pool_raw: synthetic_pool_raw(1, keys),
         };
         let cand = DiscoveredTokenCandidate {
+            discovery_source: crate::engine::DiscoverySource::DexScreener,
             chain: "solana".into(),
             pool_address: b58encode(&[45; 32]),
             token_address: meta.keys[0].clone(),
@@ -1370,6 +1557,17 @@ pub(crate) mod tests {
         sol_price: f64,
         now: f64,
     ) -> HashMap<String, PoolTapeObservation> {
+        observe_fixture_with_fx_time(oracle, cand, frames, sol_price, now, now)
+    }
+
+    fn observe_fixture_with_fx_time(
+        oracle: &SolanaOnChainOracle,
+        cand: &DiscoveredTokenCandidate,
+        frames: &[(String, Value)],
+        sol_price: f64,
+        now: f64,
+        fx_observed_at: f64,
+    ) -> HashMap<String, PoolTapeObservation> {
         let meta = oracle
             .pool_meta_cache
             .read()
@@ -1390,7 +1588,7 @@ pub(crate) mod tests {
                 v1_raw: &v1,
                 v1_owner: 1,
                 sol_price_usd: sol_price,
-                sol_price_observed_at_epoch: now,
+                sol_price_observed_at_epoch: fx_observed_at,
                 slot: 100,
                 cabal_slots_delta: 2,
                 now,
@@ -1465,7 +1663,9 @@ pub(crate) mod tests {
     }
 
     // Minimal local RPC server: verifies exact request keys and serves one response per batch.
-    fn mock_rpc(batches: Vec<(Vec<String>, Vec<Value>)>) -> (String, std::thread::JoinHandle<()>) {
+    pub(crate) fn mock_rpc(
+        batches: Vec<(Vec<String>, Vec<Value>)>,
+    ) -> (String, std::thread::JoinHandle<()>) {
         mock_rpc_contexts(
             batches
                 .into_iter()
@@ -1483,6 +1683,14 @@ pub(crate) mod tests {
     fn mock_rpc_contexts_with_delays(
         batches: Vec<MockRpcBatch>,
         delays: Vec<Duration>,
+    ) -> (String, std::thread::JoinHandle<()>) {
+        mock_rpc_contexts_with_statuses(batches, delays, Vec::new())
+    }
+
+    fn mock_rpc_contexts_with_statuses(
+        batches: Vec<MockRpcBatch>,
+        delays: Vec<Duration>,
+        statuses: Vec<u16>,
     ) -> (String, std::thread::JoinHandle<()>) {
         use std::io::{BufRead, Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1531,7 +1739,8 @@ pub(crate) mod tests {
                     std::thread::sleep(*delay);
                 }
                 let response = json!({"jsonrpc":"2.0","id":1,"result":{"context":{"slot":slot},"value":values}}).to_string();
-                write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", response.len(), response).unwrap();
+                let status = statuses.get(index).copied().unwrap_or(200);
+                write!(stream, "HTTP/1.1 {status} Mock\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", response.len(), response).unwrap();
             }
             assert!(
                 matches!(listener.accept(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock)
@@ -1569,6 +1778,205 @@ pub(crate) mod tests {
         assert!(
             received - request_started >= 0.035,
             "accepted request latency must remain included"
+        );
+        let timing = oracle.last_snapshot_timing.read().unwrap().clone().unwrap();
+        assert_eq!(timing.attempted_endpoints, 2);
+        assert_eq!(timing.successful_endpoint_index, Some(1));
+        assert!(timing.total_elapsed_ms - timing.successful_attempt_ms.unwrap() >= 90.0);
+    }
+
+    #[test]
+    fn authorization_rejection_cools_down_and_validated_fallback_stays_preferred() {
+        for status in [401, 403] {
+            let oracle = SolanaOnChainOracle::new(Some("http://127.0.0.1:9".into()));
+            let keys = vec!["account".to_string()];
+            let values = vec![Value::Null];
+            let (primary, primary_thread) = mock_rpc_contexts_with_statuses(
+                vec![(keys.clone(), values.clone(), 100, Some(100))],
+                Vec::new(),
+                vec![status],
+            );
+            let (fallback, fallback_thread) = mock_rpc_contexts(vec![
+                (keys.clone(), values.clone(), 100, Some(100)),
+                (keys.clone(), values, 101, Some(101)),
+            ]);
+            let before_request = Instant::now();
+            oracle
+                .rpc_snapshot_from_endpoints(&keys, 100, &[&primary, &fallback])
+                .unwrap();
+            let (slot, _, _) = oracle
+                .rpc_snapshot_from_endpoints(&keys, 101, &[&primary, &fallback])
+                .unwrap();
+            assert_eq!(slot, 101);
+            let timing = oracle.last_snapshot_timing.read().unwrap().clone().unwrap();
+            assert_eq!(timing.attempted_endpoints, 1);
+            assert_eq!(timing.successful_endpoint_index, Some(1));
+            let routing = oracle.rpc_routing.lock().unwrap();
+            let denied = routing.endpoints.get(&primary).unwrap();
+            assert!(!denied.validated && !denied.probe_in_flight);
+            assert!(
+                denied.auth_cooldown_until.unwrap() >= before_request + Duration::from_secs(300)
+            );
+            assert!(
+                denied.auth_cooldown_until.unwrap() <= Instant::now() + Duration::from_secs(300)
+            );
+            assert_eq!(routing.preferred.as_deref(), Some(fallback.as_str()));
+            drop(routing);
+            primary_thread.join().unwrap();
+            fallback_thread.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn expired_auth_endpoint_is_retried_only_when_preferred_fallback_fails() {
+        let oracle = SolanaOnChainOracle::new(Some("http://127.0.0.1:9".into()));
+        let keys = vec!["account".to_string()];
+        let values = vec![Value::Null];
+        let (primary, primary_thread) = mock_rpc_contexts_with_statuses(
+            vec![
+                (keys.clone(), values.clone(), 100, Some(100)),
+                (keys.clone(), values.clone(), 102, Some(102)),
+            ],
+            Vec::new(),
+            vec![403, 200],
+        );
+        let (fallback, fallback_thread) = mock_rpc_contexts_with_statuses(
+            vec![
+                (keys.clone(), values.clone(), 100, Some(100)),
+                (keys.clone(), values.clone(), 101, Some(101)),
+                (keys.clone(), values, 102, Some(102)),
+            ],
+            Vec::new(),
+            vec![200, 200, 500],
+        );
+        oracle
+            .rpc_snapshot_from_endpoints(&keys, 100, &[&primary, &fallback])
+            .unwrap();
+        {
+            let mut routing = oracle.rpc_routing.lock().unwrap();
+            let mut state = routing.endpoints.get(&primary).unwrap().clone();
+            state.auth_cooldown_until = Some(Instant::now() - Duration::from_secs(1));
+            routing.endpoints.insert(primary.clone(), state);
+        }
+        oracle
+            .rpc_snapshot_from_endpoints(&keys, 101, &[&primary, &fallback])
+            .unwrap();
+        assert_eq!(
+            oracle
+                .last_snapshot_timing
+                .read()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .attempted_endpoints,
+            1
+        );
+        let (slot, _, _) = oracle
+            .rpc_snapshot_from_endpoints(&keys, 102, &[&primary, &fallback])
+            .unwrap();
+        assert_eq!(slot, 102);
+        let routing = oracle.rpc_routing.lock().unwrap();
+        assert_eq!(routing.preferred.as_deref(), Some(primary.as_str()));
+        assert!(routing
+            .endpoints
+            .get(&primary)
+            .unwrap()
+            .auth_cooldown_until
+            .is_none());
+        assert!(
+            routing
+                .endpoints
+                .get(&fallback)
+                .unwrap()
+                .auth_cooldown_until
+                .is_none(),
+            "HTTP500 must not receive an authorization cooldown"
+        );
+        drop(routing);
+        primary_thread.join().unwrap();
+        fallback_thread.join().unwrap();
+    }
+
+    #[test]
+    fn shared_unknown_probe_never_blocks_fallback_and_stale_success_cannot_clear_denial() {
+        let oracle = SolanaOnChainOracle::new(Some("http://127.0.0.1:9".into()));
+        let keys = vec!["account".to_string()];
+        let (fallback, server) =
+            mock_rpc_contexts(vec![(keys.clone(), vec![Value::Null], 100, Some(100))]);
+        let primary = "http://127.0.0.1:1";
+        // Another worker already claimed the first/recovery request. The caller
+        // must reach a working fallback without waiting for that worker's HTTP.
+        assert!(oracle.begin_rpc_attempt(primary));
+        std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    let (slot, _, _) = oracle
+                        .rpc_snapshot_from_endpoints(&keys, 100, &[primary, &fallback])
+                        .unwrap();
+                    assert_eq!(slot, 100);
+                })
+                .join()
+                .unwrap();
+        });
+        let timing = oracle.last_snapshot_timing.read().unwrap().clone().unwrap();
+        assert_eq!(
+            (timing.attempted_endpoints, timing.skipped_endpoints),
+            (1, 1)
+        );
+        oracle.finish_rpc_attempt(primary, false, true);
+        assert!(!oracle.begin_rpc_attempt(primary));
+        // Model an already-validated concurrent request completing after a
+        // different worker observed403. Its success cannot bypass the cooldown.
+        oracle.finish_rpc_attempt(primary, true, false);
+        assert!(!oracle.begin_rpc_attempt(primary));
+        assert_eq!(
+            oracle.rpc_routing.lock().unwrap().preferred.as_deref(),
+            Some(fallback.as_str())
+        );
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn non_authorization_failures_release_probe_without_inventing_cooldown() {
+        let oracle = SolanaOnChainOracle::new(Some("http://127.0.0.1:9".into()));
+        let endpoint = "http://127.0.0.1:1";
+        assert!(oracle.begin_rpc_attempt(endpoint));
+        assert!(!oracle.begin_rpc_attempt(endpoint));
+        oracle.finish_rpc_attempt(endpoint, false, false);
+        assert!(oracle.begin_rpc_attempt(endpoint));
+        let routing = oracle.rpc_routing.lock().unwrap();
+        assert!(routing
+            .endpoints
+            .get(&endpoint.to_string())
+            .unwrap()
+            .auth_cooldown_until
+            .is_none());
+        assert!(routing.preferred.is_none());
+    }
+
+    #[test]
+    fn expired_authorization_cooldown_admits_only_one_recovery_probe() {
+        let oracle = SolanaOnChainOracle::new(Some("http://127.0.0.1:9".into()));
+        let endpoint = "http://127.0.0.1:1";
+        oracle.finish_rpc_attempt(endpoint, false, true);
+        assert!(!oracle.begin_rpc_attempt(endpoint));
+        {
+            let mut routing = oracle.rpc_routing.lock().unwrap();
+            let mut state = routing
+                .endpoints
+                .get(&endpoint.to_string())
+                .unwrap()
+                .clone();
+            state.auth_cooldown_until = Some(Instant::now() - Duration::from_secs(1));
+            routing.endpoints.insert(endpoint.to_string(), state);
+        }
+        assert!(oracle.begin_rpc_attempt(endpoint));
+        assert!(!oracle.begin_rpc_attempt(endpoint));
+        oracle.finish_rpc_attempt(endpoint, true, false);
+        assert!(oracle.begin_rpc_attempt(endpoint));
+        assert!(
+            oracle.begin_rpc_attempt(endpoint),
+            "validated endpoint permits normal worker concurrency"
         );
     }
 
@@ -1755,6 +2163,7 @@ pub(crate) mod tests {
             pool_raw: pool_raw.clone(),
         };
         let cand = DiscoveredTokenCandidate {
+            discovery_source: crate::engine::DiscoverySource::DexScreener,
             chain: "solana".into(),
             pool_address: accounts["pool"]["address"].as_str().unwrap().into(),
             token_address: meta.keys[1].clone(),
@@ -1876,6 +2285,193 @@ pub(crate) mod tests {
                 .get(&cand.pool_address),
             Some(&meta)
         );
+    }
+
+    #[test]
+    fn cached_refresh_publishes_while_unknown_metadata_is_still_pending() {
+        use std::io::{BufRead, Read, Write};
+        use std::sync::mpsc;
+
+        fn request(stream: &mut std::net::TcpStream) -> Value {
+            stream
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let mut reader = std::io::BufReader::new(stream);
+            let mut length = 0;
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                assert!(!line.is_empty());
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    length = value.trim().parse().unwrap();
+                }
+            }
+            let mut body = vec![0; length];
+            reader.read_exact(&mut body).unwrap();
+            serde_json::from_slice(&body).unwrap()
+        }
+
+        fn reply(stream: &mut std::net::TcpStream, values: Vec<Value>) {
+            let body = json!({"jsonrpc":"2.0","id":1,"result":{
+                "context":{"slot":100},"value":values}})
+            .to_string();
+            write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body).unwrap();
+        }
+
+        fn accept(listener: &std::net::TcpListener) -> std::net::TcpStream {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            loop {
+                match listener.accept() {
+                    Ok((stream, _)) => return stream,
+                    Err(error)
+                        if error.kind() == std::io::ErrorKind::WouldBlock
+                            && Instant::now() < deadline =>
+                    {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(error) => panic!("expected bounded RPC request: {error}"),
+                }
+            }
+        }
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let oracle =
+            SolanaOnChainOracle::new(Some(format!("http://{}", listener.local_addr().unwrap())));
+        let (known, frames) = push_fixture(&oracle);
+        // Existing cached market metadata was previously supplied by this
+        // healthy endpoint. Only a first/recovery probe is single-flight.
+        oracle.finish_rpc_attempt(&oracle.rpc_url, true, false);
+        let mut unknown = known.clone();
+        unknown.pool_address = b58encode(&[70; 32]);
+        unknown.token_address = b58encode(&[71; 32]);
+        let metadata_key = unknown.pool_address.clone();
+        let meta = oracle
+            .pool_meta_cache
+            .read()
+            .unwrap()
+            .get(&known.pool_address)
+            .unwrap()
+            .clone();
+        let reserve_keys = vec![
+            meta.keys[2].clone(),
+            meta.keys[3].clone(),
+            known.pool_address.clone(),
+        ];
+        let reserve_values = vec![
+            frames[0].1["value"].clone(),
+            frames[1].1["value"].clone(),
+            json!({"owner":PUMPSWAP_PROGRAM,"data":[BASE64_STD.encode(&meta.pool_raw),"base64"]}),
+        ];
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        std::thread::scope(|scope| {
+            let server = scope.spawn(move || {
+                let mut metadata_stream = accept(&listener);
+                assert_eq!(
+                    request(&mut metadata_stream)["params"][0],
+                    json!([metadata_key])
+                );
+                started_tx.send(()).unwrap();
+                // Hold the metadata response until the independent cached
+                // reserve request has completed and its quote was published.
+                let mut reserve_stream = accept(&listener);
+                assert_eq!(
+                    request(&mut reserve_stream)["params"][0],
+                    json!(reserve_keys)
+                );
+                reply(&mut reserve_stream, reserve_values);
+                release_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+                reply(
+                    &mut metadata_stream,
+                    vec![json!({"owner":"unsupported","data":["AA==","base64"]})],
+                );
+            });
+            let hydration = scope
+                .spawn(|| oracle.hydrate_missing_pool_metadata(std::slice::from_ref(&unknown)));
+            started_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+            let out = oracle.fetch_cached_onchain_tape_with_conversion_provider(
+                &[unknown.clone(), known.clone()],
+                || QuoteConversion {
+                    price_usd: 200.0,
+                    observed_at_epoch: now_epoch_seconds(),
+                },
+                0,
+            );
+            // Release before assertions so a test failure cannot strand a worker.
+            release_tx.send(()).unwrap();
+            hydration.join().unwrap();
+            server.join().unwrap();
+            assert_eq!(out.len(), 1);
+            assert_eq!(out[&known.token_address].source, "SOLANA_RPC_SNAPSHOT");
+            assert_eq!(out[&known.token_address].price_usd, 0.2);
+            assert!(now_epoch_seconds() - out[&known.token_address].updated_at_epoch < 1.0);
+            assert!(!oracle
+                .pool_meta_cache
+                .read()
+                .unwrap()
+                .contains_key(&unknown.pool_address));
+        });
+    }
+
+    #[test]
+    fn metadata_hydration_retries_unknown_next_cycle_without_duplicate_or_reserve_requests() {
+        let mut oracle = SolanaOnChainOracle::new(Some("http://127.0.0.1:9".into()));
+        let (cand, _) = push_fixture(&oracle);
+        let meta = oracle
+            .pool_meta_cache
+            .write()
+            .unwrap()
+            .remove(&cand.pool_address)
+            .unwrap();
+        let mut mint = vec![0u8; 82];
+        mint[44] = 6;
+        mint[45] = 1;
+        let (url, server) = mock_rpc(vec![
+            (
+                vec![cand.pool_address.clone()],
+                vec![json!({"owner":"unsupported","data":["AA==","base64"]})],
+            ),
+            (
+                vec![cand.pool_address.clone()],
+                vec![json!({"owner":PUMPSWAP_PROGRAM,
+                "data":[BASE64_STD.encode(&meta.pool_raw),"base64"]})],
+            ),
+            (
+                vec![cand.token_address.clone()],
+                vec![json!({"owner":SPL_TOKEN_PROGRAM,
+                "data":[BASE64_STD.encode(mint),"base64"]})],
+            ),
+        ]);
+        oracle.rpc_url = url;
+        let items = [cand.clone(), cand.clone()];
+        oracle.hydrate_missing_pool_metadata(&items);
+        assert!(!oracle
+            .pool_meta_cache
+            .read()
+            .unwrap()
+            .contains_key(&cand.pool_address));
+        let out = oracle.fetch_cached_onchain_tape_with_conversion_provider(
+            &items,
+            || panic!("uncached candidates must not request reserves or FX"),
+            0,
+        );
+        assert!(out.is_empty());
+        oracle.hydrate_missing_pool_metadata(&items);
+        assert_eq!(
+            oracle
+                .pool_meta_cache
+                .read()
+                .unwrap()
+                .get(&cand.pool_address),
+            Some(&meta)
+        );
+        // A cached identity causes no metadata or reserve request here.
+        oracle.hydrate_missing_pool_metadata(&items);
+        server.join().unwrap();
     }
 
     #[test]
@@ -2202,6 +2798,164 @@ pub(crate) mod tests {
         }
         let out = observe_fixture(&oracle, &cand, &frames, 200.0, 1060.0);
         assert!((out[&cand.token_address].m5_chg_pct - (0.2 / 0.19 - 1.0) * 100.0).abs() < 1e-12);
+        let measured = out[&cand.token_address].momentum_10s.unwrap();
+        assert_eq!(measured.reference_observed_at_epoch, 1050.0);
+        assert_eq!(measured.actual_span_seconds, 10.0);
+    }
+
+    #[test]
+    fn momentum_requires_a_real_ten_to_eleven_second_reference() {
+        for (span, known) in [
+            (0.0, false),
+            (9.999, false),
+            (10.0, true),
+            (11.0, true),
+            (11.001, false),
+            (50.0, false),
+            (299.0, false),
+        ] {
+            let mut rec = RollingPoolRecord::default();
+            assert!(rec.remember_price(1000.0 - span, 1.0));
+            assert!(rec.remember_price(1000.0, 1.01));
+            assert_eq!(
+                rec.momentum_10s(1000.0, 1.01).is_some(),
+                known,
+                "span={span}"
+            );
+        }
+        let mut rec = RollingPoolRecord::default();
+        rec.remember_price(989.5, 1.0);
+        rec.remember_price(991.0, 1.5); // Too recent; do not look forward from the target.
+        rec.remember_price(1000.0, 1.01);
+        let measured = rec.momentum_10s(1000.0, 1.01).unwrap();
+        assert_eq!(measured.actual_span_seconds, 10.5);
+        assert_eq!(measured.reference_observed_at_epoch, 989.5);
+        assert!((measured.return_pct - 1.0).abs() < 1e-12);
+        let before = rec.samples.clone();
+        for (stamp, price) in [
+            (999.0, 1.0),
+            (f64::NAN, 1.0),
+            (1000.0, f64::NAN),
+            (1000.0, 0.0),
+            (1000.0, f64::INFINITY),
+        ] {
+            assert!(!rec.remember_price(stamp, price));
+            assert_eq!(rec.samples, before);
+        }
+        rec.remember_price(1000.0, 1.02);
+        assert_eq!(
+            rec.samples.len(),
+            before.len(),
+            "same timestamp must not create history"
+        );
+        assert_eq!(rec.samples.last().unwrap().1, 1.02);
+    }
+
+    #[test]
+    fn old_spike_cannot_inflate_flat_ten_second_momentum() {
+        let oracle = SolanaOnChainOracle::new(Some("http://127.0.0.1:9".into()));
+        let (cand, frames) = push_fixture(&oracle);
+        observe_fixture(&oracle, &cand, &frames, 200.0, 1000.0);
+        {
+            let mut tape = oracle.rolling_tape.lock().unwrap();
+            let rec = tape
+                .get_mut(&(cand.pool_address.clone(), cand.token_address.clone()))
+                .unwrap();
+            rec.samples = vec![(710.0, 0.198), (990.0, 0.2), (995.0, 0.2)];
+            rec.events = vec![(999.0, 1)];
+        }
+        let out = observe_fixture(&oracle, &cand, &frames, 200.0, 1000.0);
+        let quote = &out[&cand.token_address];
+        assert!(quote.entry_flow_confirmed);
+        assert_eq!(quote.entry_impulse_10s_pct(), Some(0.0));
+        assert_eq!(quote.m5_chg_pct, 0.0);
+        assert!((quote.price_usd / 0.198 - 1.0) * 100.0 > crate::config::MIN_10S_IMPULSE_PCT);
+    }
+
+    #[test]
+    fn regular_sampling_cadence_does_not_manufacture_a_ten_second_reference() {
+        for (interval, expected_span) in [(1.5, Some(10.5)), (1.58, None)] {
+            let mut rec = RollingPoolRecord::default();
+            for step in 0..=20 {
+                rec.remember_price(1000.0 - (20 - step) as f64 * interval, 1.0);
+            }
+            // At 1.58s cadence the nearest past reference is 11.06s old; the
+            // 9.48s observation is too recent. This intentionally stays unknown
+            // rather than stretching the convention or interpolating a price.
+            assert_eq!(
+                rec.momentum_10s(1000.0, 1.0)
+                    .map(|value| value.actual_span_seconds),
+                expected_span
+            );
+        }
+    }
+
+    #[test]
+    fn indexed_zero_change_does_not_change_source_or_flow_policy() {
+        for source in [
+            crate::engine::DiscoverySource::DexScreener,
+            crate::engine::DiscoverySource::GeckoTerminal,
+            crate::engine::DiscoverySource::YellowstoneAccountActivity,
+            crate::engine::DiscoverySource::Unknown,
+        ] {
+            let oracle = SolanaOnChainOracle::new(Some("http://127.0.0.1:9".into()));
+            let (mut cand, frames) = push_fixture(&oracle);
+            cand.discovery_source = source;
+            cand.price_change_5m_pct = 0.0;
+            observe_fixture(&oracle, &cand, &frames, 200.0, 1000.0);
+            {
+                let mut tape = oracle.rolling_tape.lock().unwrap();
+                let rec = tape
+                    .get_mut(&(cand.pool_address.clone(), cand.token_address.clone()))
+                    .unwrap();
+                rec.samples = vec![(980.0, 0.198), (990.0, 0.198), (995.0, 0.199)];
+                rec.events = vec![(999.0, 1)];
+            }
+            let out = observe_fixture(&oracle, &cand, &frames, 200.0, 1000.0);
+            let quote = &out[&cand.token_address];
+            assert!(quote.momentum_10s.unwrap().return_pct > 1.0);
+            assert_eq!(quote.entry_flow_confirmed, source.has_indexed_market_data());
+            if !source.has_indexed_market_data() {
+                assert!(quote.entry_impulse_10s_pct().is_none());
+                oracle
+                    .rolling_tape
+                    .lock()
+                    .unwrap()
+                    .get_mut(&(cand.pool_address.clone(), cand.token_address.clone()))
+                    .unwrap()
+                    .events = vec![(996.0, 1), (998.0, 1), (999.0, 1)];
+                let out = observe_fixture(&oracle, &cand, &frames, 200.0, 1000.0);
+                assert!(
+                    out[&cand.token_address].entry_flow_confirmed,
+                    "the original three-event/twelve-second confirmation remains supported"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn momentum_clock_tracks_oldest_quote_component_and_never_relabels_regression() {
+        let oracle = SolanaOnChainOracle::new(Some("http://127.0.0.1:9".into()));
+        let (cand, frames) = push_fixture(&oracle);
+        observe_fixture_with_fx_time(&oracle, &cand, &frames, 200.0, 1000.0, 999.0);
+        let out = observe_fixture_with_fx_time(&oracle, &cand, &frames, 202.0, 1012.0, 1010.0);
+        let quote = &out[&cand.token_address];
+        assert_eq!(quote.updated_at_epoch, 1010.0);
+        let measured = quote.momentum_10s.unwrap();
+        assert_eq!(measured.reference_observed_at_epoch, 999.0);
+        assert_eq!(measured.actual_span_seconds, 11.0);
+        assert!(
+            !quote.entry_flow_confirmed,
+            "FX movement alone is not token buy flow"
+        );
+        observe_fixture_with_fx_time(&oracle, &cand, &frames, 202.0, 1012.1, 1010.0);
+        let out = observe_fixture_with_fx_time(&oracle, &cand, &frames, 202.0, 1012.2, 1009.5);
+        assert!(out[&cand.token_address].momentum_10s.is_none());
+        assert!(!out[&cand.token_address].entry_flow_confirmed);
+        let tape = oracle.rolling_tape.lock().unwrap();
+        let rec = &tape[&(cand.pool_address.clone(), cand.token_address.clone())];
+        assert_eq!(rec.samples.len(), 2);
+        assert_eq!(rec.samples.last().unwrap().0, 1010.0);
     }
 
     #[test]
@@ -2236,10 +2990,10 @@ pub(crate) mod tests {
         let (cand, frames) = push_fixture(&oracle);
         observe_fixture(&oracle, &cand, &frames, 200.0, 1000.0);
         for (events, samples, expected_negative) in [
-            (vec![(1000.0, 1)], vec![(900.0, 0.18), (980.0, 0.19)], false),
+            (vec![(1000.0, 1)], vec![(900.0, 0.18), (990.0, 0.19)], false),
             (
                 vec![(940.0, -1); 4],
-                vec![(900.0, 0.18), (980.0, 0.202)],
+                vec![(900.0, 0.18), (990.0, 0.202)],
                 true,
             ),
             (vec![], vec![(900.0, 0.18), (995.0, 0.204)], true),
@@ -2342,6 +3096,7 @@ pub(crate) mod tests {
         ];
 
         let cand = DiscoveredTokenCandidate {
+            discovery_source: crate::engine::DiscoverySource::DexScreener,
             chain: "solana".to_string(),
             pool_address: b58encode(&[99u8; 32]),
             token_address: keys_b58[0].clone(),
@@ -2408,7 +3163,11 @@ pub(crate) mod tests {
             })
             .unwrap();
         assert!(obs1.price_usd > obs0.price_usd);
-        assert!(obs1.m5_chg_pct > 1.4);
+        assert!(
+            obs1.momentum_10s.is_none(),
+            "five seconds is not a ten-second history"
+        );
+        assert!(obs1.entry_impulse_10s_pct().is_none());
 
         // 2. Raydium CPMM (637B, kind=2)
         let meta_cpmm = CachedPoolMetadata {

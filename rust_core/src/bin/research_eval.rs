@@ -183,10 +183,13 @@ fn signal_entry(
     }) {
         return Err("security_not_currently_approved");
     }
+    let impulse_10s_pct = q
+        .entry_impulse_10s_pct()
+        .ok_or("pool_momentum_horizon_or_flow_unconfirmed")?;
     if q.liquidity_usd < MIN_POOL_LIQUIDITY_USD
         || q.m5_buys < f64::from(MIN_5M_BUYS_COUNT)
         || q.m5_bs_ratio < MIN_1M_BUY_SELL_RATIO
-        || !(MIN_10S_IMPULSE_PCT..=MAX_10S_IMPULSE_PCT).contains(&q.m5_chg_pct)
+        || !(MIN_10S_IMPULSE_PCT..=MAX_10S_IMPULSE_PCT).contains(&impulse_10s_pct)
         || q.h1_chg_pct < MIN_1H_TREND_CHG_PCT
         || !q.m5_buys.is_finite()
         || !q.h1_chg_pct.is_finite()
@@ -202,7 +205,7 @@ fn signal_entry(
             None => q.cabal_slots_delta,
         },
         buy_sell_ratio_1m: q.m5_bs_ratio,
-        price_impulse_10s_pct: q.m5_chg_pct,
+        price_impulse_10s_pct: impulse_10s_pct,
         sol_perp_3s_impulse_pct: sensor.sol_perp_3s_impulse_pct,
         sol_perp_l2_obi: sensor.sol_perp_l2_obi,
         is_pre_cached_safe: 1,
@@ -445,6 +448,8 @@ mod tests {
                     "price_change_5m_pct":2.0, "price_change_1h_pct":5.0, "buys_5m":40, "sells_5m":10 },
                 "quote": { "token_address":"mint", "pool_address":"pool", "price_usd":1.0,
                     "liquidity_usd":200000.0, "updated_at_epoch":quote_time, "slot":quote_time as u64,
+                    "momentum_10s":{"return_pct":2.0,"reference_observed_at_epoch":quote_time-10.0,"actual_span_seconds":10.0},
+                    "entry_flow_confirmed":true,
                     "m5_chg_pct":2.0, "h1_chg_pct":5.0, "m5_buys":40.0, "m5_sells":10.0,
                     "m5_bs_ratio":3.0, "h1_bs_ratio":3.0, "cabal_slots_delta":0,
                     "source":"SOLANA_RPC_SNAPSHOT", "execution_liquidity_supported":true,
@@ -495,6 +500,30 @@ mod tests {
         let snapshot: Snapshot = serde_json::from_value(value).unwrap();
         let candidate = &snapshot.candidates[0];
         assert!(signal_entry(&snapshot, candidate, candidate.quote.as_ref().unwrap()).is_err());
+    }
+
+    #[test]
+    fn legacy_pool_horizon_is_unknown_for_entry_but_keeps_endpoint_prices() {
+        let start = snapshot_json(1000.0, 1000.0);
+        let mut endpoint = snapshot_json(1010.0, 1010.0);
+        let quote = endpoint["candidates"][0]["quote"].as_object_mut().unwrap();
+        quote.remove("momentum_10s");
+        quote.remove("entry_flow_confirmed");
+        let lines = format!("{start}\n{endpoint}");
+        let (markets, mut report) = collect(BufReader::new(lines.as_bytes())).unwrap();
+        assert_eq!(report.valid_unique_quotes, 2);
+        assert_eq!(report.signal_eligible_quotes, 1);
+        assert_eq!(
+            report.signal_rejection_counts["pool_momentum_horizon_or_flow_unconfirmed"],
+            1
+        );
+        evaluate(&markets, &mut report);
+        assert_eq!(
+            report.by_revision["test-revision"][&10]
+                .totals
+                .labeled_events,
+            1
+        );
     }
 
     #[test]

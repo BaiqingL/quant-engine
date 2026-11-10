@@ -303,9 +303,9 @@ quote currently remains eligible until its existing 3.5-second freshness limit.
 A future typed rejection path should immediately block that token/pool while
 retaining its last displayed mark, and clear the block only after a newer valid
 coherent snapshot. Transport errors must remain distinct from positive rejections.
-No live pause/freeze was observed during this audit. Per-endpoint timing/failure
-telemetry is also needed before changing RPC failover order or retry policy;
-one shared RTT metric cannot attribute a particular quote's delay.
+No live pause/freeze was observed during this audit. One shared RTT metric cannot
+attribute a particular quote's delay. The later bounded native endpoint probes
+and authorization-error retry change are documented under quote availability.
 
 Research citations in configuration describe only implemented behavior and its
 limits. Retired leverage/Kelly/regime claims and guaranteed net reward/risk or
@@ -668,4 +668,110 @@ portfolio backtest. Use an export's original capture time when analyzing it:
 ```sh
 python3 -m research.policy_panel.analysis --data-dir data/whale-research
 python3 -m research.policy_panel.analysis --journal /path/to/frozen-events.jsonl --as-of-epoch CAPTURE_EPOCH
+```
+
+## Measured signal horizons and quote availability
+
+The November 10 availability audit initially observed a 3.145-second warm mixed
+batch versus 78 milliseconds for one cached pool. That comparison did not isolate
+metadata cost. A subsequent cached-only shadow probe still took a median 3.102
+seconds per cycle and produced no valid 10–11-second momentum measurements. A
+native per-endpoint probe identified the delay: the configured endpoint returned
+HTTP403 after 3.068 seconds on both attempts, while the existing fallback returned
+the same coherent 38-account requests in 43–46 milliseconds, including an
+advancing `minContextSlot`. Local FX snapshot reads took a median 1.27 milliseconds.
+The configured `SOLANA_RPC_URL` took precedence over the available API key; no
+credentials or provider URLs were published by the probes.
+
+Native RPC routing now applies a shared 300-second cooldown to explicit HTTP401
+or HTTP403 responses, matching the observer's authorization-error policy. The
+last endpoint that passed the existing response/context/account-count validation
+becomes preferred. A healthy fallback can remain preferred after the primary's
+cooldown expires; the primary becomes eligible when that fallback fails. Unknown
+or recovering endpoints have one probe in flight across workers, and no routing
+lock spans HTTP. There are no extra health-check requests, and other failures do
+not acquire an authorization cooldown. Sanitized timing distinguishes the total
+snapshot call from its accepted endpoint's request. The successful request's
+actual start time still determines reserve age.
+
+A repeat read-only shadow run used the full current 16-candidate set and
+completed all 30 cycles. Median cycle time was 40.30 milliseconds, with starts
+1.50027 seconds apart; each cached snapshot used one accepted fallback attempt.
+CYBERLEEK, FLOAT and PURPE each returned 29 fresh quotes out of 30 cycles, with
+median age 0.764 seconds and maximum 1.602 seconds. One unavailable or invalid
+local FX snapshot suppressed WSOL quotes; the USDC quote remained independent.
+Valid 10–11-second momentum appeared on 17 of 22 post-warmup deliveries per WSOL
+pool, versus zero of 21 in the earlier cached-only run. The remaining gaps stayed
+unknown. The probe preserved legacy candidate provenance, service PIDs, trading
+balances and history. This measures data availability, not trading profitability.
+
+Metadata hydration also runs in the existing discovery cycle; the candidate
+quote worker snapshots cached identities independently. This removes an
+independent source of blocking; the endpoint probe attributed the measured delay
+to HTTP403.
+Unsupported or transiently unavailable metadata remains retryable on later
+discovery passes. Held positions and standalone research helpers keep immediate
+metadata bootstrap. Coherent account groups, verified fees, actual request/FX
+timestamps and the 3.5-second admission bound are preserved.
+
+Candidate refresh uses its existing 1.5-second period from start to start when
+work fits; an overrun waits a full additional period without catch-up requests.
+Held-position refresh retains its completion-plus-400ms schedule. This timing
+also matters for measured returns: regular 1.58-second observations cannot supply
+a reference 10–11 seconds old, whereas a 1.5-second cadence supplies a 10.5-second
+reference. Actual network/FX gaps can still make the measurement unavailable.
+
+The old entry impulse mixed an up-to-five-minute drift with a variable short
+return. New entries require an explicit `momentum_10s` observation, recording
+its return, reference timestamp and actual 10–11-second span. The one-second
+reference tolerance is a measurement convention, not calibrated alpha. Price
+history uses the older reserve/FX observation time; missing, regressed or sparse
+history remains unknown. Separate `entry_flow_confirmed` preserves the existing
+flow/reversal veto. Unknown momentum cannot open a trade but does not prevent a
+priced exit or a broad research control. The legacy `m5_chg_pct` is diagnostic
+only. Entry diagnostics retain the validated measurement.
+
+Candidates carry explicit `discovery_source` provenance. An indexed zero return
+no longer incorrectly selects the unindexed Geyser flow branch. Unknown legacy
+provenance uses conservative unindexed handling. Signal thresholds and costs
+remain unchanged. The existing security pass renews safe approvals after 30
+seconds of reuse, ahead of their unchanged 60-second admission expiry. A failed
+renewal blocks entry; hard-denial cache behavior is unchanged. A sufficiently
+slow whole discovery/provider cycle can still exhaust this renewal headroom.
+
+## Exploratory delayed-execution replay
+
+`research.event_momentum.replay` evaluates a declared historical alternative
+using frozen native policy inputs. It verifies that the original panel's start
+identities and entry facts replay exactly, and leaves that experiment untouched.
+The alternative requires an observed false-to-true cost-normalized 300-second
+crossing, then a one-second delay and a newer executable quote. Its first
+eligible revalidation cancels if momentum is false or unknown; an unfilled
+intent expires after five seconds. These delays are assumptions, not measured
+transaction latency. Startup/unknown-to-true observations are not crossings.
+
+The model starts with $10,000 cash, books $100 plus fees per entry, reserves
+pending-order cash/capacity, allows at most three orders/positions and prevents
+overlapping exposure to the same token across pools. Full exits are requested
+after 900 seconds or an observed fresh security failure, then wait at least one
+second and for a newer executable quote. Missing exits retain positions and
+occupied cash; stale terminal equity remains unknown. Security exits use the
+existing cost formula with a declared 65bps modeled stress because the native
+input capture lacks contemporaneous SOL sensor data. This is not a bound on
+actual slippage. Zero-proceeds floor cases remain unresolved. A release change
+halts new activity and retains open exposure instead of resetting capital.
+
+The report separates closed-trade net P&L from realized entry fees on open
+positions and hypothetical terminal liquidation value. It does not interpolate
+stops/runners, establish complete security coverage after delisting, or simulate
+reserve feedback from its own fills. On the immutable 09:40 UTC capture, all 29
+original starts replayed exactly across 7,124 native batches; the 50 qualifying
+receipts were unarmed, with no observed crossing or executed trade. This is a
+feasibility diagnostic, not untouched validation or proof of profitability.
+A prospective comparison still requires persistent quote/security coverage for
+its held positions and controls with the same delayed execution policy.
+
+```sh
+python3 -m unittest discover -s research/event_momentum/tests -v
+python3 -m research.event_momentum.replay /path/to/frozen-native-input-capture.jsonl
 ```

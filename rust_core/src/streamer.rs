@@ -802,6 +802,7 @@ impl MultiChainPushStreamer {
                         items.push(existing.clone());
                     } else {
                         items.push(DiscoveredTokenCandidate {
+                            discovery_source: crate::engine::DiscoverySource::Unknown,
                             chain: "solana".to_string(),
                             pool_address: pos.pool_address.clone(),
                             token_address: pos.token_address.clone(),
@@ -830,22 +831,29 @@ impl MultiChainPushStreamer {
         }
     }
 
-    fn refresh_oracle_and_sync(&self, _now_epoch: f64) {
-        let items = self.oracle_items(false);
-        let cur_slot = self.latest_solana_slot.load(Ordering::Relaxed);
-        let cabal_slot = self.last_cabal_slot.load(Ordering::Relaxed);
-        let slots_delta = if cur_slot >= cabal_slot && cabal_slot > 0 {
-            (cur_slot - cabal_slot).min(i32::MAX as u64) as i32
+    fn refresh_oracle_and_sync(&self, open_only: bool) {
+        let items = self.oracle_items(open_only);
+        if items.is_empty() {
+            return;
+        }
+        let observations = if open_only {
+            // Held positions must bootstrap after restart or metadata changes
+            // without waiting for the next discovery/security cycle.
+            *self.last_open_refresh.lock().expect("refresh lock") = Some(Instant::now());
+            self.oracle
+                .fetch_live_onchain_tape_with_conversion_provider(
+                    &items,
+                    || self.quote_conversion(),
+                    self.cabal_slots_delta(),
+                )
         } else {
-            i32::MAX
+            self.oracle
+                .fetch_cached_onchain_tape_with_conversion_provider(
+                    &items,
+                    || self.quote_conversion(),
+                    self.cabal_slots_delta(),
+                )
         };
-        let observations = self
-            .oracle
-            .fetch_live_onchain_tape_with_conversion_provider(
-                &items,
-                || self.quote_conversion(),
-                slots_delta,
-            );
         if !observations.is_empty() {
             self.engine.update_live_tape(observations);
         }
@@ -870,8 +878,19 @@ impl MultiChainPushStreamer {
             .map(|u| mask_api_key(u))
             .collect();
         let rtt_ms = (self.oracle.last_rtt_ms.load(Ordering::Relaxed) as f64) / 100.0;
+        let rpc_snapshot_timing = self
+            .oracle
+            .last_snapshot_timing
+            .read()
+            .ok()
+            .and_then(|timing| {
+                timing
+                    .as_ref()
+                    .and_then(|value| serde_json::to_value(value).ok())
+            });
 
         if let Ok(mut st) = self.engine.state.write() {
+            st.ws_stream_telemetry.solana_rpc_snapshot = rpc_snapshot_timing;
             st.ws_stream_telemetry.status = Some("CONNECTED_SUBSECOND_PUSH".to_string());
             let mut endpoints = vec![self.hl_ws_url.clone(), active_sol];
             if !self.yellowstone_grpc_token.is_empty() {
@@ -925,6 +944,8 @@ impl MultiChainPushStreamer {
                 if !pools.iter().any(|p| p.token_address == tok_addr) {
                     let short_sym: String = tok_addr.chars().take(6).collect();
                     pools.push(DiscoveredTokenCandidate {
+                        discovery_source:
+                            crate::engine::DiscoverySource::YellowstoneAccountActivity,
                         chain: "solana".to_string(),
                         pool_address: pool_addr,
                         token_address: tok_addr,
@@ -1018,7 +1039,11 @@ impl MultiChainPushStreamer {
         self.engine
             .update_discovery_and_security_checks(safe_pools, verdicts);
         self.engine.sync_portfolio_on_tick(now_epoch_seconds());
-        self.refresh_oracle_and_sync(now_epoch_seconds());
+        // Metadata hydration belongs to this bounded discovery cycle. The
+        // candidate worker independently prices cached markets throughout slow
+        // or unsupported lookups; discovery does not duplicate reserve RPCs.
+        self.oracle
+            .hydrate_missing_pool_metadata(&self.oracle_items(false));
     }
 
     pub fn start_background_threads(self: &Arc<Self>) -> Vec<std::thread::JoinHandle<()>> {
@@ -1036,29 +1061,22 @@ impl MultiChainPushStreamer {
                     .name(name.into())
                     .spawn(move || {
                         while !streamer.stop_flag.load(Ordering::Relaxed) {
-                            let items = streamer.oracle_items(open_only);
-                            if !items.is_empty() {
-                                if open_only {
-                                    *streamer.last_open_refresh.lock().expect("refresh lock") =
-                                        Some(Instant::now());
-                                }
-                                let observations = streamer
-                                    .oracle
-                                    .fetch_live_onchain_tape_with_conversion_provider(
-                                        &items,
-                                        || streamer.quote_conversion(),
-                                        streamer.cabal_slots_delta(),
-                                    );
-                                streamer.engine.update_live_tape(observations);
-                                let now = now_epoch_seconds();
-                                streamer.refresh_ws_telemetry(now);
-                                streamer.engine.sync_portfolio_on_tick(now);
-                            }
-                            for _ in 0..interval_ms / 100 {
-                                if streamer.stop_flag.load(Ordering::Relaxed) {
+                            let cycle_started = Instant::now();
+                            streamer.refresh_oracle_and_sync(open_only);
+                            let delay = quote_refresh_delay(
+                                open_only,
+                                Duration::from_millis(interval_ms),
+                                cycle_started.elapsed(),
+                            );
+                            let sleep_started = Instant::now();
+                            while !streamer.stop_flag.load(Ordering::Relaxed) {
+                                let remaining = delay.saturating_sub(sleep_started.elapsed());
+                                if remaining.is_zero() {
                                     break;
                                 }
-                                std::thread::sleep(Duration::from_millis(100));
+                                // Keep the existing 100ms stop-check granularity,
+                                // including a shorter final partial interval.
+                                std::thread::sleep(remaining.min(Duration::from_millis(100)));
                             }
                         }
                     })
@@ -1268,6 +1286,17 @@ impl MultiChainPushStreamer {
     }
 }
 
+/// Candidate work fits inside its start-to-start period. An overrun starts a
+/// new full quiet period after completion instead of attempting catch-up RPCs.
+/// Held-position refresh retains its existing completion-to-start delay.
+fn quote_refresh_delay(open_only: bool, period: Duration, elapsed: Duration) -> Duration {
+    if open_only || elapsed > period {
+        period
+    } else {
+        period - elapsed
+    }
+}
+
 fn mask_api_key(url: &str) -> String {
     if let Some((prefix, _)) = url.split_once("?api-key=") {
         format!("{prefix}?api-key=***")
@@ -1279,6 +1308,57 @@ fn mask_api_key(url: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quote_refresh_delay_respects_boundaries_and_preserves_held_interval() {
+        let period = Duration::from_millis(1500);
+        for (elapsed, expected) in [
+            (Duration::ZERO, period),
+            (Duration::from_millis(80), Duration::from_millis(1420)),
+            (period - Duration::from_nanos(1), Duration::from_nanos(1)),
+            (period, Duration::ZERO),
+            (period + Duration::from_nanos(1), period),
+            (Duration::from_secs(8), period),
+        ] {
+            assert_eq!(quote_refresh_delay(false, period, elapsed), expected);
+            assert!(elapsed + expected >= period);
+        }
+        let held_period = Duration::from_millis(400);
+        for elapsed in [
+            Duration::ZERO,
+            Duration::from_millis(80),
+            held_period,
+            Duration::from_secs(8),
+        ] {
+            assert_eq!(quote_refresh_delay(true, held_period, elapsed), held_period);
+        }
+    }
+
+    #[test]
+    fn candidate_refresh_cadence_has_no_catch_up_after_slow_cycles() {
+        let period = Duration::from_millis(1500);
+        let mut starts = vec![Duration::ZERO];
+        for elapsed in [80, 80, 1500, 1501, 80, 8000, 80] {
+            let elapsed = Duration::from_millis(elapsed);
+            starts.push(
+                *starts.last().unwrap() + elapsed + quote_refresh_delay(false, period, elapsed),
+            );
+        }
+        assert_eq!(
+            starts,
+            [0, 1500, 3000, 4500, 7501, 9001, 18501, 20001].map(Duration::from_millis)
+        );
+        assert!(starts.windows(2).all(|pair| pair[1] - pair[0] >= period));
+
+        // Seven regular 80ms fetches retain a real 10.5s observation separation;
+        // transport work does not silently stretch it to 11.06s.
+        let elapsed = Duration::from_millis(80);
+        assert_eq!(
+            (elapsed + quote_refresh_delay(false, period, elapsed)) * 7,
+            Duration::from_millis(10500)
+        );
+    }
+
     fn account_payload(key: &[u8], owner: &[u8], raw: &[u8], slot: u64) -> Vec<u8> {
         let mut info = Vec::new();
         proto_bytes(&mut info, 1, key);
@@ -1696,6 +1776,10 @@ mod tests {
         assert_eq!((unknown.price_usd, unknown.liquidity_usd), (0.0, 0.0));
         assert_eq!((unknown.buys_5m, unknown.sells_5m), (0, 0));
         assert_eq!(unknown.price_change_1h_pct, 0.0);
+        assert_eq!(
+            unknown.discovery_source,
+            crate::engine::DiscoverySource::YellowstoneAccountActivity
+        );
         let now = 1000.0;
         engine.update_cross_chain_sensor(0.1, 0.1, 200.0, now);
         engine.update_discovery_and_security(candidates, HashMap::from([("mint".into(), true)]));
@@ -1703,6 +1787,12 @@ mod tests {
         // but cannot supply the absent five-minute activity and hourly trend.
         let mut quote = crate::engine::PoolTapeObservation {
             updated_at_epoch: now,
+            momentum_10s: Some(crate::engine::ObservedMomentum10s {
+                return_pct: 2.4,
+                reference_observed_at_epoch: now - 10.0,
+                actual_span_seconds: 10.0,
+            }),
+            entry_flow_confirmed: true,
             token_address: "mint".into(),
             pool_address: "pool".into(),
             price_usd: 1.0,
@@ -1725,6 +1815,7 @@ mod tests {
         assert!(engine.state.read().unwrap().trade_log.is_empty());
 
         let indexed = DiscoveredTokenCandidate {
+            discovery_source: crate::engine::DiscoverySource::DexScreener,
             price_usd: 1.0,
             liquidity_usd: 500_000.0,
             buys_5m: 40,
@@ -1738,6 +1829,11 @@ mod tests {
         assert_eq!(candidates, vec![indexed.clone()]);
         engine.update_discovery_and_security(candidates, HashMap::from([("mint".into(), true)]));
         quote.updated_at_epoch = now + 1.0;
+        quote
+            .momentum_10s
+            .as_mut()
+            .unwrap()
+            .reference_observed_at_epoch += 1.0;
         quote.slot += 1;
         quote.m5_buys = f64::from(indexed.buys_5m);
         quote.m5_sells = f64::from(indexed.sells_5m);
@@ -1749,6 +1845,99 @@ mod tests {
         drop(streamer);
         drop(engine);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn candidate_refresh_skips_unknown_metadata_but_held_refresh_bootstraps() {
+        use base64::Engine;
+        let base64 = base64::engine::general_purpose::STANDARD;
+        for open_only in [false, true] {
+            let dir = std::env::temp_dir()
+                .join(format!("quote-worker-{}-{open_only}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let engine = Arc::new(HftExecutionEngine::new_with_mirror(
+                dir.join("state.json"),
+                dir.join("mirror.json"),
+            ));
+            let mut streamer = MultiChainPushStreamer::new(Arc::clone(&engine));
+            let mut oracle = SolanaOnChainOracle::new(Some("http://127.0.0.1:9".into()));
+            let (known, frames) = crate::oracle::tests::push_fixture(&oracle);
+            let mut unknown = known.clone();
+            unknown.pool_address = crate::oracle::b58encode(&[70; 32]);
+            unknown.token_address = crate::oracle::b58encode(&[71; 32]);
+            let meta = oracle
+                .pool_meta_cache
+                .read()
+                .unwrap()
+                .get(&known.pool_address)
+                .unwrap()
+                .clone();
+            let pool_value = json!({"owner":crate::oracle::PUMPSWAP_PROGRAM,
+                "data":[base64.encode(&meta.pool_raw),"base64"]});
+            let mut requests = Vec::new();
+            if open_only {
+                oracle
+                    .pool_meta_cache
+                    .write()
+                    .unwrap()
+                    .remove(&known.pool_address);
+                let mut mint = vec![0u8; 82];
+                mint[44] = 6;
+                mint[45] = 1;
+                requests.push((vec![known.pool_address.clone()], vec![pool_value.clone()]));
+                requests.push((vec![known.token_address.clone()], vec![json!({
+                    "owner":crate::oracle::SPL_TOKEN_PROGRAM,"data":[base64.encode(mint),"base64"]})]));
+                let mut state = engine.state.write().unwrap();
+                state.balances.hft_cash_usd -= 100.0;
+                state.balances.hft_invested_usd = 100.0;
+                state.hft_positions.insert(
+                    known.token_address.clone(),
+                    crate::schema::HftPosition {
+                        token_address: known.token_address.clone(),
+                        pool_address: known.pool_address.clone(),
+                        symbol: known.symbol.clone(),
+                        entry_px_usd: 0.2,
+                        current_px_usd: 0.2,
+                        initial_cost_usd: 100.0,
+                        remaining_cost_usd: 100.0,
+                        current_value_usd: 100.0,
+                        liquidity_usd: 400_000.0,
+                        opened_at_epoch: now_epoch_seconds(),
+                        ..Default::default()
+                    },
+                );
+            }
+            requests.push((
+                vec![
+                    meta.keys[2].clone(),
+                    meta.keys[3].clone(),
+                    known.pool_address.clone(),
+                ],
+                vec![
+                    frames[0].1["value"].clone(),
+                    frames[1].1["value"].clone(),
+                    pool_value,
+                ],
+            ));
+            let (url, server) = crate::oracle::tests::mock_rpc(requests);
+            oracle.rpc_url = url;
+            streamer.oracle = Arc::new(oracle);
+            *engine.candidates.write().unwrap() = vec![unknown, known.clone()];
+            engine.update_cross_chain_sensor(0.0, 0.0, 200.0, now_epoch_seconds());
+            streamer.refresh_oracle_and_sync(open_only);
+            server.join().unwrap();
+            let quote = engine.live_tape.read().unwrap()[&known.token_address].clone();
+            assert_eq!(quote.source, "SOLANA_RPC_SNAPSHOT");
+            assert_eq!(quote.price_usd, 0.2);
+            assert_eq!(
+                streamer.last_open_refresh.lock().unwrap().is_some(),
+                open_only
+            );
+            assert_eq!(engine.live_tape.read().unwrap().len(), 1);
+            drop(streamer);
+            drop(engine);
+            std::fs::remove_dir_all(dir).unwrap();
+        }
     }
 
     #[test]
@@ -1765,6 +1954,7 @@ mod tests {
             .write()
             .unwrap()
             .push(DiscoveredTokenCandidate {
+                discovery_source: crate::engine::DiscoverySource::DexScreener,
                 chain: "solana".into(),
                 token_address: "mint".into(),
                 pool_address: "alternate".into(),

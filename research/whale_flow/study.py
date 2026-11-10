@@ -499,7 +499,12 @@ class WhaleStudy:
         }
 
     @staticmethod
-    def _liquidation(sample: dict, quote: dict) -> dict | None:
+    def _liquidation(sample: dict, quote: dict, *, slippage_bps: float | None = None) -> dict | None:
+        # The registered whale/panel studies retain their original default.
+        # Separate execution diagnostics can explicitly declare a stress regime.
+        slippage = POLICY["slippage_bps_each_leg"] if slippage_bps is None else _number(slippage_bps)
+        if slippage is None or not 0 <= slippage < 10000:
+            return None
         entry = sample["entry"]
         notional = entry["notional_usd"]
         price_return = (quote["price_usd"] - entry["effective_price_usd"]) / entry["effective_price_usd"]
@@ -509,7 +514,7 @@ class WhaleStudy:
             return None
         impact = 2.0 * gross / denominator
         costs = round2(gross * (quote["trade_fee_bps"] / 10000.0 + impact
-                               + POLICY["slippage_bps_each_leg"] / 10000.0)
+                               + slippage / 10000.0)
                        + TIP_USD_EACH_LEG + NETWORK_FEE_USD_EACH_LEG)
         # Match the ledger's realized-PnL-first cent rounding exactly, including
         # binary floating-point ties; rounding proceeds first can differ by 1c.

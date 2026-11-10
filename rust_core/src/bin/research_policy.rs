@@ -228,9 +228,12 @@ fn current_signal(
     {
         return Err("sensor_unavailable_or_invalid_horizon");
     }
+    let impulse_10s_pct = quote
+        .entry_impulse_10s_pct()
+        .ok_or("pool_momentum_horizon_or_flow_unconfirmed")?;
     if quote.m5_buys < f64::from(MIN_5M_BUYS_COUNT)
         || quote.m5_bs_ratio < MIN_1M_BUY_SELL_RATIO
-        || !(MIN_10S_IMPULSE_PCT..=MAX_10S_IMPULSE_PCT).contains(&quote.m5_chg_pct)
+        || !(MIN_10S_IMPULSE_PCT..=MAX_10S_IMPULSE_PCT).contains(&impulse_10s_pct)
         || quote.h1_chg_pct < MIN_1H_TREND_CHG_PCT
         || !quote.m5_buys.is_finite()
         || !quote.h1_chg_pct.is_finite()
@@ -246,7 +249,7 @@ fn current_signal(
             None => quote.cabal_slots_delta,
         },
         buy_sell_ratio_1m: quote.m5_bs_ratio,
-        price_impulse_10s_pct: quote.m5_chg_pct,
+        price_impulse_10s_pct: impulse_10s_pct,
         sol_perp_3s_impulse_pct: sensor.sol_perp_3s_impulse_pct,
         sol_perp_l2_obi: sensor.sol_perp_l2_obi,
         is_pre_cached_safe: 1,
@@ -411,6 +414,8 @@ mod tests {
                     "price_change_5m_pct":2.4,"price_change_1h_pct":5.0,"buys_5m":40,"sells_5m":12},
                 "quote":{"token_address":"mint","pool_address":"pool","price_usd":1.0,
                     "liquidity_usd":500000.0,"updated_at_epoch":1000.0,"slot":100,
+                    "momentum_10s":{"return_pct":2.4,"reference_observed_at_epoch":990.0,"actual_span_seconds":10.0},
+                    "entry_flow_confirmed":true,
                     "m5_chg_pct":2.4,"h1_chg_pct":5.0,"m5_buys":40.0,"m5_sells":12.0,
                     "m5_bs_ratio":3.15,"h1_bs_ratio":2.2,"cabal_slots_delta":0,
                     "source":"PROCESSED_POOL_OBSERVATION","execution_liquidity_supported":true,
@@ -486,7 +491,7 @@ mod tests {
     fn broad_controls_do_not_require_momentum_or_sol_alignment() {
         for (pointer, value, reason) in [
             (
-                "/rows/0/quote/m5_chg_pct",
+                "/rows/0/quote/momentum_10s/return_pct",
                 json!(-1.0),
                 "pool_momentum_flow_or_depth_gate",
             ),
@@ -545,6 +550,45 @@ mod tests {
             assert_eq!(row.features.signal_rejection, Some(reason), "{pointer}");
             assert!(!row.features.current_signal_before_cost_gate && !row.features.current_entry);
         }
+    }
+
+    #[test]
+    fn unknown_or_inconsistent_pool_horizon_preserves_control_but_blocks_signal() {
+        for (pointer, value) in [
+            ("/rows/0/quote/momentum_10s", Value::Null),
+            ("/rows/0/quote/entry_flow_confirmed", json!(false)),
+            (
+                "/rows/0/quote/momentum_10s/actual_span_seconds",
+                json!(10.5),
+            ),
+            (
+                "/rows/0/quote/momentum_10s/reference_observed_at_epoch",
+                json!(989.0),
+            ),
+        ] {
+            let mut input = fixture();
+            *input.pointer_mut(pointer).unwrap() = value;
+            let output = response(&input);
+            let row = &output.rows[0];
+            assert!(row.control_rejection.is_none());
+            assert!(row.entry.is_some());
+            assert!(!row.features.current_signal_before_cost_gate);
+            assert!(!row.features.current_entry);
+            assert_eq!(
+                row.features.signal_rejection,
+                Some("pool_momentum_horizon_or_flow_unconfirmed")
+            );
+        }
+        let mut legacy = fixture();
+        let quote = legacy["rows"][0]["quote"].as_object_mut().unwrap();
+        quote.remove("momentum_10s");
+        quote.remove("entry_flow_confirmed");
+        let output = response(&legacy);
+        assert!(output.rows[0].entry.is_some());
+        assert!(!output.rows[0].features.current_entry);
+        let mut changed_alias = fixture();
+        changed_alias["rows"][0]["quote"]["m5_chg_pct"] = json!(-99.0);
+        assert!(response(&changed_alias).rows[0].features.current_entry);
     }
 
     #[test]

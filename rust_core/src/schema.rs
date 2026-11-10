@@ -399,6 +399,10 @@ pub struct TradeDiagnostics {
     pub liquidity_usd: f64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub trade_fee_bps: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub momentum_10s: Option<crate::engine::ObservedMomentum10s>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub entry_flow_confirmed: Option<bool>,
     /// Pre-entry cost/risk estimates at the observed depth and fee rate. These
     /// are not a guarantee of the eventual stop fill or realized profit.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -517,6 +521,9 @@ pub struct WsStreamTelemetry {
     pub tcp_nodelay_enabled: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub http_keepalive_latency_ms: Option<Value>,
+    /// Last complete native RPC call, including failed attempts; no endpoint URLs.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub solana_rpc_snapshot: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mids_ticks_received: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]

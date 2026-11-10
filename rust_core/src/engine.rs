@@ -58,6 +58,24 @@ impl SecurityStatus {
     }
 }
 
+/// Provenance of the indexed activity/trend fields, independent of their values.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum DiscoverySource {
+    DexScreener,
+    GeckoTerminal,
+    YellowstoneAccountActivity,
+    #[default]
+    #[serde(other)]
+    Unknown,
+}
+
+impl DiscoverySource {
+    pub fn has_indexed_market_data(self) -> bool {
+        matches!(self, Self::DexScreener | Self::GeckoTerminal)
+    }
+}
+
 /// Pre-discovered Solana pool candidate cached by the background 15-second loop.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct DiscoveredTokenCandidate {
@@ -71,6 +89,37 @@ pub struct DiscoveredTokenCandidate {
     pub price_change_1h_pct: f64,
     pub buys_5m: u32,
     pub sells_5m: u32,
+    #[serde(default)]
+    pub discovery_source: DiscoverySource,
+}
+
+/// An observed USD return targeting ten seconds. The one-second reference
+/// tolerance is an engineering measurement convention, not calibrated alpha.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
+pub struct ObservedMomentum10s {
+    pub return_pct: f64,
+    pub reference_observed_at_epoch: f64,
+    pub actual_span_seconds: f64,
+}
+
+impl ObservedMomentum10s {
+    pub const LOOKBACK_SECONDS: f64 = 10.0;
+    pub const MAX_SPAN_SECONDS: f64 = 11.0;
+
+    pub fn validated_return_pct(self, quote_observed_at_epoch: f64) -> Option<f64> {
+        let span = quote_observed_at_epoch - self.reference_observed_at_epoch;
+        (self.return_pct.is_finite()
+            && self.return_pct > -100.0
+            && quote_observed_at_epoch.is_finite()
+            && self.reference_observed_at_epoch.is_finite()
+            && self.reference_observed_at_epoch > 0.0
+            && self.actual_span_seconds.is_finite()
+            && (Self::LOOKBACK_SECONDS..=Self::MAX_SPAN_SECONDS).contains(&span)
+            && (Self::LOOKBACK_SECONDS..=Self::MAX_SPAN_SECONDS)
+                .contains(&self.actual_span_seconds)
+            && (span - self.actual_span_seconds).abs() <= 1e-6)
+            .then_some(self.return_pct)
+    }
 }
 
 /// Live processed-commitment pool observation from `SolanaOnChainOracle`.
@@ -82,7 +131,13 @@ pub struct PoolTapeObservation {
     pub pool_address: String,
     pub price_usd: f64,
     pub liquidity_usd: f64,
+    /// Legacy diagnostic alias; new entry decisions use validated momentum_10s.
     pub m5_chg_pct: f64,
+    #[serde(default)]
+    pub momentum_10s: Option<ObservedMomentum10s>,
+    /// Separate reserve-flow/reversal confirmation; unknown legacy data is false.
+    #[serde(default)]
+    pub entry_flow_confirmed: bool,
     pub h1_chg_pct: f64,
     pub m5_buys: f64,
     pub m5_sells: f64,
@@ -98,6 +153,22 @@ pub struct PoolTapeObservation {
 }
 
 impl PoolTapeObservation {
+    pub fn observed_momentum_10s(&self) -> Option<ObservedMomentum10s> {
+        let momentum = self.momentum_10s?;
+        momentum
+            .validated_return_pct(self.updated_at_epoch)
+            .map(|_| momentum)
+    }
+
+    /// Entry-only evidence. Missing or inconsistent horizons never become a
+    /// zero-return observation, and never prevent a valid price from exiting.
+    pub fn entry_impulse_10s_pct(&self) -> Option<f64> {
+        if !self.entry_flow_confirmed {
+            return None;
+        }
+        Some(self.observed_momentum_10s()?.return_pct)
+    }
+
     fn age_seconds(&self, now: f64) -> Option<f64> {
         (now.is_finite() && self.updated_at_epoch.is_finite() && self.updated_at_epoch > 0.0)
             .then_some(now - self.updated_at_epoch)
@@ -127,6 +198,8 @@ impl PoolTapeObservation {
             quote_source: self.source.clone(),
             liquidity_usd: self.liquidity_usd,
             trade_fee_bps: self.trade_fee_bps,
+            momentum_10s: self.observed_momentum_10s(),
+            entry_flow_confirmed: Some(self.entry_flow_confirmed),
             ..Default::default()
         }
     }
@@ -428,6 +501,12 @@ impl HftExecutionEngine {
         *c = candidates;
         *sc = checks
             .into_iter()
+            .filter(|(key, check)| {
+                key == &check.token_address
+                    && check.chain == "solana"
+                    && check.checked_at_epoch.is_finite()
+                    && check.checked_at_epoch > 0.0
+            })
             .map(|(key, check)| {
                 (
                     key,
@@ -451,6 +530,7 @@ impl HftExecutionEngine {
         check: crate::discovery::TokenSecurityVerdict,
     ) -> bool {
         if token != check.token_address
+            || check.chain != "solana"
             || !check.checked_at_epoch.is_finite()
             || check.checked_at_epoch <= 0.0
         {
@@ -918,10 +998,15 @@ impl HftExecutionEngine {
                 if liq < MIN_POOL_LIQUIDITY_USD {
                     continue;
                 }
+                let Some(impulse_10s_pct) = obs.entry_impulse_10s_pct() else {
+                    continue;
+                };
                 if obs.m5_buys < f64::from(MIN_5M_BUYS_COUNT)
                     || obs.m5_bs_ratio < MIN_1M_BUY_SELL_RATIO
-                    || !(MIN_10S_IMPULSE_PCT..=MAX_10S_IMPULSE_PCT).contains(&obs.m5_chg_pct)
+                    || !(MIN_10S_IMPULSE_PCT..=MAX_10S_IMPULSE_PCT).contains(&impulse_10s_pct)
                     || obs.h1_chg_pct < MIN_1H_TREND_CHG_PCT
+                    || !obs.m5_buys.is_finite()
+                    || !obs.h1_chg_pct.is_finite()
                 {
                     continue;
                 }
@@ -938,7 +1023,7 @@ impl HftExecutionEngine {
                         pool_liquidity_usd: liq,
                         cabal_slots_delta: quote_slot_lag,
                         buy_sell_ratio_1m: obs.m5_bs_ratio,
-                        price_impulse_10s_pct: obs.m5_chg_pct,
+                        price_impulse_10s_pct: impulse_10s_pct,
                         sol_perp_3s_impulse_pct: sol_impulse,
                         sol_perp_l2_obi: sol_obi,
                         is_pre_cached_safe: 1,
@@ -1754,6 +1839,12 @@ mod tests {
     fn execution_quote(token: &str, pool: &str, price: f64, now: f64) -> PoolTapeObservation {
         PoolTapeObservation {
             updated_at_epoch: now,
+            momentum_10s: Some(crate::engine::ObservedMomentum10s {
+                return_pct: 2.4,
+                reference_observed_at_epoch: now - 10.0,
+                actual_span_seconds: 10.0,
+            }),
+            entry_flow_confirmed: true,
             token_address: token.into(),
             pool_address: pool.into(),
             price_usd: price,
@@ -1774,6 +1865,7 @@ mod tests {
 
     fn execution_candidate(token: &str, pool: &str) -> DiscoveredTokenCandidate {
         DiscoveredTokenCandidate {
+            discovery_source: crate::engine::DiscoverySource::DexScreener,
             chain: "solana".into(),
             pool_address: pool.into(),
             token_address: token.into(),
@@ -1785,6 +1877,171 @@ mod tests {
             buys_5m: 40,
             sells_5m: 12,
         }
+    }
+
+    #[test]
+    fn measured_momentum_validates_its_window_and_ignores_legacy_alias() {
+        let now = 1000.0;
+        let mut quote = execution_quote("mint", "pool", 1.0, now);
+        quote.m5_chg_pct = 999.0;
+        for span in [10.0, 10.5, 11.0] {
+            quote.momentum_10s = Some(ObservedMomentum10s {
+                return_pct: 0.75,
+                reference_observed_at_epoch: now - span,
+                actual_span_seconds: span,
+            });
+            assert_eq!(quote.entry_impulse_10s_pct(), Some(0.75));
+        }
+        let valid = quote.momentum_10s.unwrap();
+        for invalid in [
+            ObservedMomentum10s {
+                return_pct: f64::NAN,
+                ..valid
+            },
+            ObservedMomentum10s {
+                return_pct: f64::INFINITY,
+                ..valid
+            },
+            ObservedMomentum10s {
+                return_pct: -100.0,
+                ..valid
+            },
+            ObservedMomentum10s {
+                actual_span_seconds: f64::NAN,
+                ..valid
+            },
+            ObservedMomentum10s {
+                actual_span_seconds: 9.999,
+                reference_observed_at_epoch: now - 9.999,
+                ..valid
+            },
+            ObservedMomentum10s {
+                actual_span_seconds: 11.001,
+                reference_observed_at_epoch: now - 11.001,
+                ..valid
+            },
+            ObservedMomentum10s {
+                actual_span_seconds: 10.0,
+                ..valid
+            },
+            ObservedMomentum10s {
+                reference_observed_at_epoch: f64::NAN,
+                ..valid
+            },
+            ObservedMomentum10s {
+                reference_observed_at_epoch: 0.0,
+                ..valid
+            },
+            ObservedMomentum10s {
+                reference_observed_at_epoch: now + 1.0,
+                ..valid
+            },
+        ] {
+            quote.momentum_10s = Some(invalid);
+            assert!(quote.entry_impulse_10s_pct().is_none());
+            assert!(
+                quote.is_executable(now),
+                "momentum must not veto a priced exit"
+            );
+            assert!(quote.diagnostics(now).momentum_10s.is_none());
+        }
+        quote.momentum_10s = Some(valid);
+        quote.entry_flow_confirmed = false;
+        assert!(quote.entry_impulse_10s_pct().is_none());
+        assert_eq!(quote.observed_momentum_10s(), Some(valid));
+        let mut legacy = serde_json::to_value(execution_quote("mint", "pool", 1.0, now)).unwrap();
+        legacy.as_object_mut().unwrap().remove("momentum_10s");
+        legacy
+            .as_object_mut()
+            .unwrap()
+            .remove("entry_flow_confirmed");
+        let legacy: PoolTapeObservation = serde_json::from_value(legacy).unwrap();
+        assert!(legacy.entry_impulse_10s_pct().is_none());
+        assert!(legacy.is_executable(now));
+        let mut candidate = serde_json::to_value(execution_candidate("mint", "pool")).unwrap();
+        candidate
+            .as_object_mut()
+            .unwrap()
+            .remove("discovery_source");
+        let legacy: DiscoveredTokenCandidate = serde_json::from_value(candidate.clone()).unwrap();
+        assert_eq!(legacy.discovery_source, DiscoverySource::Unknown);
+        candidate["discovery_source"] = serde_json::json!("unrecognized_future_provider");
+        let unknown: DiscoveredTokenCandidate = serde_json::from_value(candidate).unwrap();
+        assert!(!unknown.discovery_source.has_indexed_market_data());
+    }
+
+    #[test]
+    fn unknown_pool_momentum_blocks_new_entries_without_blocking_priced_exits() {
+        let (engine, dir) = execution_test_engine("pool-momentum-entry-only");
+        let now = 1_760_000_000.0;
+        engine.update_cross_chain_sensor(0.45, 0.35, 185.0, now);
+        engine.update_discovery_and_security(
+            vec![execution_candidate("mint", "pool")],
+            HashMap::from([("mint".into(), true)]),
+        );
+        let valid = execution_quote("mint", "pool", 1.0, now);
+        let mut unknown = valid.clone();
+        unknown.momentum_10s = None;
+        let mut unconfirmed = valid.clone();
+        unconfirmed.entry_flow_confirmed = false;
+        let mut sparse = valid.clone();
+        sparse.momentum_10s.as_mut().unwrap().actual_span_seconds = 50.0;
+        sparse
+            .momentum_10s
+            .as_mut()
+            .unwrap()
+            .reference_observed_at_epoch = now - 50.0;
+        let mut invalid_quotes = vec![unknown, unconfirmed, sparse];
+        for nonfinite in [f64::NAN, f64::INFINITY] {
+            let mut invalid_buys = valid.clone();
+            invalid_buys.m5_buys = nonfinite;
+            invalid_quotes.push(invalid_buys);
+            let mut invalid_trend = valid.clone();
+            invalid_trend.h1_chg_pct = nonfinite;
+            invalid_quotes.push(invalid_trend);
+        }
+        for quote in invalid_quotes {
+            engine.update_live_tape(HashMap::from([("mint".into(), quote)]));
+            assert!(engine.sync_portfolio_on_tick(now).opened.is_empty());
+            assert!(engine.state.read().unwrap().trade_log.is_empty());
+        }
+        let mut valid = valid;
+        valid.m5_chg_pct = -99.0; // The deprecated alias is not an entry input.
+        engine.update_live_tape(HashMap::from([("mint".into(), valid.clone())]));
+        assert_eq!(engine.sync_portfolio_on_tick(now).opened, ["mint"]);
+        let state = engine.state.read().unwrap();
+        let diagnostics = state.trade_log[0].diagnostics.as_ref().unwrap();
+        assert_eq!(diagnostics.momentum_10s, valid.momentum_10s);
+        assert_eq!(diagnostics.entry_flow_confirmed, Some(true));
+        drop(state);
+        let mut exit_quote = execution_quote("mint", "pool", 0.90, now + 1.0);
+        exit_quote.momentum_10s = Some(ObservedMomentum10s {
+            return_pct: f64::NAN,
+            reference_observed_at_epoch: now - 9.0,
+            actual_span_seconds: 10.0,
+        });
+        exit_quote.entry_flow_confirmed = false;
+        exit_quote.m5_buys = f64::NAN;
+        exit_quote.h1_chg_pct = f64::NAN;
+        engine.update_live_tape(HashMap::from([("mint".into(), exit_quote)]));
+        assert_eq!(
+            engine.sync_portfolio_on_tick(now + 1.0).closed_or_trimmed,
+            ["mint"]
+        );
+        let state = engine.state.read().unwrap();
+        assert!(state.hft_positions.is_empty());
+        assert!(state
+            .trade_log
+            .last()
+            .unwrap()
+            .diagnostics
+            .as_ref()
+            .unwrap()
+            .momentum_10s
+            .is_none());
+        assert!(state.validate_financial_state().is_ok());
+        drop(state);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     fn security_check(
@@ -3180,6 +3437,11 @@ mod tests {
         assert!(engine.sync_portfolio_on_tick(now).opened.is_empty());
         quote.slot += 1; // The existing eight-slot policy is inclusive.
         quote.updated_at_epoch = now + 1.0;
+        quote
+            .momentum_10s
+            .as_mut()
+            .unwrap()
+            .reference_observed_at_epoch += 1.0;
         engine.update_live_tape(HashMap::from([("mint".into(), quote.clone())]));
         assert_eq!(engine.sync_portfolio_on_tick(now + 1.0).opened, ["mint"]);
         assert_eq!(
@@ -3265,7 +3527,10 @@ mod tests {
         seed_execution_position(&engine, now - 10.0);
         let newest = security_check("mint", true, "PASSED_SOLANA_CONTRACT_SHIELD", now);
         assert!(!engine.update_security_check("mint".into(), newest.clone()));
+        let mut wrong_chain = security_check("mint", false, "UNLOCKED_LP (0.0%)", now + 1.0);
+        wrong_chain.chain = "ethereum".into();
         for check in [
+            wrong_chain,
             security_check("mint", false, "UNLOCKED_LP (0.0%)", now - 1.0),
             security_check("other", false, "UNLOCKED_LP (0.0%)", now + 1.0),
             security_check("mint", false, "UNLOCKED_LP (0.0%)", f64::NAN),
@@ -3287,6 +3552,38 @@ mod tests {
             engine.security_cache.read().unwrap()["mint"].check.as_ref(),
             Some(&unavailable)
         );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn bulk_security_checks_must_identify_the_candidate_chain_and_token() {
+        let (engine, dir) = execution_test_engine("security-batch-identity");
+        let now = 1_760_000_000.0;
+        engine.update_cross_chain_sensor(0.45, 0.35, 185.0, now);
+        engine.update_live_tape(HashMap::from([(
+            "mint".into(),
+            execution_quote("mint", "pool", 1.0, now),
+        )]));
+        let valid = security_check("mint", true, "PASSED_SOLANA_CONTRACT_SHIELD", now);
+        let mut wrong_chain = valid.clone();
+        wrong_chain.chain = "ethereum".into();
+        let mut wrong_token = valid.clone();
+        wrong_token.token_address = "other-mint".into();
+        let mut missing_time = valid.clone();
+        missing_time.checked_at_epoch = 0.0;
+        for check in [wrong_chain, wrong_token, missing_time] {
+            engine.update_discovery_and_security_checks(
+                vec![execution_candidate("mint", "pool")],
+                HashMap::from([("mint".into(), check)]),
+            );
+            assert!(engine.sync_portfolio_on_tick(now).opened.is_empty());
+            assert!(engine.state.read().unwrap().trade_log.is_empty());
+        }
+        engine.update_discovery_and_security_checks(
+            vec![execution_candidate("mint", "pool")],
+            HashMap::from([("mint".into(), valid)]),
+        );
+        assert_eq!(engine.sync_portfolio_on_tick(now).opened, ["mint"]);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -3455,6 +3752,7 @@ mod tests {
         engine.update_cross_chain_sensor(0.45, 0.35, 185.0, now);
 
         let cand = DiscoveredTokenCandidate {
+            discovery_source: crate::engine::DiscoverySource::DexScreener,
             chain: "solana".to_string(),
             pool_address: "Pool111111111111111111111111111111111111111".to_string(),
             token_address: "Mint111111111111111111111111111111111111111".to_string(),
@@ -3475,6 +3773,12 @@ mod tests {
             cand.token_address.clone(),
             PoolTapeObservation {
                 updated_at_epoch: now,
+                momentum_10s: Some(crate::engine::ObservedMomentum10s {
+                    return_pct: 2.4,
+                    reference_observed_at_epoch: now - 10.0,
+                    actual_span_seconds: 10.0,
+                }),
+                entry_flow_confirmed: true,
                 token_address: cand.token_address.clone(),
                 pool_address: cand.pool_address.clone(),
                 price_usd: 1.0,
@@ -3516,13 +3820,16 @@ mod tests {
                 .updated_at_epoch = timestamp;
             assert!(engine.sync_portfolio_on_tick(now + 1.0).opened.is_empty());
         }
-        engine
-            .live_tape
-            .write()
-            .unwrap()
-            .get_mut(&cand.token_address)
-            .unwrap()
-            .updated_at_epoch = now + 1.0 - 3.5;
+        {
+            let mut tape = engine.live_tape.write().unwrap();
+            let quote = tape.get_mut(&cand.token_address).unwrap();
+            quote.updated_at_epoch = now + 1.0 - 3.5;
+            quote
+                .momentum_10s
+                .as_mut()
+                .unwrap()
+                .reference_observed_at_epoch = quote.updated_at_epoch - 10.0;
+        }
 
         // Cross the reserve watermark on a tick that also opens a position.
         engine.state.write().unwrap().balances.hft_cash_usd = 11_200.0;
@@ -3571,6 +3878,12 @@ mod tests {
             cand.token_address.clone(),
             PoolTapeObservation {
                 updated_at_epoch: now + 15.0,
+                momentum_10s: Some(crate::engine::ObservedMomentum10s {
+                    return_pct: 2.4,
+                    reference_observed_at_epoch: now + 15.0 - 10.0,
+                    actual_span_seconds: 10.0,
+                }),
+                entry_flow_confirmed: true,
                 token_address: cand.token_address.clone(),
                 pool_address: cand.pool_address.clone(),
                 price_usd: 1.10,

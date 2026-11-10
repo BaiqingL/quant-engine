@@ -22,6 +22,8 @@ def snapshot(at):
     quote = dict(pool_address="pool1", token_address="token1", slot=int(at * 10),
                  price_usd=1.0, liquidity_usd=500000.0, trade_fee_bps=30.0,
                  updated_at_epoch=at, source="SOLANA_RPC_SNAPSHOT", execution_liquidity_supported=True,
+                 momentum_10s=dict(return_pct=2.0, reference_observed_at_epoch=at-10.0, actual_span_seconds=10.0),
+                 entry_flow_confirmed=True,
                  m5_chg_pct=2.0, h1_chg_pct=5.0, m5_buys=40.0, m5_sells=10.0,
                  m5_bs_ratio=3.0, h1_bs_ratio=3.0, cabal_slots_delta=0)
     security = dict(chain="solana", token_address="token1", is_safe=True, mint_authority=None,

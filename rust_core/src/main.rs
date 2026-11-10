@@ -73,15 +73,20 @@ fn main() {
                     let cands = engine_hb.candidates.read().unwrap();
                     let tape = engine_hb.live_tape.read().unwrap();
                     let mut best_str = "none".to_string();
-                    let mut best_m5 = f64::NEG_INFINITY;
+                    let mut best_impulse = f64::NEG_INFINITY;
                     for c in cands.iter() {
                         if let Some(obs) = tape.get(&c.token_address) {
-                            if obs.liquidity_usd >= 120_000.0 && obs.m5_chg_pct > best_m5 {
-                                best_m5 = obs.m5_chg_pct;
+                            let Some(momentum) = obs.observed_momentum_10s() else {
+                                continue;
+                            };
+                            if obs.liquidity_usd >= 120_000.0 && momentum.return_pct > best_impulse {
+                                best_impulse = momentum.return_pct;
                                 best_str = format!(
-                                    "{}(m5={:+.2}%,h1={:+.2}%,bs={:.2}x,b5={:.0},liq=${:.0}k,age={:.1}s,dSlot={},source={},slot={})",
+                                    "{}(10s={:+.2}%/{:.2}s,flow={},h1={:+.2}%,bs={:.2}x,b5={:.0},liq=${:.0}k,age={:.1}s,dSlot={},source={},slot={})",
                                     c.symbol,
-                                    obs.m5_chg_pct,
+                                    momentum.return_pct,
+                                    momentum.actual_span_seconds,
+                                    obs.entry_flow_confirmed,
                                     obs.h1_chg_pct,
                                     obs.m5_bs_ratio,
                                     obs.m5_buys,

@@ -18,6 +18,7 @@ fn native_entry_exit_telemetry_and_atomic_mirror() {
     // No external credentials/notifications are used by this test.
     let now = 1_760_000_000.0;
     let candidate = DiscoveredTokenCandidate {
+        discovery_source: web3_quant_core::engine::DiscoverySource::DexScreener,
         chain: "solana".into(),
         token_address: "mint".into(),
         pool_address: "pool".into(),
@@ -32,6 +33,12 @@ fn native_entry_exit_telemetry_and_atomic_mirror() {
     engine.update_discovery_and_security(vec![candidate], HashMap::from([("mint".into(), true)]));
     let mut observation = PoolTapeObservation {
         updated_at_epoch: now,
+        momentum_10s: Some(web3_quant_core::engine::ObservedMomentum10s {
+            return_pct: 2.4,
+            reference_observed_at_epoch: now - 10.0,
+            actual_span_seconds: 10.0,
+        }),
+        entry_flow_confirmed: true,
         token_address: "mint".into(),
         pool_address: "pool".into(),
         price_usd: 1.0,

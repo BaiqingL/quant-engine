@@ -350,6 +350,7 @@ impl AutoDiscoveryEngine {
                     .unwrap_or(0) as u32;
 
                 pools.push(DiscoveredTokenCandidate {
+                    discovery_source: crate::engine::DiscoverySource::GeckoTerminal,
                     chain: "solana".to_string(),
                     pool_address: address.to_string(),
                     token_address: token_address.to_string(),
@@ -404,6 +405,7 @@ impl AutoDiscoveryEngine {
             return None;
         }
         Some(DiscoveredTokenCandidate {
+            discovery_source: crate::engine::DiscoverySource::DexScreener,
             chain: "solana".to_string(),
             pool_address: pair.get("pairAddress")?.as_str()?.trim().to_string(),
             token_address: pair.pointer("/baseToken/address")?.as_str()?.to_string(),
@@ -802,9 +804,18 @@ impl ContractSecurityShield {
     }
 
     pub fn verify_solana_token(&self, mint_address: &str) -> TokenSecurityVerdict {
+        let now = now_epoch_seconds();
         if let Ok(cache) = self.cache.read() {
             if let Some(existing) = cache.get(&mint_address.to_string()) {
-                if existing.is_fresh_at(now_epoch_seconds())
+                // Renew approvals before their admission TTL expires. Waiting
+                // until age60 on a completion-driven discovery loop creates a
+                // predictable interval where every entry must reject the old
+                // check. Half the TTL provides renewal headroom; it does not
+                // extend validity or guarantee a slow provider will finish.
+                let approval_ready_for_renewal = existing.is_safe
+                    && now - existing.checked_at_epoch >= SECURITY_CACHE_TTL_SECONDS * 0.5;
+                if existing.is_fresh_at(now)
+                    && !approval_ready_for_renewal
                     && (existing.is_safe || !existing.is_transient_failure())
                 {
                     return existing.clone();
@@ -1034,6 +1045,56 @@ mod tests {
         assert!(!verdict.is_safe);
         assert!(verdict.is_transient_failure());
         assert!(verdict.is_fresh_at(now_epoch_seconds()));
+    }
+
+    #[test]
+    fn approval_renews_before_admission_expiry_and_failed_refresh_blocks_entry() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        drop(listener);
+        let mut shield = ContractSecurityShield::new(Some(url.clone()));
+        shield.rugcheck_url_template = url;
+        let mut approval = verdict_from_report(json!({
+            "score_normalised": 1, "lpLockedPct": 85.0, "risks": []
+        }));
+        approval.checked_at_epoch = now_epoch_seconds() - 10.0;
+        shield
+            .cache
+            .write()
+            .unwrap()
+            .insert("mint".into(), approval.clone());
+        assert_eq!(shield.verify_solana_token("mint"), approval);
+        approval.checked_at_epoch = now_epoch_seconds() - 31.0;
+        assert!(approval.is_fresh_at(now_epoch_seconds()));
+        shield
+            .cache
+            .write()
+            .unwrap()
+            .insert("mint".into(), approval);
+        let renewed = shield.verify_solana_token("mint");
+        assert!(
+            !renewed.is_safe,
+            "an unavailable renewal must not extend approval"
+        );
+        assert!(renewed.is_transient_failure());
+        assert!(renewed.is_fresh_at(now_epoch_seconds()));
+    }
+
+    #[test]
+    fn early_approval_refresh_does_not_shorten_hard_denial_cache() {
+        let mut shield = ContractSecurityShield::new(Some("http://127.0.0.1:0".into()));
+        shield.rugcheck_url_template = "http://127.0.0.1:0".into();
+        let mut denied = verdict_from_report(json!({
+            "score_normalised": 90, "lpLockedPct": 85.0, "risks": []
+        }));
+        denied.checked_at_epoch = now_epoch_seconds() - 45.0;
+        assert!(!denied.is_safe && !denied.is_transient_failure());
+        shield
+            .cache
+            .write()
+            .unwrap()
+            .insert("mint".into(), denied.clone());
+        assert_eq!(shield.verify_solana_token("mint"), denied);
     }
 
     #[test]
@@ -1412,6 +1473,10 @@ mod tests {
         assert_eq!(candidates.len(), 1);
         assert_eq!(candidates[0].token_address, "mint");
         assert_eq!(candidates[0].buys_5m, 15);
+        assert_eq!(
+            candidates[0].discovery_source,
+            crate::engine::DiscoverySource::DexScreener
+        );
     }
 
     fn raydium_metadata_fixture(pool_byte: u8, token_byte: u8) -> Value {
