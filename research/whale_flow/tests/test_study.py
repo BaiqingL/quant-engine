@@ -88,6 +88,21 @@ class WhaleStudyTests(unittest.TestCase):
         self.assertEqual(result["exit_recorded_cost_usd"], 0.64)
         self.assertEqual(result["net_pnl_usd"], -16.14)
 
+    def test_fixed_fee_components_keep_ledger_addition_order_at_cent_ties(self):
+        study = WhaleStudy()
+        study.observe_event(event(), 100, "rev1")
+        entry = starts(study.observe_snapshot(snapshot(101, liquidity=1000000, fee=2.5)))[0]
+        self.assertEqual(entry["entry"]["fee_usd"], 0.22)
+        # The exit variable cost evaluates to the float 1.815.
+        # Separate +0.18,+0.02 rounds to 2.01; grouped +0.20 rounds to 2.02.
+        result = outcomes(study.observe_snapshot(snapshot(
+            111, price=entry["entry"]["effective_price_usd"],
+            liquidity=1000000, fee=161.500399920016,
+        )))[0]["result"]
+        self.assertEqual(result["exit_recorded_cost_usd"], 2.01)
+        self.assertEqual(result["exit_proceeds_usd"], 97.99)
+        self.assertEqual(result["net_pnl_usd"], -2.23)
+
     def test_missing_endpoint_is_not_a_zero_return(self):
         study = WhaleStudy()
         study.observe_event(event(), 100, "rev1")

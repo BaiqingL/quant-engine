@@ -1000,6 +1000,32 @@ mod tests {
         assert_eq!(round2(pnl - 0.50), -16.14);
     }
 
+    #[test]
+    fn fixed_fee_addition_order_matches_cross_language_half_cent_fixture() {
+        // Adding 0.18 and then 0.02 matches execution arithmetic. Replacing
+        // those operations with a single 0.20 changes binary half-cent ties.
+        let input = CostAwareEntryInput {
+            pool_liquidity_usd: 1_000_000.0,
+            trade_fee_bps: 2.5,
+            proposed_notional_usd: 100.0,
+            ..planned_entry_input()
+        };
+        let plan = plan_cost_aware_entry(input).unwrap();
+        assert_eq!(plan.notional_usd, 100.0);
+        assert_eq!(plan.entry_fee_usd, 0.22);
+        let (proceeds, pnl, fees) = modeled_liquidation(
+            plan.notional_usd,
+            plan.effective_entry_px_usd,
+            plan.effective_entry_px_usd,
+            input.pool_liquidity_usd,
+            161.500399920016,
+            HFT_COPY_WAVE_SLIPPAGE_BPS,
+        );
+        assert_eq!(fees, 2.01);
+        assert_eq!(proceeds, 97.99);
+        assert_eq!(round2(pnl - plan.entry_fee_usd), -2.23);
+    }
+
     fn exit_input() -> HftExitInput {
         HftExitInput {
             entry_px: 1.0,

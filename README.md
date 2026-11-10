@@ -355,6 +355,11 @@ established by these sources.
 The exit label is now "Price-ratchet stop" because a positive gross trigger does
 not promise a net profit. Fee drag is undefined when gross P&L is nonpositive;
 the API returns null, the dashboard shows N/A, and metrics export NaN.
+JSON decoding enables `serde_json`'s `float_roundtrip` feature so saved diagnostic
+prices, timestamps and sensor values retain their exact floating-point value
+through reload. Regression fixtures use the observed values that previously
+shifted by one binary floating-point unit; cent-denominated trade cash flows
+were unaffected.
 
 `io_uring_flush_ns` measures publication of both the disk snapshot and mirror,
 including sync and rename; it may describe the fallback writer when io_uring is

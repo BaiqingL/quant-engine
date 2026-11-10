@@ -30,6 +30,10 @@ STUDY_VERSION = "whale-flow-v1"
 STATE_VERSION = 1
 WSOL_MINT = "So11111111111111111111111111111111111111112"
 USDC_MINT = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"
+# Preserve the Rust ledger's separate additions at floating-point cent ties.
+# The nominal fixed-cost policy remains $0.20 per leg.
+TIP_USD_EACH_LEG = 0.18
+NETWORK_FEE_USD_EACH_LEG = 0.02
 POLICY = {
     "horizons_seconds": [10, 30, 60],
     "notional_usd": 100.0,
@@ -445,7 +449,8 @@ class WhaleStudy:
             1.0 + 2.0 * notional / quote["liquidity_usd"]
             + POLICY["slippage_bps_each_leg"] / 10000.0
         )
-        fee = round2(notional * quote["trade_fee_bps"] / 10000.0 + POLICY["fixed_cost_usd_each_leg"])
+        fee = round2(notional * quote["trade_fee_bps"] / 10000.0
+                     + TIP_USD_EACH_LEG + NETWORK_FEE_USD_EACH_LEG)
         if not math.isfinite(effective) or effective <= 0.0 or not math.isfinite(fee):
             return None
         return {"notional_usd": notional, "effective_price_usd": effective, "fee_usd": fee}
@@ -505,7 +510,7 @@ class WhaleStudy:
         impact = 2.0 * gross / denominator
         costs = round2(gross * (quote["trade_fee_bps"] / 10000.0 + impact
                                + POLICY["slippage_bps_each_leg"] / 10000.0)
-                       + POLICY["fixed_cost_usd_each_leg"])
+                       + TIP_USD_EACH_LEG + NETWORK_FEE_USD_EACH_LEG)
         # Match the ledger's realized-PnL-first cent rounding exactly, including
         # binary floating-point ties; rounding proceeds first can differ by 1c.
         exit_pnl = round2(max(gross - costs, 0.0) - notional)
