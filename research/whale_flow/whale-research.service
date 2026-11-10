@@ -16,7 +16,7 @@ PrivateTmp=true
 ProtectSystem=strict
 ProtectHome=true
 ReadWritePaths=/opt/defi-copy-trader/data/whale-research
-MemoryMax=512M
+MemoryMax=2G
 CPUQuota=25%
 TasksMax=16
 

@@ -571,6 +571,13 @@ per week, above the CLI's unchanged 4 GiB default; the deployment host had about
 70 GB free. This budget includes both checkpoints and publication temporaries.
 Rates can change, so hitting the ceiling still stops collection explicitly;
 the collector never prunes extra observations merely to fit the byte budget.
+The service's 2 GiB memory ceiling covers the measured journal-ID index load:
+at a sustained 14 records/second, a seven-day index plus conservative pruning
+overhead was estimated at roughly 1.55–1.65 GiB. This is a workload estimate,
+not a bound for a larger candidate universe. Disk, memory and record rates need
+continued monitoring. Resource-only rollouts preserve `WHALE_RELEASE_REVISION`
+when all runtime files match, and record the unit revision separately in
+`WHALE_CONFIG_REVISION`, so changing a budget does not restart the experiment.
 
 These fixed-horizon outcomes are **not** a replay of stops, security exits,
 partial sales, runners, cash limits or cooldowns. The engine's 900-second setting
