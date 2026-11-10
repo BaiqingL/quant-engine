@@ -1,86 +1,110 @@
-# Kraken paper-study components
+# Kraken paper-study worker
 
-These components prepare the fixed BTC SMA200 hypothesis for a future Kraken
-BTC/USD paper study. No study is active, no new market data was collected for
-this implementation, and no new strategy return was calculated. The prior
-Kraken source probe remains failed. Its source, plans and evidence are unchanged.
+This package implements one fixed 90-calendar-day BTC/USD paper experiment:
+SMA200, buy-and-hold and cash, each under base and stress costs. Every model
+starts with $10,000. The assumptions remain 80 bps per fill plus 5/25 bps of
+adverse price movement, retained units between cash/long transitions, and no
+leverage. These are funded trade-price proxies, not verified account fees,
+lot-rounded orders or executable quote fills.
 
-`lifecycle.py` separates a planned observation cutoff from a later emergency
-deadline with a finite cleanup reserve. A late handshake cannot extend an
-explicit absolute monotonic cutoff. Returned messages are retained, including
-post-cutoff or uncertain records; these are ineligible or unknown rather than
-silently discarded. The receipt's `before` clock precedes `recv`; its `after`
-clock is an upper bound after encoding, hashing and retention, not a precise
-network-arrival or receive-return timestamp.
+**No dated study is active. No new market data or trading return was evaluated
+to build this worker.** The prior Kraken v2 source probe remains failed;
+its source, plans and evidence have not been altered. A separately registered
+prospective collection remains `unverified_external`, with
+`source_admission=false`. Passing engineering tests does not establish profit.
 
-Connection creation is injected. The optional public factory is lazy, pins
-`websockets==17.4`, disables proxies/redirects/retries and uses the supported
-context lifecycle. Failed context entry, TLS setup or exit triggers abort of
-known owned sockets. Close success requires explicit Close-frame evidence;
-returning from the library's `close()` is insufficient. The independent review
-fixed two resource-ownership gaps after context entry and before the WebSocket
-connection object existed. Tests establish the covered ownership paths, not
-atomic cleanup inside every possible interrupted Python/C allocation or live
-network reliability.
+## Flow
 
-Lifecycle receipts are memory-only (`durable=false`, `source_validated=false`).
-There is no CLI, scheduler, journal or automatic connection. Omitting the
-absolute cutoff selects an explicitly labeled relative component-test mode.
-The factory's `snapshot=true` trade subscription also differs from the proposed
-study's `snapshot=false`; a registered adapter must bind those choices before
-collection. No application receive or cleanup drain begins after the cutoff.
-If backpressure prevents a clean close, the result remains failed.
+`worker.py` connects the UTC scheduler, `http.py`, `lifecycle.py`, the native
+daily decider, `execution.py`, `storage.py` and `ledger.py`. The complete path
+is tested with synthetic messages, clocks and real temporary evidence files.
 
-`native_daily.py` accepts one supplied REST body per scheduled day. It requires
-the exact previous 200 UTC calendar days, excludes the final uncommitted array
-row, and checks required OHLC/VWAP/activity fields. Missing days are never filled
-from older rows or prior responses. First evidence is retained; conflicting
-revisions and invalid first observations cannot be repaired by preferred later
-values. The strict `200 * latest > sum` calculation is exact, including equality
-and small differences below ordinary ledger precision.
+- Each day has one REST job at 00:00:05 UTC: Time, AssetPairs, then native daily
+  OHLC, at most three requests. HTTP has fixed deadlines and byte limits,
+  preserves partial bodies, and rejects inconsistent Content-Length. No
+  redirects, retries, ambient proxies, credentials or account endpoints exist.
+- The signal requires exactly the prior 200 calendar days, excludes the final
+  uncommitted row, and uses exact `200 * latest > sum`; equality is cash.
+  Missing, inactive, invalid or revised required days reject the decision.
+  First source evidence survives restarts; missing decisions are never repaired.
+- Each execution connection starts at 00:58:45. It needs matching metadata,
+  acknowledgements, a CRC-valid book and a durable arm in [00:59,01:00).
+  In [01:00,01:01), the first eligible live trade consumes the candidate in
+  wire order before its price/size is inspected. No later replacement is allowed.
+  The final day adds a fixed 23:00 terminal window.
+- Raw inputs are fsynced before interpretation. Decisions, arms and references
+  have durable acknowledgement links that must finish before their respective
+  deadlines. Final report acknowledgements are linked by a job completion
+  record; historical reports require this proof of completion.
+- Every scheduled job is claimed once. Late, failed and interrupted jobs stay
+  consumed. A clock discontinuity poisons the process monitor. Restart loses
+  that day's clock qualification; it cannot create an extra Time request or
+  recover a missed execution window.
 
-The component's returned value is a candidate, not a live decision: supplied
-clocks remain unverified, `decision_committed=false`, and
-`contemporaneous_validation=false`. Its [component protocol](native_daily_protocol.json)
-was frozen before implementation output checks; earlier drafts remain archived.
-A future adapter must preserve raw inputs and acknowledge durable decisions
-before the registered deadline and execution reference.
+All exact schedules, clock conventions and local storage deadlines are in
+[worker_protocol.json](worker_protocol.json). A one-second job start allowance
+is fixed. Observation ends at C; emergency cleanup ends at E=C+5s. The separate
+A=E+2s allowance is exclusively for local archive/report persistence, including
+the completion link. It never extends observation, candidate selection or
+financial eligibility. Failed cleanup remains failed coverage.
 
-All **52 component tests** pass: 36 lifecycle and 16 native-daily tests. An
-independent Fraction-based oracle reconciled **23 fabricated scenarios, 43 calls
-and 120,200 fields**, plus bounds and detached-state checks. Initial independent
-comparison failures were confined to an assertion that incorrectly expected a
-revision to overwrite the first observation's error; the expectations and
-implementation stayed unchanged. The [validation summary](validation_summary.json)
-links the source pins, original failures, corrections and final reviews.
-The final interruption review also verifies that possible message loss remains
-flagged after non-alarm exceptions and subsequent cleanup failures.
+## Evidence and accounting
+
+The evidence directory has an exclusive writer lock, immutable raw files and a
+hash-chained journal. Limits are 4 GiB per study, 16 MiB raw and 8 MiB metadata
+per job. Failed writes poison the writer; truncated/orphaned evidence is never
+repaired. Opening, reporting and replaying validate the whole chain and all raw
+hashes. Ordinary writes check fixed identities, directory/journal stamps and the
+current blob, avoiding a growing scan of old blobs on every message. Unrelated
+historical content changes are detected on read or full validation; hashes do
+not protect against an adversary controlling the filesystem.
+
+The ledger separates missing source evidence from known cash. An unresolved
+required transition remains unresolved; later prices cannot repair it. Held
+positions with missing/revised daily marks remain unknown, and adjacent returns
+never bridge those gaps. There are 89 ordinary daily marks, initial capital and
+the fixed terminal modeled liquidation. A late first mark is labeled late;
+activity-only revisions invalidate it even when the close is unchanged.
+
+A valid trade price with a stale or missing book-age audit can support the
+price-proxy calculation while failing source coverage. Displayed quantities,
+book checksums and public metadata never guarantee actual fills. All six
+portfolios are dependent controls, not six independent replications. One
+profitable holding would be one paper episode, not proof of repeatable profit.
+See [evidence_requirements.json](evidence_requirements.json).
+
+## Validation and operation
+
+Run the offline tests with Python 3.13 and the pinned WebSocket dependency:
 
 ```sh
 /tmp/defi-kraken-probe-py313-20261110/bin/python -m unittest discover \
   -s research/kraken_paper/tests -v
 ```
 
-The [paper-study draft](paper_study_draft.json) is unregistered and inactive. It
-proposes one fixed daily REST chain, bounded execution windows, six dependent
-control/cost portfolios and 90 calendar days. Its Kraken-specific trade rule
-excludes timestamp-confirmed pre-window backlog before consuming the first live
-candidate in wire order. Price and size never determine selection. This new
-convention does not alter the earlier Binance protocol or its results.
+The independent ledger comparison matched 1,080 fields across 12 fabricated
+scenarios and 72 models against Fraction calculations frozen before implementation
+outputs. Component tests also cover malformed messages, CRC/order failures,
+partial HTTP bodies, storage interruptions, clock faults, restart behavior,
+late persistence and the full synthetic worker path. Synthetic storage timings
+improved from 1.19s to 0.09s for the same 800 blob/event pairs after removing
+quadratic historical-inventory scans; this is not a live throughput guarantee.
 
-The [evidence review](evidence_requirements.json) explains the limits: all cash
-is zero profit; one profitable holding is one paper episode; six portfolios are
-not six independent replications. A positive result under both proposed costs
-would pass only the declared limited screen. No annualized short-sample Sharpe,
-new trade-count threshold or extension until profitable is added.
+`cli.py` provides offline registration and reporting and an explicit public-data
+run command. Registration freezes future dates, source/test/protocol hashes and
+runtime versions. Registering or reporting never connects to a service; running
+requires `--collect-public-data`. No actual dated registration was produced as
+part of implementation. Use `python -m research.kraken_paper.cli --help` for
+arguments. Changing frozen source files invalidates the registration.
 
-The remaining work is the scheduled collector, immutable raw/event journal,
-durable decision acknowledgments, clock qualification, registered study dates,
-execution observation adapter and independent funded accounting. Source
-admission, applicable account fees, accepted lot rounding and actual fills are
-unverified. Further generic features do not substitute for the forward evidence
-needed to evaluate the trading hypothesis.
+The original [component validation](validation_summary.json) preserves the
+pre-integration lifecycle/native review. The separate worker validation receipt
+records the integration tests, independent reviews and preserved failures. The
+[original draft](paper_study_draft.json) remains unchanged as development history;
+worker protocol clarifications govern the new adapter, including separate book
+coverage and price validity, archive deadlines and report completion evidence.
 
 Primary source semantics: [REST OHLC](https://docs.kraken.com/api-reference/market-data/get-ohlc-data),
 [WebSocket trades](https://docs.kraken.com/exchange/api-reference/spot-websocket-v2/trade),
-[current public fees](https://support.kraken.com/articles/cross-platform-fee-tier-changes).
+[book checksums](https://docs.kraken.com/exchange/guides/websockets/book-checksum-v2),
+[public fee assumption](https://support.kraken.com/articles/cross-platform-fee-tier-changes).

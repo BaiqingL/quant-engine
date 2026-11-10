@@ -1,0 +1,7 @@
+{
+  "clarification": "Top-level coverage includes all89 daily price identities as well as90 decisions and91 reference windows. Full coverage requires valid nonrevised first price evidence for every ordinary daily slot. Missing, invalid or revised marks fail source coverage even when known flat cash still permits a financial value. Late valid evidence remains usable for historical valuation; late counts are separately explicit. No financial rules change.",
+  "counts": "Daily source coverage pending until boundary+60s, then valid/invalid/revised/missing. The valuation grid matures at the source boundary and separately labels awaiting receipt. Late means first recorded_at_ns >= boundary+60s; no later duplicate refreshes first receipt.",
+  "parent_contract_sha256": "f19a452c5c88b4a632cc201d23b97675845e4aca1ea44af63530c76719ba3b5d",
+  "schema": "kraken-paper-ledger-coverage-clarification-v1",
+  "timing": "Approved by root and frozen before first ledger/test output evaluation. Parent contract remains retained unchanged."
+}

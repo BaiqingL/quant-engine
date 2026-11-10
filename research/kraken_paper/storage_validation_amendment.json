@@ -1,0 +1,30 @@
+{
+  "created_at": "2026-11-10T16:30:34.707684+00:00",
+  "detection_timing": "Unrelated historical in-place content changes are detected when that blob is read or during full validation, not by each unrelated append. Directory-entry replacement between operations changes directory stamps and rejects the next operation. Concurrent malicious filesystem-owner changes inside an owned directory mutation window are not independently attested; hashes and cooperative writer locks are not protection against an adversarial owner.",
+  "new_ordinary_write_checks": [
+    "Fixed directory and journal path identities plus journal and blobs-directory stamps",
+    "Current newly created blob identity/stamp before and after its reference append",
+    "No full historical inventory or dictionary copy on each ordinary write"
+  ],
+  "no_market_bodies": true,
+  "no_network": true,
+  "prior_measurement_sha256": "9bd63e2f96dd08dfd18a6ebd8c34ec0d790b09d29f7ddf2da623371872f64ef0",
+  "schema": "kraken-storage-incremental-validation-amendment-v1",
+  "source_before_sha256": "040e9c2f33a3bde3f0a1b574d56c05110d76001066a030567c08c9abb4ea366c",
+  "status": "root-approved implementation adjustment before new tests or benchmark",
+  "tests_before_sha256": "0f68002e4d87b84f7dc36874df8fc6b97e1ef5f33b20c6c8ca1ce24c5bb2359e",
+  "unchanged": [
+    "Schema/bindings/job-claim nonresumption",
+    "4GiB study,8MiB metadata/job,16MiB raw/job limits",
+    "fsync before acknowledgments; failed writes poison; no repair",
+    "Full chain and all committed raw file hashes on open/snapshot/replay",
+    "Each read_blob validates registered reference, file identity and hash"
+  ],
+  "verification_plan": [
+    "Existing filesystem durability/corruption tests",
+    "New historical in-place mutation detected on read/full validation",
+    "Directory-entry replacement still fails next append",
+    "Ordinary operations perform no historical inventory sweeps",
+    "Repeat the same synthetic100/400/800 blob+event benchmark"
+  ]
+}

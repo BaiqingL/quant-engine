@@ -191,7 +191,8 @@ def _audit_records(result):
 
 
 def collect(connection_factory, *, limits=Limits(), clock=system_clock,
-            guard=absolute_deadline, observation_cutoff_ns=None):
+            guard=absolute_deadline, observation_cutoff_ns=None,
+            subscriptions=SUBSCRIPTIONS, on_tick=None, on_record=None):
     """Enter exactly one injected context and collect a bounded raw receipt.
 
     A factory must be lazy and expose its acquired connection as owned_connection,
@@ -212,6 +213,10 @@ def collect(connection_factory, *, limits=Limits(), clock=system_clock,
     """
     if not isinstance(limits, Limits):
         raise LifecycleError("invalid_limits")
+    if (not isinstance(subscriptions, tuple) or len(subscriptions) != 3
+            or any(not isinstance(value, str) or len(value) > 4096 for value in subscriptions)
+            or any(value is not None and not callable(value) for value in (on_tick, on_record))):
+        raise LifecycleError("invalid_stream_adapter")
     result = {"status": "failed", "failures": [], "records": [], "sent": [],
               "phase": "setup", "close": None, "possible_unrecorded_message": False,
               "durable": False,
@@ -263,7 +268,7 @@ def collect(connection_factory, *, limits=Limits(), clock=system_clock,
         with guard(emergency):
             try:
                 result["phase"] = "subscriptions"
-                for text in SUBSCRIPTIONS:
+                for text in subscriptions:
                     sent = {"before": stamp(), "after": None, "text": text}
                     if sent["before"]["monotonic_ns"] >= cutoff:
                         raise LifecycleError("subscriptions_exhausted_observation")
@@ -278,6 +283,13 @@ def collect(connection_factory, *, limits=Limits(), clock=system_clock,
                     remaining = cutoff - before["monotonic_ns"]
                     if remaining <= 0:
                         break
+                    if on_tick is not None:
+                        result["phase"] = "stream_callback"
+                        on_tick(dict(before))
+                        before = stamp()
+                        remaining = cutoff - before["monotonic_ns"]
+                        if remaining <= 0:
+                            break
                     if len(records) >= limits.max_messages:
                         raise LifecycleError("message_count_limit")
                     if records and records[-1]["offset"] + records[-1]["bytes"] >= limits.max_payload_bytes:
@@ -294,6 +306,9 @@ def collect(connection_factory, *, limits=Limits(), clock=system_clock,
                     record["after"] = stamp()
                     record["eligible"] = record["after"]["monotonic_ns"] < cutoff
                     record["complete"] = True
+                    result["phase"] = "stream_callback"
+                    if on_record is not None:
+                        on_record(dict(record))
                     result["phase"] = "observing"
                     if record["truncated"]:
                         raise LifecycleError("message_or_payload_byte_limit")

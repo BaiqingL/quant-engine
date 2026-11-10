@@ -112,6 +112,39 @@ class LifecycleTests(unittest.TestCase):
     def failures(self, result):
         return [item["message"] for item in result["failures"]]
 
+    def test_stream_callback_precedes_next_receive_and_changes_subscriptions(self):
+        from research.kraken_paper.execution import SUBSCRIPTIONS
+        ws = Connection(self.clock, [(self.clock.now + 1, "first"), (self.clock.now + 2, "second")])
+        callbacks = []
+        def retained(record):
+            callbacks.append((record["raw"], len(ws.recv_calls), record["complete"]))
+            self.clock.advance(5)
+        result = l.collect(lambda _limits: ws, limits=self.limits, clock=self.clock,
+                           guard=self.clock.guard, subscriptions=SUBSCRIPTIONS, on_record=retained)
+        self.assertEqual(callbacks, [(b"first", 1, True), (b"second", 2, True)])
+        self.assertEqual(ws.sent, list(SUBSCRIPTIONS))
+        self.assertEqual(result["status"], "lifecycle_complete_pending_source_validation")
+
+    def test_tick_persistence_exhausts_window_without_post_cutoff_receive(self):
+        ws = Connection(self.clock)
+        def tick(_clock):
+            self.clock.advance(1000)
+        result = l.collect(lambda _limits: ws, limits=self.limits, clock=self.clock,
+                           guard=self.clock.guard, on_tick=tick)
+        self.assertFalse(ws.recv_calls)
+        self.assertEqual(result["status"], "lifecycle_complete_pending_source_validation")
+
+    def test_record_callback_failure_retains_raw_and_stops_receiving(self):
+        ws = Connection(self.clock, [(self.clock.now + 1, "first"), (self.clock.now + 2, "second")])
+        def fail(_record):
+            raise OSError("synthetic storage failure")
+        result = l.collect(lambda _limits: ws, limits=self.limits, clock=self.clock,
+                           guard=self.clock.guard, on_record=fail)
+        self.assertEqual([r["raw"] for r in result["records"]], [b"first"])
+        self.assertEqual(len(ws.recv_calls), 1)
+        self.assertEqual(result["status"], "failed")
+        self.assertFalse(result["possible_unrecorded_message"])
+
     def test_silent_window_stops_before_emergency_and_closes_once(self):
         result, ws = self.run_collect()
         self.assertEqual(result["status"], "lifecycle_complete_pending_source_validation")

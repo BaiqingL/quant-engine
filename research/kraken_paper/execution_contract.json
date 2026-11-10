@@ -1,0 +1,54 @@
+{
+  "api": "ExecutionObserver(*, window_start_ns, expected_instrument, decision_ack, event_sink, source_mode); consume(raw_record); tick(clock); finish(clock, *, lifecycle_complete); snapshot().",
+  "arming": "Explicit tick only, inside arm interval after all3 exact successful unique subscription acks, same-session matching BTC/USD instrument snapshot and CRC-valid book snapshot/currentstate. A pending tick cannot autoarm later when metadata arrives. Arm requires current book receipt no olderthan1second; missing snapshot source timestamp remains explicitlyunknown and cannot validate source-age audit.",
+  "book": "Reuse frozen kraken_source.validate.Book (apply allupdates,zeroquantitydelete,top10truncate,CRC). Before applying each incoming state, mark latest book invalid; failure never falls back. Snapshot/update identity required; timestamp required on updates, optional on snapshot but unknownsourceage. Future or decreasing known book source clock rejects. Candidate freezes latest already processed book by sequence.",
+  "book_audit": "Fields valid,reasons,bid/ask price/quantity,source_time_ns,receipt_time_ns,source_age_ns,receipt_age_ns,raw_sequence,raw_sha256. Both ages must be0..1000000000ns; missing source clock invalidates audit. CRC and metadata required. Price reference validity stays separate from book execution-feasibility; quantity sufficiency is downstream against all six actual model quantities. No fill guarantee.",
+  "bounds": {
+    "message_bytes": 2097152,
+    "records": 20000,
+    "total_raw_bytes": 16777216,
+    "trade_rows": 50000,
+    "trade_rows_per_message": 1000
+  },
+  "bounds_reason": "Fixed finite component memory/evidence bounds. A batch above1000rows is a preserved raw sourcefailure, never a partial favorable selection. Root journal limits additionally apply.",
+  "clock": "clock={wall_ns,monotonic_ns}, nonnegative exact integers, both nondecreasing across accepted outer calls and durable acknowledgements. Source RFC3339 Z with0..9fractionaldigits parsed by integer calendar delta; no float timestamp. after is an application dequeue/encoding/hash/retention upper bound, not physical arrival.",
+  "created_at_utc": "2026-11-10T16:13:39.625430+00:00",
+  "decision_ack": "Durable acknowledgement of the daily attempt/decision plus its acknowledgement link; may describe a rejected daily candidate with targetnull. No SMA target is read by execution adapter. Require durable=true,event_sha256,sequence,persisted_at and linked_ack carrying the same durable ack shape. Both precede arming. Root owns validity and binding of the daily attempt.",
+  "durability": "Arm/reference event is appended, its returned acknowledgement is embedded in a second execution_acknowledgement event, then its durable ack is checked. Arm plus link must finish strictly before window_start; reference plus link strictly before window_end. Consume candidate before any persistence attempt. Late persistence is invalid and irreversible. No actual acknowledgement timing is inferred from a supplied event field.",
+  "event_common": "schema,kind,contract_sha256,source_mode,venue=kraken_spot,symbol=BTC/USD,execution_venue=international,window_start_ns,window_end_ns. Event content detached; no floats/Decimal objects in event JSON. Full raw blob is authoritative if decoded decimal strings normalize a representation.",
+  "events": [
+    "execution_arm",
+    "execution_reference",
+    "execution_acknowledgement",
+    "trade_batch_index",
+    "trade_row",
+    "execution_failure",
+    "execution_finish"
+  ],
+  "expected_instrument": "Require normalized REST constraints qty_min,cost_min,price_increment,qty_increment,qty_precision,price_precision. Match exact Decimal values and integer precision to BTC/USD instrument snapshot/update, baseBTC/quoteUSD/statusonline. No account fee or lot-fill model.",
+  "finish": "Exactly once; complete requires lifecycle_complete=true, clock>=window_end, durablearm and acknowledgedvalidcandidate, and no sourceerrors. Missing/noarm references explicit, never zero. Snapshot returns detached states, provenance and counts; no financial calculations.",
+  "later_faults": "Any source/schema/CRC/order/sink fault stops future consumption and fails coverage. A previously durably validated candidate remains valid; a later fault only changes coverage_valid=false. Ambiguous/failed/late selected candidate remainsinvalid; no fallback. finish may record final coverage after a halt.",
+  "market": "Kraken spot BTC/USD, international execution venue. Export fixed SUBSCRIPTIONS: instrument snapshot=true/execution_venue=international, book depth10 snapshot=true, trade snapshot=false, reqIDs1/2/3. Omitted instrument ack execution_venue is accepted because it is not in the documented ack schema; any echoed conflict rejects.",
+  "mode": [
+    "synthetic",
+    "unverified_external"
+  ],
+  "primary_docs": [
+    "https://docs.kraken.com/exchange/api-reference/spot-websocket-v2/instrument",
+    "https://docs.kraken.com/exchange/api-reference/spot-websocket-v2/trade",
+    "https://docs.kraken.com/exchange/api-reference/spot-websocket-v2/book",
+    "https://docs.kraken.com/exchange/guides/websockets/book-checksum-v2"
+  ],
+  "raw_record": "Lifecycle record: sequence strictly increasing positive integer (not necessarily+1 because timeout loops consume attempts), raw bytes, sha256, bytes, before/after clocks, complete=true,truncated=false,message_type=text; raw_ack={durable:true,sha256,bytes,sequence,persisted_at,...} from store_blob after fsync. Hash/bytes must match. Raw acknowledgement sequence must follow prior emitted events. No claimed collector attestation from supplied clocks.",
+  "reference_output": "candidate={consumed:true,status:valid_reference|invalid_reference,valid,errors,raw_sequence,raw_sha256,row_index,source_time_ns,observed_at_ns,price,qty,trade_id,book_audit,ack,linked_ack}. No candidate before persistence acknowledgement. If sinkfails retainconsumedstate withvalid=false, no acknowledged reference. report.coverage_valid separate; root maps ledger_fact.",
+  "reuse_sha256": {
+    "research/kraken_source/validate.py": "e18c7d0d3f63bbef88ec7dcf2d04b00e5e7bfa89a3ac6fd1d29a48bf29f2e3c6"
+  },
+  "schema": "kraken-paper-execution-observer-contract-v1",
+  "sink": "event_sink(event) synchronously returns {durable:true,event_sha256,sequence,persisted_at:{wall_ns,monotonic_ns},...}. Hash is SHA256 UTF8 JSON sort_keys=True,separators=(comma,colon),ensure_ascii=False,allow_nan=False. Ack sequence strictly increases and clocks do not precede triggering observation/priorack. A sink error permanently fails observer; no replay/replacement.",
+  "status": "Frozen offline implementation contract; no actual market body, source admission, study activation, order or funded result.",
+  "trade_selection": "Retain raw parent hash/sequence and each decoded row index/hash in a trade_batch_index event before wire-order expansion. Only LIVE update rows are eligible; unexpected trade snapshot is retained and sourcefailure because snapshotfalse is frozen. For rows whose receipt upperbound is in window, valid source timestamp<windowstart is backlog and cannot consume. The first timestamp>=windowstart OR missing/malformed timestamp consumes before price/qty/ID checks. Timestamp>=windowend or future versus receipt consumes invalid. No sorting, pricefiltering or replacement. Prewindow receipts never select.",
+  "trade_validation": "For candidate require BTC/USD, sidebuy|sell, ord_typelimit|market, positive finite bounded Decimal price/qty and positive exact integer tradeID, source inwindow and<=receipt, timelydurablearm and reference+link. Track LIVE valid IDs/timestamps in wireorder; duplicate/conflicting ID or decrease is an integrity anomaly, no strict+1 requirement. Backlog identity/order flags do not change its ineligible selection status. Other malformed source fields failcoverage.",
+  "validation": "Synthetic only; exact ns inclfarcalendar values, prewindow backlog/firstbad/late/outoforder/duplicate, arming afteracks only, CRC/latestinvalid nofallback, snapshot separation, durability failure/lateacks/linkage, clocks/bounds, laterfault preservingcandidate, detachedreports.",
+  "window": "Start is an exact UTC01:00 or23:00 integer-nanosecond boundary; end=start+60seconds; arm interval=[start-60seconds,start). The caller binds correct study day/job. Raw receipt window is [start-75seconds,end); preserve postcutoff records as ineligible."
+}

@@ -1,0 +1,143 @@
+{
+  "actual_market_requests": 0,
+  "actual_strategy_results_evaluated": false,
+  "dated_study_registered": false,
+  "fixed_findings": [
+    "Malformed nested source messages halt execution observation and invalidate coverage.",
+    "HTTP short/invalid/duplicate length and close failures preserve failed raw receipts.",
+    "REST spacing cannot start a request after cutoff; request guards cannot borrow the local archive reserve.",
+    "Critical decision/arm/reference acknowledgement links precede financial deadlines; final reports require their post-fsync completion link.",
+    "Clock faults are sticky; prior-process clock qualification cannot be reused.",
+    "Interrupted daily reports cannot hide still-unreported marks after restart; decisions are never backfilled.",
+    "All final storage/completion writes share fixed job deadlines; archive salvage never extends source eligibility.",
+    "Incremental storage checks remove quadratic historical scans; complete raw validation remains on open/read/report.",
+    "Registration pins executed parent initializers, optional new source-package initializer and required external test fixture."
+  ],
+  "goal_completed": false,
+  "independent_ledger": {
+    "cases": 12,
+    "discrepancies": 0,
+    "expectations": {
+      "path": "/home/seed/.codex/visualizations/2026/11/08/01a1bc70-6841-7ad3-8e86-a336e606f882/kraken_ledger_root_fraction_expectations_20261110.json",
+      "sha256": "581bb278777c1932f4145c15f477d0b0742a6fbe5ae114780c32df568061071e"
+    },
+    "field_checks": 1080,
+    "models": 72,
+    "receipt": {
+      "path": "/home/seed/.codex/visualizations/2026/11/08/01a1bc70-6841-7ad3-8e86-a336e606f882/kraken_ledger_independent_comparison_receipt_20261110.json",
+      "sha256": "10bd1342fe0eb21d083c92775fa6ac8709664b2109947ac1e27222529c26d619"
+    }
+  },
+  "independent_reviews": {
+    "cli": {
+      "path": "/home/seed/.codex/visualizations/2026/11/08/01a1bc70-6841-7ad3-8e86-a336e606f882/kraken_cli_independent_review_20261110.json",
+      "sha256": "a88943e67bdbba16f3223ad6ab56929c4f12a6aace70b7b8f4ccecd52aaabfd5"
+    },
+    "execution": {
+      "path": "/home/seed/.codex/visualizations/2026/11/08/01a1bc70-6841-7ad3-8e86-a336e606f882/kraken_execution_independent_source_shape_review_20261110.json",
+      "sha256": "f7dc7be80efbc7ff3f44d40281b795339749c6ae91f793ef0f5c2d284fedb7da"
+    },
+    "storage_initial": {
+      "path": "/home/seed/.codex/visualizations/2026/11/08/01a1bc70-6841-7ad3-8e86-a336e606f882/kraken_storage_independent_review_20261110.json",
+      "sha256": "d9f71aec8385d252618ed944acc457f9079c4e5e84c27e929eb916a5a90e3b58"
+    },
+    "storage_performance_after": {
+      "path": "/home/seed/.codex/visualizations/2026/11/08/01a1bc70-6841-7ad3-8e86-a336e606f882/kraken_storage_synthetic_performance_after_20261110.json",
+      "sha256": "66a0066e87c82c05d6b93607d096dbf4d52c2f9ca6f67457a94830a7df7446b2"
+    },
+    "storage_performance_before": {
+      "path": "/home/seed/.codex/visualizations/2026/11/08/01a1bc70-6841-7ad3-8e86-a336e606f882/kraken_storage_synthetic_performance_review_20261110.json",
+      "sha256": "9bd63e2f96dd08dfd18a6ebd8c34ec0d790b09d29f7ddf2da623371872f64ef0"
+    },
+    "worker_financial_causality": {
+      "path": "/home/seed/.codex/visualizations/2026/11/08/01a1bc70-6841-7ad3-8e86-a336e606f882/kraken_worker_independent_financial_causality_review_20261110.json",
+      "sha256": "bd69fc84420863b749afdddd735fd13c61e331a1cc6a4779e02b39e35a9d7648"
+    },
+    "worker_transport_and_storage_final": {
+      "path": "/home/seed/.codex/visualizations/2026/11/08/01a1bc70-6841-7ad3-8e86-a336e606f882/kraken_worker_transport_independent_review_receipt_20261110.json",
+      "sha256": "76824750e9c2bafb9df11aa3dadf01a6be0826c6012dcedf3dab8db453160f59"
+    }
+  },
+  "limits": [
+    "No prospective dated registration or worker has been activated.",
+    "All economic outputs checked this turn use fabricated prices; no new market return was evaluated.",
+    "The earlier interrupted Kraken v2 capture remains failed and unchanged.",
+    "Price-proxy accounting and book audits do not establish executable fills, lot rounding, account eligibility or actual fees.",
+    "Storage hashes/local clock acknowledgements are not third-party provenance attestations or protection from an adversarial filesystem owner.",
+    "Source quality, timing reliability and net prospective returns remain to be observed; no profitability or repeatability claim is established."
+  ],
+  "next_work": "Freeze a separate future study date and scope before observation; run the reviewed public-data-only worker with immutable registration and retain failed/missing jobs. Evaluate fixed SMA200/control/cost outcomes as evidence matures; do not resume generic infrastructure expansion or tune from observed returns.",
+  "preserved_failures": [
+    {
+      "path": "/home/seed/.codex/visualizations/2026/11/08/01a1bc70-6841-7ad3-8e86-a336e606f882/kraken_http_independent_review_blocked_20261110.json",
+      "sha256": "ae4ad180a6e9cc49e36c718e5cde07304b051c5aaac58dd476706f36db0706c0"
+    },
+    {
+      "path": "/home/seed/.codex/visualizations/2026/11/08/01a1bc70-6841-7ad3-8e86-a336e606f882/kraken_worker_report_causality_review_20261110.json",
+      "sha256": "fa82dac497f04e8ce3a224db56d370153be82cdc349337a1bfaf177cae5cd18c"
+    },
+    {
+      "path": "/home/seed/.codex/visualizations/2026/11/08/01a1bc70-6841-7ad3-8e86-a336e606f882/kraken_worker_clock_continuity_initial_failure_20261110.json",
+      "sha256": "f5c9b104052a1bea5a75121ee6535a70f7f317834406dc3c218e9ade5d06b2ad"
+    },
+    {
+      "path": "/home/seed/.codex/visualizations/2026/11/08/01a1bc70-6841-7ad3-8e86-a336e606f882/kraken_worker_restart_mark_initial_failure_20261110.json",
+      "sha256": "0b5d570f1b17d100ea9cc93f54c36fdd545e0a16a63d18244b90ecb36c1c9f94"
+    }
+  ],
+  "production_changed": false,
+  "reviewed_at_utc": "2026-11-10T16:44:30.991887+00:00",
+  "schema": "kraken-paper-worker-integration-validation-v1",
+  "scope": "Scheduled public-data research worker, durable evidence, execution observation and six funded proxy ledgers; synthetic validation only.",
+  "source_admission": false,
+  "source_sha256": {
+    "research/__init__.py": "1eeba0955c03c29c9fe321883e15a9bdc857c15a4a2e4d4512a27e620d9ad981",
+    "research/btc_paper/__init__.py": "89b3871e6290b505afc331f95a3b13e751d37770c0d989705433bd13d9e28dee",
+    "research/btc_paper/journal.py": "07a5d137114593b33947f76f1b5d370d9a3871a61f06d4a15e7c6e0936813ded",
+    "research/kraken_paper/cli.py": "46063934be54aec1ec8db3005cc4b70e730463c3cec2bb374898a0af190e487c",
+    "research/kraken_paper/evidence_requirements.json": "4b40417340ab177b09baf7b19f3df2306b080fd32e49db38386e709de5514d3f",
+    "research/kraken_paper/execution.py": "fa899da93bd5d521c249283d987e0e83c61f7f9863519f360a5a7b78b122015c",
+    "research/kraken_paper/execution_contract.json": "5564f0d31c55b836dcdb52ae798a56f1507d31c1a10460ab32b0d2cc2128ce86",
+    "research/kraken_paper/http.py": "c68f8777eec0341bec40e1c919c23fd5bfad406fb05d14435924114bdf201226",
+    "research/kraken_paper/ledger.py": "26e3b479a4bfe010c5133654e90497c89f228d2e160eb9b32aa7e8fd8efd2d92",
+    "research/kraken_paper/ledger_coverage_clarification.json": "6fef88f48194bbe6363da69d85f19660baa873357b63a156d56f8d1affd32270",
+    "research/kraken_paper/ledger_protocol.json": "f19a452c5c88b4a632cc201d23b97675845e4aca1ea44af63530c76719ba3b5d",
+    "research/kraken_paper/lifecycle.py": "27f3f760ce5ba5e72e5ffdc0fb4db57e8623efd57131235c9647bbf9abe84dd7",
+    "research/kraken_paper/native_daily.py": "d456104919f58bc221cfa2b910cfd64f1d42ff26c3c938fc8804346a29c1c77f",
+    "research/kraken_paper/native_daily_protocol.json": "dc13c2ca63cecb90cb0810b7539e05de38644c67d10798e5ba14ee6d666c7274",
+    "research/kraken_paper/paper_study_draft.json": "fcee73703be4797a5dd33cde5694304bf2df5c93c512920f8ba186d51b8b106b",
+    "research/kraken_paper/storage.py": "35b481ae1c18e93abe74367f442a82cf6785fa6d5ee9f0b1ae2bd77b2823c5ea",
+    "research/kraken_paper/storage_validation_amendment.json": "a540cf14c9088a6eaafe6ecd50bb1c23c169e376e564d72086b4cdb1f4ca2ac8",
+    "research/kraken_paper/tests/test_cli.py": "41ccf2e445398fa5475858d250afb9c10f0358dc229d5c7a8af883f67b8a018a",
+    "research/kraken_paper/tests/test_execution.py": "dda2c620310a5a0085f26a651c1dd058e740fa8fb7e4aebbff4bfbd79498c44a",
+    "research/kraken_paper/tests/test_http.py": "87a98c3e142b70da32910222d84344554be38b5135e39d1340d6c0153c63ecc2",
+    "research/kraken_paper/tests/test_ledger.py": "4cc90178f50015c05d6f3c7f270abd2cd90b0ea9e094a4ab0cb51f5b52fa6c43",
+    "research/kraken_paper/tests/test_lifecycle.py": "1c9fffdf0013e97ff2c711153969e21884e2ba62f6c1d7240dd37284632ac3f3",
+    "research/kraken_paper/tests/test_native_daily.py": "b12068e1d487fc16afdc7a421394319b1f5f60c85a5394161365028cde00a563",
+    "research/kraken_paper/tests/test_storage.py": "3c9843937e2feea33064158eaf904cc1d2e6e71d348e9cbb3f3e51d3b2b8017e",
+    "research/kraken_paper/tests/test_worker.py": "c4fa6647fa9bc57e3036b7444f236c67afdda98728f300ffd30e47f82c9d445f",
+    "research/kraken_paper/validation_summary.json": "afd73761aa1b06078670708cd7f6e332219c05b41d2b7c3df877864e39a74152",
+    "research/kraken_paper/worker.py": "26674529ddf5d091bf03a82f86d8dc4d663a2cde813fe5d2c6f339340a62342e",
+    "research/kraken_paper/worker_protocol.json": "c8b2482779cee1442c81b93c59da6e3077b39a747cfaae9c9e8372798bd9fd25",
+    "research/kraken_source/capture.py": "8dea362d4cd140a71b9ff6bdb811edb45d60221fbdd6d54d1590c1ee054e5749",
+    "research/kraken_source/tests/fixtures/kraken_book_crc_reference.json": "f0ee123754ef7aad618c67f60ab37ab6da7d8dc83ab8ae64f377e30b573ff21e",
+    "research/kraken_source/validate.py": "e18c7d0d3f63bbef88ec7dcf2d04b00e5e7bfa89a3ac6fd1d29a48bf29f2e3c6"
+  },
+  "study_active": false,
+  "tests": {
+    "cli": 16,
+    "execution": 27,
+    "http": 7,
+    "ledger": 20,
+    "lifecycle": 39,
+    "log": {
+      "path": "/home/seed/.codex/visualizations/2026/11/08/01a1bc70-6841-7ad3-8e86-a336e606f882/kraken-worker-integration-final-tests-20261110.txt",
+      "sha256": "4837a1601cab4e562606394a9bd7f5757790de98189cb61cedf6040c72d22d8a"
+    },
+    "native_daily": 16,
+    "passed": true,
+    "storage": 31,
+    "total": 165,
+    "worker": 9
+  }
+}

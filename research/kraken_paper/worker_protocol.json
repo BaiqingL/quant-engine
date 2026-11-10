@@ -1,0 +1,50 @@
+{
+  "schema": "kraken-paper-worker-protocol-v1",
+  "status": "Implementation convention; no dated study or source admission",
+  "duration_days": 90,
+  "schedule": {
+    "daily_rest_offset_seconds": 5,
+    "daily_window_offset_seconds": 3600,
+    "terminal_window_offset_seconds_from_final_midnight": 82800,
+    "connect_lead_seconds": 75,
+    "window_seconds": 60,
+    "job_start_grace_ns": 1000000000,
+    "one_attempt": "Each job is durably claimed once before I/O; interrupted, late and failed jobs are never retried or backfilled. Restart may attempt only distinct future jobs."
+  },
+  "clock": {
+    "wall_monotonic_step_tolerance_ns": 250000000,
+    "time_rest_max_round_trip_ns": 1000000000,
+    "time_qualification": "The integer server-second bin must overlap the local request interval. This is coarse compatibility, not precise synchronization. Same-process anchor continuity from the daily REST qualification through execution is required. A restart after that day's REST prevents that day's execution rather than adding a clock request."
+  },
+  "rest": {
+    "requests_per_day_max": 3,
+    "order": [
+      "Time",
+      "AssetPairs?pair=XBTUSD",
+      "OHLC?pair=XBTUSD&interval=1440&since=day_start_seconds-201*86400"
+    ],
+    "base": "https://api.kraken.com/0/public/",
+    "timeout_seconds": 10,
+    "spacing_seconds": 1,
+    "success_bytes": 524288,
+    "error_bytes": 65536,
+    "decision_deadline_seconds_after_midnight": 60,
+    "transport": "GET only; no ambient proxy, redirects, retries, authentication, cookies or orders. Preserve bounded partial bodies and failures.",
+    "absolute_request_cutoff": "Each request guard is capped at the fixed daily decision cutoff d+60s, leaving d+60..65s for local archive only. A late-starting request cannot borrow the archive reserve."
+  },
+  "durability": "Raw bodies and frames are fsynced before interpretation. Decision, arm and reference events each have a second durable acknowledgement link. Critical links must complete strictly before their deadline. Later durable reports preserve these earlier acknowledgements; missing reports after interruption remain unknown. First native-row evidence and all revisions persist across restarts. Each final report has its actual post-fsync acknowledgement linked by job_finished; historical report extraction requires that completion link and its receipt bound. Detected clock faults poison the process clock monitor; continuity cannot silently recover.",
+  "accounting": "Frozen six-model ledger; normalized facts are extracted only from durable final worker reports. No outcome-based price selection, SMA/cost/date tuning, lot-fill claims or automatic source admission.",
+  "source_mode": "synthetic or unverified_external",
+  "registration": "A future UTC midnight, exact runtime and transitive source/test/protocol hashes must be registered before collection. The run command requires --collect-public-data. Evidence stays unverified_external and source_admission=false; collecting the separately dated prospective study does not retry or change the failed v2 probe. No dated study is created by implementing this worker.",
+  "book_price_separation": "A durably selected valid trade price can support the funded price-proxy ledger even if its book age/depth audit fails at selection. That window has coverage_valid=false. Price validity never establishes quote fill or quantity feasibility. This clarifies the ledger contract wording without changing either component calculation.",
+  "archive_allowance": {
+    "seconds_after_emergency_cutoff": 2,
+    "meaning": "A=E+2s bounds local raw salvage and final receipt persistence only. No connection, receive, subscription, candidate selection, or eligibility extension occurs after E. E failures remain failed coverage. A expiry leaves the consumed job without a fabricated completion report."
+  },
+  "storage_deadlines": {
+    "daily_absolute_seconds_after_midnight": 65,
+    "execution_absolute_seconds_after_window_start": 67,
+    "missed_job_metadata_seconds": 5,
+    "meaning": "All storage acknowledgements including job_finished share fixed job deadlines; execution raw callbacks share the lifecycle emergency guard. The final local archive cutoff is at most A=E+2s. No storage reserve authorizes market I/O or a later decision/reference. Missed-job metadata has a five-second local-only bound from the already-late claim attempt."
+  }
+}

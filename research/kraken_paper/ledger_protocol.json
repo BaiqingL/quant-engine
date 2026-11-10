@@ -1,0 +1,80 @@
+{
+  "api": "build_report(events, *, study_start_ns, as_of_ns) -> dict. LedgerError denotes structural failure. Pure function; no storage, network, signal computation or input mutation.",
+  "clock": {
+    "recorded_at_ns": "Durable acknowledgement-link completion owned by adapter; ledger accepts declared normalized facts and cannot authenticate clocks or durability.",
+    "study_start": "Nonnegative UTC midnight; as_of_ns >= study_start_ns. Events in nondecreasing recorded_at_ns journal order, all recorded by as_of_ns.",
+    "unit": "integer UTC nanoseconds"
+  },
+  "coverage": "Separate financial determinacy from mandatory evidence. Decisions count due after day+60s; reference count due after window+60s, including unused windows. Future slots pending, not missing. Valid declared facts can be processed earlier; later coverage fault does not rewrite known fills. Source truth, decision derivation, first candidate choice, arm/book checks, immutable storage and qualifying live clocks are adapter responsibilities.",
+  "economics": {
+    "adverse_bps": {
+      "base": "5",
+      "stress": "25"
+    },
+    "arithmetic": "80 digit Decimal local context; no leverage, borrowing, interest, rounding to lots or marked-price rebalancing. Retain units through unchanged long target.",
+    "buy": "units=cash/(price*(1+s)*(1+f)); fee=units*price*(1+s)*f; cash=0",
+    "daily_window_offset_seconds": 3600,
+    "duration_days": 90,
+    "fee_bps": "80",
+    "initial_cash": "10000",
+    "policies": [
+      "sma200",
+      "buy_hold",
+      "cash"
+    ],
+    "sell": "gross=units*price*(1-s); fee=gross*f; cash+=gross-fee; units=0",
+    "terminal_offset": "day89 +23hours",
+    "window_seconds": 60
+  },
+  "events": {
+    "common": [
+      "kind",
+      "evidence_id",
+      "recorded_at_ns"
+    ],
+    "daily_mark": {
+      "extra": [
+        "period_end_ns",
+        "observed_at_ns",
+        "close",
+        "valid"
+      ],
+      "rules": "UTC-midnight source boundary, observed_at >= period_end and recorded_at >= observed_at. Repeated facts allowed only for marks. First evidence immutable; numeric-equivalent duplicates preserve first receipt. Invalid first observation cannot repair. Different later close or later invalid observation permanently taints the mark. Adapter must send invalid observation on any meaningful native-row revision, including unchanged-close revisions."
+    },
+    "decision": {
+      "extra": [
+        "day_start_ns",
+        "target_long",
+        "valid"
+      ],
+      "rules": "Exactly one fact per scheduled day. Valid target is boolean and day_start <= recorded_at < day_start+60s. Invalid target is null. A late declared-valid decision is financially invalid; it cannot repair the day."
+    },
+    "reference": {
+      "extra": [
+        "window_start_ns",
+        "observed_at_ns",
+        "price",
+        "valid",
+        "coverage_valid"
+      ],
+      "rules": "Exactly one fact per scheduled daily or terminal window. Valid requires finite positive decimal price and window_start <= observed_at <= recorded_at < window_start+60s. Missing/invalid candidate is never replaced. valid=true with coverage_valid=false is permitted only for a later source fault after a prior durable selection; ambiguous loss before selection must be invalid or absent."
+    }
+  },
+  "report": {
+    "minimum": "Fills, cash/units, fee/adverse totals, unresolved reason/time, terminal net cash/P&L, all91 sample slots, sampled drawdown, coverage.",
+    "models": "Mapping keyed sma200/base, sma200/stress, buy_hold/base, buy_hold/stress, cash/base, cash/stress. Decimal values strings; unknown null.",
+    "qualifications": "Accounting from supplied normalized durable facts; contemporaneous_validation=false in this component. Trade-price proxy, not executable quoted fills or verified account fees. No source admission, actual trades or profit claim from synthetic checks.",
+    "schema": "kraken-paper-ledger-report-v1"
+  },
+  "schema": "kraken-paper-ledger-contract-v1",
+  "state": "Process scheduled windows chronologically. At scheduled01:00 missing/invalid decision makes SMA200 unresolved. Needed transition with missing/invalid reference becomes unresolved at window_start when failure known, no later than window deadline. Unresolved is permanent; retain last known cash/units and prior fills. Unused missing reference fails coverage but preserves known cash/units. Buy-hold enters only first daily window, holds unchanged, exits at terminal. Cash never trades. Terminal needed exit failure leaves null terminal cash and retained units.",
+  "status": "Frozen before implementation or evaluated outputs; synthetic accounting component only.",
+  "structural_validation": "Exact fact keys, unique nonempty bounded evidence IDs, booleans of exact type, nonnegative integer clocks, fixed scheduled day/window identities; malformed structure rejected. Numeric strings <=128 characters, finite positive, adjusted exponent and scale absolute <=1000 for valid facts. Invalid facts may retain bounded invalid numeric string or null.",
+  "valuation": {
+    "drawdown": "Maximum magnitude over known matured sampled equities; lower bound on continuous-path drawdown. Report known/unknown/pending slot counts and whether all matured samples are known.",
+    "grid": "Initial capital at S,89 daily source closes at S+1day through S+89days, and fixed scheduled terminal at S+89days+23hours. Terminal value is net cash from its fixed window, not later daily close.",
+    "inventory": "Fills effective at observed_at_ns. Ordinary daily mark uses inventory strictly before its source boundary, never inventory at late receipt. unresolved_since at or before boundary makes inventory unknown.",
+    "marks": "Missing/invalid/revised held mark is null; known flat cash requires no price. Preserve original mark and first_observed_equity even when revision taints effective held equity. Late first valid evidence may reveal historical value, labeled unavailable then; ontime only if first recorded_at < boundary+60s. No forward fill.",
+    "returns": "Adjacent grid returns null if either endpoint unknown. Optional small weekly/year endpoint summaries follow same rule, no bridging. Full-period return requires known terminal cash; interior missing marks do not erase known endpoint return."
+  }
+}
