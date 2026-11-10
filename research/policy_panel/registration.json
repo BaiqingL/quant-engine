@@ -1,0 +1,61 @@
+{
+  "registration_id": "defi-cost-normalized-momentum-panel-v1",
+  "policy_version": "candidate-policy-panel-v1",
+  "stage": "prospective_pilot; not a confirmatory profitability test",
+  "registration_clock": "Persisted first activation cutoff. Inputs before cutoff cannot create features or samples. Code revision and native helper SHA256 identify every segment.",
+  "primary_hypothesis": "Past 300-second USD mark return at least as large as the modeled flat-price round-trip cost predicts positive 900-second fixed-$100 net liquidation P&L and an advantage over matched nonqualifying observations.",
+  "primary_horizon_seconds": 900,
+  "diagnostic_horizons_seconds": [
+    300,
+    3600
+  ],
+  "notional_usd": 100,
+  "universe": "Current security-approved discovery shortlist; matching executable quotes, verified fees, depth >=$120000, source age <=3.5s, no future timestamps, fresh affirmative matching security <60s. No momentum, profit-floor or portfolio-admission requirement for broad controls. Helper-only followups cannot open samples.",
+  "sampling": "First eligible observation on one common clock per pool/token/horizon. Next start no earlier than prior start+horizon+2s. Cohorts overlap and do not supply independent replications.",
+  "cohorts": [
+    "all_eligible",
+    "current_signal_before_cost_gate",
+    "current_entry",
+    "past_60s_above_cost",
+    "past_300s_above_cost"
+  ],
+  "feature_definition": "For lookback60/300, use latest same-market source observation at or before entry quote source time minus lookback, within3.5s of that cutoff. Record actual span. Missing reference remains null. Compare prior return_bps >= modeled_flat_cost_bps. USD momentum includes contemporaneous FX movement.",
+  "current_entry_definition": "Native entry model and cost planner at its proposed size, before cash, capacity, cooldowns and persistence admission. Outcome notional remains100. Record all rejection reasons; unavailable signal inputs prevent native eligibility. Only signal-qualified cost rejections represent that gate opportunity cost.",
+  "endpoint": "First received valid as-of quote from due through due+2s, sourceage<=3.5s and no source/slot regression. Source may predate due. Security changes and shortlist removal are recorded; no new followup RPC is requested. Missing is censored, never zero.",
+  "cost_model": "Verified current fee at each leg; current entry/exit depth; existing additive CPMM impact;18bps slippage per leg; separate0.18+0.02 fixedcost additions; shared ledger cent-rounding order. Assumptions are unchanged to avoid manufacturing profitability.",
+  "omitted_execution": "No intrahorizon stop, security exit, partial exit, runner, cash constraints, simultaneous portfolio exposure or hypothetical reserve feedback. A fixed900s liquidation is a new hypothetical policy; existing900s engine rule is only a ratchet age.",
+  "primary_control_matching": {
+    "outcomes_used": false,
+    "strata": [
+      "same pool and token",
+      "same UTC entry hour",
+      "same observed entry fee",
+      "same25bps flat-cost bucket"
+    ],
+    "rule": "Sort qualifying starts chronologically; nearest-time unused nonqualifying start within stratum, ties earlier time thenstableID. Unknown history is excluded from treated/control assignment. Unmatched and missing pairs remain reported; do not widen strata after looking at returns."
+  },
+  "pilot_review": "Inspect operations and descriptive returns to decide whether further testing is warranted. Pilot data cannot prove the goal achieved. Do not tune this ratio or horizon and then label the same observations untouched validation.",
+  "confirmation_required_before_profitability_claim": [
+    "Freeze realizable portfolio policy including exits/sizing and its implementation revision.",
+    "Use pilot day/block variance and dependence to plan adequate untouched chronological evaluation and an economic margin; a fixed trade count alone is not proof.",
+    "Register one analysis date, matching/selection rules, execution stresses, missingness sensitivity and trial error allocation before the holdout.",
+    "Require positive net and incremental matched performance under dependence-aware uncertainty; overlapping cohorts/horizons are not IID.",
+    "Require performance to survive worse costs/delay/depth and concentration/missingness checks.",
+    "Validate the realizable policy prospectively in paper mode; fixed-horizon opportunity means alone are insufficient."
+  ],
+  "early_looks": "Pilot and diagnostics may be inspected, but do not repeatedly inspect ordinary confidence intervals and stop at the first positive result. No automatic promotion. Future strategy trials retain prior failures and require future validation.",
+  "references": [
+    {
+      "url": "https://www.nber.org/papers/w15205",
+      "use": "Costs interact with signal persistence; not calibration of Solana horizons."
+    },
+    {
+      "url": "https://mysimon.rochester.edu/novy-marx/research/ToAatTC.pdf",
+      "use": "Trading costs/turnover can erase apparent return anomalies; equity evidence does not validate this AMM strategy."
+    },
+    {
+      "url": "https://www.davidhbailey.com/dhbpapers/backtest-prob.pdf",
+      "use": "Repeated backtest selection can overfit; preserve trial history and future validation."
+    }
+  ]
+}

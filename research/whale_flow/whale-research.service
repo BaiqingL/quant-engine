@@ -6,7 +6,7 @@ Wants=network-online.target
 [Service]
 Type=simple
 WorkingDirectory=/opt/defi-copy-trader
-ExecStart=/usr/bin/python3 -m research.whale_flow.collector --root /opt/defi-copy-trader --data-dir /opt/defi-copy-trader/data/whale-research
+ExecStart=/usr/bin/python3 -m research.whale_flow.collector --root /opt/defi-copy-trader --data-dir /opt/defi-copy-trader/data/whale-research --policy-panel
 Restart=on-failure
 RestartSec=30
 TimeoutStopSec=20

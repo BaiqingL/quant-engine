@@ -25,6 +25,10 @@ SCHEMA_VERSION = 1
 _EVENT_NAME = re.compile(r"whale-events-(\d{4}-\d{2}-\d{2})\.jsonl\Z")
 _CHECKPOINT = "whale-checkpoint.json"
 _TEMP = ".whale-checkpoint.tmp"
+_CHECKPOINT_NAMES = {
+    "whale": (_CHECKPOINT, _TEMP),
+    "policy-panel": ("policy-panel-checkpoint.json", ".policy-panel-checkpoint.tmp"),
+}
 _LOCK = ".whale-observer.lock"
 
 
@@ -83,6 +87,12 @@ def _write_all(fd: int, data: bytes) -> None:
         view = view[count:]
 
 
+def _checkpoint_names(namespace):
+    if not isinstance(namespace, str) or namespace not in _CHECKPOINT_NAMES:
+        raise StorageError("unsupported checkpoint namespace")
+    return _CHECKPOINT_NAMES[namespace]
+
+
 class Journal:
     """Append-only UTC-day files, atomic checkpoints, and explicit retention.
 
@@ -91,6 +101,9 @@ class Journal:
     fields. The clock must return an aware datetime (primarily for tests).
     Storage exceptions are safe to log, but records/checkpoints may contain
     sensitive caller data and should never be copied into error logs.
+    Checkpoints support the allowlisted ``whale`` (default) and ``policy-panel``
+    namespaces. Each is atomic independently; their publication is not a single
+    transaction, so callers must retain explicit source cursors for recovery.
     """
 
     def __init__(self, data_dir, *, retention_days: int = 7,
@@ -201,7 +214,8 @@ class Journal:
 
     def _owned_bytes(self):
         paths = [path for _, path in self._event_files()]
-        paths.extend(self.directory / name for name in (_CHECKPOINT, _TEMP, _LOCK))
+        paths.extend(self.directory / name for names in _CHECKPOINT_NAMES.values() for name in names)
+        paths.append(self.directory / _LOCK)
         return sum(info.st_size for path in paths if (info := self._regular(path)) is not None)
 
     def _check_capacity(self, extra: int):
@@ -209,9 +223,12 @@ class Journal:
             raise DiskLimitExceeded("observer storage byte limit reached")
 
     def _remove_stale_checkpoint_temp(self):
-        path = self.directory / _TEMP
-        if self._regular(path) is not None:
+        paths = [self.directory / temporary for _, temporary in _CHECKPOINT_NAMES.values()]
+        # Validate all owned temporary paths before removing any stale file.
+        stale = [path for path in paths if self._regular(path) is not None]
+        for path in stale:
             path.unlink()
+        if stale:
             self._sync_directory()
 
     def prune(self):
@@ -347,9 +364,10 @@ class Journal:
             finally:
                 records.close()
 
-    def checkpoint(self, payload: Mapping):
+    def checkpoint(self, payload: Mapping, *, namespace: str = "whale"):
         with self._mutex:
             self._ensure_open()
+            destination_name, temporary_name = _checkpoint_names(namespace)
             if not isinstance(payload, Mapping):
                 raise StorageError("checkpoint payload must be an object")
             raw = _encode({"schema_version": SCHEMA_VERSION,
@@ -358,7 +376,7 @@ class Journal:
             self.prune()
             # Include both old checkpoint and new temp while the rename is pending.
             self._check_capacity(len(raw))
-            destination, temporary = self.directory / _CHECKPOINT, self.directory / _TEMP
+            destination, temporary = self.directory / destination_name, self.directory / temporary_name
             self._regular(destination)
             fd = None
             try:
@@ -376,10 +394,11 @@ class Journal:
                 if fd is not None:
                     os.close(fd)
 
-    def load_checkpoint(self):
+    def load_checkpoint(self, *, namespace: str = "whale"):
         with self._mutex:
             self._ensure_open()
-            path = self.directory / _CHECKPOINT
+            destination_name, _ = _checkpoint_names(namespace)
+            path = self.directory / destination_name
             info = self._regular(path)
             if info is None:
                 return None

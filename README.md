@@ -521,3 +521,71 @@ Source rationale:
   motivates registering a small set of hypotheses and preserving later evaluation
   periods rather than searching thresholds on the recent losses. The observer
   does not calculate PBO or claim that this paper validates whale-following.
+
+## Prospective cost-normalized momentum panel
+
+The profitability investigation on November 10 found no demonstrated cheaper
+supported alternative route among the returned public pool metadata. Only two
+observed shortlist pools had verified executable fees, and neither met the
+existing signal gates during the inspected window. The first eight labeled
+post-release whale outcomes were net negative; their measured price moves were
+small compared with approximately 136–383 bps of modeled round-trip costs.
+This evidence does not justify relaxing production entry gates or declaring a
+whale signal profitable.
+
+`research/policy_panel/registration.json` fixes a separate experiment before
+collection: does genuine trailing 300-second USD momentum greater than the
+current modeled round-trip cost predict positive **900-second** future net
+returns? The 300/3600-second forward horizons and 60-second momentum feature are
+diagnostics. The panel uses the first broadly eligible observation on a common
+pool/token/horizon clock, a fixed hypothetical $100 purchase, verified fees,
+fresh affirmative security and the existing execution-cost assumptions. Native
+`research_policy` classifications also record current signal eligibility before
+and after the cost gate, separately from the actual-size planner output. Broad
+controls do not need to pass momentum or profit-floor gates; otherwise rejected
+opportunities and the cost gate's opportunity cost would disappear from the data.
+
+Only observations after the persisted registration cutoff create history or
+samples. Missing lookback history stays unknown. Lookbacks use genuine source
+times and record their actual span. Endpoints use the first fresh executable
+quote received from the nominal horizon through two seconds later. A source
+timestamp may precede the horizon if the quote is still at most 3.5 seconds old;
+future or regressed observations are rejected. This is a distinct available-quote
+estimand: the original whale study's stricter endpoint labels are unchanged.
+Missing exits, shortlist removal, source gaps and release boundaries remain
+explicit. Cohorts and horizons overlap and cannot be counted as independent tests.
+
+The optional `--policy-panel` flag runs a bounded native arithmetic helper with
+no network or trading functions. Its outputs and executable hash are journaled
+before application, then replayed without rerunning historical classifications
+through a newer model. The panel reuses existing quotes and does not request
+additional RPC reads, extend market followups or speed up the polling loop.
+Helper-only quotes can mark existing samples but cannot authorize new entries.
+All prior portfolio history and whale results are retained. A separate atomic
+panel checkpoint preserves its registration and counts if older observer code
+drops the new fields during rollback. Recovery stops explicitly if retention
+has removed the anchor's replay cursor; it never silently starts a new trial.
+
+These fixed-horizon outcomes are **not** a replay of stops, security exits,
+partial sales, runners, cash limits or cooldowns. The engine's 900-second setting
+is a ratchet age, not a compulsory exit. A profitable portfolio strategy still
+requires a realizable policy and untouched future paper validation. Pilot results
+may guide further research but cannot establish profitability. Confirmatory
+matching, dependence-aware uncertainty, execution stresses, missingness
+sensitivity and an analysis date must be locked before examining a holdout.
+The registration preserves failed trials instead of stopping at the first
+positive-looking result.
+
+[Gârleanu–Pedersen](https://www.nber.org/papers/w15205) model costs together with
+signal persistence; [Novy-Marx–Velikov](https://mysimon.rochester.edu/novy-marx/research/ToAatTC.pdf)
+show how transaction costs and turnover change apparent anomaly profits.
+[Bailey et al.](https://www.davidhbailey.com/dhbpapers/backtest-prob.pdf) explain
+the danger of repeated strategy selection. These are reasons for the experiment's
+design, not proof of Solana alpha or calibration of its chosen horizons.
+
+```sh
+cargo build --release --manifest-path rust_core/Cargo.toml --bin research_policy
+python3 -m unittest discover -s research/policy_panel/tests -v
+python3 -m research.whale_flow.collector --root "$PWD" --policy-panel
+python3 -m research.policy_panel.report --data-dir data/whale-research
+```

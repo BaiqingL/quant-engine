@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import hashlib
 from email.utils import parsedate_to_datetime
 from concurrent.futures import ThreadPoolExecutor
 import json
@@ -172,7 +173,8 @@ def compact_snapshot(snapshot: dict) -> dict:
 
 def pack_input(record):
     """Losslessly compress large public RPC/snapshot payloads, retaining headers."""
-    field = {"input_snapshot": "snapshot", "input_followup": "snapshot", "input_rpc": "response"}.get(record.get("kind"))
+    field = {"input_snapshot": "snapshot", "input_followup": "snapshot", "input_rpc": "response",
+             "input_policy_panel": "response"}.get(record.get("kind"))
     if field is None:
         return record
     raw = json.dumps(record[field], separators=(",", ":"), allow_nan=False).encode()
@@ -199,11 +201,12 @@ def unpack_input(record):
 
 
 class Observer:
-    def __init__(self, journal: Journal, max_markets: int = 8, revision: str = "working-tree"):
+    def __init__(self, journal: Journal, max_markets: int = 8, revision: str = "working-tree", *, policy_panel=False):
         self.journal = journal
         self.max_markets = max_markets
         self.observer_revision = revision
         self.study = WhaleStudy()
+        self.policy_panel = None
         self.markets = {}
         self.jobs = {}
         self.latest_snapshot = {}
@@ -220,15 +223,56 @@ class Observer:
             if saved.get("collector_schema_version") != SCHEMA_VERSION:
                 raise ValueError("unsupported_collector_checkpoint")
             self.study = WhaleStudy.from_state(saved["study"])
+            if saved.get("policy_panel_state") is not None:
+                from research.policy_panel.study import PolicyPanel
+                self.policy_panel = PolicyPanel.from_state(saved["policy_panel_state"])
             for name in ("markets", "jobs", "latest_snapshot", "last_input_id", "counts", "last_errors",
                          "last_snapshot_recorded", "last_snapshot_received", "started_at_epoch"):
                 if name in saved:
                     setattr(self, name, saved[name])
+        # Old code omits unknown checkpoint fields. A separate atomic anchor
+        # survives rollback and retains the original cutoff and lifetime counts.
+        # If retention removed its cursor, fail explicitly rather than inventing
+        # a fresh experiment or silently accepting an incomplete reconstruction.
+        panel_recovered_to_tail = False
+        if self.policy_panel is None:
+            anchor = journal.load_checkpoint(namespace="policy-panel")
+            if anchor is not None:
+                from research.policy_panel.study import PolicyPanel
+                if anchor.get("anchor_version") != 1 or "last_input_id" not in anchor:
+                    raise ValueError("invalid_policy_panel_anchor")
+                self.policy_panel = PolicyPanel.from_state(anchor["state"])
+                cursor = anchor["last_input_id"]
+                if cursor is not None and journal.get(cursor) is None:
+                    raise ValueError("incomplete_policy_panel_recovery_pruned_cursor")
+                for record in journal.iter_records(after_id=cursor):
+                    if record.get("kind") == "input_policy_panel":
+                        self.apply_policy_panel(unpack_input(record))
+                    elif record.get("kind") == "input_timer":
+                        for output in self.policy_panel.advance(record["received_at_epoch"]):
+                            self.emit(output)
+                panel_recovered_to_tail = True
+            elif saved and self.last_input_id:
+                records = journal.iter_records()
+                try:
+                    for record in records:
+                        if record.get("kind") == "input_policy_panel":
+                            raise ValueError("incomplete_policy_panel_recovery_missing_anchor")
+                        if record["id"] == self.last_input_id:
+                            break
+                finally:
+                    records.close()
         # A crash after journal fsync but before checkpoint must preserve the
         # original detection time and replay the input, not rediscover it later.
         for record in journal.iter_records(after_id=self.last_input_id):
             if record.get("kind", "").startswith("input_"):
-                self.apply(record, recovering=True)
+                self.apply(record, recovering=True, recover_policy_panel=not panel_recovered_to_tail)
+        if policy_panel and self.policy_panel is None:
+            from research.policy_panel.study import PolicyPanel
+            self.policy_panel = PolicyPanel(registration_cutoff_epoch=time.time())
+            self.apply({"id": "policy-registration:" + uuid.uuid4().hex,
+                "kind": "input_policy_registration", "received_at_epoch": time.time(),
+                "registration_cutoff_epoch": self.policy_panel.registration_cutoff_epoch})
 
     def count(self, name):
         self.counts[name] = self.counts.get(name, 0) + 1
@@ -248,6 +292,17 @@ class Observer:
 
     def pending_markets(self):
         return self.study.pending_markets()
+
+    def apply_policy_panel(self, record):
+        # Use a field understood by older journal decoders so a code rollback
+        # can skip this unknown input without making the journal unreadable.
+        if self.policy_panel is None:
+            from research.policy_panel.study import PolicyPanel
+            self.policy_panel = PolicyPanel(registration_cutoff_epoch=record["registration_cutoff_epoch"])
+        revision = self.study_revision(record["release_revision"], record)
+        revision += "|policy:" + record["helper_sha256"]
+        for output in self.policy_panel.observe(record["response"], record["received_at_epoch"], revision):
+            self.emit(output)
 
     def study_revision(self, daemon_revision, record):
         observer_revision = record.get("observer_revision", self.observer_revision)
@@ -288,7 +343,7 @@ class Observer:
                     "last_polled_at_epoch": 0.0, "last_shortlisted_at_epoch": now,
                     "joined_at_epoch": now}
 
-    def apply(self, record, recovering=False):
+    def apply(self, record, recovering=False, *, recover_policy_panel=True):
         if recovering:
             record = unpack_input(record)
         kind, now = record["kind"], record["received_at_epoch"]
@@ -311,9 +366,19 @@ class Observer:
                 self.emit(output)
         elif kind == "input_rpc":
             self.apply_rpc(record)
+        elif kind == "input_policy_panel" and recover_policy_panel:
+            # Native outputs are durable inputs. Recovery must never rerun old
+            # classifications with a newer helper or move the registration date.
+            self.apply_policy_panel(record)
+        elif kind == "input_policy_registration" and recover_policy_panel and self.policy_panel is None:
+            from research.policy_panel.study import PolicyPanel
+            self.policy_panel = PolicyPanel(registration_cutoff_epoch=record["registration_cutoff_epoch"])
         elif kind == "input_timer":
             for output in self.study.advance(now):
                 self.emit(output)
+            if self.policy_panel is not None and recover_policy_panel:
+                for output in self.policy_panel.advance(now):
+                    self.emit(output)
             for key, job in list(self.jobs.items()):
                 if now - job["first_seen_at_epoch"] > TRANSACTION_EXPIRY_SECONDS:
                     self.diagnostic({**record, "id": record["id"] + ":" + key}, "transaction_fetch_expired", signature=job["signature"], market=job["market"])
@@ -432,10 +497,16 @@ class Observer:
         return None
 
     def checkpoint(self):
+        if self.policy_panel is not None:
+            self.journal.checkpoint({"anchor_version": 1,
+                "last_input_id": self.last_input_id, "state": self.policy_panel.to_state()},
+                namespace="policy-panel")
         self.journal.checkpoint({"collector_schema_version": SCHEMA_VERSION,
             "observer_revision": self.observer_revision, "mode": "SHADOW_RESEARCH_ONLY",
             "updated_at_epoch": time.time(), "started_at_epoch": self.started_at_epoch,
             "study": self.study.to_state(), "summary": self.study.summary(),
+            "policy_panel_state": self.policy_panel.to_state() if self.policy_panel is not None else None,
+            "policy_panel_summary": self.policy_panel.summary() if self.policy_panel is not None else None,
             "markets": self.markets, "jobs": self.jobs, "latest_snapshot": self.latest_snapshot,
             "last_input_id": self.last_input_id, "counts": self.counts, "last_errors": self.last_errors,
             "last_snapshot_received": self.last_snapshot_received,
@@ -562,6 +633,118 @@ class QuoteBridge:
             return {"quotes": [], "error": error_kind(exc), "completed_at_epoch": time.time()}
 
 
+class PolicyBridge:
+    """Bounded local arithmetic only; the native helper performs no network I/O."""
+    TIMEOUT_SECONDS = 2.0
+    def __init__(self, binary: Path, root: Path):
+        self.binary, self.root = binary, root
+        self.process = None
+        self.helper_sha256 = ""
+
+    def close(self):
+        process = self.process
+        QuoteBridge.close(self)
+        if process is not None:
+            for stream in (process.stdin, process.stdout):
+                if stream is not None:
+                    stream.close()
+
+    def exchange(self, request):
+        # A readable pipe can contain only a partial line. Bound both writes and
+        # reads by one deadline rather than blocking in readline after select.
+        deadline = time.monotonic() + self.TIMEOUT_SECONDS
+        pending = memoryview(request)
+        output = bytearray()
+        while pending or not output.endswith(b"\n"):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("policy_bridge_timeout")
+            readable, writable, _ = select.select(
+                [] if pending else [self.process.stdout],
+                [self.process.stdin] if pending else [], [], remaining)
+            if writable:
+                try:
+                    written = os.write(self.process.stdin.fileno(), pending)
+                except BlockingIOError:
+                    continue
+                if written <= 0:
+                    raise OSError("policy_bridge_closed")
+                pending = pending[written:]
+            if readable:
+                try:
+                    chunk = os.read(self.process.stdout.fileno(), 65536)
+                except BlockingIOError:
+                    continue
+                if not chunk:
+                    raise OSError("policy_bridge_closed")
+                output.extend(chunk)
+                if len(output) > 2 * 1024 * 1024 or b"\n" in output[:-1]:
+                    raise ValueError("policy_bridge_framing")
+        return output
+
+    def fetch(self, request):
+        try:
+            raw = json.dumps(request, allow_nan=False).encode() + b"\n"
+            if len(raw) > 1024 * 1024:
+                raise ValueError("policy_request_too_large")
+            if self.process is None or self.process.poll() is not None:
+                self.close()
+                self.helper_sha256 = hashlib.sha256(self.binary.read_bytes()).hexdigest()
+                self.process = subprocess.Popen([str(self.binary)], cwd=self.root,
+                    env={"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "TZ": "UTC"},
+                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                    bufsize=0)
+                os.set_blocking(self.process.stdin.fileno(), False)
+                os.set_blocking(self.process.stdout.fileno(), False)
+            raw = self.exchange(raw)
+            response = json.loads(raw)
+            if (not isinstance(response, dict) or response.get("schema_version") != 1
+                    or not isinstance(response.get("rows"), list)
+                    or len(response["rows"]) > 128):
+                raise ValueError("policy_bridge_response")
+            if not response.get("error") and (
+                    response.get("requested_rows") != len(request["rows"])
+                    or len(response["rows"]) != len(request["rows"])
+                    or response.get("evaluated_at_epoch") != request["received_at_epoch"]
+                    or any(not isinstance(row, dict) for row in response["rows"])):
+                raise ValueError("policy_bridge_response_identity")
+            return response
+        except Exception as exc:
+            self.close()
+            return {"error": error_kind(exc)}
+
+
+def observe_policy_panel(observer, bridge, snapshot, *, primary_available):
+    if bridge is None:
+        return
+    # Preserve the engine's primary quote/features for entry classification.
+    # Cohort helper quotes can mark or liquidate a sample, never open one.
+    rows = [{**row, "allow_entry": True} for row in snapshot.get("candidates", [])]
+    rows += [{**row, "allow_entry": False, "security_check": None}
+             for row in snapshot.get("research_cohort", [])]
+    if len(rows) > 128:
+        observer.apply({"id": "error:" + uuid.uuid4().hex, "kind": "input_error",
+                        "received_at_epoch": time.time(), "component": "policy_panel",
+                        "error": "row_limit", "rows": len(rows)})
+        return
+    decisions = bridge.fetch({"received_at_epoch": time.time(),
+                              "latest_solana_slot": snapshot.get("latest_solana_slot"),
+                              "sensor": snapshot.get("sensor", {}), "rows": rows})
+    received = time.time()
+    if decisions.get("error"):
+        observer.apply({"id": "error:" + uuid.uuid4().hex, "kind": "input_error",
+                        "received_at_epoch": received, "component": "policy_panel",
+                        "error": decisions["error"]})
+        return
+    if primary_available:
+        decisions["shortlisted_markets"] = [[r["candidate"]["pool_address"], r["candidate"]["token_address"]]
+                                             for r in snapshot.get("candidates", [])]
+    observer.apply({"id": "policy:" + uuid.uuid4().hex, "kind": "input_policy_panel",
+                    "received_at_epoch": received, "release_revision": snapshot["release_revision"],
+                    "registration_cutoff_epoch": observer.policy_panel.registration_cutoff_epoch,
+                    "helper_sha256": bridge.helper_sha256, "response": decisions})
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, default=Path.cwd())
@@ -574,6 +757,8 @@ def main(argv=None):
     parser.add_argument("--duration", type=float, default=0.0, help="0 runs until stopped")
     parser.add_argument("--rpc-interval", type=float, default=1.0)
     parser.add_argument("--quote-helper", type=Path)
+    parser.add_argument("--policy-panel", action="store_true", help="Record the registered longer-horizon research panel; no orders")
+    parser.add_argument("--policy-helper", type=Path)
     args = parser.parse_args(argv)
     if not 1 <= args.max_markets <= 16 or not math.isfinite(args.rpc_interval) or args.rpc_interval < MIN_RPC_INTERVAL_SECONDS:
         parser.error("max-markets must be 1..16 and rpc-interval at least 1 second")
@@ -591,6 +776,10 @@ def main(argv=None):
     rpc = RpcReader(endpoint, ("https://api.mainnet-beta.solana.com", "https://solana-rpc.publicnode.com"))
     helper_path = args.quote_helper or root / "rust_core/target/release/research_quote"
     bridge = QuoteBridge(helper_path, root, endpoint) if helper_path.is_file() else None
+    policy_path = args.policy_helper or root / "rust_core/target/release/research_policy"
+    if args.policy_panel and not policy_path.is_file():
+        parser.error("policy panel requires the native research_policy helper")
+    policy_bridge = PolicyBridge(policy_path, root) if args.policy_panel else None
     stopping = False
 
     def stop(*_):
@@ -601,7 +790,7 @@ def main(argv=None):
     signal.signal(signal.SIGINT, stop)
     deadline = time.monotonic() + args.duration if args.duration > 0 else float("inf")
     with Journal(args.data_dir, retention_days=args.retention_days, max_bytes=args.max_bytes) as journal, ThreadPoolExecutor(max_workers=2) as executor:
-        observer = Observer(journal, args.max_markets, revision)
+        observer = Observer(journal, args.max_markets, revision, policy_panel=args.policy_panel)
         future, task, last_rpc_request = None, None, float("-inf")
         rpc_retry_after_epoch = 0.0
         last_prune = 0.0
@@ -652,6 +841,7 @@ def main(argv=None):
                 if followup is not None:
                     observer.apply({"id": "followup:" + uuid.uuid4().hex, "kind": "input_followup",
                                     "received_at_epoch": received, "snapshot": followup})
+                    observe_policy_panel(observer, policy_bridge, followup, primary_available=False)
             if snapshot is not None:
                 received = time.time()
                 if cohort_revision != snapshot["release_revision"]:
@@ -665,6 +855,7 @@ def main(argv=None):
                 # crash replay keeps the original bootstrap and detection time.
                 observer.apply({"id": "snapshot:" + uuid.uuid4().hex, "kind": "input_snapshot",
                                 "received_at_epoch": received, "snapshot": snapshot})
+                observe_policy_panel(observer, policy_bridge, snapshot, primary_available=True)
                 current = {(r["candidate"]["pool_address"], r["candidate"]["token_address"]) for r in snapshot["candidates"]}
                 if bridge and quote_future is None and time.monotonic() - last_quote_request >= HELPER_INTERVAL_SECONDS:
                     pending_markets = set(observer.pending_markets())
@@ -688,7 +879,8 @@ def main(argv=None):
                 if response.get("error") and finite(response.get("retry_after_epoch")) > time.time():
                     rpc_retry_after_epoch = max(rpc_retry_after_epoch, response["retry_after_epoch"])
             now = time.time()
-            if observer.pending_markets() or observer.jobs:
+            if (observer.pending_markets() or observer.jobs
+                    or observer.policy_panel is not None and observer.policy_panel.has_pending()):
                 observer.apply({"id": "timer:" + uuid.uuid4().hex, "kind": "input_timer", "received_at_epoch": now})
             now = time.time()
             if (future is None and time.monotonic() - last_rpc_request >= args.rpc_interval
@@ -707,6 +899,8 @@ def main(argv=None):
                           "summary": observer.study.summary()}, allow_nan=False))
     if bridge:
         bridge.close()
+    if policy_bridge:
+        policy_bridge.close()
 
 
 if __name__ == "__main__":

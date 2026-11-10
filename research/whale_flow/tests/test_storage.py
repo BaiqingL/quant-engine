@@ -122,6 +122,100 @@ class StorageTests(unittest.TestCase):
             self.assertEqual(journal.load_checkpoint(), {"cursor": "old"})
             self.assertFalse((self.path / ".whale-checkpoint.tmp").exists())
 
+    def test_panel_checkpoint_is_independent_of_default_checkpoint(self):
+        with self.journal() as journal:
+            self.assertIsNone(journal.load_checkpoint(namespace="policy-panel"))
+            journal.checkpoint({"cursor": "main-old"})
+            journal.checkpoint({"cursor": "panel", "pending": [1]}, namespace="policy-panel")
+            journal.checkpoint({"cursor": "main-new"})
+            self.assertEqual(journal.load_checkpoint(namespace="whale"), {"cursor": "main-new"})
+            self.assertEqual(journal.load_checkpoint(namespace="policy-panel"), {"cursor": "panel", "pending": [1]})
+        with self.journal() as journal:
+            self.assertEqual(journal.load_checkpoint(), {"cursor": "main-new"})
+            self.assertEqual(journal.load_checkpoint(namespace="policy-panel"), {"cursor": "panel", "pending": [1]})
+        self.assertTrue((self.path / "whale-checkpoint.json").is_file())
+        self.assertTrue((self.path / "policy-panel-checkpoint.json").is_file())
+
+    def test_panel_rename_failure_preserves_both_checkpoints_and_cleans_both_temps(self):
+        with self.journal() as journal:
+            journal.checkpoint({"cursor": "main"})
+            journal.checkpoint({"cursor": "panel-old"}, namespace="policy-panel")
+            with mock.patch("research.whale_flow.storage.os.replace", side_effect=OSError("secret")):
+                with self.assertRaises(StorageError):
+                    journal.checkpoint({"cursor": "panel-new"}, namespace="policy-panel")
+            with self.assertRaises(StorageError):
+                journal.checkpoint({"cursor": "must-not-write"})
+        (self.path / ".whale-checkpoint.tmp").write_text("interrupted old collector")
+        self.assertTrue((self.path / ".policy-panel-checkpoint.tmp").exists())
+        with self.journal() as journal:
+            self.assertEqual(journal.load_checkpoint(), {"cursor": "main"})
+            self.assertEqual(journal.load_checkpoint(namespace="policy-panel"), {"cursor": "panel-old"})
+            self.assertFalse((self.path / ".whale-checkpoint.tmp").exists())
+            self.assertFalse((self.path / ".policy-panel-checkpoint.tmp").exists())
+
+    def test_panel_checkpoint_and_temporary_publication_count_toward_shared_limit(self):
+        with self.journal() as journal:
+            journal.checkpoint({"cursor": "main"})
+            journal.checkpoint({"cursor": "panel"}, namespace="policy-panel")
+        main = self.path / "whale-checkpoint.json"
+        panel = self.path / "policy-panel-checkpoint.json"
+        before = panel.read_bytes()
+        owned = main.stat().st_size + panel.stat().st_size
+        with self.assertRaises(DiskLimitExceeded):
+            self.journal(max_bytes=owned - 1)
+        # The final file would fit, but the old file and its replacement temp
+        # coexist until rename, so their peak combined size must fit too.
+        with self.journal(max_bytes=owned + len(before) - 1) as journal:
+            with self.assertRaises(DiskLimitExceeded):
+                journal.checkpoint({"cursor": "panel"}, namespace="policy-panel")
+            self.assertEqual(journal.load_checkpoint(namespace="policy-panel"), {"cursor": "panel"})
+        self.assertEqual(panel.read_bytes(), before)
+        self.assertFalse((self.path / ".policy-panel-checkpoint.tmp").exists())
+
+    def test_checkpoint_namespaces_are_allowlisted_without_echoing_untrusted_names(self):
+        with self.journal() as journal:
+            for namespace in ("../private-secret", "", None, ["policy-panel"]):
+                for operation in (lambda: journal.checkpoint({"cursor": "x"}, namespace=namespace),
+                                  lambda: journal.load_checkpoint(namespace=namespace)):
+                    with self.subTest(namespace=namespace):
+                        with self.assertRaises(StorageError) as caught:
+                            operation()
+                        self.assertNotIn("private-secret", str(caught.exception))
+            journal.checkpoint({"cursor": "default-still-usable"})
+            self.assertEqual(journal.load_checkpoint(), {"cursor": "default-still-usable"})
+        self.assertFalse((self.path / "policy-panel-checkpoint.json").exists())
+
+    def test_panel_owned_symlinks_are_rejected_without_touching_target(self):
+        external = self.path / "outside-data"
+        external.write_text("must survive")
+        for name in ("policy-panel-checkpoint.json", ".policy-panel-checkpoint.tmp"):
+            link = self.path / name
+            link.symlink_to(external)
+            with self.assertRaises(StorageError):
+                self.journal()
+            self.assertEqual(external.read_text(), "must survive")
+            link.unlink()
+
+    def test_invalid_panel_checkpoint_does_not_replace_valid_main_state(self):
+        with self.journal() as journal:
+            journal.checkpoint({"cursor": "main"})
+        (self.path / "policy-panel-checkpoint.json").write_text(
+            '{"schema_version":1,"payload":{"bad":1e999}}')
+        with self.journal() as journal:
+            self.assertEqual(journal.load_checkpoint(), {"cursor": "main"})
+            with self.assertRaises(CorruptJournal):
+                journal.load_checkpoint(namespace="policy-panel")
+
+    def test_daily_retention_preserves_panel_anchor(self):
+        with self.journal() as journal:
+            journal.append({"id": "old-input"})
+            journal.checkpoint({"cursor": "old-input", "state": "durable"}, namespace="policy-panel")
+            self.now += timedelta(days=8)
+            journal.prune()
+            self.assertIsNone(journal.get("old-input"))
+            self.assertEqual(journal.load_checkpoint(namespace="policy-panel"),
+                             {"cursor": "old-input", "state": "durable"})
+
     def test_checkpoint_syncs_before_and_after_rename(self):
         with self.journal() as journal:
             events = []
@@ -136,10 +230,13 @@ class StorageTests(unittest.TestCase):
                 events.append("rename")
                 return real_replace(source, destination)
 
-            with mock.patch.object(storage.os, "fsync", side_effect=fsync), \
-                    mock.patch.object(storage.os, "replace", side_effect=replace):
-                journal.checkpoint({"cursor": "safe"})
-            self.assertEqual(events, ["fsync", "rename", "fsync"])
+            for namespace in ("whale", "policy-panel"):
+                with self.subTest(namespace=namespace):
+                    events.clear()
+                    with mock.patch.object(storage.os, "fsync", side_effect=fsync), \
+                            mock.patch.object(storage.os, "replace", side_effect=replace):
+                        journal.checkpoint({"cursor": "safe"}, namespace=namespace)
+                    self.assertEqual(events, ["fsync", "rename", "fsync"])
 
     def test_owned_symlink_is_rejected_without_touching_target(self):
         external = self.path / "outside-data"
@@ -200,15 +297,17 @@ class StorageTests(unittest.TestCase):
             self.assertEqual([record["id"] for record in journal.iter_records()], ["prior", "retry"])
 
     def test_checkpoint_directory_fsync_failure_keeps_complete_new_state(self):
-        with self.journal() as journal:
-            journal.checkpoint({"cursor": "old"})
-            with mock.patch.object(journal, "_sync_directory", side_effect=OSError("failure")):
-                with self.assertRaises(StorageError):
-                    journal.checkpoint({"cursor": "new"})
-            with self.assertRaises(StorageError):
-                journal.append({"id": "blocked"})
-        with self.journal() as journal:
-            self.assertEqual(journal.load_checkpoint(), {"cursor": "new"})
+        for namespace in ("whale", "policy-panel"):
+            with self.subTest(namespace=namespace):
+                with self.journal() as journal:
+                    journal.checkpoint({"cursor": "old"}, namespace=namespace)
+                    with mock.patch.object(journal, "_sync_directory", side_effect=OSError("failure")):
+                        with self.assertRaises(StorageError):
+                            journal.checkpoint({"cursor": "new"}, namespace=namespace)
+                    with self.assertRaises(StorageError):
+                        journal.append({"id": "blocked"})
+                with self.journal() as journal:
+                    self.assertEqual(journal.load_checkpoint(namespace=namespace), {"cursor": "new"})
 
     def test_new_directory_chain_can_be_reopened(self):
         nested = self.path / "new" / "nested"
