@@ -399,6 +399,10 @@ pub struct TradeDiagnostics {
     pub liquidity_usd: f64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub trade_fee_bps: Option<f64>,
+    /// Pre-entry cost/risk estimates at the observed depth and fee rate. These
+    /// are not a guarantee of the eventual stop fill or realized profit.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub entry_economics: Option<crate::hft_engine::CostAwareEntryPlan>,
     pub stop_before_px_usd: f64,
     pub stop_after_px_usd: f64,
     /// Difference below the effective trigger, not an execution-price guarantee.
@@ -693,7 +697,8 @@ pub struct QuantScorecard {
     pub wave_tp_hits: usize,
     pub completed_round_trips: usize,
     pub wave_tp_hit_rate_pct: f64,
-    pub fee_drag_pct: f64,
+    /// Undefined when gross P&L is nonpositive; zero would hide actual costs.
+    pub fee_drag_pct: Option<f64>,
     pub max_drawdown_usd: f64,
     pub max_drawdown_pct: f64,
     pub ema_tick_latency_us: f64,

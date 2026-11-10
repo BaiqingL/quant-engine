@@ -35,6 +35,15 @@ FOLLOW_UP_SECONDS = 120.0
 POLL_SECONDS = 10.0
 TRANSACTION_EXPIRY_SECONDS = 90.0
 RPC_METHODS = frozenset({"getSignaturesForAddress", "getTransaction"})
+ACTIVE_LOOP_SECONDS = 0.25
+IDLE_LOOP_SECONDS = 1.0
+MIN_RPC_INTERVAL_SECONDS = 1.0
+HELPER_INTERVAL_SECONDS = 2.0
+
+
+def collection_interval(pending_markets):
+    """Sample local availability promptly without increasing provider request rates."""
+    return ACTIVE_LOOP_SECONDS if pending_markets else IDLE_LOOP_SECONDS
 
 
 def load_values(path: Path) -> dict[str, str]:
@@ -163,7 +172,7 @@ def compact_snapshot(snapshot: dict) -> dict:
 
 def pack_input(record):
     """Losslessly compress large public RPC/snapshot payloads, retaining headers."""
-    field = {"input_snapshot": "snapshot", "input_rpc": "response"}.get(record.get("kind"))
+    field = {"input_snapshot": "snapshot", "input_followup": "snapshot", "input_rpc": "response"}.get(record.get("kind"))
     if field is None:
         return record
     raw = json.dumps(record[field], separators=(",", ":"), allow_nan=False).encode()
@@ -290,12 +299,13 @@ class Observer:
                 return
             else:
                 self.emit(pack_input(record))
-        if kind == "input_snapshot":
+        if kind in {"input_snapshot", "input_followup"}:
             snapshot = record["snapshot"]
-            self.latest_snapshot = snapshot
-            self.last_snapshot_received = now
-            self.last_snapshot_recorded = now
-            self.update_markets(snapshot, now)
+            if kind == "input_snapshot":
+                self.latest_snapshot = snapshot
+                self.last_snapshot_received = now
+                self.last_snapshot_recorded = now
+                self.update_markets(snapshot, now)
             study_snapshot = {**snapshot, "release_revision": self.study_revision(snapshot["release_revision"], record)}
             for output in self.study.observe_snapshot(study_snapshot, received_at_epoch=now):
                 self.emit(output)
@@ -457,6 +467,56 @@ def dashboard_snapshot(url, auth):
             time.sleep(0.05 * (attempt + 1))
 
 
+def followup_snapshot(observer, rows, sensor, requested_revision, current_revision, received_at, *, source_error):
+    """A completed public quote may finish during a transient dashboard 503.
+
+    Preserve the helper's actual FX observation, omit all security approvals,
+    and require a recent primary snapshot plus unchanged on-disk daemon release.
+    This does not renew primary freshness or admit new collection markets.
+    """
+    primary = observer.latest_snapshot
+    primary_captured = finite(primary.get("source_snapshot_captured_at_epoch", primary.get("captured_at_epoch")))
+    if (source_error != "http_503" or not rows or primary.get("mode") != "PAPER"
+            or not requested_revision or requested_revision != current_revision
+            or requested_revision != primary.get("release_revision")
+            or not 0 <= received_at - primary_captured < 5.0
+            or not 0 <= received_at - observer.last_snapshot_received < 5.0):
+        return None
+    return {
+        "schema_version": SCHEMA_VERSION, "captured_at_epoch": received_at,
+        "release_revision": requested_revision, "mode": "PAPER",
+        "candidate_scope": "existing study follow-up; primary snapshot unavailable",
+        "candidates": [],
+        "research_cohort": [{"candidate": row["candidate"], "quote": row["quote"],
+                             "security_check": None} for row in rows],
+        "sensor": dict(sensor),
+        "source_snapshot_available": False,
+        "source_snapshot_error": source_error,
+        "source_snapshot_captured_at_epoch": primary_captured,
+        "source_snapshot_received_at_epoch": observer.last_snapshot_received,
+    }
+
+
+def cohort_quote_rows(quotes, candidates):
+    """Keep valid identified helper rows and report malformed/unrequested rows."""
+    requested = {(c["pool_address"], c["token_address"]): c for c in candidates}
+    rows, rejected = [], 0
+    for quote in quotes:
+        if not isinstance(quote, dict):
+            rejected += 1
+            continue
+        pool, token = quote.get("pool_address"), quote.get("token_address")
+        if not isinstance(pool, str) or not isinstance(token, str):
+            rejected += 1
+            continue
+        candidate = requested.get((pool, token))
+        if candidate is None:
+            rejected += 1
+            continue
+        rows.append({"candidate": candidate, "quote": quote, "security_check": None})
+    return rows, rejected
+
+
 class QuoteBridge:
     """Use the native oracle for bounded follow-up markets outside discovery."""
     def __init__(self, binary: Path, root: Path, endpoint: str):
@@ -515,8 +575,8 @@ def main(argv=None):
     parser.add_argument("--rpc-interval", type=float, default=1.0)
     parser.add_argument("--quote-helper", type=Path)
     args = parser.parse_args(argv)
-    if not 1 <= args.max_markets <= 16 or not math.isfinite(args.rpc_interval) or args.rpc_interval < 0.5:
-        parser.error("max-markets must be 1..16 and rpc-interval at least 0.5 seconds")
+    if not 1 <= args.max_markets <= 16 or not math.isfinite(args.rpc_interval) or args.rpc_interval < MIN_RPC_INTERVAL_SECONDS:
+        parser.error("max-markets must be 1..16 and rpc-interval at least 1 second")
     root = args.root.resolve()
     values = {**load_values(root / ".env"), **os.environ}
     endpoint = values.get("WHALE_RPC_URL") or values.get("HELIUS_FRANKFURT_RPC_URL")
@@ -542,54 +602,71 @@ def main(argv=None):
     deadline = time.monotonic() + args.duration if args.duration > 0 else float("inf")
     with Journal(args.data_dir, retention_days=args.retention_days, max_bytes=args.max_bytes) as journal, ThreadPoolExecutor(max_workers=2) as executor:
         observer = Observer(journal, args.max_markets, revision)
-        future, task, last_rpc = None, None, 0.0
+        future, task, last_rpc_request = None, None, float("-inf")
+        rpc_retry_after_epoch = 0.0
         last_prune = 0.0
         quote_future, quote_candidates, quote_revision = None, [], None
+        quote_sensor = {}
         cohort_rows = []
         cohort_revision = None
-        last_quote_request = 0.0
+        last_quote_request = float("-inf")
         while not stopping and time.monotonic() < deadline:
             cycle_started = time.monotonic()
             now = time.time()
+            snapshot = None
+            snapshot_error = None
             try:
                 snapshot = dashboard_snapshot(args.dashboard_url, auth)
                 if not isinstance(snapshot.get("candidates"), list) or snapshot.get("mode") != "PAPER" or not snapshot.get("release_revision"):
                     raise ValueError("invalid_research_snapshot")
+            except (OSError, ValueError, KeyError, TypeError) as exc:
+                snapshot = None
+                snapshot_error = error_kind(exc)
+                observer.apply({"id": "error:" + uuid.uuid4().hex, "kind": "input_error",
+                                "received_at_epoch": time.time(), "component": "snapshot", "error": snapshot_error})
+            # Drain completed helper work even when the primary API is in its
+            # transient publication boundary. A failure still remains recorded.
+            helper_completed = quote_future is not None and quote_future.done()
+            if helper_completed:
+                quote_response = quote_future.result()
+                if quote_response.get("error"):
+                    observer.apply({"id": "error:" + uuid.uuid4().hex, "kind": "input_error",
+                                    "received_at_epoch": time.time(), "component": "cohort_quote",
+                                    "error": quote_response["error"]})
+                cohort_rows, rejected_quotes = cohort_quote_rows(quote_response["quotes"], quote_candidates)
+                if rejected_quotes:
+                    observer.apply({"id": "error:" + uuid.uuid4().hex, "kind": "input_error",
+                                    "received_at_epoch": time.time(), "component": "cohort_quote",
+                                    "error": "invalid_quote_rows", "rejected_quote_rows": rejected_quotes})
+                cohort_revision = quote_revision
+                quote_future = None
+            if snapshot is None and helper_completed:
+                try:
+                    current_revision = (root / "RELEASE_REVISION").read_text().strip()
+                except OSError:
+                    current_revision = None
                 received = time.time()
-                if quote_future is not None and quote_future.done():
-                    quote_response = quote_future.result()
-                    if quote_response.get("error"):
-                        observer.count("cohort_quote_error")
-                    cohort_rows = []
-                    if quote_revision == snapshot["release_revision"]:
-                        cohort_revision = quote_revision
-                        for quote in quote_response["quotes"]:
-                            candidate = next((c for c in quote_candidates if
-                                c["pool_address"] == quote.get("pool_address") and
-                                c["token_address"] == quote.get("token_address")), None)
-                            if candidate:
-                                cohort_rows.append({"candidate": candidate, "quote": quote, "security_check": None})
-                    quote_future = None
+                followup = followup_snapshot(observer, cohort_rows, quote_sensor,
+                                             quote_revision, current_revision, received,
+                                             source_error=snapshot_error)
+                if followup is not None:
+                    observer.apply({"id": "followup:" + uuid.uuid4().hex, "kind": "input_followup",
+                                    "received_at_epoch": received, "snapshot": followup})
+            if snapshot is not None:
+                received = time.time()
                 if cohort_revision != snapshot["release_revision"]:
                     cohort_rows = []
                 if cohort_rows:
                     snapshot["source_snapshot_captured_at_epoch"] = snapshot["captured_at_epoch"]
                     snapshot["captured_at_epoch"] = received
                     snapshot["research_cohort"] = cohort_rows
-                # Snapshot inputs are retained throughout every study window.
-                # With no pending study, one per minute plus membership/revision
-                # changes is sufficient; avoid storing an idle portfolio at1Hz.
-                old_members = [(r["candidate"]["pool_address"], r["candidate"]["token_address"]) for r in observer.latest_snapshot.get("candidates", [])]
-                new_members = [(r["candidate"]["pool_address"], r["candidate"]["token_address"]) for r in snapshot["candidates"]]
-                if observer.pending_markets() or received - observer.last_snapshot_recorded >= 60 or old_members != new_members or snapshot["release_revision"] != observer.latest_snapshot.get("release_revision"):
-                    observer.apply({"id": "snapshot:" + uuid.uuid4().hex, "kind": "input_snapshot",
-                                    "received_at_epoch": received, "snapshot": snapshot})
-                else:
-                    observer.latest_snapshot = snapshot
-                    observer.last_snapshot_received = received
-                    observer.update_markets(snapshot, received)
+                # Even an idle capture can admit a newly supported quote for an
+                # unchanged candidate list. Persist it before dependent RPCs so
+                # crash replay keeps the original bootstrap and detection time.
+                observer.apply({"id": "snapshot:" + uuid.uuid4().hex, "kind": "input_snapshot",
+                                "received_at_epoch": received, "snapshot": snapshot})
                 current = {(r["candidate"]["pool_address"], r["candidate"]["token_address"]) for r in snapshot["candidates"]}
-                if bridge and quote_future is None and received - last_quote_request >= 2:
+                if bridge and quote_future is None and time.monotonic() - last_quote_request >= HELPER_INTERVAL_SECONDS:
                     pending_markets = set(observer.pending_markets())
                     quote_candidates = [m["candidate"] for m in observer.markets.values()
                         if (m["candidate"]["pool_address"], m["candidate"]["token_address"]) not in current
@@ -600,31 +677,31 @@ def main(argv=None):
                             bridge.close()
                             bridge.endpoint = active_endpoint
                         quote_revision = snapshot["release_revision"]
-                        quote_future = executor.submit(bridge.fetch, quote_candidates, snapshot.get("sensor", {}))
-                        last_quote_request = received
-            except (OSError, ValueError, KeyError, TypeError) as exc:
-                observer.apply({"id": "error:" + uuid.uuid4().hex, "kind": "input_error",
-                                "received_at_epoch": time.time(), "component": "snapshot", "error": error_kind(exc)})
+                        quote_sensor = dict(snapshot.get("sensor", {}))
+                        last_quote_request = time.monotonic()
+                        quote_future = executor.submit(bridge.fetch, quote_candidates, quote_sensor)
             if future is not None and future.done():
                 response = future.result()
                 observer.apply({"id": "rpc:" + uuid.uuid4().hex, "kind": "input_rpc", "task": task,
                                 "received_at_epoch": time.time(), "response": response})
                 future = task = None
                 if response.get("error") and finite(response.get("retry_after_epoch")) > time.time():
-                    last_rpc = max(last_rpc, response["retry_after_epoch"] - args.rpc_interval)
+                    rpc_retry_after_epoch = max(rpc_retry_after_epoch, response["retry_after_epoch"])
             now = time.time()
             if observer.pending_markets() or observer.jobs:
                 observer.apply({"id": "timer:" + uuid.uuid4().hex, "kind": "input_timer", "received_at_epoch": now})
-            if future is None and now - last_rpc >= args.rpc_interval and now - observer.last_snapshot_received < 5:
+            now = time.time()
+            if (future is None and time.monotonic() - last_rpc_request >= args.rpc_interval
+                    and now >= rpc_retry_after_epoch and now - observer.last_snapshot_received < 5):
                 task = observer.next_task(now)
                 if task:
+                    last_rpc_request = time.monotonic()
                     future = executor.submit(rpc.call, task)
-                    last_rpc = now
             if now - last_prune >= 60:
                 journal.prune()
                 observer.checkpoint()
                 last_prune = now
-            time.sleep(max(0.0, 1.0 - (time.monotonic() - cycle_started)))
+            time.sleep(max(0.0, collection_interval(observer.pending_markets()) - (time.monotonic() - cycle_started)))
         observer.checkpoint()
         print(json.dumps({"mode": "SHADOW_RESEARCH_ONLY", "counts": observer.counts,
                           "summary": observer.study.summary()}, allow_nan=False))

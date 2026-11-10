@@ -81,6 +81,16 @@ test('scorecard renders live values and clears stale values for older snapshots'
     const expected = ['1.50x', '60.0% · 3 / 2', '+$10.00 / -$10.00 (1.00x)',
       '50.0% · 2 / 4', '12%', '-$300.00 (2.00%) · 1.25 µs'];
     ids.forEach((id, i) => assert.equal(elements.get(`sc-${id}`).textContent, expected[i]));
+    applySnapshot({ quant_scorecard: {
+      net_profit_factor: 0, win_rate_pct: 0, winning_exits: 0, losing_exits: 10,
+      avg_win_usd: 0, avg_loss_usd: -6.99, payoff_ratio: 0,
+      wave_tp_hits: 0, completed_round_trips: 10, wave_tp_hit_rate_pct: 0,
+      fee_drag_pct: null, max_drawdown_usd: 69.92, max_drawdown_pct: 0.7,
+      ema_tick_latency_us: 1.25,
+    } });
+    assert.equal(elements.get('sc-feedrag').textContent, 'N/A');
+    assert.equal(elements.get('sc-pf').textContent, '0.00x');
+    assert.equal(elements.get('sc-wr').textContent, '0.0% · 0 / 10');
     applySnapshot({});
     ids.forEach(id => assert.equal(elements.get(`sc-${id}`).textContent, '—'));
     applySnapshot({ quant_scorecard: { net_profit_factor: null } });

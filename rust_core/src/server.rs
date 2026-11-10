@@ -681,9 +681,14 @@ fn generate_prometheus_metrics(summary: &PortfolioSummary) -> String {
     );
     add_metric(
         "q5_scorecard_fee_drag_pct",
-        "Fee drag in percent",
+        "Fee drag in percent; NaN when gross PnL is nonpositive",
         "gauge",
-        vec![format!("q5_scorecard_fee_drag_pct {}", sc.fee_drag_pct)],
+        vec![format!(
+            "q5_scorecard_fee_drag_pct {}",
+            sc.fee_drag_pct
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "NaN".into())
+        )],
     );
     add_metric(
         "q5_scorecard_max_drawdown_usd",

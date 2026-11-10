@@ -75,6 +75,19 @@ class WhaleStudyTests(unittest.TestCase):
         proceeds = round2(gross - cost)
         self.assertEqual(result["result"]["net_pnl_usd"], round2(proceeds - 100 - 1.20))
 
+    def test_liquidation_matches_ledger_realized_pnl_first_cent_tie(self):
+        study = WhaleStudy()
+        study.observe_event(event(), 100, "rev1")
+        entry = starts(study.observe_snapshot(snapshot(101, liquidity=500000, fee=30)))[0]
+        self.assertEqual(entry["entry"]["effective_price_usd"], 1.0022)
+        result = outcomes(study.observe_snapshot(snapshot(111, price=0.85192011, liquidity=500000, fee=30)))[0]["result"]
+        # Same fixture as the Rust paper ledger; proceeds-first rounding would
+        # report -16.13 for this exact binary floating-point cent boundary.
+        self.assertEqual(result["exit_proceeds_usd"], 84.36)
+        self.assertEqual(result["entry_recorded_cost_usd"], 0.50)
+        self.assertEqual(result["exit_recorded_cost_usd"], 0.64)
+        self.assertEqual(result["net_pnl_usd"], -16.14)
+
     def test_missing_endpoint_is_not_a_zero_return(self):
         study = WhaleStudy()
         study.observe_event(event(), 100, "rev1")
@@ -139,6 +152,25 @@ class WhaleStudyTests(unittest.TestCase):
         self.assertEqual([row["horizon_seconds"] for row in starts(records)], [10])
         skipped = [row for row in records if row["kind"] == "study_skipped"]
         self.assertEqual([row["horizon_seconds"] for row in skipped], [30, 60])
+
+    def test_small_buy_censorship_of_later_large_buy_is_visible_without_reselection(self):
+        study = WhaleStudy()
+        study.observe_event(event(amount=10), 100, "rev1")
+        study.observe_snapshot(snapshot(101))
+        selected_before = copy.deepcopy(study.metrics)
+        study.observe_event(event("later-whale", amount=600), 102, "rev1")
+        records = study.observe_snapshot(snapshot(103))
+        self.assertEqual(starts(records), [])
+        skipped = [row for row in records if row["kind"] == "study_skipped"]
+        self.assertEqual([row["horizon_seconds"] for row in skipped], [10, 30, 60])
+        self.assertTrue(all(row["features"]["large_buy"] for row in skipped))
+        self.assertEqual([row["detection_to_observation_seconds"] for row in skipped], [1, 1, 1])
+        self.assertEqual(study.counters["overlapping_all_buys_starts_skipped"], 3)
+        self.assertEqual(study.counters["overlapping_large_buy_starts_skipped"], 3)
+        self.assertEqual(study.metrics, selected_before)
+        restored = WhaleStudy.from_state(json.loads(json.dumps(study.to_state())))
+        self.assertEqual(restored.to_state(), study.to_state())
+        self.assertEqual(restored.advance(163.1), study.advance(163.1))
 
     def test_deduplication_by_signature_and_pool(self):
         study = WhaleStudy()

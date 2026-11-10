@@ -13,18 +13,16 @@
 #[cfg(test)]
 use crate::config::DEX_LP_FEE_BPS;
 use crate::config::{
-    DEFAULT_BASE_BULLET_USD, HFT_COPY_WAVE_SLIPPAGE_BPS, JITOSOL_APY_PCT, JITO_FRANKFURT_TIP_USD,
-    KAMINO_USDC_APY_PCT, LOSS_QUARANTINE_SECONDS, MAX_10S_IMPULSE_PCT, MAX_CONCURRENT_SCALPS,
-    MAX_HOLD_SECONDS, MIN_10S_IMPULSE_PCT, MIN_1H_TREND_CHG_PCT, MIN_1M_BUY_SELL_RATIO,
-    MIN_5M_BUYS_COUNT, MIN_CASH_RESERVE_USD, MIN_POOL_LIQUIDITY_USD, TOKEN_COOLDOWN_SECONDS,
-    WATERMARK_SKIM_USD, WATERMARK_STEP_USD,
+    DEFAULT_BASE_BULLET_USD, JITOSOL_APY_PCT, JITO_FRANKFURT_TIP_USD, KAMINO_USDC_APY_PCT,
+    LOSS_QUARANTINE_SECONDS, MAX_10S_IMPULSE_PCT, MAX_CONCURRENT_SCALPS, MAX_HOLD_SECONDS,
+    MIN_10S_IMPULSE_PCT, MIN_1H_TREND_CHG_PCT, MIN_1M_BUY_SELL_RATIO, MIN_5M_BUYS_COUNT,
+    MIN_CASH_RESERVE_USD, MIN_POOL_LIQUIDITY_USD, TOKEN_COOLDOWN_SECONDS, WATERMARK_SKIM_USD,
+    WATERMARK_STEP_USD,
 };
 use crate::config::{MAX_TAPE_STALENESS_SECONDS, SOLANA_BASE_AND_CU_FEE_USD};
 #[cfg(test)]
 use crate::hft_engine::estimate_net_liquidation_value_usd;
-use crate::hft_engine::{
-    cpmm_average_buy_price_premium, estimate_net_liquidation_value_usd_with_fee,
-};
+use crate::hft_engine::estimate_net_liquidation_value_usd_with_fee;
 use crate::util::{format_utc_iso, load_dotenv_map, now_epoch_seconds, round1, round2, round4};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -666,7 +664,8 @@ impl HftExecutionEngine {
                     pos.stop_loss_px_usd
                 } else {
                     entry_px * (1.0 + crate::config::HARD_STOP_LOSS_PCT)
-                };
+                }
+                .max(entry_px * (1.0 + crate::config::HARD_STOP_LOSS_PCT));
                 let liq_in = if cur_liq > 0.0 { cur_liq } else { 150_000.0 };
                 let max_hold_in = if pos.max_hold_seconds > 0.0 {
                     pos.max_hold_seconds
@@ -723,7 +722,10 @@ impl HftExecutionEngine {
                     let mut diagnostics = obs.diagnostics(now_epoch);
                     diagnostics.stop_before_px_usd = sl_in;
                     diagnostics.stop_after_px_usd = res.new_stop_loss_px;
-                    if matches!(res.reason, "Hard stop-loss" | "Profit-ratchet stop") {
+                    if matches!(
+                        res.reason,
+                        "Hard stop-loss" | "Profit-ratchet stop" | "Price-ratchet stop"
+                    ) {
                         let trigger = res
                             .new_stop_loss_px
                             .max(entry_px * (1.0 + crate::config::HARD_STOP_LOSS_PCT));
@@ -978,9 +980,22 @@ impl HftExecutionEngine {
                     continue;
                 }
 
-                let entry_amm_impact = cpmm_average_buy_price_premium(bullet_u, liq);
-                let eff_entry_px = obs.price_usd
-                    * (1.0 + entry_amm_impact + (HFT_COPY_WAVE_SLIPPAGE_BPS / 10_000.0));
+                let Ok(entry_plan) = crate::hft_engine::plan_cost_aware_entry(
+                    crate::hft_engine::CostAwareEntryInput {
+                        spot_px_usd: obs.price_usd,
+                        pool_liquidity_usd: liq,
+                        trade_fee_bps,
+                        sol_perp_3s_impulse_pct: sol_impulse,
+                        proposed_notional_usd: bullet_u,
+                        adaptive_stop_px_usd: decision.hard_scalp_sl_px,
+                        target_px_usd: decision.target_scalp_tp_px,
+                    },
+                ) else {
+                    continue;
+                };
+                bullet_u = entry_plan.notional_usd;
+                entry_fee_u = entry_plan.entry_fee_usd;
+                let eff_entry_px = entry_plan.effective_entry_px_usd;
                 let (current_value_usd, unrealized_pnl_usd) =
                     estimate_net_liquidation_value_usd_with_fee(
                         bullet_u,
@@ -1015,7 +1030,7 @@ impl HftExecutionEngine {
                     liquidity_usd: liq,
                     trade_fee_bps: Some(trade_fee_bps),
                     target_wave_tp_px_usd: decision.target_scalp_tp_px,
-                    stop_loss_px_usd: decision.hard_scalp_sl_px,
+                    stop_loss_px_usd: entry_plan.effective_stop_px_usd,
                     impulse_score: round1(decision.impulse_score),
                     max_hold_seconds: MAX_HOLD_SECONDS,
                     hold_seconds: 0.0,
@@ -1052,8 +1067,9 @@ impl HftExecutionEngine {
                     impulse_score: Some(round1(decision.impulse_score)),
                     fee_paid_usd: Some(entry_fee_u),
                     diagnostics: Some(TradeDiagnostics {
-                        stop_before_px_usd: decision.hard_scalp_sl_px,
-                        stop_after_px_usd: decision.hard_scalp_sl_px,
+                        stop_before_px_usd: entry_plan.effective_stop_px_usd,
+                        stop_after_px_usd: entry_plan.effective_stop_px_usd,
+                        entry_economics: Some(entry_plan),
                         security_check: sec_cache.get(t_addr).and_then(|s| s.check.clone()),
                         cross_chain_sensor: current_sensor.clone(),
                         ..obs.diagnostics(now_epoch)
@@ -1565,7 +1581,7 @@ fn build_portfolio_summary(
     }
     let gross_pnl_before_fees = round2(net_pnl + total_fees);
     if gross_pnl_before_fees > 0.0 {
-        scorecard.fee_drag_pct = (total_fees / gross_pnl_before_fees * 100.0).round();
+        scorecard.fee_drag_pct = Some((total_fees / gross_pnl_before_fees * 100.0).round());
     }
     let mut peak = DEFAULT_INITIAL_CAPITAL_USD;
     for equity in equity_history
@@ -1863,6 +1879,7 @@ mod tests {
         assert_eq!(empty.payoff_ratio, 0.0);
         assert_eq!(empty.win_rate_pct, 0.0);
         assert_eq!(empty.wave_tp_hit_rate_pct, 0.0);
+        assert_eq!(empty.fee_drag_pct, None);
         for (symbol, action, pnl, fee) in [
             ("A", "HFT_SLOT0_JITO_BUY", None, 2.0),
             ("A", "HFT_WAVE_TP_60PCT_AT_8_5PCT", Some(30.0), 1.0),
@@ -1903,6 +1920,19 @@ mod tests {
         assert_eq!(sc.max_drawdown_usd, 1000.0);
         assert_eq!(sc.max_drawdown_pct, 100.0 * 1000.0 / 11000.0);
         assert_eq!(sc.ema_tick_latency_us, 1.25);
+        let mut funded_history = state.clone();
+        funded_history.balances.hft_cash_usd = 10_016.0;
+        funded_history.balances.realized_pnl_usd = 16.0;
+        let positive = build_portfolio_summary(&funded_history, vec![]);
+        assert_eq!(positive.gross_pnl_before_fees_usd, 24.0);
+        assert_eq!(positive.quant_scorecard.fee_drag_pct, Some(33.0));
+        for net_pnl in [-8.0, -9.0] {
+            funded_history.balances.hft_cash_usd = 10_000.0 + net_pnl;
+            funded_history.balances.realized_pnl_usd = net_pnl;
+            let nonpositive = build_portfolio_summary(&funded_history, vec![]);
+            assert!(nonpositive.gross_pnl_before_fees_usd <= 0.0);
+            assert_eq!(nonpositive.quant_scorecard.fee_drag_pct, None);
+        }
         state.trade_log.retain(|t| t.symbol.as_deref() == Some("A"));
         assert_eq!(
             build_portfolio_summary(&state, vec![])
@@ -2081,21 +2111,21 @@ mod tests {
             HashMap::from([("mint".into(), true)]),
         );
         let mut quote = execution_quote("mint", "pool", 1.0, now);
-        quote.trade_fee_bps = Some(150.0);
+        quote.trade_fee_bps = Some(30.0);
         engine.update_live_tape(HashMap::from([("mint".into(), quote.clone())]));
         assert_eq!(engine.sync_portfolio_on_tick(now).opened, ["mint"]);
         let original = engine.state.read().unwrap().hft_positions["mint"].clone();
-        assert_eq!(original.remaining_cost_usd, 98.32);
-        assert_eq!(original.fees_paid_usd, 1.67);
-        assert_eq!(engine.state.read().unwrap().balances.hft_cash_usd, 0.01);
-        assert_eq!(original.trade_fee_bps, Some(150.0));
+        assert_eq!(original.remaining_cost_usd, 99.50);
+        assert_eq!(original.fees_paid_usd, 0.50);
+        assert_eq!(engine.state.read().unwrap().balances.hft_cash_usd, 0.0);
+        assert_eq!(original.trade_fee_bps, Some(30.0));
         assert_eq!(
             engine.state.read().unwrap().trade_log[0]
                 .diagnostics
                 .as_ref()
                 .unwrap()
                 .trade_fee_bps,
-            Some(150.0)
+            Some(30.0)
         );
 
         quote.updated_at_epoch = now + 1.0;
@@ -2159,16 +2189,135 @@ mod tests {
             Some(200.0)
         );
         assert_eq!(exit.proceeds_usd, Some(round2(gross - expected_fee)));
-        assert_eq!(
-            state.balances.hft_cash_usd,
-            round2(0.01 + exit.proceeds_usd.unwrap())
-        );
+        assert_eq!(state.balances.hft_cash_usd, exit.proceeds_usd.unwrap());
         assert_eq!(
             state.balances.realized_pnl_usd,
-            round2(-1.67 + exit.realized_pnl_usd.unwrap())
+            round2(-0.50 + exit.realized_pnl_usd.unwrap())
         );
         drop(state);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn costly_entries_leave_cash_trades_cooldowns_and_strikes_unchanged() {
+        for fee_bps in [100.0, 150.0] {
+            let (engine, dir) = execution_test_engine(&format!("entry-cost-veto-{fee_bps}"));
+            let now = 1_760_000_000.0;
+            engine
+                .state
+                .write()
+                .unwrap()
+                .balances
+                .last_yield_accrual_epoch = Some(now);
+            engine.update_cross_chain_sensor(0.45, 0.35, 185.0, now);
+            engine.update_discovery_and_security(
+                vec![execution_candidate("mint", "pool")],
+                HashMap::from([("mint".into(), true)]),
+            );
+            let mut quote = execution_quote("mint", "pool", 1.0, now);
+            quote.trade_fee_bps = Some(fee_bps);
+            engine.update_live_tape(HashMap::from([("mint".into(), quote)]));
+            let before = engine.state.read().unwrap().clone();
+            let outcome = engine.sync_portfolio_on_tick(now);
+            assert!(outcome.opened.is_empty());
+            assert!(outcome.closed_or_trimmed.is_empty());
+            let state = engine.state.read().unwrap();
+            assert_eq!(state.balances, before.balances);
+            assert_eq!(state.trade_log, before.trade_log);
+            assert!(state.hft_positions.is_empty());
+            assert_eq!(state.hft_token_cooldowns, before.hft_token_cooldowns);
+            assert_eq!(state.hft_token_strikes, before.hft_token_strikes);
+            drop(state);
+            drop(engine);
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn entry_economics_match_stored_binding_stop_and_booked_loss_at_that_stop() {
+        use crate::config::{HARD_STOP_LOSS_PCT, MAX_MODELED_TRADE_LOSS_USD};
+        use crate::hft_engine::{evaluate_hft_slot0_entry, HftEntryInput};
+
+        // Deep liquidity binds at the adaptive stop; shallower liquidity binds
+        // at the existing global loss cap. An exact, unchanged-depth fill is a
+        // ledger consistency test, not a guarantee about gaps, future fees or
+        // changing SOL stress. Mild negative impulse still permits entry.
+        for (liquidity, sol_impulse) in [
+            (500_000.0, 0.45),
+            (500_000.0, -0.2),
+            (120_000.0, 0.45),
+            (120_000.0, -0.2),
+        ] {
+            let (engine, dir) =
+                execution_test_engine(&format!("entry-economics-{liquidity}-{sol_impulse}"));
+            let now = 1_760_000_000.0;
+            engine.update_cross_chain_sensor(sol_impulse, 0.35, 185.0, now);
+            engine.update_discovery_and_security(
+                vec![execution_candidate("mint", "pool")],
+                HashMap::from([("mint".into(), true)]),
+            );
+            let mut quote = execution_quote("mint", "pool", 1.0, now);
+            quote.liquidity_usd = liquidity;
+            quote.trade_fee_bps = Some(30.0);
+            let signal = evaluate_hft_slot0_entry(HftEntryInput {
+                spot_px_usd: quote.price_usd,
+                pool_liquidity_usd: liquidity,
+                cabal_slots_delta: quote.cabal_slots_delta,
+                buy_sell_ratio_1m: quote.m5_bs_ratio,
+                price_impulse_10s_pct: quote.m5_chg_pct,
+                sol_perp_3s_impulse_pct: sol_impulse,
+                sol_perp_l2_obi: 0.35,
+                is_pre_cached_safe: 1,
+                base_hft_bullet_usd: DEFAULT_BASE_BULLET_USD,
+            });
+            engine.update_live_tape(HashMap::from([("mint".into(), quote.clone())]));
+            assert_eq!(engine.sync_portfolio_on_tick(now).opened, ["mint"]);
+            let state = engine.state.read().unwrap();
+            let position = state.hft_positions["mint"].clone();
+            let diagnostics = state.trade_log[0].diagnostics.as_ref().unwrap();
+            let plan = diagnostics.entry_economics.unwrap();
+            assert_eq!(position.remaining_cost_usd, plan.notional_usd);
+            assert!(plan.notional_usd <= signal.bullet_usd);
+            assert_eq!(position.fees_paid_usd, plan.entry_fee_usd);
+            assert_eq!(position.entry_px_usd, plan.effective_entry_px_usd);
+            assert_eq!(position.stop_loss_px_usd, plan.effective_stop_px_usd);
+            assert_eq!(diagnostics.stop_before_px_usd, plan.effective_stop_px_usd);
+            assert_eq!(diagnostics.stop_after_px_usd, plan.effective_stop_px_usd);
+            let global_stop = position.entry_px_usd * (1.0 + HARD_STOP_LOSS_PCT);
+            assert_eq!(
+                plan.effective_stop_px_usd,
+                signal.hard_scalp_sl_px.max(global_stop)
+            );
+            assert!(plan.modeled_stop_loss_usd <= round2(MAX_MODELED_TRADE_LOSS_USD));
+            assert!(plan.modeled_profit_floor_pnl_usd >= 0.01);
+            assert!(plan.modeled_target_pnl_usd > 0.0);
+            if liquidity == 500_000.0 {
+                assert_eq!(plan.effective_stop_px_usd, signal.hard_scalp_sl_px);
+                assert!(plan.notional_usd < signal.bullet_usd);
+                assert_eq!(plan.modeled_stop_loss_usd, 9.88);
+            } else {
+                assert_eq!(plan.effective_stop_px_usd, global_stop);
+            }
+            drop(state);
+
+            quote.price_usd = plan.effective_stop_px_usd;
+            quote.updated_at_epoch = now + 1.0;
+            engine.update_live_tape(HashMap::from([("mint".into(), quote)]));
+            assert_eq!(
+                engine.sync_portfolio_on_tick(now + 1.0).closed_or_trimmed,
+                ["mint"]
+            );
+            let state = engine.state.read().unwrap();
+            assert!(state.hft_positions.is_empty());
+            assert_eq!(state.balances.realized_pnl_usd, -plan.modeled_stop_loss_usd);
+            assert_eq!(
+                round2(state.balances.hft_cash_usd - 10_000.0),
+                -plan.modeled_stop_loss_usd
+            );
+            drop(state);
+            drop(engine);
+            std::fs::remove_dir_all(dir).unwrap();
+        }
     }
 
     #[test]

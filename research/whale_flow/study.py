@@ -394,10 +394,14 @@ class WhaleStudy:
                 overlap_key = _identity(item["release_segment"], _market(item["event"]), horizon)
                 if self.blocked_until.get(overlap_key, 0.0) > now:
                     self.counters["overlapping_starts_skipped"] += 1
+                    for cohort in features["cohorts"]:
+                        self.counters["overlapping_" + cohort + "_starts_skipped"] += 1
                     output.append(self._record(
                         "study_skipped", sample_key, now, event_id=key,
                         horizon_seconds=horizon, reason="overlapping_market_horizon",
                         release_revision=self.revision, release_segment=self.segment,
+                        features=deepcopy(features),
+                        detection_to_observation_seconds=now - item["event"]["received_at_epoch"],
                     ))
                     continue
                 sample = {
@@ -493,7 +497,8 @@ class WhaleStudy:
     def _liquidation(sample: dict, quote: dict) -> dict | None:
         entry = sample["entry"]
         notional = entry["notional_usd"]
-        gross = notional * quote["price_usd"] / entry["effective_price_usd"]
+        price_return = (quote["price_usd"] - entry["effective_price_usd"]) / entry["effective_price_usd"]
+        gross = notional * (1.0 + price_return)
         denominator = quote["liquidity_usd"] + 2.0 * gross
         if not math.isfinite(gross) or not math.isfinite(denominator) or denominator <= 0:
             return None
@@ -501,8 +506,11 @@ class WhaleStudy:
         costs = round2(gross * (quote["trade_fee_bps"] / 10000.0 + impact
                                + POLICY["slippage_bps_each_leg"] / 10000.0)
                        + POLICY["fixed_cost_usd_each_leg"])
-        proceeds = round2(max(gross - costs, 0.0))
-        pnl = round2(proceeds - notional - entry["fee_usd"])
+        # Match the ledger's realized-PnL-first cent rounding exactly, including
+        # binary floating-point ties; rounding proceeds first can differ by 1c.
+        exit_pnl = round2(max(gross - costs, 0.0) - notional)
+        proceeds = round2(notional + exit_pnl)
+        pnl = round2(exit_pnl - entry["fee_usd"])
         mark = (quote["price_usd"] / sample["entry_quote"]["price_usd"] - 1.0) * 10000.0
         result = {
             "mark_return_bps": mark,

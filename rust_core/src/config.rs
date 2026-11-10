@@ -50,6 +50,13 @@ pub const RATCHET_TRIGGER_GAIN_PCT: f64 = 0.035;
 pub const RATCHET_LOCK_GAIN_PCT: f64 = 0.020;
 pub const RUNNER_TRAIL_PCT: f64 = 0.035;
 pub const HARD_STOP_LOSS_PCT: f64 = -0.038;
+/// Conservative entry risk budget anchored to the existing base bullet and
+/// hard-stop fraction. Includes modeled entry/exit costs, but cannot bound gaps
+/// or changes in fees/depth after entry. This is policy, not a fitted optimum.
+pub const MAX_MODELED_TRADE_LOSS_USD: f64 = DEFAULT_BASE_BULLET_USD * -HARD_STOP_LOSS_PCT;
+/// Lowest enabled gross profit-protection floor (the existing age ratchet).
+/// New entries must cover modeled round-trip costs at this floor at entry depth.
+pub const MIN_PROTECTED_GROSS_GAIN_PCT: f64 = 0.017;
 
 /// HFT Engine ($10,000 / 100%): Solana Sub-Slot (<400ms) Jito Frankfurt HFT Scalp Engine.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]

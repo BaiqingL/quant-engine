@@ -276,7 +276,7 @@ The continued audit corrected these independently reproducible issues:
 
 Fees change the required economics before any predictive signal is considered.
 For a fixed illustrative case (liquidity $600,000, buy/sell proxy 2.5, momentum
-1.5%, SOL return 0.1%, OBI 0.2), the current rules select $390 and gross spot
+1.5%, SOL return 0.1%, OBI 0.2), the rules before the November 10 cost gate selected $390 and gross spot
 barriers of +6.0% / -2.6%. Using the shared cost functions and full liquidation
 at either barrier gives:
 
@@ -308,6 +308,53 @@ one shared RTT metric cannot attribute a particular quote's delay.
 Research citations in configuration describe only implemented behavior and its
 limits. Retired leverage/Kelly/regime claims and guaranteed net reward/risk or
 millisecond execution claims are not validation of this engine.
+
+### Cost-aware paper entries — 2026-11-10
+
+The retained FLOAT round trip entered at 05:53:12 UTC and exited at 06:30:26 UTC
+with verified 150 bps pool fees. Its effective-entry price gain contributed $5.22,
+while recorded fees and modeled exit costs totaled $19.24: net P&L was -$14.02.
+The stop was the existing 15-minute price ratchet at +1.7%, and the observed exit
+was 74.33 bps below that trigger. At the entry size of $546, even a static modeled
+fill exactly at the trigger loses about $10.05 after costs. No complete intervening
+path was retained, so this is cost attribution, not a counterfactual backtest.
+
+New entries use the existing signal and exit rules with a conservative cost check:
+
+- Choose the largest cent-sized notional at or below the proposed, affordable
+  size whose full-position modeled loss at the binding initial stop is at most
+  $9.88. This policy budget is the $260 base bullet times the existing 3.8% hard
+  stop; it is not a fitted optimum. The binding stop is the higher of the adaptive
+  stop and the global 3.8% stop, and is now also the displayed/persisted stop.
+- Require at least $0.01 modeled full-position net P&L at the smallest existing
+  raised-price floor (+1.7%), including the entry fee, pool fee, estimated impact,
+  24 bps ratchet-exit slippage and fixed costs. Initial stop risk uses 32 bps
+  stress slippage plus the existing surcharge for a negative observed SOL impulse.
+  The full target must also be net positive using 18 bps slippage.
+  Minimum notional remains $25. Eligibility uses the observed fee and depth;
+  neither costs nor future liquidity are assumed constant after entry.
+- Persist entry economics in trade diagnostics. The opportunity evaluator uses
+  the same planner and reports its rejection reasons. Its full-target diagnostic
+  assumes full liquidation; actual execution retains the 60% trim and runner.
+  Stops retain their existing thresholds and sell at the observed quote.
+
+The +1.7% check establishes a modeled cost margin only if that price is reached
+and filled under those assumptions. It does not establish positive expected value.
+It can exclude profitable high-fee opportunities; that opportunity cost needs
+prospective measurement. Gaps, disappearing liquidity, fee or SOL impulse changes and security
+exits can exceed the $9.88 budget. [FINRA's stop-order explanation](https://www.finra.org/investors/insights/stop-orders-factors-consider-during-volatile-markets)
+describes the general trigger/execution distinction for equities; it does not
+calibrate this AMM model. [Bailey et al.](https://scholarworks.wmich.edu/math_pubs/42/)
+motivate caution about selecting a strategy from repeated trials.
+[Gârleanu and Pedersen](https://www.nber.org/papers/w15205) model the interaction of
+transaction costs and signal persistence. That motivates measuring net returns
+and detection delay, but their commodity-futures study does not validate this
+AMM strategy. These constants are explicit local risk policy, not values
+established by these sources.
+
+The exit label is now "Price-ratchet stop" because a positive gross trigger does
+not promise a net profit. Fee drag is undefined when gross P&L is nonpositive;
+the API returns null, the dashboard shows N/A, and metrics export NaN.
 
 `io_uring_flush_ns` measures publication of both the disk snapshot and mirror,
 including sync and rename; it may describe the fallback writer when io_uring is
@@ -396,6 +443,20 @@ to 120 seconds, or until their pending study finishes, using the existing cohere
 oracle and genuine FX timestamps. Follow-up reads can add one bounded RPC batch
 every two seconds plus metadata/fallback requests. Missing quotes remain missing.
 
+The November 10 collection audit through 07:17 UTC had 29 observed swaps and 21 selected horizons:
+20 were missing and the sole labeled outcome lost $1.34 net on $100. No large-buy
+or repeated-accumulation cohort qualified. Median block-to-detection delay was
+8.74 seconds. These data do not support enabling a whale-following entry signal.
+The one-second local polling phase missed some fresh endpoint deliveries just
+after the two-second window. While study observations are pending, local polling
+now runs every 250 ms; idle polling remains one second. Public RPC and quote-helper
+rate limits, the two-second endpoint window and the 3.5-second quote freshness
+limit are unchanged. Completed helper responses can be recorded through a
+transient local HTTP 503 using a recent, revision-matched primary capture; original
+source/FX timestamps remain unchanged and the 503 remains recorded. Old missing
+labels are retained. Overlap skips now retain cohort features so selection loss
+can be measured per cohort without changing sample selection.
+
 JSONL inputs and outputs are fsynced before checkpointing, with stable IDs for
 crash replay and deduplication. Checkpoints are published every 30 seconds while
 active and at shutdown. Large public input payloads are losslessly compressed
@@ -405,6 +466,18 @@ a 4 GiB storage ceiling. At the ceiling the observer
 stops rather than silently dropping current evidence. These limits do not delete
 portfolio/trade files. The service has separate memory/CPU limits and never needs
 to restart the trading daemon.
+
+All primary snapshots are now journaled before updating observer state, including
+idle snapshots. The previous once-per-minute idle optimization could miss a pool
+becoming executable while shortlist membership stayed unchanged. A full replay
+then bootstrapped that pool late and lost subsequent flows. The November 10 audit
+reproduced 30 omitted flows and nine omitted outcomes from this gap. Existing
+journals and checkpoints are preserved; the omitted inputs cannot be recovered,
+so full replay equivalence is not claimed for that earlier period. Extra idle
+records increase disk use; the existing retention and hard storage cap still apply.
+The study also now rounds realized P&L before reconstructing proceeds, matching
+the paper ledger at half-cent ties. A new release segment separates the changed
+formula and collection behavior; prior published labels are not recomputed.
 
 ```sh
 python3 -m unittest discover -s research/whale_flow/tests -v

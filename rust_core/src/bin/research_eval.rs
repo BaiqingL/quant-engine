@@ -16,14 +16,13 @@ use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{BufRead, BufReader};
 use web3_quant_core::config::{
-    DEFAULT_BASE_BULLET_USD, HFT_COPY_WAVE_SLIPPAGE_BPS, JITO_FRANKFURT_TIP_USD,
-    MAX_10S_IMPULSE_PCT, MAX_TAPE_STALENESS_SECONDS, MIN_10S_IMPULSE_PCT, MIN_1H_TREND_CHG_PCT,
-    MIN_1M_BUY_SELL_RATIO, MIN_5M_BUYS_COUNT, MIN_POOL_LIQUIDITY_USD, SOLANA_BASE_AND_CU_FEE_USD,
+    DEFAULT_BASE_BULLET_USD, MAX_10S_IMPULSE_PCT, MAX_TAPE_STALENESS_SECONDS, MIN_10S_IMPULSE_PCT,
+    MIN_1H_TREND_CHG_PCT, MIN_1M_BUY_SELL_RATIO, MIN_5M_BUYS_COUNT, MIN_POOL_LIQUIDITY_USD,
 };
 use web3_quant_core::engine::{DiscoveredTokenCandidate, PoolTapeObservation};
 use web3_quant_core::hft_engine::{
-    cpmm_average_buy_price_premium, estimate_net_liquidation_value_usd_with_fee,
-    evaluate_hft_slot0_entry, HftEntryInput,
+    estimate_net_liquidation_value_usd_with_fee, evaluate_hft_slot0_entry, plan_cost_aware_entry,
+    CostAwareEntryInput, HftEntryInput,
 };
 use web3_quant_core::research::{
     ResearchCandidate as CandidateSnapshot, ResearchSnapshot as Snapshot,
@@ -212,16 +211,20 @@ fn signal_entry(
     if decision.action_code != 1 || decision.impulse_score < 65.0 || decision.bullet_usd < 25.0 {
         return Err("entry_model_veto_or_score");
     }
-    let q_usd = decision.bullet_usd;
+    let plan = plan_cost_aware_entry(CostAwareEntryInput {
+        spot_px_usd: q.price_usd,
+        pool_liquidity_usd: q.liquidity_usd,
+        trade_fee_bps,
+        sol_perp_3s_impulse_pct: sensor.sol_perp_3s_impulse_pct,
+        proposed_notional_usd: decision.bullet_usd,
+        adaptive_stop_px_usd: decision.hard_scalp_sl_px,
+        target_px_usd: decision.target_scalp_tp_px,
+    })
+    .map_err(|reason| reason.as_str())?;
     Ok(Entry {
-        notional: q_usd,
-        effective_price: q.price_usd
-            * (1.0
-                + cpmm_average_buy_price_premium(q_usd, q.liquidity_usd)
-                + HFT_COPY_WAVE_SLIPPAGE_BPS / 10_000.0),
-        fee: round2(
-            q_usd * trade_fee_bps / 10_000.0 + JITO_FRANKFURT_TIP_USD + SOLANA_BASE_AND_CU_FEE_USD,
-        ),
+        notional: plan.notional_usd,
+        effective_price: plan.effective_entry_px_usd,
+        fee: plan.entry_fee_usd,
     })
 }
 
@@ -619,14 +622,14 @@ mod tests {
     #[test]
     fn entry_and_endpoint_use_their_own_observed_fee_bounds() {
         let mut start = snapshot_json(1000.0, 1000.0);
-        start["candidates"][0]["quote"]["trade_fee_bps"] = serde_json::json!(150.0);
+        start["candidates"][0]["quote"]["trade_fee_bps"] = serde_json::json!(30.0);
         let mut end = snapshot_json(1010.0, 1010.0);
         end["candidates"][0]["quote"]["trade_fee_bps"] = serde_json::json!(200.0);
         end["sensor"]["impulse_window_seconds"] = serde_json::Value::Null;
         let lines = format!("{start}\n{end}");
         let (markets, mut report) = collect(BufReader::new(lines.as_bytes())).unwrap();
         let entry = markets.values().next().unwrap()[0].entry.unwrap();
-        assert_eq!(entry.fee, round2(entry.notional * 0.015 + 0.20));
+        assert_eq!(entry.fee, round2(entry.notional * 0.003 + 0.20));
         evaluate(&markets, &mut report);
         let metrics = &report.by_revision["test-revision"][&10].totals;
         let (proceeds, _) = estimate_net_liquidation_value_usd_with_fee(
@@ -641,9 +644,71 @@ mod tests {
             metrics.mean_hypothetical_pnl_usd,
             Some(round2(proceeds - entry.notional - entry.fee))
         );
-        // Flat marks still lose over 3.5% from the observed 1.5% entry and
+        // Flat marks still lose over 2.3% from the observed 0.3% entry and
         // 2% exit charges, before impact/slippage and fixed charges.
-        assert!(metrics.mean_net_return_bps.unwrap() < -350.0);
+        assert!(metrics.mean_net_return_bps.unwrap() < -230.0);
+    }
+
+    #[test]
+    fn current_sol_stress_is_used_in_entry_sizing() {
+        let calm: Snapshot = serde_json::from_value(snapshot_json(1000.0, 1000.0)).unwrap();
+        let mut stressed = calm.clone();
+        stressed.sensor.sol_perp_3s_impulse_pct = -0.2;
+        let candidate = &stressed.candidates[0];
+        let quote = candidate.quote.as_ref().unwrap();
+        let entry = signal_entry(&stressed, candidate, quote).unwrap();
+        let calm_entry = signal_entry(&calm, &calm.candidates[0], quote).unwrap();
+        assert!(entry.notional < calm_entry.notional);
+        let decision = evaluate_hft_slot0_entry(HftEntryInput {
+            spot_px_usd: quote.price_usd,
+            pool_liquidity_usd: quote.liquidity_usd,
+            cabal_slots_delta: quote.cabal_slots_delta,
+            buy_sell_ratio_1m: quote.m5_bs_ratio,
+            price_impulse_10s_pct: quote.m5_chg_pct,
+            sol_perp_3s_impulse_pct: -0.2,
+            sol_perp_l2_obi: stressed.sensor.sol_perp_l2_obi,
+            is_pre_cached_safe: 1,
+            base_hft_bullet_usd: DEFAULT_BASE_BULLET_USD,
+        });
+        let plan = plan_cost_aware_entry(CostAwareEntryInput {
+            spot_px_usd: quote.price_usd,
+            pool_liquidity_usd: quote.liquidity_usd,
+            trade_fee_bps: quote.trade_fee_bps.unwrap(),
+            sol_perp_3s_impulse_pct: -0.2,
+            proposed_notional_usd: decision.bullet_usd,
+            adaptive_stop_px_usd: decision.hard_scalp_sl_px,
+            target_px_usd: decision.target_scalp_tp_px,
+        })
+        .unwrap();
+        assert_eq!(entry.notional, plan.notional_usd);
+        assert_eq!(entry.effective_price, plan.effective_entry_px_usd);
+        assert_eq!(entry.fee, plan.entry_fee_usd);
+    }
+
+    #[test]
+    fn high_observed_fees_remain_visible_but_do_not_authorize_signals() {
+        for fee_bps in [100.0, 150.0] {
+            let mut snapshot = snapshot_json(1000.0, 1000.0);
+            snapshot["candidates"][0]["quote"]["trade_fee_bps"] = serde_json::json!(fee_bps);
+            let line = snapshot.to_string();
+            let (markets, mut report) = collect(BufReader::new(line.as_bytes())).unwrap();
+            assert_eq!(report.valid_unique_quotes, 1);
+            assert_eq!(report.signal_eligible_quotes, 0);
+            assert_eq!(
+                report.signal_rejection_counts["costs_exceed_profit_floor"],
+                1
+            );
+            let sample = &markets.values().next().unwrap()[0];
+            assert_eq!(sample.trade_fee_bps, fee_bps);
+            assert!(sample.entry.is_none());
+            evaluate(&markets, &mut report);
+            assert!(report
+                .by_revision
+                .values()
+                .all(|horizons| horizons.values().all(|horizon| {
+                    horizon.totals.selected_signal_events == 0 && horizon.totals.labeled_events == 0
+                })));
+        }
     }
 
     #[test]

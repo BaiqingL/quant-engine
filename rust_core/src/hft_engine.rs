@@ -6,8 +6,9 @@
 
 use crate::config::{
     DEX_LP_FEE_BPS, HARD_STOP_LOSS_PCT, HFT_COPY_WAVE_SLIPPAGE_BPS, JITO_FRANKFURT_TIP_USD,
-    MAX_10S_IMPULSE_PCT, MAX_CABAL_SLOTS_DELTA, MAX_HOLD_SECONDS, MIN_10S_IMPULSE_PCT,
-    MIN_1M_BUY_SELL_RATIO, MIN_POOL_LIQUIDITY_USD, RATCHET_LOCK_GAIN_PCT, RATCHET_TRIGGER_GAIN_PCT,
+    MAX_10S_IMPULSE_PCT, MAX_CABAL_SLOTS_DELTA, MAX_HOLD_SECONDS, MAX_MODELED_TRADE_LOSS_USD,
+    MIN_10S_IMPULSE_PCT, MIN_1M_BUY_SELL_RATIO, MIN_POOL_LIQUIDITY_USD,
+    MIN_PROTECTED_GROSS_GAIN_PCT, RATCHET_LOCK_GAIN_PCT, RATCHET_TRIGGER_GAIN_PCT,
     RUNNER_TRAIL_PCT, WAVE_TP_GAIN_PCT, WAVE_TP_SELL_FRACTION,
 };
 use crate::config::{
@@ -15,6 +16,7 @@ use crate::config::{
     SOLANA_BASE_AND_CU_FEE_USD,
 };
 use crate::util::{round1, round2};
+use serde::{Deserialize, Serialize};
 
 /// Constant-product average fill haircut relative to spot, with quote reserve L/2.
 pub fn cpmm_average_price_impact(notional_usd: f64, pool_liquidity_usd: f64) -> f64 {
@@ -55,20 +57,228 @@ pub fn estimate_net_liquidation_value_usd_with_fee(
     pool_liquidity_usd: f64,
     trade_fee_bps: f64,
 ) -> (f64, f64) {
+    estimate_net_liquidation_value_usd_with_fee_and_slippage(
+        remaining_cost_usd,
+        entry_px_usd,
+        current_px_usd,
+        pool_liquidity_usd,
+        trade_fee_bps,
+        HFT_COPY_WAVE_SLIPPAGE_BPS,
+    )
+}
+
+/// Same modeled fill accounting as an actual exit, with an explicit slippage
+/// regime. Callers validate positive finite prices/liquidity and valid fees.
+pub fn estimate_net_liquidation_value_usd_with_fee_and_slippage(
+    remaining_cost_usd: f64,
+    entry_px_usd: f64,
+    current_px_usd: f64,
+    pool_liquidity_usd: f64,
+    trade_fee_bps: f64,
+    slippage_bps: f64,
+) -> (f64, f64) {
     if remaining_cost_usd <= 0.0 {
         return (0.0, 0.0);
     }
-    let gross = remaining_cost_usd * current_px_usd / entry_px_usd;
+    let (proceeds, pnl, _) = modeled_liquidation(
+        remaining_cost_usd,
+        entry_px_usd,
+        current_px_usd,
+        pool_liquidity_usd,
+        trade_fee_bps,
+        slippage_bps,
+    );
+    (proceeds, pnl)
+}
+
+fn modeled_liquidation(
+    cost_usd: f64,
+    entry_px_usd: f64,
+    current_px_usd: f64,
+    pool_liquidity_usd: f64,
+    trade_fee_bps: f64,
+    slippage_bps: f64,
+) -> (f64, f64, f64) {
+    let gain = (current_px_usd - entry_px_usd) / entry_px_usd;
+    let gross = cost_usd * (1.0 + gain);
     let fees = round2(
         gross
             * (trade_fee_bps / 10_000.0
                 + cpmm_average_price_impact(gross, pool_liquidity_usd)
-                + HFT_COPY_WAVE_SLIPPAGE_BPS / 10_000.0)
+                + slippage_bps / 10_000.0)
             + JITO_FRANKFURT_TIP_USD
             + SOLANA_BASE_AND_CU_FEE_USD,
     );
-    let nlv = round2((gross - fees).max(0.0));
-    (nlv, round2(nlv - remaining_cost_usd))
+    // The ledger rounds realized P&L before reconstructing booked proceeds.
+    // Keeping this order shared avoids a half-cent planner/execution mismatch.
+    let pnl = round2((gross - fees).max(0.0) - cost_usd);
+    (round2(cost_usd + pnl), pnl, fees)
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub struct CostAwareEntryInput {
+    pub spot_px_usd: f64,
+    pub pool_liquidity_usd: f64,
+    pub trade_fee_bps: f64,
+    /// Current validated SOL impulse; future stress can increase exit costs.
+    pub sol_perp_3s_impulse_pct: f64,
+    /// Existing signal size, already constrained by available cash.
+    pub proposed_notional_usd: f64,
+    pub adaptive_stop_px_usd: f64,
+    pub target_px_usd: f64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CostAwareEntryPlan {
+    pub notional_usd: f64,
+    pub entry_fee_usd: f64,
+    pub effective_entry_px_usd: f64,
+    pub effective_stop_px_usd: f64,
+    pub modeled_stop_loss_usd: f64,
+    pub modeled_profit_floor_pnl_usd: f64,
+    pub modeled_target_pnl_usd: f64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EntryPlanRejection {
+    InvalidEntryInputs,
+    RiskBudgetBelowMinimum,
+    CostsExceedProfitFloor,
+    NonpositiveNetTarget,
+}
+
+impl EntryPlanRejection {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::InvalidEntryInputs => "invalid_entry_inputs",
+            Self::RiskBudgetBelowMinimum => "risk_budget_below_minimum",
+            Self::CostsExceedProfitFloor => "costs_exceed_profit_floor",
+            Self::NonpositiveNetTarget => "nonpositive_net_target",
+        }
+    }
+}
+
+fn stress_exit_slippage_bps(sol_impulse_pct: f64, security_or_liquidity_drain: bool) -> f64 {
+    HFT_STRESS_EXIT_SLIPPAGE_BPS
+        + (10.0 * (-sol_impulse_pct).max(0.0)).min(18.0)
+        + if security_or_liquidity_drain {
+            HFT_DRAIN_PENALTY_SLIPPAGE_BPS
+        } else {
+            0.0
+        }
+}
+
+fn entry_plan_at(input: CostAwareEntryInput, notional_usd: f64) -> Option<CostAwareEntryPlan> {
+    let entry_fee_usd = round2(
+        notional_usd * input.trade_fee_bps / 10_000.0
+            + JITO_FRANKFURT_TIP_USD
+            + SOLANA_BASE_AND_CU_FEE_USD,
+    );
+    let effective_entry_px_usd = input.spot_px_usd
+        * (1.0
+            + cpmm_average_buy_price_premium(notional_usd, input.pool_liquidity_usd)
+            + HFT_COPY_WAVE_SLIPPAGE_BPS / 10_000.0);
+    let effective_stop_px_usd = input
+        .adaptive_stop_px_usd
+        .max(effective_entry_px_usd * (1.0 + HARD_STOP_LOSS_PCT));
+    let net_at = |price, slippage| {
+        let (_, exit_pnl) = estimate_net_liquidation_value_usd_with_fee_and_slippage(
+            notional_usd,
+            effective_entry_px_usd,
+            price,
+            input.pool_liquidity_usd,
+            input.trade_fee_bps,
+            slippage,
+        );
+        round2(exit_pnl - entry_fee_usd)
+    };
+    let plan = CostAwareEntryPlan {
+        notional_usd,
+        entry_fee_usd,
+        effective_entry_px_usd,
+        effective_stop_px_usd,
+        modeled_stop_loss_usd: (-net_at(
+            effective_stop_px_usd,
+            stress_exit_slippage_bps(input.sol_perp_3s_impulse_pct, false),
+        ))
+        .max(0.0),
+        modeled_profit_floor_pnl_usd: net_at(
+            effective_entry_px_usd * (1.0 + MIN_PROTECTED_GROSS_GAIN_PCT),
+            HFT_RUNNER_EXIT_SLIPPAGE_BPS,
+        ),
+        modeled_target_pnl_usd: net_at(input.target_px_usd, HFT_COPY_WAVE_SLIPPAGE_BPS),
+    };
+    [
+        plan.entry_fee_usd,
+        plan.effective_entry_px_usd,
+        plan.effective_stop_px_usd,
+        plan.modeled_stop_loss_usd,
+        plan.modeled_profit_floor_pnl_usd,
+        plan.modeled_target_pnl_usd,
+    ]
+    .iter()
+    .all(|value| value.is_finite())
+    .then_some(plan)
+}
+
+/// Conservative eligibility and sizing policy, not an expected-return model.
+/// Size only downward so a modeled fill at the existing binding stop fits the
+/// fixed dollar risk budget. Require the lowest enabled raised-price stop and
+/// the full target to cover entry/exit costs. Fees/depth/SOL stress can change
+/// and stops can gap: this bounds the entry estimate, never the realized loss.
+pub fn plan_cost_aware_entry(
+    input: CostAwareEntryInput,
+) -> Result<CostAwareEntryPlan, EntryPlanRejection> {
+    use EntryPlanRejection::*;
+    if [input.spot_px_usd, input.pool_liquidity_usd, input.trade_fee_bps,
+        input.sol_perp_3s_impulse_pct,
+        input.proposed_notional_usd, input.adaptive_stop_px_usd, input.target_px_usd]
+        .iter().any(|value| !value.is_finite())
+        || input.spot_px_usd <= 0.0 || input.pool_liquidity_usd <= 0.0
+        || !(0.0..10_000.0).contains(&input.trade_fee_bps)
+        || input.proposed_notional_usd < 0.0
+        || input.adaptive_stop_px_usd <= 0.0 || input.adaptive_stop_px_usd >= input.spot_px_usd
+        || input.target_px_usd <= input.spot_px_usd
+        // Keep all cent-index arithmetic exactly representable by f64.
+        || input.proposed_notional_usd * 100.0 > (1_u64 << 53) as f64 - 1.0
+    {
+        return Err(InvalidEntryInputs);
+    }
+    let max_cents = (input.proposed_notional_usd * 100.0).floor() as u64;
+    let min_cents = 2_500;
+    let loss_budget_usd = round2(MAX_MODELED_TRADE_LOSS_USD);
+    if max_cents < min_cents {
+        return Err(RiskBudgetBelowMinimum);
+    }
+    let min_plan = entry_plan_at(input, min_cents as f64 / 100.0).ok_or(InvalidEntryInputs)?;
+    if min_plan.modeled_stop_loss_usd > loss_budget_usd {
+        return Err(RiskBudgetBelowMinimum);
+    }
+    // With a stop below spot, gross proceeds grow no faster than notional;
+    // entry fees and exit costs are nondecreasing. The cent-rounded stop loss
+    // is therefore nondecreasing in cent size. Verify the final candidate too.
+    let (mut low, mut high) = (min_cents, max_cents);
+    while low < high {
+        let middle = low + (high - low).div_ceil(2);
+        let plan = entry_plan_at(input, middle as f64 / 100.0).ok_or(InvalidEntryInputs)?;
+        if plan.modeled_stop_loss_usd <= loss_budget_usd {
+            low = middle;
+        } else {
+            high = middle - 1;
+        }
+    }
+    let plan = entry_plan_at(input, low as f64 / 100.0).ok_or(InvalidEntryInputs)?;
+    if plan.modeled_stop_loss_usd > loss_budget_usd {
+        return Err(RiskBudgetBelowMinimum);
+    }
+    if plan.modeled_profit_floor_pnl_usd < 0.01 {
+        return Err(CostsExceedProfitFloor);
+    }
+    if plan.modeled_target_pnl_usd <= 0.0 {
+        return Err(NonpositiveNetTarget);
+    }
+    Ok(plan)
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -326,7 +536,7 @@ pub(crate) fn evaluate_hft_scalp_tick_with_risk_exit(
     // After the configured age threshold, profitable positions get a +1.7%
     // gross-price stop. Costs and gaps mean this is not a guaranteed net floor.
     if hold_seconds >= max_hold_seconds && gain >= RATCHET_LOCK_GAIN_PCT {
-        new_sl = new_sl.max(safe_entry * 1.017);
+        new_sl = new_sl.max(safe_entry * (1.0 + MIN_PROTECTED_GROSS_GAIN_PCT));
     }
 
     // Local convex ratchet / runner policy, motivated by transaction-cost control
@@ -392,8 +602,6 @@ pub(crate) fn evaluate_hft_scalp_tick_with_risk_exit(
             cost_sold = remaining_cost_usd;
             frac = 1.0;
         }
-        let gross_proc = cost_sold * (1.0 + gain);
-        let amm_impact = cpmm_average_price_impact(gross_proc, pool_liquidity_usd);
         let exit_slippage_bps = if action_code == 1 {
             HFT_COPY_WAVE_SLIPPAGE_BPS
         } else if (action_code == 2 || (action_code == 4 && cur_px > safe_entry))
@@ -402,21 +610,21 @@ pub(crate) fn evaluate_hft_scalp_tick_with_risk_exit(
         {
             HFT_RUNNER_EXIT_SLIPPAGE_BPS
         } else {
-            HFT_STRESS_EXIT_SLIPPAGE_BPS
-                + (10.0 * (-sol_perp_3s_impulse_pct).max(0.0)).min(18.0)
-                + if security_failed || pool_liquidity_usd < 65_000.0 {
-                    HFT_DRAIN_PENALTY_SLIPPAGE_BPS
-                } else {
-                    0.0
-                }
+            stress_exit_slippage_bps(
+                sol_perp_3s_impulse_pct,
+                security_failed || pool_liquidity_usd < 65_000.0,
+            )
         };
-        fee_usd = round2(
-            gross_proc * (trade_fee_bps / 10_000.0 + amm_impact + exit_slippage_bps / 10_000.0)
-                + JITO_FRANKFURT_TIP_USD
-                + SOLANA_BASE_AND_CU_FEE_USD,
+        let (_, pnl, fee) = modeled_liquidation(
+            cost_sold,
+            safe_entry,
+            cur_px,
+            pool_liquidity_usd,
+            trade_fee_bps,
+            exit_slippage_bps,
         );
-        let net_proc = (gross_proc - fee_usd).max(0.0);
-        net_rpnl = round2(net_proc - cost_sold);
+        fee_usd = fee;
+        net_rpnl = pnl;
     }
 
     HftTickExit {
@@ -433,7 +641,7 @@ pub(crate) fn evaluate_hft_scalp_tick_with_risk_exit(
             3 => "Cross-chain SOL crash",
             4 if security_failed => "Security verification failed",
             4 if pool_liquidity_usd < 65_000.0 => "Pool liquidity below exit threshold",
-            4 if new_sl > safe_entry && cur_px <= new_sl => "Profit-ratchet stop",
+            4 if new_sl > safe_entry && cur_px <= new_sl => "Price-ratchet stop",
             4 => "Hard stop-loss",
             _ => "",
         },
@@ -479,6 +687,318 @@ pub fn evaluate_sol_l2_sensor(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn planned_entry_input() -> CostAwareEntryInput {
+        CostAwareEntryInput {
+            spot_px_usd: 1.0,
+            pool_liquidity_usd: 570_210.8982674016,
+            trade_fee_bps: 25.0,
+            sol_perp_3s_impulse_pct: 0.0,
+            proposed_notional_usd: 546.0,
+            adaptive_stop_px_usd: 0.974,
+            target_px_usd: 1.06,
+        }
+    }
+
+    #[test]
+    fn cost_aware_entry_sizes_down_to_largest_cent_inside_net_stop_budget() {
+        let input = planned_entry_input();
+        let plan = plan_cost_aware_entry(input).unwrap();
+        assert!(plan.notional_usd >= 25.0 && plan.notional_usd < input.proposed_notional_usd);
+        assert!(plan.modeled_stop_loss_usd <= round2(MAX_MODELED_TRADE_LOSS_USD));
+        assert!(plan.modeled_profit_floor_pnl_usd >= 0.01);
+        assert!(plan.modeled_target_pnl_usd > 0.0);
+        let larger = entry_plan_at(input, round2(plan.notional_usd + 0.01)).unwrap();
+        assert!(larger.modeled_stop_loss_usd > round2(MAX_MODELED_TRADE_LOSS_USD));
+        // The plan's stop is exactly one of the already configured stops.
+        assert_eq!(
+            plan.effective_stop_px_usd,
+            input
+                .adaptive_stop_px_usd
+                .max(plan.effective_entry_px_usd * (1.0 + HARD_STOP_LOSS_PCT))
+        );
+    }
+
+    #[test]
+    fn cost_aware_entry_never_increases_a_cash_limited_size() {
+        let input = CostAwareEntryInput {
+            proposed_notional_usd: 80.129,
+            ..planned_entry_input()
+        };
+        let plan = plan_cost_aware_entry(input).unwrap();
+        assert_eq!(plan.notional_usd, 80.12);
+        assert!(
+            plan.notional_usd + plan.entry_fee_usd
+                <= input.proposed_notional_usd
+                    + round2(input.proposed_notional_usd * input.trade_fee_bps / 10_000.0 + 0.20)
+        );
+    }
+
+    #[test]
+    fn cost_aware_entry_accounts_for_current_sol_stress_and_its_existing_cap() {
+        let calm = plan_cost_aware_entry(planned_entry_input()).unwrap();
+        for impulse in [-0.2, -1.8, -4.0] {
+            let input = CostAwareEntryInput {
+                sol_perp_3s_impulse_pct: impulse,
+                ..planned_entry_input()
+            };
+            let plan = plan_cost_aware_entry(input).unwrap();
+            assert!(plan.notional_usd < calm.notional_usd);
+            let exit = evaluate_hft_scalp_tick(HftExitInput {
+                entry_px: plan.effective_entry_px_usd,
+                cur_px: plan.effective_stop_px_usd,
+                peak_px: plan.effective_entry_px_usd,
+                cur_sl_px: plan.effective_stop_px_usd,
+                remaining_cost_usd: plan.notional_usd,
+                pool_liquidity_usd: input.pool_liquidity_usd,
+                trade_fee_bps: input.trade_fee_bps,
+                sol_perp_3s_impulse_pct: impulse,
+                ..exit_input()
+            });
+            assert_eq!(exit.action_code, 4);
+            assert_eq!(
+                round2(plan.entry_fee_usd - exit.net_realized_pnl_usd),
+                plan.modeled_stop_loss_usd
+            );
+            assert!(plan.modeled_stop_loss_usd <= round2(MAX_MODELED_TRADE_LOSS_USD));
+            if impulse < -1.8 {
+                let capped = plan_cost_aware_entry(CostAwareEntryInput {
+                    sol_perp_3s_impulse_pct: -1.8,
+                    ..input
+                })
+                .unwrap();
+                assert_eq!(plan, capped);
+            }
+        }
+    }
+
+    #[test]
+    fn cost_aware_entry_rejects_observed_high_fee_economics_without_repricing_history() {
+        for input in [
+            CostAwareEntryInput {
+                spot_px_usd: 0.009003133333255225,
+                pool_liquidity_usd: 570_210.8982674016,
+                trade_fee_bps: 150.0,
+                sol_perp_3s_impulse_pct: 0.016,
+                proposed_notional_usd: 546.0,
+                adaptive_stop_px_usd: 0.00876905186659059,
+                target_px_usd: 0.009003133333255225 * 1.06,
+            },
+            CostAwareEntryInput {
+                spot_px_usd: 0.0005632460105024945,
+                pool_liquidity_usd: 143_710.37317364186,
+                trade_fee_bps: 100.0,
+                sol_perp_3s_impulse_pct: 0.0,
+                proposed_notional_usd: 151.68,
+                adaptive_stop_px_usd: 0.0005392922383145545,
+                target_px_usd: 0.0005632460105024945 * 1.085,
+            },
+        ] {
+            assert_eq!(
+                plan_cost_aware_entry(input),
+                Err(EntryPlanRejection::CostsExceedProfitFloor)
+            );
+        }
+        for fee in [25.0, 30.0] {
+            assert!(plan_cost_aware_entry(CostAwareEntryInput {
+                trade_fee_bps: fee,
+                ..planned_entry_input()
+            })
+            .is_ok());
+        }
+    }
+
+    #[test]
+    fn cost_aware_entry_rejection_reasons_cover_risk_costs_and_target() {
+        assert_eq!(
+            plan_cost_aware_entry(CostAwareEntryInput {
+                proposed_notional_usd: 24.99,
+                ..planned_entry_input()
+            }),
+            Err(EntryPlanRejection::RiskBudgetBelowMinimum)
+        );
+        assert_eq!(
+            plan_cost_aware_entry(CostAwareEntryInput {
+                trade_fee_bps: 5000.0,
+                ..planned_entry_input()
+            }),
+            Err(EntryPlanRejection::RiskBudgetBelowMinimum)
+        );
+        assert_eq!(
+            plan_cost_aware_entry(CostAwareEntryInput {
+                proposed_notional_usd: 25.0,
+                ..planned_entry_input()
+            }),
+            Err(EntryPlanRejection::CostsExceedProfitFloor)
+        );
+        assert_eq!(
+            plan_cost_aware_entry(CostAwareEntryInput {
+                target_px_usd: 1.00001,
+                ..planned_entry_input()
+            }),
+            Err(EntryPlanRejection::NonpositiveNetTarget)
+        );
+        for (reason, expected) in [
+            (
+                EntryPlanRejection::InvalidEntryInputs,
+                "invalid_entry_inputs",
+            ),
+            (
+                EntryPlanRejection::RiskBudgetBelowMinimum,
+                "risk_budget_below_minimum",
+            ),
+            (
+                EntryPlanRejection::CostsExceedProfitFloor,
+                "costs_exceed_profit_floor",
+            ),
+            (
+                EntryPlanRejection::NonpositiveNetTarget,
+                "nonpositive_net_target",
+            ),
+        ] {
+            assert_eq!(reason.as_str(), expected);
+            assert_eq!(serde_json::to_value(reason).unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn cost_aware_entry_rejects_nonfinite_invalid_geometry_and_cent_overflow() {
+        for input in [
+            CostAwareEntryInput {
+                spot_px_usd: f64::NAN,
+                ..planned_entry_input()
+            },
+            CostAwareEntryInput {
+                pool_liquidity_usd: 0.0,
+                ..planned_entry_input()
+            },
+            CostAwareEntryInput {
+                pool_liquidity_usd: f64::INFINITY,
+                ..planned_entry_input()
+            },
+            CostAwareEntryInput {
+                trade_fee_bps: -1.0,
+                ..planned_entry_input()
+            },
+            CostAwareEntryInput {
+                trade_fee_bps: 10000.0,
+                ..planned_entry_input()
+            },
+            CostAwareEntryInput {
+                sol_perp_3s_impulse_pct: f64::NAN,
+                ..planned_entry_input()
+            },
+            CostAwareEntryInput {
+                sol_perp_3s_impulse_pct: f64::INFINITY,
+                ..planned_entry_input()
+            },
+            CostAwareEntryInput {
+                proposed_notional_usd: -1.0,
+                ..planned_entry_input()
+            },
+            CostAwareEntryInput {
+                proposed_notional_usd: f64::MAX,
+                ..planned_entry_input()
+            },
+            CostAwareEntryInput {
+                adaptive_stop_px_usd: 1.0,
+                ..planned_entry_input()
+            },
+            CostAwareEntryInput {
+                adaptive_stop_px_usd: 0.0,
+                ..planned_entry_input()
+            },
+            CostAwareEntryInput {
+                target_px_usd: 1.0,
+                ..planned_entry_input()
+            },
+        ] {
+            assert_eq!(
+                plan_cost_aware_entry(input),
+                Err(EntryPlanRejection::InvalidEntryInputs)
+            );
+        }
+    }
+
+    #[test]
+    fn cost_aware_entry_is_invariant_to_token_price_units() {
+        let input = planned_entry_input();
+        let expected = plan_cost_aware_entry(input).unwrap();
+        for scale in [1e-15, 1e-9, 1.0, 1e9] {
+            let actual = plan_cost_aware_entry(CostAwareEntryInput {
+                spot_px_usd: input.spot_px_usd * scale,
+                adaptive_stop_px_usd: input.adaptive_stop_px_usd * scale,
+                target_px_usd: input.target_px_usd * scale,
+                ..input
+            })
+            .unwrap();
+            assert_eq!(actual.notional_usd, expected.notional_usd);
+            assert_eq!(actual.entry_fee_usd, expected.entry_fee_usd);
+            assert_eq!(actual.modeled_stop_loss_usd, expected.modeled_stop_loss_usd);
+            assert_eq!(
+                actual.modeled_profit_floor_pnl_usd,
+                expected.modeled_profit_floor_pnl_usd
+            );
+            assert_eq!(
+                actual.modeled_target_pnl_usd,
+                expected.modeled_target_pnl_usd
+            );
+            assert!(
+                (actual.effective_entry_px_usd / scale - expected.effective_entry_px_usd).abs()
+                    < 1e-12
+            );
+        }
+    }
+
+    #[test]
+    fn explicit_slippage_estimates_match_booked_stop_exits_including_cent_rounding() {
+        for notional in [25.0, 80.12, 151.68, 546.0] {
+            for fee in [25.0, 100.0, 150.0] {
+                for mark in [0.94, 1.017, 1.03] {
+                    let input = HftExitInput {
+                        remaining_cost_usd: notional,
+                        trade_fee_bps: fee,
+                        cur_px: mark,
+                        cur_sl_px: mark,
+                        peak_px: mark.max(1.0),
+                        target_tp_px: 2.0,
+                        ..exit_input()
+                    };
+                    let actual = evaluate_hft_scalp_tick(input);
+                    assert_eq!(actual.action_code, 4);
+                    let slip = if mark > 1.0 {
+                        HFT_RUNNER_EXIT_SLIPPAGE_BPS
+                    } else {
+                        HFT_STRESS_EXIT_SLIPPAGE_BPS
+                    };
+                    let (proceeds, pnl) = estimate_net_liquidation_value_usd_with_fee_and_slippage(
+                        notional,
+                        input.entry_px,
+                        mark,
+                        input.pool_liquidity_usd,
+                        fee,
+                        slip,
+                    );
+                    assert_eq!(pnl, actual.net_realized_pnl_usd);
+                    assert_eq!(
+                        proceeds,
+                        round2(actual.cost_sold_usd + actual.net_realized_pnl_usd)
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn liquidation_half_cent_rounding_matches_booked_pnl_before_proceeds() {
+        // Frozen cross-language fixture: rounding gross proceeds first gives
+        // -15.63 P&L, while the paper ledger books the rounded P&L first.
+        let (proceeds, pnl) =
+            estimate_net_liquidation_value_usd_with_fee(100.0, 1.0022, 0.85192011, 500_000.0, 30.0);
+        assert_eq!(pnl, -15.64);
+        assert_eq!(proceeds, 84.36);
+        assert_eq!(round2(pnl - 0.50), -16.14);
+    }
 
     fn exit_input() -> HftExitInput {
         HftExitInput {

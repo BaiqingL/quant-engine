@@ -645,14 +645,14 @@ export function applySnapshot(d) {
         Number.isFinite(sc.win_rate_pct) &&
         Number.isFinite(sc.payoff_ratio) &&
         Number.isFinite(sc.wave_tp_hit_rate_pct) &&
-        Number.isFinite(sc.fee_drag_pct) &&
         Number.isFinite(sc.max_drawdown_pct) &&
         Number.isFinite(sc.ema_tick_latency_us)) {
         setText('sc-pf', `${sc.net_profit_factor.toFixed(2)}x`);
         setText('sc-wr', `${sc.win_rate_pct.toFixed(1)}% · ${sc.winning_exits} / ${sc.losing_exits}`);
         setText('sc-payoff', `+${fmtUsd(sc.avg_win_usd)} / -${fmtUsd(Math.abs(sc.avg_loss_usd))} (${sc.payoff_ratio.toFixed(2)}x)`);
         setText('sc-wavetp', `${sc.wave_tp_hit_rate_pct.toFixed(1)}% · ${sc.wave_tp_hits} / ${sc.completed_round_trips}`);
-        setText('sc-feedrag', `${sc.fee_drag_pct.toFixed(0)}%`);
+        setText('sc-feedrag', typeof sc.fee_drag_pct === 'number' && Number.isFinite(sc.fee_drag_pct)
+            ? `${sc.fee_drag_pct.toFixed(0)}%` : 'N/A');
         setText('sc-dd', `-${fmtUsd(Math.abs(sc.max_drawdown_usd))} (${sc.max_drawdown_pct.toFixed(2)}%) · ${sc.ema_tick_latency_us.toFixed(2)} µs`);
     }
     else {
@@ -792,6 +792,11 @@ export function applySnapshot(d) {
                     const swapFee = diagnostics.trade_fee_bps;
                     if (typeof swapFee === 'number' && Number.isFinite(swapFee) && swapFee >= 0 && swapFee < 10_000) {
                         diagnosticParts.push(`Modeled swap fee ${swapFee.toFixed(2)} bps`);
+                    }
+                    const economics = diagnostics.entry_economics;
+                    if (economics && Number.isFinite(economics.modeled_stop_loss_usd)
+                        && Number.isFinite(economics.modeled_profit_floor_pnl_usd)) {
+                        diagnosticParts.push(`Entry estimate: stop loss ${fmtUsd(economics.modeled_stop_loss_usd)}; net at +1.7% floor ${fmtUsd(economics.modeled_profit_floor_pnl_usd, true)} (before gaps)`);
                     }
                     if (diagnostics.security_check?.verdict) {
                         diagnosticParts.push(`Security: ${diagnostics.security_check.verdict}`);

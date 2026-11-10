@@ -78,6 +78,15 @@ export interface TradeDiagnostics {
     cross_chain_sensor?: CrossChainSensor | null;
     cross_chain_trigger?: CrossChainSensor | null;
     trade_fee_bps?: number | null;
+    entry_economics?: {
+        notional_usd: number;
+        entry_fee_usd: number;
+        effective_entry_px_usd: number;
+        effective_stop_px_usd: number;
+        modeled_stop_loss_usd: number;
+        modeled_profit_floor_pnl_usd: number;
+        modeled_target_pnl_usd: number;
+    } | null;
 }
 export interface TradeEvent {
     timestamp: string;
@@ -177,7 +186,7 @@ export interface QuantScorecard {
     wave_tp_hits: number;
     completed_round_trips: number;
     wave_tp_hit_rate_pct: number;
-    fee_drag_pct: number;
+    fee_drag_pct: number | null;
     max_drawdown_usd: number;
     max_drawdown_pct: number;
     ema_tick_latency_us: number;
