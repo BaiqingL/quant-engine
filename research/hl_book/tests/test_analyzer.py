@@ -251,6 +251,16 @@ class AnalyzerTests(unittest.TestCase):
         rows = benchmark(self.load(events))
         self.assertTrue(all(row["status"] == "decision_coverage_gap" for row in rows if row["grid_index"] == 0))
 
+    def test_error_break_preserves_controlled_identity_and_clock_provenance(self):
+        events = fixture_events(3)
+        events[1] = dict(kind="invalid_source_payload", poll_sequence=1, collector_received_at_epoch=3600.9,
+                         elapsed_monotonic_seconds=.5, reason_code="invalid_book_source_identity")
+        capture = self.load(events)
+        reasons = capture["quality_breaks"][0]["reasons"]
+        self.assertIn("collector_clock_regressed", reasons)
+        self.assertIn("invalid_book_source_identity", reasons)
+        self.assertIn("invalid_source_payload", reasons)
+
     def test_tiny_decimal_invalidates_first_endpoint_without_underflow(self):
         events = fixture_events()
         events[2] = event(3602.0, 2, ask_q="1e-999999999", bid_q="1e-999999999")

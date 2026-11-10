@@ -874,3 +874,36 @@ establish profitable SOL trades. Passive fill probabilities and adverse
 selection require richer order-event data and a separately validated execution
 model. A quote-price benchmark must not label book touches or disappearing
 liquidity as fills.
+
+`research.hl_book.momentum` is a separate exploratory test of the previously
+declared long-only 300-second cost-normalized momentum hypothesis with a
+900-second holding horizon. Its full frozen proposal is embedded with hash
+`9585420ae93680d26c2a78f992252cc0ef981b07fbaa4be5efdd6d33d921b5b2`.
+The report retains that proposal verbatim and separately states implementation
+status. A fixed minute clock begins after five minutes of warmup. Prior returns
+use actual source references 300–301.5 seconds old; the cost threshold includes
+the displayed spread and both base taker fees. The first post-delay entry quote
+must still qualify or the entry is cancelled. The broad long control has the
+same quote, depth, delay, holding-period and fee rules, without the momentum gate.
+Common eligible sets and identical same-clock quote outcomes are reported as
+correctness checks, never incremental alpha.
+
+Ordinary gaps inside a lookback or fixed holding interval can preserve an
+endpoint-only comparison. Their counts, maximum observed intervals and missing
+tails remain visible. Clock, identity and opaque invalid-payload faults keep
+affected results unknown. No intraperiod stop, drawdown, liquidation or continuous
+fill availability is inferred. An unresolved exit retains its entry quantity and
+fee in the report; it is not a zero loss or released portfolio capital. Crossing
+an hourly funding boundary leaves the total net return unknown. Overlapping
+minute-grid alternatives cannot be added into a portfolio return.
+
+The lower fee hurdle makes this a testable hypothesis, not an established edge.
+Even a full hour permits at most three nonoverlapping 15-minute holding periods
+after warmup, before exclusions. Neither this screen nor a positive conditional
+mean would establish a profitable strategy. It remains offline and opens no
+position or network connection.
+
+```sh
+python3 -m research.hl_book.momentum /path/to/completed-book-capture.jsonl \
+  --output /path/to/new-momentum-report.json
+```

@@ -299,7 +299,16 @@ def load_capture(path, allow_incomplete=False):
         flags.update(row_flags)
         if kind in ("source_missing", "invalid_source_payload", "source_read_error"):
             exclusions[kind] += 1
-            quality_breaks.append(dict(poll_sequence=index, observed=wall_highwater))
+            controlled_codes = {"source_file_oversized", "source_not_regular_file", "nonfinite_json_constant",
+                                "duplicate_json_key", "invalid_mirror_envelope", "invalid_book_source_identity",
+                                "invalid_book_sides", "invalid_book_depth_bound", "invalid_level_order_count",
+                                "invalid_level_decimal", "invalid_source_payload", "source_read_error"}
+            code = row.get("reason_code")
+            failure_reasons = reasons + row_flags + [kind]
+            if isinstance(code, str) and code in controlled_codes:
+                failure_reasons.append(code)
+            quality_breaks.append(dict(poll_sequence=index, observed=wall_highwater,
+                                       reasons=sorted(set(failure_reasons))))
             segment += 1
             continue
         if kind == "book_observation":
@@ -341,7 +350,8 @@ def load_capture(path, allow_incomplete=False):
             reasons.append(str(error))
         if reasons:
             segment += 1
-            quality_breaks.append(dict(poll_sequence=index, observed=wall_highwater))
+            quality_breaks.append(dict(poll_sequence=index, observed=wall_highwater,
+                                       reasons=sorted(set(reasons + row_flags))))
             exclusions.update(set(reasons))
         if kind == "book_observation":
             books.append(dict(poll_sequence=index, observed=wall, source=source,
