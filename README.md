@@ -565,6 +565,12 @@ All prior portfolio history and whale results are retained. A separate atomic
 panel checkpoint preserves its registration and counts if older observer code
 drops the new fields during rollback. Recovery stops explicitly if retention
 has removed the anchor's replay cursor; it never silently starts a new trial.
+The deployed service has a 40 GiB research storage ceiling with seven-day daily
+file retention. Initial measured collection rates projected about 10.5–28.3 GiB
+per week, above the CLI's unchanged 4 GiB default; the deployment host had about
+70 GB free. This budget includes both checkpoints and publication temporaries.
+Rates can change, so hitting the ceiling still stops collection explicitly;
+the collector never prunes extra observations merely to fit the byte budget.
 
 These fixed-horizon outcomes are **not** a replay of stops, security exits,
 partial sales, runners, cash limits or cooldowns. The engine's 900-second setting
