@@ -1,0 +1,71 @@
+{
+  "schema": "kraken-native-daily-decision-component-v3",
+  "status": "Offline component contract, not a study registration or authorization to collect. No historical or actual market body will be evaluated in this component-validation turn.",
+  "frozen_at_utc": "2026-11-10T15:44:43.676551+00:00",
+  "scope": "Extract and audit exact native committed calendar-day rows and compute the unchanged SMA200 candidate from one supplied REST response. A candidate is not a durably committed live decision or a funded result.",
+  "market": {
+    "venue": "kraken_spot",
+    "request_pair": "XBTUSD",
+    "response_pair": "XXBTZUSD",
+    "symbol": "BTC/USD",
+    "cash": "USD",
+    "interval_minutes": 1440
+  },
+  "inputs": {
+    "body": "bytes, at most524288; strict JSON duplicate-key/nonfinite rejection; exactly top-level error and result; error=[]; result has exactly XXBTZUSD and last; last must be a nonnegative integer, not bool.",
+    "day_start_ms": "nonnegative UTC midnight integer",
+    "received_at_ms": "caller-asserted nonnegative response-completion clock, nondecreasing across calls",
+    "decision_tick_ms": "caller-asserted nonnegative calculation tick, strictly after response completion and all earlier calculation ticks",
+    "source_mode": [
+      "synthetic",
+      "unverified_external"
+    ]
+  },
+  "one_attempt": "Each structurally accepted call consumes its scheduled day, including timing/envelope/row failures. Duplicate attempts raise. There is no replacement response. On an accepted call retain the calculation tick as the processing high-water mark.",
+  "timing": "Require day_start_ms <= received_at_ms < decision_tick_ms < day_start_ms+60000. Outside-window candidates fail with target_long=null. These clocks do not authenticate source collection or prove durability.",
+  "rows": {
+    "shape": "1..720 rows; exactly8 entries [open_seconds,open,high,low,close,vwap,volume,count]; all row timestamps nonnegativeinteger, unique, strictlyincreasing and divisibleby86400",
+    "uncommitted": "Always exclude final array row regardless of its timestamp; never use elapsed time or last cursor as proof that final row is closed. Current/future rows and older nonrequired rows remain excluded; their prices cannot enter the signal.",
+    "required": "Exactly the200 calendar opens day_start_ms\u2212200days through day_start_ms\u22121day; each must occur before the excluded final row. No fill/imputation and no selection of200active observations.",
+    "required_quality": "Each required committed row has bounded positive finite Decimal strings forOHLC,VWAP,volume; positiveintegercount; low<=open,close,vwap<=high. Numeric strings<=128chars, absolute decimal exponent/scale andadjusted exponent<=1000. Do not call this the prior Binance closing-houractivity gate.",
+    "provenance": "Each required source day retains first normalized8-field row, original raw row values, response SHA256, row index and asserted first receipt. Derived period_end_exclusive is labeledderived, not an exchange closedflag.",
+    "history": "Track each identifiable required row, including invalid-first data. First normalized8-field numeric identity plus raw values/provenance is retained. Formatting-only decimal equivalents areduplicates. A later conflicting or invalid required observation permanently invalidates that day; reversal neverrepairs it. Preserve prior returned candidateobjects. Missing rows create no inventedidentity; a laterfirstobservation mayserve a futureday. State boundedto4096dayidentities and4096attempts, atomically reject exhaustion.",
+    "excluded_counts": "Mutually exclusive: final array row first; then nonfinal rows with open>=day_start; then older nonrequired rows; remaining rows arerequired. Only required row numeric values enterquality/history/signal. Current/final values never enterrevisionhistory.",
+    "fresh_response_requirement": "All200requiredidentities must bepresent in this response before its finalrow evenifclosehistorycontains an older valid observation; no historyfill for a missing currentresponse row. First-evidence references from prior validresponses are retained forduplicates.",
+    "raw_value_encoding": "Valid REST rows use integer timestamps/counts and price/volume strings, preserved exactly. An invalid JSON floating numeric literal is retained as a tagged object {json_number_lexeme: original_token}; this preserves invalid source lexemes without binaryfloat rounding or admitting them as required Decimalstrings. The full original bodyhash and rowindex remain authoritative raw provenance."
+  },
+  "signal": {
+    "rule": "Strict200*latest_close > sum(all200closes); equalitycash. Dynamic Decimal precision sufficient for exactsum; no fees, positions or returns computed.",
+    "output": "candidate_ready onlyifallrequired closes valid/unrevised and timingvalid; otherwise candidate_rejected and target_long=null, neverfalsecash. Include exactsource refs, missing/invalid/revised required days, excluded row counts, first evidence and bodyhash.",
+    "interpretation": "Everyoutput has contemporaneous_validation=false and decision_committed=false. A future adapter must preserve raw response, validate actual ownership/timing and durably commit before the registered deadline; no trade/reference selection is authorized bythis helper."
+  },
+  "validation": "Synthetic only: exactequality/up/down, calendar gaps/current finalrow, malformed/wrongmarket, precision, zeroactivity, future/late/equalclocks, duplicateattempt, revisions/invalidfirst/formatduplicates, immutableprioroutputs, sourcehash/rowindex, boundedstate. Independent arithmetic expectations before implementation outputs.",
+  "primary_sources": [
+    "https://docs.kraken.com/api-reference/market-data/get-ohlc-data",
+    "https://docs.kraken.com/exchange/api-reference/spot-websocket-v2/ohlc"
+  ],
+  "supersedes_sha256": "db40215f4874d48ab74513f23d8fe752736434c3ba1dc52721bf2b14fedf6e40",
+  "api": "NativeDailyDecider(source_mode=...).decide(body:bytes, *, day_start_ms:int, received_at_ms:int, decision_tick_ms:int) -> dict. NativeDailyError rejects structural misuse. source_mode is fixed for the instance. snapshot() returns a detached copy for offline state review.",
+  "structural": "Bad types, non-midnight day, duplicate attempted day, received_at_ms earlier than the previous calculation tick, decision_tick_ms not strictly later than the previous calculation tick, byte/state bounds, or bad source_mode raise NativeDailyError without changing any state. The first call has no prior tick constraint. Bound checks are atomic: no partially recorded attempt or row and no eviction. Also require received_at_ms>=the previous received_at_ms, including after an accepted call with tick<=receipt; such bad-clock calls cannot permit response-clock rollback.",
+  "failure_state": "Malformed JSON/envelope or invalid global row identity/shape/order/grid consumes the attempt and returns candidate_rejected, but changes no close history. If decision_tick_ms<=received_at_ms, also reject with no close-history change. Otherwise an identity-valid response tracks all identifiable REQUIRED rows even on early/late/quality failure. A required row whose derived period_end_exclusive_ms>received_at_ms is invalid-first and can never seed a later ready candidate. Late but mature rows may be known for future days; they never repair the failed attempted day.",
+  "report_shape": {
+    "schema": "kraken-native-daily-candidate-v1",
+    "status": "candidate_ready|candidate_rejected",
+    "target_long": "bool onlyonready, otherwise null",
+    "sum_closes": "exact Decimalstring onlyonready, otherwise null",
+    "reasons": "deterministic reasoncodes; no requirementto ordermultipleindependentfailures",
+    "source_mode": "instance mode",
+    "contemporaneous_validation": false,
+    "decision_committed": false,
+    "body_sha256": "SHA256 of suppliedbody",
+    "day_start_ms": "input",
+    "received_at_ms": "input",
+    "decision_tick_ms": "input",
+    "required_days": "200ascendingcalendaropens",
+    "missing_days": "required identities absentfromcurrentcommittedrows",
+    "invalid_days": "required identities retainedinvalid inhistory",
+    "revised_days": "required identities permanentlyflaggedrevised",
+    "excluded_counts": "final/nonfinal_current_or_future/older_nonrequired",
+    "references": "ascendingday entries for required identities retained inhistory; each has day_start_ms, period_end_exclusive_ms, raw_row, normalized_row|null, source_sha256, source_row_index, first_received_at_ms, valid, revised, error. Deep copies; firstprovenance neveroverwritten."
+  }
+}

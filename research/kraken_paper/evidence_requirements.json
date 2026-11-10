@@ -1,0 +1,77 @@
+{
+  "actions": "Read retained summaries and primary methodological research; wrote only this decision artifact. No completed-history rerun, market request, parameter tuning, code/capital/account/trading change.",
+  "decision": "Continue only the minimum collector work needed to run the fixed forward paper study. Do not abandon SMA200 solely because the pilot is short or single-asset; do stop presenting a 90-day operational pilot as sufficient validation of a durable profitable strategy. There is no fundamental economic disproof in retained evidence, and no demonstrated Kraken strategy profit.",
+  "few_trade_cases": [
+    {
+      "case": "All cash",
+      "meaning": "SMA200 return is zero under zero-interest cash. Operational handling may pass; the positive-profit screen does not. Avoiding a BTC decline is a descriptive benchmark benefit, not profit. Buy-and-hold controls can test execution observations, but do not demonstrate a SMA200 position transition."
+    },
+    {
+      "case": "One holding closed only at the terminal",
+      "meaning": "Its positive or negative costed paper P&L is a valid descriptive outcome if evidence is complete. It tests one exposure episode and forced liquidation, not repeated signal exits or a stable return distribution."
+    },
+    {
+      "case": "Several clustered whipsaws",
+      "meaning": "They reveal turnover and the 80bps fee burden, but are not automatically independent market regimes. Report them all; do not lower costs, introduce a buffer, drop losers or change the 200-day rule."
+    }
+  ],
+  "fixed_reporting_and_decisions": {
+    "checkpoints": "Keep the proposed day-30 operational report and fixed day-90 endpoint. No outcome-dependent restart, added trades, horizon extension or rule/cost changes. Preserve all failures.",
+    "denominators": "Separate scheduled/on-time/missing decisions, eligible/invalid/missing execution references, source coverage, financially determinate models, actual state transitions and long-position spells. Do not count controls/scenarios/quotes as additional independent strategy trials.",
+    "profit_screen": "Keep the proposal\u2019s positive terminal net P&L in BOTH cost scenarios for advancement. A nonpositive result fails that fixed screen. Do not add a benchmark-victory, all-years-profit, win-rate, arbitrary trade-count, drawdown cap or p-value requirement after outcomes.",
+    "report_every_case": "Publish all six cases, cumulative net P&L/return, independently traceable commissions and adverse-price effects, exposure, turnover, natural versus terminal exits, daily/week/year marks, sampled drawdown and unknown-path counts. Report buy-and-hold differences and concentration descriptively.",
+    "scope_of_success": "Positive audited net P&L with complete required evidence supports the statement that this fixed paper experiment made money under its registered model. It does not alone establish dependable future profit, alpha, actual fills or live readiness.",
+    "statistics": "Use cumulative funded outcomes as primary results. Do not annualize a short-pilot Sharpe or treat daily/overlapping observations as independent proof. With one market episode, report the limitation rather than manufacture a reassuring bootstrap confidence interval. Any later inferential procedure must be frozen before the future sample it analyzes.",
+    "validity": "A mandatory source/decision/execution/terminal failure makes the affected claim incomplete or indeterminate under the frozen rules. Book/depth inadequacy separately invalidates execution-feasibility claims; it cannot be hidden by a positive proxy return. Keep these distinct from an economic loss."
+  },
+  "immediate_gate": "Kraken source admission currently FAILED. The retained prefix demonstrates partial access/schema facts, but the hard-deadline failure and possibly lost message remain failures. A future separately frozen collector may address that specific lifecycle defect; more generic replay features or reinterpretation of the failed capture will not create admission.",
+  "inputs": [
+    {
+      "path": "/home/seed/defi-copy-trader/research/kraken_source/next_experiment_proposal.json",
+      "sha256": "a9811054edd728da531c2343475e1cd16319c890f345c915b99c43cfde8447a1"
+    },
+    {
+      "path": "/home/seed/defi-copy-trader/research/kraken_source/results_summary.json",
+      "sha256": "8f7728255332a5da9e791838201e97beeb75159187b1bfad7eef958afdf01832"
+    },
+    {
+      "path": "/home/seed/defi-copy-trader/research/btc_trend/results_summary.json",
+      "sha256": "4ddfe6ec9bb6f534a5c4a625ef0c0b774e96f7c6ee9a95a36d4e876fdc47825b"
+    }
+  ],
+  "minimum_actual_forward_evidence": [
+    "A separately frozen Kraken BTC/USD registration: future start/end, 200 native daily closes, unchanged SMA200 rule, USD capital, six portfolios, fixed 80bps commission and 5/25bps adverse-price scenarios. Preserve the separate venue/data-quality assumptions and original Binance results.",
+    "Admitted live source and collector-owned receipt clocks; retain source frames, metadata, checksum/gap/lifecycle evidence and the distinction between trade snapshots and live updates. The existing synthetic/unverified journal alone does not establish contemporaneous observation.",
+    "For every scheduled day, retain all 200 inputs available before the decision deadline and the actual durable derived decision before execution. Record absent/late events as failures. Warmup completeness and a short midday capture cannot substitute for observing midnight publication.",
+    "For every possible execution window, retain the first eligible live candidate without later substitution, irrespective of target; separately retain timely valid side-of-book prices, displayed size and current quantity constraints at the hypothetical quantity. Observe the terminal window. A price proxy, even with a fee charge, is not a verified fill.",
+    "A complete funded timeline with actual paper state, retained units, fees, exact source-time daily marks and explicit unknown inventory/equity after required failures. Independently reconcile all six ledgers from raw evidence. No fabricated zeros, cash proceeds or repaired past decisions.",
+    "To make a claim about an observed SMA200 trade, at least one genuine rule-triggered entry and its observed exit/terminal valuation must exist. That is a logical minimum for that descriptive claim, not a sufficient sample-size or success threshold. Distinguish natural signal exits from forced terminal liquidation."
+  ],
+  "primary_research_used": [
+    {
+      "decision_effect": "Sharpe estimation and time aggregation depend on serial dependence. Therefore the pilot will not use naively annualized Sharpe or multiplied sample counts as success evidence. This is a methodological constraint, not evidence against or for BTC SMA200.",
+      "source": "Andrew W. Lo (2002), The Statistics of Sharpe Ratios, Financial Analysts Journal 58(4),36\u201352; author-hosted abstract",
+      "url": "https://alo.mit.edu/publications/page/18/"
+    },
+    {
+      "decision_effect": "Costs, compounded wealth and interim valuation matter; significant arithmetic means need not yield profit, and optimized horizons can bias conclusions. Keep the funded-costed outcome and fixed rule. No new paper-based strategy is selected.",
+      "source": "Han, Kang and Ryu, Time-Series and Cross-Sectional Momentum in the Cryptocurrency Market: A Comprehensive Analysis under Realistic Assumptions; previously read primary paper",
+      "url": "https://acfr.aut.ac.nz/__data/assets/pdf_file/0009/918729/Time_Series_and_Cross_Sectional_Momentum_in_the_Cryptocurrency_Market_with_IA.pdf"
+    }
+  ],
+  "profit_goal_completion": {
+    "actual_money_claim": "Actual earned profit cannot be claimed from paper fills. It would require actual executions/cash accounting under separate authority, which this task neither requests nor authorizes. No finite test guarantees future profit.",
+    "current_status": "Incomplete: no admitted prospective Kraken strategy evidence or profit exists, and synthetic tests are accounting evidence only.",
+    "durable_strategy_claim": "Requires future evidence beyond one selected episode that can support repeated net profitability at credible costs, with all adverse periods, opportunity cost and material risk disclosed. There is no universal defensible minimum trade count or number of months established by the current evidence. Any longer follow-up must be independently preregistered with a fixed end, not an extension until profitable. This states the evidence needed for the stronger claim; it does not retroactively change the pilot gate.",
+    "honest_near_term_completion": "Complete the operational pilot and report its exact limited economic result. If it is positive, call it positive prospective PAPER performance under assumptions; if all cash/incomplete/negative, say so plainly."
+  },
+  "schema": "btc-paper-minimum-forward-evidence-decision-v1",
+  "status": "Skeptical read-only review; no experiment or acceptance rule changed.",
+  "stop_building_boundary": "Build only what resolves the failed capture lifecycle, records timely real decisions/execution observations and runs the fixed study. Once that works, collect and report; stop adding generic features. If admitted timely evidence cannot be produced, or if the frozen economic screen fails, preserve that outcome instead of treating more engineering as evidence of an edge. If steady income or small losses are the intended use, the retained drawdowns already contradict that use.",
+  "why_90_days_is_limited": [
+    "The later BTC history contains only 17 round trips over nearly five years, with six winners and substantial concentration. This is an order-of-magnitude warning that 90 days can yield few/no transitions, not a stationary forecast of the next trade count.",
+    "The six portfolios share one BTC path. Two fee/slippage scenarios and buy-and-hold/cash controls are useful comparisons, not six independent experiments. More ticks, quotes or overlapping daily signals do not multiply independent economic evidence.",
+    "A 200-day warmup with a 90-day future window is causally valid if only completed prior closes are used. Warmup observations do not count as prospective performance. Single-asset and prior-selection limitations narrow the claim; they do not automatically invalidate a fixed forward test.",
+    "At 80bps commission each fill, entry plus exit commission is roughly 1.6% before spread/adverse execution. Low turnover may help, but the observed 32\u201367% sampled drawdowns and failed earlier studies make an optimistic short window insufficient to establish repeatability."
+  ]
+}

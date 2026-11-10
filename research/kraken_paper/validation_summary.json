@@ -1,0 +1,100 @@
+{
+  "schema": "kraken-paper-components-validation-v1",
+  "reviewed_at_utc": "2026-11-10T16:03:11.629519+00:00",
+  "scope": "Offline engineering components for a future fixed paper study. No actual market body evaluated, no new market request or strategy return.",
+  "protocol_sha256": "dc13c2ca63cecb90cb0810b7539e05de38644c67d10798e5ba14ee6d666c7274",
+  "source_sha256": {
+    "research/kraken_paper/evidence_requirements.json": "4b40417340ab177b09baf7b19f3df2306b080fd32e49db38386e709de5514d3f",
+    "research/kraken_paper/lifecycle.py": "336312b524e623b33b9eddb76af4fccfc392f4db2deec15ec6d17f36729e1195",
+    "research/kraken_paper/native_daily.py": "d456104919f58bc221cfa2b910cfd64f1d42ff26c3c938fc8804346a29c1c77f",
+    "research/kraken_paper/native_daily_protocol.json": "dc13c2ca63cecb90cb0810b7539e05de38644c67d10798e5ba14ee6d666c7274",
+    "research/kraken_paper/paper_study_draft.json": "fcee73703be4797a5dd33cde5694304bf2df5c93c512920f8ba186d51b8b106b",
+    "research/kraken_paper/tests/test_lifecycle.py": "3d2d8ee6254711263dd350447d41df4338e8de61709d9d054185183d3a83f71e",
+    "research/kraken_paper/tests/test_native_daily.py": "b12068e1d487fc16afdc7a421394319b1f5f60c85a5394161365028cde00a563"
+  },
+  "tests": {
+    "passed": true,
+    "total": 52,
+    "lifecycle": 36,
+    "native_daily": 16,
+    "log": {
+      "path": "/home/seed/.codex/visualizations/2026/11/08/01a1bc70-6841-7ad3-8e86-a336e606f882/kraken-paper-components-final-tests-v2-20261110.txt",
+      "sha256": "185172c906d320552e442789645d0af952903bd403664cdfe7ddbfb9df97e8e3"
+    }
+  },
+  "independent_lifecycle_review": {
+    "path": "/home/seed/.codex/visualizations/2026/11/08/01a1bc70-6841-7ad3-8e86-a336e606f882/kraken_paper_components_independent_review_receipt_20261110.json",
+    "sha256": "3802974bf9422932dc6cf804c87dfbda75dfc69c3005d8b9d85f93fc32223fd5"
+  },
+  "preserved_initial_lifecycle_blocker": {
+    "path": "/home/seed/.codex/visualizations/2026/11/08/01a1bc70-6841-7ad3-8e86-a336e606f882/kraken_lifecycle_independent_review_blocked_20261110.json",
+    "sha256": "236ba838504583be2569a22ff107ee77f6660e0de1a24eacf01b57d61e4b6a76"
+  },
+  "independent_native_review": {
+    "path": "/home/seed/.codex/visualizations/2026/11/08/01a1bc70-6841-7ad3-8e86-a336e606f882/kraken_native_daily_independent_review_20261110.json",
+    "sha256": "592f44f32231a085a398717eb93ac9e339d87ed67772b79503e307597be96335"
+  },
+  "independent_native_comparison": {
+    "path": "/home/seed/.codex/visualizations/2026/11/08/01a1bc70-6841-7ad3-8e86-a336e606f882/kraken_native_daily_independent_comparison_v2_20261110.json",
+    "sha256": "914f0e5e4e48296cb0934cba668475a3434262e01736cebb43943c67ac4eac70",
+    "passed": true,
+    "fixtures": 23,
+    "calls": 43,
+    "field_checks": 120200
+  },
+  "preserved_initial_native_comparison": {
+    "path": "/home/seed/.codex/visualizations/2026/11/08/01a1bc70-6841-7ad3-8e86-a336e606f882/kraken_native_daily_independent_comparison_v1_20261110.json",
+    "sha256": "dd0960e8f861a377c461cba8c7450999a85f408fa435919bf6345251e30b0531"
+  },
+  "independent_expectations": {
+    "path": "/home/seed/.codex/visualizations/2026/11/08/01a1bc70-6841-7ad3-8e86-a336e606f882/kraken_native_daily_independent_expectations_v2_20261110.json",
+    "sha256": "eb988fe2f3b216f63e1762ef9a6d72183236c08581cf6fdd0044efa4cf3b8e4e"
+  },
+  "independent_adapter_correction": "The first comparison adapter wrongly required the original row error to become nonnull after a later revision. Corrected only that assertion; frozen expectations and implementation were unchanged. The original comparison is preserved.",
+  "fixes": [
+    "Separate fixed observation cutoff from emergency processing/cleanup deadline.",
+    "An explicit absolute cutoff is fixed before connecting and cannot be extended by a late handshake.",
+    "Preserve every returned payload, including unknown or post-cutoff evidence; conservative completion bound includes retention.",
+    "Retain connection/socket ownership across interrupted context entry, TLS setup and context exit; abort known owned sockets on failure.",
+    "Require explicit sent/received Close evidence rather than assuming close() returning means success.",
+    "Exact native200calendar-day quality and unchanged strictSMA rule with immutable first evidence, permanent revision invalidation and atomic state bounds.",
+    "Receive/retention failures of any exception type flag possible unrecorded messages; that flag cannot be cleared by later cleanup failures."
+  ],
+  "limits": [
+    "No durable journal, worker scheduler, registered start or live study activation is provided by these components.",
+    "Lifecycle success means local component completion pending source validation; receipts remain memory-only.",
+    "Native candidate clocks are caller assertions and a returned candidate is not a durably committed live decision.",
+    "The tested socket ownership phases do not prove cleanup at every possible interrupted Python/C allocation or actual remote behavior.",
+    "Relative component-test mode and factory snapshot=true must not silently replace the future registered absolute windows/snapshot=false convention."
+  ],
+  "prior_frozen_files_sha256": {
+    "research/kraken_source/capture.py": "8dea362d4cd140a71b9ff6bdb811edb45d60221fbdd6d54d1590c1ee054e5749",
+    "research/kraken_source/capture_plan_v2.json": "19289e2fe379f22765dd7e13dfc83c4f98082000321b0662726f2dc4d15a9006",
+    "research/btc_paper/replay.py": "c4dbb892b56a99626a0909d9406b1acbc9915885124c647acc603992e86fcd23",
+    "research/btc_paper/protocol.json": "ffa17b2deeb497cdfde7c0bb3b2ffe31f7ba38c6127ad5209e31b20292c2295c",
+    "research/btc_trend/backtest.py": "6ebd17b3a518ea5cb98f6d67c4c004f380b2039b6ed88e18529f37a2c7ac2343"
+  },
+  "prior_kraken_capture_remains_failed": true,
+  "source_admission_passed": false,
+  "pilot_registered": false,
+  "pilot_active": false,
+  "new_market_data_observed": false,
+  "financial_returns_evaluated": false,
+  "production_changed": false,
+  "goal_completed": false,
+  "next_integration": [
+    "Bind actual UTC schedules to absolute monotonic windows and qualify local/server clock uncertainty.",
+    "Persist immutable raw evidence and event journals; acknowledge decisions before the fixed deadline and reference selection.",
+    "Implement registered wire-order trade candidate and book/metadata audit with no replacement or gap repair.",
+    "Freeze future dates, source/dependency/test hashes and study-specific source admission before observations.",
+    "Use fixed funded costs and all six controls, reconcile independently, then evaluate observed prospective outcomes; stop generic feature expansion."
+  ],
+  "previous_component_summary": {
+    "path": "/home/seed/.codex/visualizations/2026/11/08/01a1bc70-6841-7ad3-8e86-a336e606f882/kraken-paper-components-validation-before-non-alarm-fix-20261110.json",
+    "sha256": "766b6dfb4b5380a5fa30ef135c9d23fe66bd4e223d9f1243837f955b59702880"
+  },
+  "independent_lifecycle_non_alarm_addendum": {
+    "path": "/home/seed/.codex/visualizations/2026/11/08/01a1bc70-6841-7ad3-8e86-a336e606f882/kraken_lifecycle_non_alarm_review_addendum_20261110.json",
+    "sha256": "c5b2a742a59f7ac52f8930572e5e44e5b17775baf39f40abe96c1fbc53822629"
+  }
+}

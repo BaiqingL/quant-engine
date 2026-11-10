@@ -1,0 +1,204 @@
+{
+  "advancement": "At fixed end, require complete declared evidence and strictly positive SMA200 net P&L in both fixed cost scenarios for an economic screen. No new benchmark-superiority, every-year-profit or p-value gate. Few/no transitions remain limited evidence. A positive screen authorizes no trading, proves no alpha/future profit, and requires a separately registered next decision.",
+  "book_and_instrument_audit": {
+    "book": "Apply every depth-10 message in order with exact decimal lexemes; validate snapshot and every update CRC32. No resnapshot repair within a failed window.",
+    "failure_scope": "Source/schema/CRC/gap/denial failures stop the current bounded session and mark its coverage failed. Missing decisions or needed execution references leave model state unresolved. Durable earlier known decisions/fills remain known; later faults do not erase their causal history. If an interrupt makes whether/which candidate was recorded ambiguous, the required transition is unknown.",
+    "instrument": "Require BTC/USD, BTC base/USD quote, online pair status, quantity/price increments, minimum base quantity and minimum cost. Cross-check midnight REST and execution-session WS metadata; retain conflicts and reject readiness rather than choose a favorable value. Lot rounding and actual commissions are not silently inferred.",
+    "quote_choice": "At candidate selection freeze the latest already processed valid same-session book state by journal sequence; no later favorable quote replacement. Audit source and dequeue ages separately, with 1000ms receipt-age and source-age limits and no future source timestamp.",
+    "size": "Compare displayed relevant-side quantity with each model hypothetical quantity; unknown/insufficient remains explicit. A displayed quote does not guarantee a fill."
+  },
+  "calendar": {
+    "duration_days": 90,
+    "final_day": "S+89 UTC days",
+    "no_extension": "No restart, shortening, backfill of missed decisions, adaptive extra requests or extension until profitable.",
+    "operational_report_day": 30,
+    "start_rule": "S is a concrete future UTC midnight frozen only after independent source and implementation admission. Do not move S in response to prices, signal, failure or profit.",
+    "study_start_utc": null,
+    "terminal_time": "final day 23:00:00 UTC"
+  },
+  "canonical_daily_evidence_fields": [
+    "venue/execution_venue/symbol/base/quote and REST alias/key",
+    "interval_minutes=1440; decision_day_boundary_seconds",
+    "native open_time_seconds; derived period_end_exclusive_seconds explicitly labeled derived",
+    "all eight original row fields and exact Decimal lexemes; row index; first eligible committed row hash",
+    "complete raw response path/SHA256, request URL/method/parameters, HTTP status/headers, native last cursor",
+    "request start, response-header, body-complete, raw-persistence, validation and decision-persistence wall/monotonic timestamps",
+    "excluded final-row identity; exact required identity set; missing/invalid/zero-activity/revision inventories",
+    "Time integer-second bin and local request bounds; no invented precise exchange synchronization",
+    "decision event ID, prior journal hash, 200 row hashes, exact comparison values/target, protocol/source hashes and durable acknowledgement"
+  ],
+  "created_at_utc": "2026-11-10T15:43:09.241672+00:00",
+  "daily_rest_schedule": {
+    "bootstrap": "The first scheduled daily OHLC response itself must contain all 200 committed days. No continuous history download or separate 200-hour reconstruction is required. Subsequent responses revalidate the exact rolling calendar identities and expose revisions.",
+    "deadline": "All response parsing, required source checks and decision fsync acknowledgement must finish strictly before d+60 seconds. Failed or late chains are retained and cannot create a timely decision.",
+    "decision_tick": "After required raw bytes and validation result are durable, emit an explicit local-clock tick in [d,d+60s). Compute once, record input row hashes and exact comparison, and fsync the decision; no later execution record may precede that acknowledged decision.",
+    "error_body_bytes_max": 65536,
+    "fixed_start": "Each study day d at 00:00:05 UTC. No late startup backfill.",
+    "per_request_absolute_seconds": 10,
+    "requests_per_day_max": 3,
+    "retries_redirects_alternate_hosts_proxies": 0,
+    "serial_inventory": [
+      "GET https://api.kraken.com/0/public/Time",
+      "GET https://api.kraken.com/0/public/AssetPairs?pair=XBTUSD",
+      "GET https://api.kraken.com/0/public/OHLC?pair=XBTUSD&interval=1440&since={d_seconds-201*86400}"
+    ],
+    "spacing_seconds": 1,
+    "success_body_bytes_max": 524288
+  },
+  "daily_source_contract": {
+    "closure": "Required row period_end_exclusive=open_time+86400 must be <=d AND the row must not be the final row of its native response. The final row is always excluded even if its timestamp appears old. A stale last row cannot stand in for the just-ended day. No supplied closed boolean is invented.",
+    "committed_revisions": "For each day retain the first eligible committed row and every later meaningful OHLC/VWAP/volume/count conflict. Formatting-only Decimal equivalence is not a changed price. Never overwrite first provenance. Revisions invalidate that identity for future decisions while preserving already determined causal decisions/fills and flagging source quality.",
+    "current_row_versions": "The uncommitted final row is retained as raw evidence only, never registered as a committed version. Its normal evolution before becoming committed is not a revision.",
+    "late_rows": "A late valid response may supply a historical mark or a future decision after its real receipt; it cannot repair an earlier missed decision.",
+    "native_row_fields": [
+      "open_time_seconds",
+      "open",
+      "high",
+      "low",
+      "close",
+      "vwap",
+      "volume",
+      "trade_count"
+    ],
+    "required_identity": "Exactly d-200*86400 through d-86400, at 86400-second spacing; each required calendar day occurs once. Never select the latest 200 active candles instead.",
+    "required_price_activity": "Required committed rows have finite positive coherent OHLC and VWAP within low/high, finite strictly positive base volume, and a positive integer trade count. Identity ambiguity fails globally; current/uncommitted row never supplies price/activity readiness.",
+    "response_shape": "Strict JSON with no duplicate keys/nonfinite literals, error=[], result keys XXBTZUSD and last, bounded native row count <=720, unambiguous integer UTC-grid timestamps in strictly increasing unique order; reject future day identities.",
+    "zero_or_missing": "Any required missing calendar day, zero-volume day or zero-trade day makes the signal unavailable. Do not forward fill, manufacture a zero-trade close, infer a reason from absence, or silently shorten the lookback."
+  },
+  "economic_parameters": {
+    "accounting": "These are funded proxy scenarios, not a completed quote-fill or lot-rounded execution model. Account fee/fee-asset verification remains absent.",
+    "base_adverse_bps_each_fill": "5",
+    "fee_bps_each_fill": "80",
+    "initial_cash_per_ledger": "10000",
+    "ledgers": [
+      "sma200/base",
+      "sma200/stress",
+      "buy_hold/base",
+      "buy_hold/stress",
+      "cash/base",
+      "cash/stress"
+    ],
+    "lookback_complete_utc_days": 200,
+    "rule": "200 * latest committed daily close > exact sum of the 200 required closes; equality cash. Exact finite Decimal arithmetic; no rounded threshold.",
+    "stress_adverse_bps_each_fill": "25",
+    "turnover": "Only cash/long transitions; unchanged units while continuously long. No shorts, leverage, borrowing, interest, alternate assets, lookbacks, stops or buffers."
+  },
+  "execution_windows": {
+    "arm": "An explicit durable arm tick in [00:59:00,01:00:00), only after same-session acknowledgments, current BTC/USD instrument metadata and a CRC-valid depth-10 snapshot are present.",
+    "candidate_window": "[01:00:00,01:01:00), source and local clocks kept separate.",
+    "connections_max": 91,
+    "daily_connect_start": "00:58:45 UTC",
+    "emergency_cutoff": "E=C+5 seconds is a separate finite processing/cleanup watchdog, not a later eligibility window. Any emergency interruption or ambiguous record state fails the window. No post-cutoff receive/drain, reconnect or retry to obtain a successful footer.",
+    "handshake_absolute_seconds": 10,
+    "minimality": "No depth capture between these scheduled windows and no extra midnight WebSocket session. Native daily REST supplies closes. Ninety daily windows plus one terminal window bound raw depth payloads to 1456MiB, with separately bounded metadata/REST evidence; actual traffic is not assumed constant.",
+    "normal_receive_cutoff": "C is the window end. Never initiate recv after C; preserve any already-returned in-flight message and label its eligibility from actual captured times.",
+    "storage_limits_proposed": {
+      "manifest_journal_bytes_per_window": 8388608,
+      "message_bytes": 2097152,
+      "messages_per_window": 20000,
+      "overall_study_artifact_bytes": 4294967296,
+      "payload_bytes_per_window": 16777216
+    },
+    "subscriptions": [
+      {
+        "channel": "instrument",
+        "execution_venue": "international",
+        "snapshot": true
+      },
+      {
+        "channel": "book",
+        "depth": 10,
+        "snapshot": true,
+        "symbol": [
+          "BTC/USD"
+        ]
+      },
+      {
+        "channel": "trade",
+        "snapshot": false,
+        "symbol": [
+          "BTC/USD"
+        ]
+      }
+    ],
+    "terminal_arm": "[22:59:00,23:00:00)",
+    "terminal_candidate_window": "[23:00:00,23:01:00)",
+    "terminal_connect_start": "Final day 22:58:45 UTC"
+  },
+  "identity": {
+    "execution_venue": "international",
+    "quote_capital": "USD",
+    "rest_base": "XXBT",
+    "rest_pair_alias": "XBTUSD",
+    "rest_pair_key": "XXBTZUSD",
+    "rest_quote": "ZUSD",
+    "symbol": "BTC/USD",
+    "venue": "Kraken spot",
+    "ws_base": "BTC",
+    "ws_quote": "USD"
+  },
+  "native_trade_candidate_amendment": {
+    "backlog_rule": "A parseable valid source timestamp strictly before scheduled window start is retained as ineligible backlog and does not consume the candidate.",
+    "expansion": "Retain raw parent message hash, dequeue clocks and every data-array index. Expand LIVE type=update rows in original wire order; never sort by timestamp, price, quantity or target. Snapshots are historical and ineligible.",
+    "ordering": "Track LIVE trade IDs and source times in wire order. A duplicate/conflicting ID or decreasing source timestamp/ID is retained as an integrity anomaly; do not reorder or deduplicate it into clean evidence. Do not require ID+1 or infer losses from numerical gaps alone. An anomaly before candidate finalization prevents a validated reference; one detected later flags window coverage without rewriting prior durable causal state.",
+    "post_selection_validation": "Require timestamp <window_end and <=local receipt, positive finite price/quantity, exact market identity and a nonreused positive trade ID. A source timestamp >=window_end or malformed timestamp consumes an invalid candidate. No later replacement.",
+    "precision": "Source times parsed as integer nanoseconds, preserving original RFC3339 text. No float timestamp conversion.",
+    "selection": "The first LIVE row in the receipt window with source timestamp >=window_start OR missing/malformed source timestamp consumes the candidate immediately, before inspecting price/size.",
+    "why_new": "Kraken LIVE updates can batch trades and arrive after their source times. This timestamp-only convention is specific to the new Kraken draft; it does not alter the old Binance protocol or reinterpret its results."
+  },
+  "primary_sources": [
+    {
+      "fact": "REST OHLC returns at most720 recent entries; its final row is uncommitted. Native interval1440 is one day; default response identities use legacy internal names. These facts support bounded native-day warmup and mandatory final-row exclusion.",
+      "url": "https://docs.kraken.com/api-reference/market-data/get-ohlc-data"
+    },
+    {
+      "fact": "OHLC updates are trade-triggered, with interval_begin and interval fields. No explicit final/closed flag is documented. Elapsed local time or a snapshot alone therefore does not establish a completed daily source row.",
+      "url": "https://docs.kraken.com/exchange/api-reference/spot-websocket-v2/ohlc"
+    },
+    {
+      "fact": "The downloadable OHLCVT documentation describes sparse entries when trades occurred. This is not proof that a missing REST row is harmless; the proposed calendar-day quality rule rejects missing/zero-activity required periods.",
+      "url": "https://support.kraken.com/in/articles/360047124832-downloadable-historical-ohlcvt-open-high-low-close-volume-trades-data"
+    },
+    {
+      "fact": "Trade updates may batch multiple trades. Snapshots contain recent historical trades; the documented ID is unique per book and timestamps are RFC3339. These do not promise venue-first observation or strict+1 delivery.",
+      "url": "https://docs.kraken.com/exchange/api-reference/spot-websocket-v2/trade"
+    },
+    {
+      "fact": "The feed supplies symbol/base/quote, pair status, increments and minimums; execution_venue defaults to international. These are trading-rule metadata, not account eligibility or actual-fee proof.",
+      "url": "https://docs.kraken.com/exchange/api-reference/spot-websocket-v2/instrument"
+    },
+    {
+      "fact": "Depth10 is supported for aggregated L2 levels; snapshots and updates are distinct. This is displayed liquidity rather than a fill guarantee.",
+      "url": "https://docs.kraken.com/exchange/api-reference/spot-websocket-v2/book"
+    },
+    {
+      "fact": "Preserve decimal precision, apply all updates before checking CRC, remove zero quantity and truncate to subscribed depth. CRC covers the top10 levels.",
+      "url": "https://docs.kraken.com/exchange/guides/websockets/book-checksum-v2"
+    },
+    {
+      "fact": "The official October30,2026 fee table lists Tier1 spot taker0.80%. The draft freezes this public assumption; it does not claim a verified account rate.",
+      "url": "https://support.kraken.com/articles/cross-platform-fee-tier-changes"
+    }
+  ],
+  "prior_capture": {
+    "manifest_sha256": "71d2ac8d3e8e168990c87d89a247b72267e01b02529b9f1f0cfd30e07587c5ae",
+    "meaning": "Verified retained CRC/candle facts cannot restore complete capture or admit the source. No rerun follows from this draft.",
+    "retained_prefix_facts_sha256": "1ba655646e589b60376baaf813de13ce369d5fa3c25be384386d4d01284e2e5e",
+    "source_admission": false,
+    "status": "failed:websocket_capture_deadline"
+  },
+  "review_boundaries": "Official documentation and existing retained source facts only. No market endpoint, new capture, historical outcome rerun, strategy signal, portfolio return, account, order or activation was performed to prepare this draft.",
+  "schema": "kraken-native-daily-sma200-paper-preregistration-draft-v1",
+  "scope": "One future 90-calendar-day BTC/USD spot paper observation. This document fixes proposed conventions for review; dates and implementation must be separately frozen before prospective inputs. The failed v2 probe and all Binance/earlier results remain unchanged.",
+  "status": "DRAFT ONLY: no source admission, registered study start, network request, funded replay, activation or order authorized.",
+  "unresolved_gates_before_start": [
+    "Source admission remains false after the v2 interrupted capture. New offline code/test success cannot turn that evidence into a pass or authorize a repeat.",
+    "Independent lifecycle source/test review and a separately authorized source-admission decision are still required.",
+    "Native daily adapter must pass synthetic closure/current-row/zero-activity/revision/deadline and exact-comparison tests; its output alone is not a durably executed decision.",
+    "A scheduler, immutable event journal and fsync-before-execution decision integration must be reviewed; supplied timestamps alone are not proof of collection.",
+    "Midnight REST publication latency and scheduled live-window operational reliability have not been demonstrated.",
+    "Concrete S/end and all source/test/protocol hashes must be frozen before future observations.",
+    "Applicable account fees, fee asset, accepted quantity rounding and actual fills remain unverified; these limit execution-readiness claims even if the explicitly assumed proxy study later runs."
+  ],
+  "valuation_reporting": "Preserve all six portfolios. Use source-time holdings, 89 preterminal daily closes, initial capital and actual fixed-terminal modeled net cash; late/revised/missing held marks remain qualified or unknown. No forward fill or gap-bridged adjacent returns. Sampled drawdown is not a continuous-path guarantee. Full-period P&L requires known terminal state; never use the final day later close to liquidate."
+}

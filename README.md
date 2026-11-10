@@ -1337,3 +1337,12 @@ cash asset, fee assumption and native-daily quality rule differ from the Binance
 historical study; its returns cannot be transferred. The research review keeps
 the earlier failures and substantial BTC drawdowns visible. No production
 strategy, funds or orders were changed.
+
+The separate [Kraken paper components](research/kraken_paper/README.md) now provide
+an absolute-cutoff connection lifecycle and exact native-daily signal candidates.
+52 synthetic tests and 120,200 independent comparison checks passed. The
+review fixed interruption-related socket ownership gaps; delayed handshakes
+cannot extend the supplied observation cutoff. These components are not a live
+collector or a running paper study. Durable scheduling and actual forward
+evidence remain necessary; a short profitable paper episode would not establish
+repeatable profitability.
