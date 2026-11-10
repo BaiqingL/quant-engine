@@ -1,0 +1,64 @@
+{
+  "schema": "btc-paper-offline-validation-summary-v1",
+  "scope": "Synthetic offline engineering validation only; no new market data or profitability evidence.",
+  "protocol_sha256": "ffa17b2deeb497cdfde7c0bb3b2ffe31f7ba38c6127ad5209e31b20292c2295c",
+  "source_sha256": {
+    "research/btc_paper/__init__.py": "89b3871e6290b505afc331f95a3b13e751d37770c0d989705433bd13d9e28dee",
+    "research/btc_paper/__main__.py": "b64c03ee413dd2cabc5ec14101e52272085880c763f86cdd98ba639852e315b7",
+    "research/btc_paper/journal.py": "07a5d137114593b33947f76f1b5d370d9a3871a61f06d4a15e7c6e0936813ded",
+    "research/btc_paper/protocol.json": "ffa17b2deeb497cdfde7c0bb3b2ffe31f7ba38c6127ad5209e31b20292c2295c",
+    "research/btc_paper/replay.py": "c4dbb892b56a99626a0909d9406b1acbc9915885124c647acc603992e86fcd23",
+    "research/btc_paper/source_status.json": "f99b866bed4ed6d43da2d308fecd3e24824807b20bb175fef66e77f865a90cdd",
+    "research/btc_paper/tests/test_cli.py": "3111167544dbb787c4520d08f2815213249736c4a231d0dc84b8f7cede862a38",
+    "research/btc_paper/tests/test_journal.py": "15847bb4a38a310a447068921ded2440420f9c09ff292369441f0f30927cfed9",
+    "research/btc_paper/tests/test_replay.py": "0b535fcf73a2332cb69651e18e4f9aac8900e1d862baf7c16dc5af51008f6d2e"
+  },
+  "independent_review_path": "/home/seed/.codex/visualizations/2026/11/08/01a1bc70-6841-7ad3-8e86-a336e606f882/btc_paper_independent_review_receipt_v2_20261110.json",
+  "independent_review_sha256": "3f28ac7ad89c4647113d0820e6448ee48297c0881bf05713b8b1ca36a2cbf109",
+  "tests": {
+    "cli": 6,
+    "journal": 20,
+    "passed": true,
+    "replay": 30,
+    "total": 56
+  },
+  "independent_synthetic_comparison": {
+    "discrepancies": [],
+    "field_checks": 4448,
+    "fixture_count": 17,
+    "model_case_count": 102,
+    "passed": true,
+    "path": "/home/seed/.codex/visualizations/2026/11/08/01a1bc70-6841-7ad3-8e86-a336e606f882/btc_paper_independent_synthetic_comparison_20261110.json",
+    "sha256": "be0b458a378efe5509a204b967f10db197d26a604e8e5081dbb70a30c516e3e2"
+  },
+  "journal_cli_integration": {
+    "path": "/home/seed/.codex/visualizations/2026/11/08/01a1bc70-6841-7ad3-8e86-a336e606f882/btc-paper-journal-cli-integration-20261110/integration-review.json",
+    "sha256": "c598777a03469d1ad771253c31ea282c8f563d9fba1d59b41bf8995e94db7f88",
+    "passed": true,
+    "fixtures": 2,
+    "model_cases": 12,
+    "financial_checks": 72,
+    "note": "Two fixtures already in the independent suite; this verifies the storage and CLI path, not additional independent performance samples."
+  },
+  "historical_implementation_unchanged": true,
+  "historical_source_freeze_sha256": "52933e90c5db7c14b4e807007fc2896907dc5c4f412eb504e8ba80e916b27aac",
+  "fixes": [
+    "Journal cumulative streamed-byte bound during concurrent growth.",
+    "Chronological expiry keeps earliest missing needed execution.",
+    "Recognizable invalid selected trade IDs remain reserved.",
+    "BBO displayed-size comparison uses each scenario model quantity; invalid trade quantity remains unknown."
+  ],
+  "contemporaneous_validation": false,
+  "live_source_verified": false,
+  "new_market_data_observed": false,
+  "daily_path_computed": false,
+  "drawdown": null,
+  "production_changed": false,
+  "goal_completed": false,
+  "outstanding": [
+    "Contemporaneous collection or durable live decisions.",
+    "Source access, permission or execution feasibility.",
+    "Executable quote-fill simulation, actual commission/fee asset or lot filters.",
+    "Daily equity paths, drawdown, or prospective profitability."
+  ]
+}

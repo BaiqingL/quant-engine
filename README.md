@@ -1226,3 +1226,70 @@ checkpoints, not guarantees of enough trades or profitability thresholds. Start
 and end times must be frozen after source feasibility is established and before
 collecting outcomes. A short pilot may contain few position changes. No new
 lookback, buffer, cost reduction or exit rule is justified by these results.
+
+## Offline preparation for BTC paper testing
+
+`research.btc_paper` implements a separate deterministic replay and durable
+event journal under a [fixed offline protocol](research/btc_paper/protocol.json).
+It preserves the SMA200 signal, independent 10,000 USDT portfolios, and the six
+strategy/control/cost combinations. Its reference is the first observed trade
+in a fixed window, which is not proof of the exchange's first trade, an hourly
+OPEN or our fill. The historical module and results remain unchanged.
+
+The harness makes the operational assumptions explicit:
+
+- Only an explicit tick in the first minute after UTC midnight can freeze a
+  decision, after all 200 required closes have arrived. Missing closes remain
+  pending until that deadline; late startup cannot reconstruct an earlier
+  decision.
+- A tick in the minute before 01:00 arms each observation. The first observed
+  trade in the next minute is selected independently of price and target. An
+  invalid first candidate consumes the window; a later favorable price cannot
+  replace it. Terminal liquidation uses a separate predetermined window.
+- Missing evidence for a needed transition makes that model's subsequent
+  portfolio state indeterminate. Last known cash and units remain visible;
+  missing exits never manufacture cash proceeds or zero-loss outcomes.
+- A later close revision flags source quality and prevents future use of that
+  close. It preserves decisions and modeled fills already determined from the
+  information available at their asserted times.
+- Best-bid/ask observations audit displayed size against each scenario's modeled
+  quantity. They never replace the model price. Missing exchange timestamps
+  remain unknown; local receipt time is not exchange freshness.
+
+The journal binds the study start, source mode and protocol hash. It uses
+exclusive creation, hash chaining, locks and fsync before acknowledgment.
+Corrupt/truncated journals fail without repair, and records have separate
+storage-owned append clocks and caller-asserted market clocks. Limits are 64 KiB
+per line, 64 MiB per file and 100,000 events. A hash chain checks consistency of
+retained records; it does not authenticate the source or prove historical timing.
+
+The CLI accepts only `synthetic` or `unverified_external` inputs. For example,
+with an existing parent directory and a supplied synthetic event JSON file:
+
+```sh
+python3 -m research.btc_paper init --journal /tmp/btc-paper-events.jsonl \
+  --start-utc 2030-01-01 --source-mode synthetic
+python3 -m research.btc_paper append --journal /tmp/btc-paper-events.jsonl \
+  --event-json /path/to/synthetic-event.json
+python3 -m research.btc_paper report --journal /tmp/btc-paper-events.jsonl \
+  --output /tmp/btc-paper-report.json
+```
+
+Every report says `contemporaneous_validation=false`. There is no network
+collector, order interface or production activation. Daily equity paths and
+drawdown are explicitly unimplemented, not reported as zero. The [source status
+record](research/btc_paper/source_status.json) lists the remaining work before a
+complete prospective study, including permitted feed access and applicable
+fees/quantity rules. The prior SOLUSDT spot metadata request returned HTTP 451; this
+work did not retry or bypass it.
+
+All 56 harness tests passed. An independently written Fraction/Decimal oracle
+checked 17 fabricated 90-day scenarios across 102 model cases and 4,448 fields.
+Review caught and fixed an outage-ordering bug that recorded a later failure
+before an earlier missed execution, and a quote-size audit that initially used
+ask-priced sizing rather than each model's actual hypothetical quantity. These
+are accounting and timing checks, not evidence of profitable live trading.
+Two of those fixtures also passed through the durable journal and CLI, with all
+twelve model outputs reconciled against the independent expectations. The
+[validation summary](research/btc_paper/validation_summary.json) links the source
+pins and review artifacts.

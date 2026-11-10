@@ -1,0 +1,170 @@
+{
+  "acceptance": "Synthetic tests and independent replay only this turn. Cover pending then timely decision, equality, 200-close cutoff, startup/outage/no-tick, exact window boundaries, price-independent first selection, revision, duplicate identity, BBO nonreplacement, fees/retained units, missing-needed versus no-action reference, unresolved terminal and all six cases. No actual/live input, network or orders.",
+  "bbo_audit": {
+    "effect": "Audit never replaces the trade reference, adds an extra cost model, alters a target or vetoes an otherwise determinate fixed-cost model ledger. A quote/size snapshot is not a guaranteed fill; unavailable audit means execution feasibility unverified.",
+    "fields": [
+      "bid/ask and quantities",
+      "spread and spread_bps if coherent",
+      "asserted receipt age and source age or null",
+      "bid and ask displayed notional",
+      "per-model required quantity for a needed transition and whether displayed side quantity covers it",
+      "missing/invalid/stale/unknown status"
+    ],
+    "freshness": "Record asserted receipt age and exchange-time age separately. A fully fresh audit requires receipt age in [0,1000]ms and known exchange time no more than 1000ms before the trade exchange time and not in its future. Unknown source timestamp stays null and yields unknown_source_age.",
+    "scope": "No executable quote-fill simulator, accepted order quantity, actual commission, fee currency or lot-filter evidence is established. Model quantity is hypothetical and unrounded. All source times and ages are assertions.",
+    "selection": "At selection of the first trade candidate, use the latest already observed BBO by sequence, including an invalid latest BBO. This deterministic recency rule does not inspect price/depth and never falls back to an older or later favorable BBO. Freeze that audit choice immediately."
+  },
+  "clocks": {
+    "advancement": "Every input advances the asserted processing clock and expires passed windows; only ticks can create a decision or arm an observation. Expiration never invents a decision, reference, fill or tick. report() uses the last supplied time and does not read the system clock. The first late startup tick expires prior scheduled days as missing. Resuming input after an outage must begin with a current asserted tick in the journal; replay never inserts historical ticks.",
+    "decision_window": "Only an explicit tick with d <= observed_at_ms < d+60000 can make the decision. All 200 valid closes must have observed_at_ms strictly less than that tick. Ticks with missing closes remain pending during the window. The first successful tick freezes the decision. At or beyond d+60000, no successful decision becomes missing_decision; late inputs cannot reconstruct it.",
+    "engineering_reason": "A fixed first-minute decision deadline gives a concrete close-publication convention, and the final minute before execution requires an explicit preparation tick. The first-minute execution window bounds delayed observation. These are unoptimized operational conventions chosen before prospective data; they are not claims of exactly-midnight decision availability or exactly-01:00 fills.",
+    "event_order": "observed_at_ms nondecreasing; equal-time events follow journal sequence. First payload must be tick. A unique nonempty event_id is required; duplicate IDs reject structurally.",
+    "execution_arming_window": "An explicit tick with d+3540000 <= observed_at_ms < d+3600000 arms observation for that day, regardless of decision/target. No tick means unarmed.",
+    "execution_window": "[d+3600000, d+3660000). Select the first observed trade payload in the armed window, independently of its contents, price, size and all policy targets. Validate only after irrevocable selection. No replacement of an invalid first candidate.",
+    "source_cutoff": "Each UTC midnight d. The signal references daily closing-hour close timestamps d-1-k*86400000 for k=0..199, including just-completed prior day.",
+    "terminal": "On final study day, an explicit tick in [terminal_start_ms-60000, terminal_start_ms) arms a separate terminal observation. Select first observed trade in [terminal_start_ms, terminal_start_ms+60000), with the same validation/audit rules. Liquidate known units only at a valid reference; never substitute a later mark.",
+    "unit": "integer UTC milliseconds"
+  },
+  "close_handling": {
+    "duplicates": "Identical values for one source-day identity retain the earliest accepted observation. They do not refresh readiness or rewrite provenance.",
+    "late": "A late first observation can serve a later day if it then falls within the proper 200-close set and arrives before that decision tick; it cannot repair a missed earlier decision. Invalid input never replaces a prior bad identity with a preferred value.",
+    "revisions": "A conflicting value, clock or activity for an existing source-day identity permanently invalidates that identity for future decisions; preserve both observations, with no latest-value preference or repair path. Previously frozen decisions and their determined fills/financial states remain unchanged and are flagged revised_after_use. Source quality/coverage becomes invalid, but a later correction alone does not make known causal cash, units or P&L indeterminate. A future missing decision can still make its required transition unknown under the ordinary rule.",
+    "warmup": "Closes may be supplied after the initial startup tick and before start; only source days ending before the applicable midnight are eligible. A source_close_ms greater than observed_at_ms is invalid."
+  },
+  "first_reference_validation": {
+    "name": "first_observed_eligible_window_trade_proxy, not venue-first trade or guaranteed hourly OPEN/fill",
+    "requirements": [
+      "observation armed by an explicit timely tick",
+      "candidate observed_at_ms inside fixed window",
+      "known exchange_time_ms inside the same fixed window and not after observed_at_ms",
+      "positive finite price and quantity, nonempty trade identity and provenance fields"
+    ],
+    "wrong_or_missing": "A selected invalid candidate consumes the observation; mark invalid_reference. Without a candidate mark missing_reference after the window; without arm mark unarmed. A later candidate never repairs any of these states. Trade IDs reused across distinct observations are invalid; exact same source identity cannot create two fills."
+  },
+  "frozen_at_utc": "2026-11-10T14:28:05.217120+00:00",
+  "input_contract": {
+    "bbo": {
+      "ask": "finite positive Decimal string, at least bid",
+      "ask_quantity": "finite positive Decimal string",
+      "bid": "finite positive Decimal string",
+      "bid_quantity": "finite positive Decimal string",
+      "exchange_time_ms": "integer or null; retain null and unknown age"
+    },
+    "common_required": {
+      "event_id": "nonempty unique string",
+      "kind": "tick|daily_close|trade|bbo",
+      "observed_at_ms": "nonnegative integer, not bool"
+    },
+    "daily_close": {
+      "close": "finite positive Decimal string",
+      "closing_hour_trades": "positive integer, not bool",
+      "closing_hour_volume": "finite positive Decimal string",
+      "day_open_ms": "UTC-midnight integer for the source day",
+      "source_close_ms": "must equal day_open_ms+86400000-1; represents canonical closing-hour close"
+    },
+    "identity_failure": "Wrong venue or symbol is a structural error for the entire replay, never a skipped candidate followed by a replacement.",
+    "market_payload_common": {
+      "source_id": "nonempty opaque string",
+      "source_sha256": "64 lower-case hexadecimal characters; provenance label, not authenticated by engine",
+      "symbol": "exactly BTCUSDT",
+      "venue": "exactly binance_spot"
+    },
+    "numeric_limits": "Numeric strings at most128 characters; finite values with adjusted exponent and decimal scale each within \u00b11000. Reject nonpositive prices/activity. Exact strict SMA comparison uses dynamically sufficient Decimal precision with a carry margin; ledgers use at least50 digits. Limits control resources, not economic selection.",
+    "tick": {},
+    "trade": {
+      "exchange_time_ms": "integer or null; null remains unknown and selected candidate cannot validate scheduled source time",
+      "price": "finite positive Decimal string",
+      "quantity": "finite positive Decimal string",
+      "trade_id": "nonempty source identity string"
+    }
+  },
+  "journal_contract": {
+    "engine_boundary": "Replay engine accepts validated header fields and payloads in existing journal order; it never modifies journal files or reads storage clocks. Runner validates protocol hash/source mode and complete hash chain before invoking engine.",
+    "header": "schema, protocol_sha256, source_mode, study_start_ms, created_ns, sha256",
+    "limits": {
+      "events": 100000,
+      "file_bytes": 67108864,
+      "json_depth": 32,
+      "line_bytes": 65536
+    },
+    "owner": "funding_source_research",
+    "snapshot": "{header, records}; records have sequence,prev_sha256,sha256,appended_ns,appended_monotonic_ns,payload"
+  },
+  "ledgers": {
+    "base_slippage_bps_each_fill": "5",
+    "buy": "price=reference*(1+slippage); quantity=cash/[price*(1+fee)]; fee=quantity*price*fee; cash=0",
+    "cases": [
+      "sma200/base",
+      "sma200/stress",
+      "buy_hold/base",
+      "buy_hold/stress",
+      "cash/base",
+      "cash/stress"
+    ],
+    "fee_bps_each_fill": "10",
+    "initial_cash_usdt": "10000",
+    "missing_reference_without_transition": "Retain determined cash/units and no fees; observation coverage is still incomplete. Do not claim a fully validated study merely because targets happened not to require fills.",
+    "missing_sma_decision": "Set both SMA200 cost models unresolved because whether a transition was needed is unknown; retain last known cash/units. Buy-and-hold and cash do not depend on SMA200 signal availability.",
+    "needed_transition_without_reference": "Set that model unresolved_since at scheduled execution time; P&L becomes null/indeterminate. Retain its last known cash and units with their as-of time separately. Do not invent a no-fill recovery path or continue financially from an assumed inventory. Future decisions/references/audits still record, but no further fills are inferred for the unresolved model.",
+    "precision": "At least 50-digit Decimal funded ledger arithmetic; strict signal comparison with enough precision to sum exact finite input decimals. No cent/lot rounding.",
+    "sell": "price=reference*(1-slippage); proceeds=units*price*(1-fee); fee=units*price*fee; units=0",
+    "stress_slippage_bps_each_fill": "25",
+    "terminal": "A valid terminal observation liquidates only determined held positions with the unchanged cost assumptions. Missing terminal evidence with held units leaves unresolved unliquidated units and terminal P&L null. Known all-cash models remain known cash even if terminal observation is missing, with coverage flagged incomplete. An unresolved model never becomes resolved via a terminal mark or reference."
+  },
+  "marks_and_reporting": {
+    "daily_marks": "This first offline harness does not compute daily equity paths or drawdown. Reports must explicitly say daily_path_computed=false and drawdown=null. Integrating sampled valuations from inventory as of each source-close time, with late/revision/gap status and no forward filling, remains required before a complete prospective study. A later mark must never supply terminal liquidation.",
+    "minimum_report": [
+      "protocol/source mode/study start, caller-asserted clock labels and contemporaneous_validation=false",
+      "all scheduled decisions, their status and actual asserted tick time, 200 references and chosen target",
+      "all execution/terminal observation statuses and first-candidate provenance, even no-action days",
+      "all BBO choices and audit status",
+      "all six model cash/units/fills/fees, indeterminate reasons and last-known balances",
+      "terminal completion or unresolved/unliquidated states; terminal P&L only when financially determined",
+      "missed/late/invalid/revised event inventories, coverage status and elapsed supplied-clock interval"
+    ],
+    "study_claim": "Separate observation-coverage completeness, numerical model determinacy and contemporaneous-validation=false. A numerically profitable synthetic/unverified replay is not prospective performance evidence."
+  },
+  "revision_of": {
+    "changes": [
+      "Explicit market identity",
+      "Preserve determined causal ledger after later close revisions",
+      "Bounded numerical input and exact comparison",
+      "Explicit lack of daily path and executable quote-fill simulation"
+    ],
+    "path": "/home/seed/.codex/visualizations/2026/11/08/01a1bc70-6841-7ad3-8e86-a336e606f882/defi-btc-paper-offline-protocol-draft-20261110.json",
+    "sha256": "6f66c40865d035358a7e23f81104fc358caa5bdd128ec3449d1f7fd52bd4803d"
+  },
+  "schema": "btc-paper-offline-protocol-v1",
+  "scope": {
+    "contemporaneous_validation": false,
+    "decision_provenance": "offline_reconstructed_from_asserted_ticks",
+    "forbidden_in_implementation": [
+      "network requests or network adapters",
+      "orders or account access",
+      "wall-clock reads in the replay engine",
+      "editing frozen research/btc_trend sources"
+    ],
+    "live_adapter_and_daily_valuation_outstanding": true,
+    "meaning": "Caller-asserted event times describe a supplied scenario. Journal-owned appended_ns records storage time only. Neither proves contemporaneous market collection or a durably recorded live decision. No live adapter is implemented.",
+    "mode": "OFFLINE deterministic event replay only",
+    "source_modes": [
+      "synthetic",
+      "unverified_external"
+    ]
+  },
+  "signal": {
+    "policy": "SMA200 long/cash only; daily decisions use only the fixed cutoff closes. Buy-and-hold targets long from its first scheduled execution through terminal. Cash always targets cash.",
+    "processing": "No decision arises from daily_close/trade/bbo alone; no calendar backfill. Consecutive long targets retain units; no daily rebalance, shorts, leverage, borrowing or cash interest.",
+    "rule": "200*latest_close > sum(all 200 daily closes); equality selects cash. Decimal arithmetic, no rounding before comparison."
+  },
+  "status": "Frozen offline harness contract before implementation validation. No live source or prospective study start is established.",
+  "study": {
+    "duration_days": 90,
+    "end_exclusive_ms": "study_start_ms + 90*86400000",
+    "interpretation": "30/90-day checkpoints are fixed reporting dates, not extra profit gates or evidence of durable alpha.",
+    "operational_report_day": 30,
+    "start": "study_start_ms frozen in journal header, UTC midnight",
+    "symbol": "BTCUSDT",
+    "terminal_start_ms": "end_exclusive_ms - 3600000"
+  }
+}

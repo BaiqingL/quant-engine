@@ -1,0 +1,34 @@
+{
+  "schema": "btc-paper-source-status-v1",
+  "reviewed_at_utc": "2026-11-10T14:23:00Z",
+  "live_source_verified": false,
+  "production_activation": false,
+  "accepted_offline_labels": ["synthetic", "unverified_external"],
+  "prior_spot_metadata_response": {
+    "attempted_at_utc": "2026-11-10T12:46:30.834325+00:00",
+    "url": "https://api.binance.com/api/v3/exchangeInfo?symbol=SOLUSDT",
+    "http_status": 451,
+    "body_sha256": "79c1db471a4cdc1c8565b5dfc52e0ed2d29962738ee4d28597696fcd0920e348",
+    "manifest_sha256": "b757b415b1702a8697c1fcc07f8d3d0cab7ebc75b227656347e38b382083dfc8",
+    "scope": "An earlier request for SOLUSDT metadata failed. This is not a new BTCUSDT probe or evidence of permitted live BTC access. No denied route was retried or bypassed during harness development."
+  },
+  "required_before_a_live_adapter": [
+    "A permitted contemporaneous source and explicit market identity; no alternate route around a denied service.",
+    "Actual receipt-clock capture, connection and gap handling, and durable signal output before the execution reference.",
+    "Current quantity filters and applicable commission currency/rates for any execution-realism claim. The existing model fees remain assumptions.",
+    "Sampled daily valuations using inventory as of each source close, with missing/late/revised marks preserved; the first offline harness has no equity path or drawdown calculation.",
+    "A separately frozen study start/end and independently reviewed collector, before collecting prospective outcomes."
+  ],
+  "limitations": [
+    "An offline hash chain detects inconsistent retained records; it does not attest the external origin or historical truth of supplied timestamps.",
+    "Archive publication is delayed and cannot establish contemporaneous quotes or decisions.",
+    "The documented Binance spot bookTicker payload has no exchange event timestamp. Local receipt time is not exchange freshness.",
+    "No account, order, deployment or network collector is created by this package."
+  ],
+  "primary_sources": [
+    "https://github.com/binance/binance-public-data",
+    "https://github.com/binance/binance-spot-api-docs/blob/master/web-socket-streams.md",
+    "https://github.com/binance/binance-spot-api-docs/blob/master/faqs/commission_faq.md",
+    "https://github.com/binance/binance-spot-api-docs/blob/master/filters.md"
+  ]
+}
