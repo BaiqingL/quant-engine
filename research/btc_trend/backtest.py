@@ -259,21 +259,31 @@ def signal(bars, decision):
                 sum_daily_closes=str(total), signal_target_long=target)
 
 
-def simulate(bars, start, end, policy, slippage, fee=FEE, *, gap_reasons=None, execution_references=None):
+def simulate(bars, start, end, policy, slippage, fee=FEE, *, gap_reasons=None,
+             execution_references=None, signal_policy=None, signal_policy_label=None):
     """Pure synthetic-testable ledger; actual-data CLI uses the separate freeze gate."""
     if policy not in {"sma200", "buy_hold", "cash"}:
         raise ValueError("invalid_policy")
     if not Decimal(0) <= slippage < 1 or not Decimal(0) <= fee < 1:
         raise ValueError("invalid_cost")
+    if signal_policy is not None:
+        if (policy != "sma200" or not callable(signal_policy)
+                or not isinstance(signal_policy_label, str) or not signal_policy_label.strip()
+                or signal_policy_label in {"sma200", "buy_hold", "cash"}):
+            raise ValueError("invalid_signal_policy")
+    elif signal_policy_label is not None:
+        raise ValueError("signal_policy_label_without_policy")
     overrides = execution_lookup(bars, execution_references)
     if not preflight_period(bars, start, end, execution_references=overrides)["passed"]:
         raise ValueError("required_coverage_failed")
     with localcontext() as context:
         context.prec = 50
-        return _simulate(bars, start, end, policy, slippage, fee, gap_reasons or {}, overrides)
+        return _simulate(bars, start, end, policy, slippage, fee, gap_reasons or {}, overrides,
+                         signal_policy=signal_policy, signal_policy_label=signal_policy_label)
 
 
-def _simulate(bars, start, end, policy, slippage, fee, gap_reasons, execution_references):
+def _simulate(bars, start, end, policy, slippage, fee, gap_reasons, execution_references,
+              *, signal_policy=None, signal_policy_label=None):
     terminal = end - HOUR
     plans = {}
     for decision in schedule(start, end):
@@ -322,6 +332,19 @@ def _simulate(bars, start, end, policy, slippage, fee, gap_reasons, execution_re
             if at in plans:
                 plan = plans[at]
                 plan.update(units_before=str(units), cash_before=str(cash))
+                if signal_policy is not None:
+                    # The callback receives only this decision's completed-close
+                    # evidence and the position established by earlier fills.
+                    evidence = {key: plan[key] for key in (
+                        "latest_reference_hour_epoch", "oldest_reference_hour_epoch",
+                        "reference_count", "latest_daily_close", "sum_daily_closes")}
+                    target = signal_policy(evidence, bool(units))
+                    if type(target) is not bool:
+                        raise ValueError("nonboolean_signal_policy_target")
+                    plan.update(unbuffered_signal_target_long=plan["signal_target_long"],
+                                signal_target_long=target, target_long=target,
+                                signal_policy_previous_long=bool(units),
+                                signal_policy_label=signal_policy_label)
                 if plan["target_long"] and not units:
                     trade(at, True, "daily_target_long")
                     plan["action"] = "buy"
@@ -384,7 +407,8 @@ def _simulate(bars, start, end, policy, slippage, fee, gap_reasons, execution_re
     modeled = (end - start) // HOUR - 1
     unknown = sum(r["equity"] is None for r in missing)
     gap_counts = {kind: sum(r["reason"] == kind for r in missing) for kind in sorted({r["reason"] for r in missing})}
-    return dict(policy=policy, start_epoch=start, end_exclusive_epoch=end,
+    return dict(policy=signal_policy_label if signal_policy is not None else policy,
+                start_epoch=start, end_exclusive_epoch=end,
                 terminal_execution_epoch=terminal, initial_quote_units=str(CAPITAL),
                 final_quote_units=str(cash), net_pnl_quote_units=str(cash - CAPITAL),
                 total_return_fraction=str(cash / CAPITAL - 1), fees_quote_units=str(fees),

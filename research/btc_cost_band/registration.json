@@ -1,0 +1,60 @@
+{
+  "candidate": {
+    "band_fraction": "0.008",
+    "basis": "One-way 80bps fee assumption sets a single symmetric price/SMA band. This heuristic transaction-cost mechanism has been chosen before candidate outcomes.",
+    "cost_independence": "The same target rule and band apply to both execution-cost scenarios.",
+    "equality_and_inside_band": "Retain actual existing cash/long state.",
+    "execution": "Original daily 00:00 causal information and scheduled 01:00 opening-price proxy. No execution-hour close or later price enters the decision.",
+    "flat_to_long": "200000 * latest_completed_daily_close > 1008 * sum_of_200_completed_daily_closes",
+    "initial_state": "cash",
+    "label": "sma200_symmetric_80bps",
+    "level_test": "Any eligible flat decision above the upper boundary enters, including the first decision. A prior crossing is unnecessary.",
+    "long_to_cash": "200000 * latest_completed_daily_close < 992 * sum_of_200_completed_daily_closes",
+    "lookback_calendar_days": 200
+  },
+  "comparisons": [
+    "sma200_symmetric_80bps",
+    "original_sma200_at80bps",
+    "buy_hold_at80bps",
+    "cash"
+  ],
+  "costs": {
+    "base_adverse_bps_each_fill": "5",
+    "fee_bps_each_fill": "80",
+    "stress_adverse_bps_each_fill": "25"
+  },
+  "created_at_utc": "2026-11-11T00:42:40.454838+00:00",
+  "ledger": "Each period starts with 10000USDT cash. Fully funded buys, retained units, fees on every fill, no interest/leverage/lot rounding, and original terminal 23:00 OPEN liquidation. Original missing/quarantined marking data remain explicit unknown while held.",
+  "periods": {
+    "historical_development": {
+      "end_exclusive_utc": "2022-01-01T00:00:00Z",
+      "start_inclusive_utc": "2019-01-01T00:00:00Z"
+    },
+    "later_seen_exploratory": {
+      "end_exclusive_utc": "2026-11-01T00:00:00Z",
+      "start_inclusive_utc": "2022-01-01T00:00:00Z"
+    }
+  },
+  "reporting": "Report both periods and cost scenarios with full signals, fills, daily/hourly sampled risk, annual/weekly returns, exposure, fees and gap inventory. One candidate, no band or date grid. All outcomes remain exploratory.",
+  "reproducibility": {
+    "prior_backtest_sha256": "6ebd17b3a518ea5cb98f6d67c4c004f380b2039b6ed88e18529f37a2c7ac2343",
+    "prior_historical_commit": "05574607047802c0aa6055a263a7a82336a401c7",
+    "prior_source_command": "git show 05574607047802c0aa6055a263a7a82336a401c7:research/btc_trend/backtest.py",
+    "regression": "Default 10bps outputs for all 12 prior cases must exactly match retained report periods before candidate evaluation. Updated research source gets a separate freeze receipt."
+  },
+  "review": "Synthetic boundary/equality/state/causality/accounting tests and independent source review precede actual candidate output. Root independently reconciles against a separate calculation.",
+  "schema": "btc-sma200-cost-band-exploratory-registration-v1",
+  "source": {
+    "execution_amendment_path": "research/btc_trend/execution_reference_amendment.json",
+    "execution_amendment_sha256": "bee0f7bd25a88335956568e7988aae03172bec466b56fcbc7a6a42866a1b83de",
+    "minute_manifest_path": "/home/seed/.codex/visualizations/2026/11/08/01a1bc70-6841-7ad3-8e86-a336e606f882/defi-btc-sma200-minute-reference-raw-20261110/manifest.json",
+    "minute_manifest_sha256": "2ee0b11d52aa8b293fbb5364999e26980d49f41d239bc342c0db7a3f4cdbe7e1",
+    "monthly_manifest_path": "/home/seed/.codex/visualizations/2026/11/08/01a1bc70-6841-7ad3-8e86-a336e606f882/defi-btc-sma200-raw-20261110T1340Z/manifest.json",
+    "monthly_manifest_sha256": "b0bf4ef64720d462d57cecd6d27f82b03b268d5b59af433d1a97e27100b06aa5",
+    "prior_result_path": "/home/seed/.codex/visualizations/2026/11/08/01a1bc70-6841-7ad3-8e86-a336e606f882/defi-btc-sma200-amended-results-20261110.json",
+    "prior_result_sha256": "288cc07a88f06d10e12177bcce5ba4da4bd50fa7c95d89ad147994e00ee87717"
+  },
+  "source_use": "Reuse retained official archives and validated execution-only override. Both-period target-independent mandatory coverage remains required before outcomes.",
+  "status": "Fixed single candidate before its outcomes. Both historical periods have been seen and are exploratory.",
+  "study_separation": "Registered Kraken worker continues under its existing source copy and strategy. This exploratory study has separate source, registration and receipts."
+}

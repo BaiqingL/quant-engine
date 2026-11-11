@@ -1,0 +1,1323 @@
+{
+  "cases": [
+    {
+      "adverse_bps_each_fill": "5.0000",
+      "candidate_fills_avoided": 4,
+      "candidate_largest_roundtrip": {
+        "entry_epoch": 1588208400,
+        "exit_epoch": 1621472400,
+        "net_pnl": "36153.756555906386996805465734975331616773983951087",
+        "return_fraction": "2.9955233707590343888534038457001048968263377244308"
+      },
+      "candidate_return_excluding_largest_roundtrip_hindsight_diagnostic": "-0.30595971992535486586183453864948537868749954326930",
+      "candidate_return_improvement_fraction": "0.0936955944202496463292733092430001827455016264802",
+      "cost_scenario": "base",
+      "fee_bps_each_fill": "80",
+      "models": {
+        "buy_hold_at80bps": {
+          "calendar_years": [
+            {
+              "complete_calendar_year": true,
+              "ending_equity": "19281.546189771986067935709460009738928168476164058",
+              "equity_path_complete": false,
+              "final_mark_epoch": 1577836800,
+              "hourly_price_path_complete": false,
+              "net_pnl_quote_units": "9281.546189771986067935709460009738928168476164058",
+              "return_fraction": "0.9281546189771986067935709460009738928168476164058",
+              "start_epoch": 1546300800,
+              "starting_equity": "10000",
+              "year": 2019
+            },
+            {
+              "complete_calendar_year": true,
+              "ending_equity": "77508.614432182808526499823384217250199777016472446",
+              "equity_path_complete": false,
+              "final_mark_epoch": 1609459200,
+              "hourly_price_path_complete": false,
+              "net_pnl_quote_units": "58227.068242410822458564113924207511271608540308388",
+              "return_fraction": "3.0198339733406715282207795998182128993791720348064",
+              "start_epoch": 1577836800,
+              "starting_equity": "19281.546189771986067935709460009738928168476164058",
+              "year": 2020
+            },
+            {
+              "complete_calendar_year": false,
+              "ending_equity": "123029.70100912721948563683930798492538216157839782",
+              "equity_path_complete": false,
+              "final_mark_epoch": 1640991600,
+              "hourly_price_path_complete": false,
+              "net_pnl_quote_units": "45521.086576944410959137015923767675182384561925374",
+              "return_fraction": "0.5873035779367942405569425414444867397349502811369",
+              "start_epoch": 1609459200,
+              "starting_equity": "77508.614432182808526499823384217250199777016472446",
+              "year": 2021
+            }
+          ],
+          "closed_roundtrips": 1,
+          "daily_marked_max_drawdown_fraction": "-0.63341428767813774458140493974247353709389176556843",
+          "equity_path_complete": false,
+          "exposed_hours": 26302,
+          "fees_quote_units": "1071.5400875032021028667589447520545697742165180572",
+          "fill_assumptions": 2,
+          "final_quote_units": "123029.70100912721948563683930798492538216157839782",
+          "hourly_price_path_complete": false,
+          "known_cash_gap_hours": 0,
+          "missing_price_hours": 66,
+          "modeled_hours": 26303,
+          "positive_roundtrips": 1,
+          "sampled_max_drawdown_fraction": "-0.70412499033003933883255639377798916391371243399355",
+          "terminal_units": "0",
+          "total_return_fraction": "11.302970100912721948563683930798492538216157839782",
+          "unknown_equity_hours": 66,
+          "worst_calendar_week_return_fraction": "-0.33261631880258573365150853135258069214308921229233"
+        },
+        "cash": {
+          "calendar_years": [
+            {
+              "complete_calendar_year": true,
+              "ending_equity": "10000.00000000",
+              "equity_path_complete": true,
+              "final_mark_epoch": 1577836800,
+              "hourly_price_path_complete": false,
+              "net_pnl_quote_units": "0E-8",
+              "return_fraction": "0E-8",
+              "start_epoch": 1546300800,
+              "starting_equity": "10000",
+              "year": 2019
+            },
+            {
+              "complete_calendar_year": true,
+              "ending_equity": "10000.00000000",
+              "equity_path_complete": true,
+              "final_mark_epoch": 1609459200,
+              "hourly_price_path_complete": false,
+              "net_pnl_quote_units": "0E-8",
+              "return_fraction": "0",
+              "start_epoch": 1577836800,
+              "starting_equity": "10000.00000000",
+              "year": 2020
+            },
+            {
+              "complete_calendar_year": false,
+              "ending_equity": "10000",
+              "equity_path_complete": true,
+              "final_mark_epoch": 1640991600,
+              "hourly_price_path_complete": false,
+              "net_pnl_quote_units": "0E-8",
+              "return_fraction": "0",
+              "start_epoch": 1609459200,
+              "starting_equity": "10000.00000000",
+              "year": 2021
+            }
+          ],
+          "closed_roundtrips": 0,
+          "daily_marked_max_drawdown_fraction": "0",
+          "equity_path_complete": true,
+          "exposed_hours": 0,
+          "fees_quote_units": "0",
+          "fill_assumptions": 0,
+          "final_quote_units": "10000",
+          "hourly_price_path_complete": false,
+          "known_cash_gap_hours": 66,
+          "missing_price_hours": 66,
+          "modeled_hours": 26303,
+          "positive_roundtrips": 0,
+          "sampled_max_drawdown_fraction": "0",
+          "terminal_units": "0",
+          "total_return_fraction": "0",
+          "unknown_equity_hours": 0,
+          "worst_calendar_week_return_fraction": "0"
+        },
+        "original_sma200_at80bps": {
+          "calendar_years": [
+            {
+              "complete_calendar_year": true,
+              "ending_equity": "14912.833278308865786595638377530873848623917158696",
+              "equity_path_complete": false,
+              "final_mark_epoch": 1577836800,
+              "hourly_price_path_complete": false,
+              "net_pnl_quote_units": "4912.833278308865786595638377530873848623917158696",
+              "return_fraction": "0.4912833278308865786595638377530873848623917158696",
+              "start_epoch": 1546300800,
+              "starting_equity": "10000",
+              "year": 2019
+            },
+            {
+              "complete_calendar_year": true,
+              "ending_equity": "40058.028646921887238675489564998534431747832324218",
+              "equity_path_complete": false,
+              "final_mark_epoch": 1609459200,
+              "hourly_price_path_complete": false,
+              "net_pnl_quote_units": "25145.195368613021452079851187467660583123915165522",
+              "return_fraction": "1.6861447385177579419796868253721132590575174553528",
+              "start_epoch": 1577836800,
+              "starting_equity": "14912.833278308865786595638377530873848623917158696",
+              "year": 2020
+            },
+            {
+              "complete_calendar_year": false,
+              "ending_equity": "26793.585648661407714026551083040331197932526761316",
+              "equity_path_complete": false,
+              "final_mark_epoch": 1640991600,
+              "hourly_price_path_complete": false,
+              "net_pnl_quote_units": "-13264.442998260479524648938481958203233815305562902",
+              "return_fraction": "-0.33113069829709997855182866723967317154156693957369",
+              "start_epoch": 1609459200,
+              "starting_equity": "40058.028646921887238675489564998534431747832324218",
+              "year": 2021
+            }
+          ],
+          "closed_roundtrips": 14,
+          "daily_marked_max_drawdown_fraction": "-0.69569597796597640350202167824826469735894316603165",
+          "equity_path_complete": false,
+          "exposed_hours": 17568,
+          "fees_quote_units": "6507.4393820068830978694660475400642577114539338960",
+          "fill_assumptions": 28,
+          "final_quote_units": "26793.585648661407714026551083040331197932526761316",
+          "hourly_price_path_complete": false,
+          "known_cash_gap_hours": 19,
+          "missing_price_hours": 66,
+          "modeled_hours": 26303,
+          "positive_roundtrips": 2,
+          "sampled_max_drawdown_fraction": "-0.70041887499077771111132662170295593424983983186128",
+          "terminal_units": "0",
+          "total_return_fraction": "1.6793585648661407714026551083040331197932526761316",
+          "unknown_equity_hours": 47,
+          "worst_calendar_week_return_fraction": "-0.32128896975125091967340774810560368520701282706639"
+        },
+        "sma200_symmetric_80bps": {
+          "calendar_years": [
+            {
+              "complete_calendar_year": true,
+              "ending_equity": "14912.833278308865786595638377530873848623917158696",
+              "equity_path_complete": false,
+              "final_mark_epoch": 1577836800,
+              "hourly_price_path_complete": false,
+              "net_pnl_quote_units": "4912.833278308865786595638377530873848623917158696",
+              "return_fraction": "0.4912833278308865786595638377530873848623917158696",
+              "start_epoch": 1546300800,
+              "starting_equity": "10000",
+              "year": 2019
+            },
+            {
+              "complete_calendar_year": true,
+              "ending_equity": "39266.014439114277210383926772981282836309686746909",
+              "equity_path_complete": false,
+              "final_mark_epoch": 1609459200,
+              "hourly_price_path_complete": false,
+              "net_pnl_quote_units": "24353.181160805411423788288395450408987685769588213",
+              "return_fraction": "1.6330351655059267895113097779189649073205228511156",
+              "start_epoch": 1577836800,
+              "starting_equity": "14912.833278308865786595638377530873848623917158696",
+              "year": 2020
+            },
+            {
+              "complete_calendar_year": false,
+              "ending_equity": "27730.541592863904177319284175470333025387543026118",
+              "equity_path_complete": false,
+              "final_mark_epoch": 1640991600,
+              "hourly_price_path_complete": false,
+              "net_pnl_quote_units": "-11535.472846250373033064642597510949810922143720791",
+              "return_fraction": "-0.29377753283662721764575471924972163716261318977530",
+              "start_epoch": 1609459200,
+              "starting_equity": "39266.014439114277210383926772981282836309686746909",
+              "year": 2021
+            }
+          ],
+          "closed_roundtrips": 12,
+          "daily_marked_max_drawdown_fraction": "-0.67870204737836344618348848714640701905286156089942",
+          "equity_path_complete": false,
+          "exposed_hours": 17616,
+          "fees_quote_units": "5446.0873313777337718496882544019466611079261765140",
+          "fill_assumptions": 24,
+          "final_quote_units": "27730.541592863904177319284175470333025387543026118",
+          "hourly_price_path_complete": false,
+          "known_cash_gap_hours": 19,
+          "missing_price_hours": 66,
+          "modeled_hours": 26303,
+          "positive_roundtrips": 2,
+          "sampled_max_drawdown_fraction": "-0.68368869571238321494463036323208550868038801482412",
+          "terminal_units": "0",
+          "total_return_fraction": "1.7730541592863904177319284175470333025387543026118",
+          "unknown_equity_hours": 47,
+          "worst_calendar_week_return_fraction": "-0.32128896975125091967340774810560368520701282706643"
+        }
+      },
+      "period": "historical_development"
+    },
+    {
+      "adverse_bps_each_fill": "25.0000",
+      "candidate_fills_avoided": 4,
+      "candidate_largest_roundtrip": {
+        "entry_epoch": 1588208400,
+        "exit_epoch": 1621472400,
+        "net_pnl": "35390.446392772296111733385728655872364285120017607",
+        "return_fraction": "2.9795731577642216332931662552013139356726383301974"
+      },
+      "candidate_return_excluding_largest_roundtrip_hindsight_diagnostic": "-0.33583548283052300306091487236620517932946214033150",
+      "candidate_return_improvement_fraction": "0.1096532692084666490841822032896337564440080316918",
+      "cost_scenario": "stress",
+      "fee_bps_each_fill": "80",
+      "models": {
+        "buy_hold_at80bps": {
+          "calendar_years": [
+            {
+              "complete_calendar_year": true,
+              "ending_equity": "19243.079264705109287750301560837649673448938056998",
+              "equity_path_complete": false,
+              "final_mark_epoch": 1577836800,
+              "hourly_price_path_complete": false,
+              "net_pnl_quote_units": "9243.079264705109287750301560837649673448938056998",
+              "return_fraction": "0.9243079264705109287750301560837649673448938056998",
+              "start_epoch": 1546300800,
+              "starting_equity": "10000",
+              "year": 2019
+            },
+            {
+              "complete_calendar_year": true,
+              "ending_equity": "77353.983779949027362357180345046741969952024918388",
+              "equity_path_complete": false,
+              "final_mark_epoch": 1609459200,
+              "hourly_price_path_complete": false,
+              "net_pnl_quote_units": "58110.904515243918074606878784209092296503086861390",
+              "return_fraction": "3.0198339733406715282207795998182128993791720348064",
+              "start_epoch": 1577836800,
+              "starting_equity": "19243.079264705109287750301560837649673448938056998",
+              "year": 2020
+            },
+            {
+              "complete_calendar_year": false,
+              "ending_equity": "122538.56386545662221399099408389463614624322389529",
+              "equity_path_complete": false,
+              "final_mark_epoch": 1640991600,
+              "hourly_price_path_complete": false,
+              "net_pnl_quote_units": "45184.580085507594851633813738847894176291198976902",
+              "return_fraction": "0.5841273826832939019065034368092801629670964536609",
+              "start_epoch": 1609459200,
+              "starting_equity": "77353.983779949027362357180345046741969952024918388",
+              "year": 2021
+            }
+          ],
+          "closed_roundtrips": 1,
+          "daily_marked_max_drawdown_fraction": "-0.63341428767813774458140493974247353709389176556844",
+          "equity_path_complete": false,
+          "exposed_hours": 26302,
+          "fees_quote_units": "1067.5793040865037377728408381061651404522943043271",
+          "fill_assumptions": 2,
+          "final_quote_units": "122538.56386545662221399099408389463614624322389529",
+          "hourly_price_path_complete": false,
+          "known_cash_gap_hours": 0,
+          "missing_price_hours": 66,
+          "modeled_hours": 26303,
+          "positive_roundtrips": 1,
+          "sampled_max_drawdown_fraction": "-0.70412499033003933883255639377798916391371243399357",
+          "terminal_units": "0",
+          "total_return_fraction": "11.253856386545662221399099408389463614624322389529",
+          "unknown_equity_hours": 66,
+          "worst_calendar_week_return_fraction": "-0.33261631880258573365150853135258069214308921229232"
+        },
+        "cash": {
+          "calendar_years": [
+            {
+              "complete_calendar_year": true,
+              "ending_equity": "10000.00000000",
+              "equity_path_complete": true,
+              "final_mark_epoch": 1577836800,
+              "hourly_price_path_complete": false,
+              "net_pnl_quote_units": "0E-8",
+              "return_fraction": "0E-8",
+              "start_epoch": 1546300800,
+              "starting_equity": "10000",
+              "year": 2019
+            },
+            {
+              "complete_calendar_year": true,
+              "ending_equity": "10000.00000000",
+              "equity_path_complete": true,
+              "final_mark_epoch": 1609459200,
+              "hourly_price_path_complete": false,
+              "net_pnl_quote_units": "0E-8",
+              "return_fraction": "0",
+              "start_epoch": 1577836800,
+              "starting_equity": "10000.00000000",
+              "year": 2020
+            },
+            {
+              "complete_calendar_year": false,
+              "ending_equity": "10000",
+              "equity_path_complete": true,
+              "final_mark_epoch": 1640991600,
+              "hourly_price_path_complete": false,
+              "net_pnl_quote_units": "0E-8",
+              "return_fraction": "0",
+              "start_epoch": 1609459200,
+              "starting_equity": "10000.00000000",
+              "year": 2021
+            }
+          ],
+          "closed_roundtrips": 0,
+          "daily_marked_max_drawdown_fraction": "0",
+          "equity_path_complete": true,
+          "exposed_hours": 0,
+          "fees_quote_units": "0",
+          "fill_assumptions": 0,
+          "final_quote_units": "10000",
+          "hourly_price_path_complete": false,
+          "known_cash_gap_hours": 66,
+          "missing_price_hours": 66,
+          "modeled_hours": 26303,
+          "positive_roundtrips": 0,
+          "sampled_max_drawdown_fraction": "0",
+          "terminal_units": "0",
+          "total_return_fraction": "0",
+          "unknown_equity_hours": 0,
+          "worst_calendar_week_return_fraction": "0"
+        },
+        "original_sma200_at80bps": {
+          "calendar_years": [
+            {
+              "complete_calendar_year": true,
+              "ending_equity": "14794.006246982630086152124597920495653719325273501",
+              "equity_path_complete": false,
+              "final_mark_epoch": 1577836800,
+              "hourly_price_path_complete": false,
+              "net_pnl_quote_units": "4794.006246982630086152124597920495653719325273501",
+              "return_fraction": "0.4794006246982630086152124597920495653719325273501",
+              "start_epoch": 1546300800,
+              "starting_equity": "10000",
+              "year": 2019
+            },
+            {
+              "complete_calendar_year": true,
+              "ending_equity": "39343.550971482065605371398833711998347665940214104",
+              "equity_path_complete": false,
+              "final_mark_epoch": 1609459200,
+              "hourly_price_path_complete": false,
+              "net_pnl_quote_units": "24549.544724499435519219274235791502693946614940603",
+              "return_fraction": "1.6594250613829864222019955769163085996185139788871",
+              "start_epoch": 1577836800,
+              "starting_equity": "14794.006246982630086152124597920495653719325273501",
+              "year": 2020
+            },
+            {
+              "complete_calendar_year": false,
+              "ending_equity": "25334.380156586185197501970074726230200951883171826",
+              "equity_path_complete": false,
+              "final_mark_epoch": 1640991600,
+              "hourly_price_path_complete": false,
+              "net_pnl_quote_units": "-14009.170814895880407869428758985768146714057042278",
+              "return_fraction": "-0.35607286248895893865902371490737436507060693088104",
+              "start_epoch": 1609459200,
+              "starting_equity": "39343.550971482065605371398833711998347665940214104",
+              "year": 2021
+            }
+          ],
+          "closed_roundtrips": 14,
+          "daily_marked_max_drawdown_fraction": "-0.70704348765507711249652061488330916880514602822239",
+          "equity_path_complete": false,
+          "exposed_hours": 17568,
+          "fees_quote_units": "6309.3096401758538259009797875855840748302613161712",
+          "fill_assumptions": 28,
+          "final_quote_units": "25334.380156586185197501970074726230200951883171826",
+          "hourly_price_path_complete": false,
+          "known_cash_gap_hours": 19,
+          "missing_price_hours": 66,
+          "modeled_hours": 26303,
+          "positive_roundtrips": 2,
+          "sampled_max_drawdown_fraction": "-0.71159026765259980722263995237962063436552059880272",
+          "terminal_units": "0",
+          "total_return_fraction": "1.5334380156586185197501970074726230200951883171826",
+          "unknown_equity_hours": 47,
+          "worst_calendar_week_return_fraction": "-0.32535107794469879186752897605648886124018428762272"
+        },
+        "sma200_symmetric_80bps": {
+          "calendar_years": [
+            {
+              "complete_calendar_year": true,
+              "ending_equity": "14794.006246982630086152124597920495653719325273501",
+              "equity_path_complete": false,
+              "final_mark_epoch": 1577836800,
+              "hourly_price_path_complete": false,
+              "net_pnl_quote_units": "4794.006246982630086152124597920495653719325273501",
+              "return_fraction": "0.4794006246982630086152124597920495653719325273501",
+              "start_epoch": 1546300800,
+              "starting_equity": "10000",
+              "year": 2019
+            },
+            {
+              "complete_calendar_year": true,
+              "ending_equity": "38565.663182003660495438427377571917398942900586631",
+              "equity_path_complete": false,
+              "final_mark_epoch": 1609459200,
+              "hourly_price_path_complete": false,
+              "net_pnl_quote_units": "23771.656935021030409286302779651421745223575313130",
+              "return_fraction": "1.6068437810663675020773715337298336620693989817290",
+              "start_epoch": 1577836800,
+              "starting_equity": "14794.006246982630086152124597920495653719325273501",
+              "year": 2020
+            },
+            {
+              "complete_calendar_year": false,
+              "ending_equity": "26430.912848670851688343792107622567765391963488744",
+              "equity_path_complete": false,
+              "final_mark_epoch": 1640991600,
+              "hourly_price_path_complete": false,
+              "net_pnl_quote_units": "-12134.750333332808807094635269949349633550937097887",
+              "return_fraction": "-0.31465167021931019430877276932228841437708934234234",
+              "start_epoch": 1609459200,
+              "starting_equity": "38565.663182003660495438427377571917398942900586631",
+              "year": 2021
+            }
+          ],
+          "closed_roundtrips": 12,
+          "daily_marked_max_drawdown_fraction": "-0.68819879651286428494557686722694802753801986024149",
+          "equity_path_complete": false,
+          "exposed_hours": 17616,
+          "fees_quote_units": "5298.8843655527196454083756281567474936864674546166",
+          "fill_assumptions": 24,
+          "final_quote_units": "26430.912848670851688343792107622567765391963488744",
+          "hourly_price_path_complete": false,
+          "known_cash_gap_hours": 19,
+          "missing_price_hours": 66,
+          "modeled_hours": 26303,
+          "positive_roundtrips": 2,
+          "sampled_max_drawdown_fraction": "-0.69303805222310991385226083197015823914996722708354",
+          "terminal_units": "0",
+          "total_return_fraction": "1.6430912848670851688343792107622567765391963488744",
+          "unknown_equity_hours": 47,
+          "worst_calendar_week_return_fraction": "-0.32535107794469879186752897605648886124018428762271"
+        }
+      },
+      "period": "historical_development"
+    },
+    {
+      "adverse_bps_each_fill": "5.0000",
+      "candidate_fills_avoided": 10,
+      "candidate_largest_roundtrip": {
+        "entry_epoch": 1697504400,
+        "exit_epoch": 1720141200,
+        "net_pnl": "11606.226493564727278069005559222876823085572294726",
+        "return_fraction": "0.9947897084427492824896494933965420055647922058503"
+      },
+      "candidate_return_excluding_largest_roundtrip_hindsight_diagnostic": "0.3186433716868694896512575957971061393953008057946",
+      "candidate_return_improvement_fraction": "0.0588476620598268014980132634613682503568265627601",
+      "cost_scenario": "base",
+      "fee_bps_each_fill": "80",
+      "models": {
+        "buy_hold_at80bps": {
+          "calendar_years": [
+            {
+              "complete_calendar_year": true,
+              "ending_equity": "3515.7022540405120582838533427853414506809976832522",
+              "equity_path_complete": true,
+              "final_mark_epoch": 1672531200,
+              "hourly_price_path_complete": true,
+              "net_pnl_quote_units": "-6484.2977459594879417161466572146585493190023167478",
+              "return_fraction": "-0.64842977459594879417161466572146585493190023167478",
+              "start_epoch": 1640995200,
+              "starting_equity": "10000",
+              "year": 2022
+            },
+            {
+              "complete_calendar_year": true,
+              "ending_equity": "8986.3911835587529534656383310723599995880900002181",
+              "equity_path_complete": false,
+              "final_mark_epoch": 1704067200,
+              "hourly_price_path_complete": false,
+              "net_pnl_quote_units": "5470.6889295182408951817849882870185489070923169659",
+              "return_fraction": "1.5560728793887223135699777541348292871651030080278",
+              "start_epoch": 1672531200,
+              "starting_equity": "3515.7022540405120582838533427853414506809976832522",
+              "year": 2023
+            },
+            {
+              "complete_calendar_year": true,
+              "ending_equity": "19887.401714629978501666617927536579431577343022053",
+              "equity_path_complete": true,
+              "final_mark_epoch": 1735689600,
+              "hourly_price_path_complete": true,
+              "net_pnl_quote_units": "10901.010531071225548200979596464219431989253021835",
+              "return_fraction": "1.2130576455446771536374166993428654811158374007121",
+              "start_epoch": 1704067200,
+              "starting_equity": "8986.3911835587529534656383310723599995880900002181",
+              "year": 2024
+            },
+            {
+              "complete_calendar_year": true,
+              "ending_equity": "18627.589987948465143940177981198920364905167010904",
+              "equity_path_complete": true,
+              "final_mark_epoch": 1767225600,
+              "hourly_price_path_complete": true,
+              "net_pnl_quote_units": "-1259.811726681513357726439946337659066672176011149",
+              "return_fraction": "-0.06334722578438915961357613063178592801573052919553",
+              "start_epoch": 1735689600,
+              "starting_equity": "19887.401714629978501666617927536579431577343022053",
+              "year": 2025
+            },
+            {
+              "complete_calendar_year": false,
+              "ending_equity": "16341.002546849722862754923854843753738180021645595",
+              "equity_path_complete": true,
+              "final_mark_epoch": 1793487600,
+              "hourly_price_path_complete": true,
+              "net_pnl_quote_units": "-2286.587441098742281185254126355166626725145365309",
+              "return_fraction": "-0.12275272553122014343246217664203562833335348966587",
+              "start_epoch": 1767225600,
+              "starting_equity": "18627.589987948465143940177981198920364905167010904",
+              "year": 2026
+            }
+          ],
+          "closed_roundtrips": 1,
+          "daily_marked_max_drawdown_fraction": "-0.66931237054103240285273345046848823357462337066363",
+          "equity_path_complete": false,
+          "exposed_hours": 42358,
+          "fees_quote_units": "211.14735796870616235964672335575479845178460876504",
+          "fill_assumptions": 2,
+          "final_quote_units": "16341.002546849722862754923854843753738180021645595",
+          "hourly_price_path_complete": false,
+          "known_cash_gap_hours": 0,
+          "missing_price_hours": 2,
+          "modeled_hours": 42359,
+          "positive_roundtrips": 1,
+          "sampled_max_drawdown_fraction": "-0.67377116878346684110542642542920210735696720038506",
+          "terminal_units": "0",
+          "total_return_fraction": "0.6341002546849722862754923854843753738180021645595",
+          "unknown_equity_hours": 2,
+          "worst_calendar_week_return_fraction": "-0.22580004237139847816687632857476689145584136389242"
+        },
+        "cash": {
+          "calendar_years": [
+            {
+              "complete_calendar_year": true,
+              "ending_equity": "10000.00000000",
+              "equity_path_complete": true,
+              "final_mark_epoch": 1672531200,
+              "hourly_price_path_complete": true,
+              "net_pnl_quote_units": "0E-8",
+              "return_fraction": "0E-8",
+              "start_epoch": 1640995200,
+              "starting_equity": "10000",
+              "year": 2022
+            },
+            {
+              "complete_calendar_year": true,
+              "ending_equity": "10000.00000000",
+              "equity_path_complete": true,
+              "final_mark_epoch": 1704067200,
+              "hourly_price_path_complete": false,
+              "net_pnl_quote_units": "0E-8",
+              "return_fraction": "0",
+              "start_epoch": 1672531200,
+              "starting_equity": "10000.00000000",
+              "year": 2023
+            },
+            {
+              "complete_calendar_year": true,
+              "ending_equity": "10000.00000000",
+              "equity_path_complete": true,
+              "final_mark_epoch": 1735689600,
+              "hourly_price_path_complete": true,
+              "net_pnl_quote_units": "0E-8",
+              "return_fraction": "0",
+              "start_epoch": 1704067200,
+              "starting_equity": "10000.00000000",
+              "year": 2024
+            },
+            {
+              "complete_calendar_year": true,
+              "ending_equity": "10000.00000000",
+              "equity_path_complete": true,
+              "final_mark_epoch": 1767225600,
+              "hourly_price_path_complete": true,
+              "net_pnl_quote_units": "0E-8",
+              "return_fraction": "0",
+              "start_epoch": 1735689600,
+              "starting_equity": "10000.00000000",
+              "year": 2025
+            },
+            {
+              "complete_calendar_year": false,
+              "ending_equity": "10000",
+              "equity_path_complete": true,
+              "final_mark_epoch": 1793487600,
+              "hourly_price_path_complete": true,
+              "net_pnl_quote_units": "0E-8",
+              "return_fraction": "0",
+              "start_epoch": 1767225600,
+              "starting_equity": "10000.00000000",
+              "year": 2026
+            }
+          ],
+          "closed_roundtrips": 0,
+          "daily_marked_max_drawdown_fraction": "0",
+          "equity_path_complete": true,
+          "exposed_hours": 0,
+          "fees_quote_units": "0",
+          "fill_assumptions": 0,
+          "final_quote_units": "10000",
+          "hourly_price_path_complete": false,
+          "known_cash_gap_hours": 2,
+          "missing_price_hours": 2,
+          "modeled_hours": 42359,
+          "positive_roundtrips": 0,
+          "sampled_max_drawdown_fraction": "0",
+          "terminal_units": "0",
+          "total_return_fraction": "0",
+          "unknown_equity_hours": 0,
+          "worst_calendar_week_return_fraction": "0"
+        },
+        "original_sma200_at80bps": {
+          "calendar_years": [
+            {
+              "complete_calendar_year": true,
+              "ending_equity": "10000.00000000",
+              "equity_path_complete": true,
+              "final_mark_epoch": 1672531200,
+              "hourly_price_path_complete": true,
+              "net_pnl_quote_units": "0E-8",
+              "return_fraction": "0E-8",
+              "start_epoch": 1640995200,
+              "starting_equity": "10000",
+              "year": 2022
+            },
+            {
+              "complete_calendar_year": true,
+              "ending_equity": "18075.299353836930594054500535118553297992487821751",
+              "equity_path_complete": false,
+              "final_mark_epoch": 1704067200,
+              "hourly_price_path_complete": false,
+              "net_pnl_quote_units": "8075.299353836930594054500535118553297992487821751",
+              "return_fraction": "0.8075299353836930594054500535118553297992487821751",
+              "start_epoch": 1672531200,
+              "starting_equity": "10000.00000000",
+              "year": 2023
+            },
+            {
+              "complete_calendar_year": true,
+              "ending_equity": "30469.117341664490647886009577881394418842729768131",
+              "equity_path_complete": true,
+              "final_mark_epoch": 1735689600,
+              "hourly_price_path_complete": true,
+              "net_pnl_quote_units": "12393.817987827560053831509042762841120850241946380",
+              "return_fraction": "0.6856770527120849477184116382030406540719586492794",
+              "start_epoch": 1704067200,
+              "starting_equity": "18075.299353836930594054500535118553297992487821751",
+              "year": 2024
+            },
+            {
+              "complete_calendar_year": true,
+              "ending_equity": "23415.056735836172717308920030549156645197344337678",
+              "equity_path_complete": true,
+              "final_mark_epoch": 1767225600,
+              "hourly_price_path_complete": true,
+              "net_pnl_quote_units": "-7054.060605828317930577089547332237773645385430453",
+              "return_fraction": "-0.23151509532513957687111512189865528352446367767838",
+              "start_epoch": 1735689600,
+              "starting_equity": "30469.117341664490647886009577881394418842729768131",
+              "year": 2025
+            },
+            {
+              "complete_calendar_year": false,
+              "ending_equity": "25715.685648873874618716215521795075512270857759171",
+              "equity_path_complete": true,
+              "final_mark_epoch": 1793487600,
+              "hourly_price_path_complete": true,
+              "net_pnl_quote_units": "2300.628913037701901407295491245918867073513421493",
+              "return_fraction": "0.0982542531924189410053219721419329480467450808123",
+              "start_epoch": 1767225600,
+              "starting_equity": "23415.056735836172717308920030549156645197344337678",
+              "year": 2026
+            }
+          ],
+          "closed_roundtrips": 17,
+          "daily_marked_max_drawdown_fraction": "-0.34193837843722953430316522567232976720267985267363",
+          "equity_path_complete": false,
+          "exposed_hours": 22246,
+          "fees_quote_units": "6082.1568760289641019001243381528889538683486803144",
+          "fill_assumptions": 34,
+          "final_quote_units": "25715.685648873874618716215521795075512270857759171",
+          "hourly_price_path_complete": false,
+          "known_cash_gap_hours": 0,
+          "missing_price_hours": 2,
+          "modeled_hours": 42359,
+          "positive_roundtrips": 5,
+          "sampled_max_drawdown_fraction": "-0.36664831912489773159493256423221529627821018324033",
+          "terminal_units": "0",
+          "total_return_fraction": "1.5715685648873874618716215521795075512270857759171",
+          "unknown_equity_hours": 2,
+          "worst_calendar_week_return_fraction": "-0.14358364272833351013047629150312930943035960538876"
+        },
+        "sma200_symmetric_80bps": {
+          "calendar_years": [
+            {
+              "complete_calendar_year": true,
+              "ending_equity": "10000.00000000",
+              "equity_path_complete": true,
+              "final_mark_epoch": 1672531200,
+              "hourly_price_path_complete": true,
+              "net_pnl_quote_units": "0E-8",
+              "return_fraction": "0E-8",
+              "start_epoch": 1640995200,
+              "starting_equity": "10000",
+              "year": 2022
+            },
+            {
+              "complete_calendar_year": true,
+              "ending_equity": "17298.321494577356758210692047458905565534414572174",
+              "equity_path_complete": false,
+              "final_mark_epoch": 1704067200,
+              "hourly_price_path_complete": false,
+              "net_pnl_quote_units": "7298.321494577356758210692047458905565534414572174",
+              "return_fraction": "0.7298321494577356758210692047458905565534414572174",
+              "start_epoch": 1672531200,
+              "starting_equity": "10000.00000000",
+              "year": 2023
+            },
+            {
+              "complete_calendar_year": true,
+              "ending_equity": "28342.012010981242914359960150850894275771663767536",
+              "equity_path_complete": true,
+              "final_mark_epoch": 1735689600,
+              "hourly_price_path_complete": true,
+              "net_pnl_quote_units": "11043.690516403886156149268103391988710237249195362",
+              "return_fraction": "0.6384255559052848094114011454642120447375536920079",
+              "start_epoch": 1704067200,
+              "starting_equity": "17298.321494577356758210692047458905565534414572174",
+              "year": 2024
+            },
+            {
+              "complete_calendar_year": true,
+              "ending_equity": "25430.244658775171821048835819138511338671342960400",
+              "equity_path_complete": true,
+              "final_mark_epoch": 1767225600,
+              "hourly_price_path_complete": true,
+              "net_pnl_quote_units": "-2911.767352206071093311124331712382937100320807136",
+              "return_fraction": "-0.10273679056652341548152636020373328455260739742786",
+              "start_epoch": 1735689600,
+              "starting_equity": "28342.012010981242914359960150850894275771663767536",
+              "year": 2025
+            },
+            {
+              "complete_calendar_year": false,
+              "ending_equity": "26304.162269472142633696348156408758015839123386772",
+              "equity_path_complete": true,
+              "final_mark_epoch": 1793487600,
+              "hourly_price_path_complete": true,
+              "net_pnl_quote_units": "873.917610696970812647512337270246677167780426372",
+              "return_fraction": "0.0343652852114975437421626539231927528640114917249",
+              "start_epoch": 1767225600,
+              "starting_equity": "25430.244658775171821048835819138511338671342960400",
+              "year": 2026
+            }
+          ],
+          "closed_roundtrips": 12,
+          "daily_marked_max_drawdown_fraction": "-0.32633923110212753288687125602563949192756658274583",
+          "equity_path_complete": false,
+          "exposed_hours": 22150,
+          "fees_quote_units": "4031.2115329055626867475135948166800482675627619074",
+          "fill_assumptions": 24,
+          "final_quote_units": "26304.162269472142633696348156408758015839123386772",
+          "hourly_price_path_complete": false,
+          "known_cash_gap_hours": 0,
+          "missing_price_hours": 2,
+          "modeled_hours": 42359,
+          "positive_roundtrips": 5,
+          "sampled_max_drawdown_fraction": "-0.34230670173382967287348087217533007264722516447870",
+          "terminal_units": "0",
+          "total_return_fraction": "1.6304162269472142633696348156408758015839123386772",
+          "unknown_equity_hours": 2,
+          "worst_calendar_week_return_fraction": "-0.14358364272833351013047629150312930943035960538878"
+        }
+      },
+      "period": "later_seen_exploratory"
+    },
+    {
+      "adverse_bps_each_fill": "25.0000",
+      "candidate_fills_avoided": 10,
+      "candidate_largest_roundtrip": {
+        "entry_epoch": 1697504400,
+        "exit_epoch": 1720141200,
+        "net_pnl": "11421.579881671398748484377721219540608677906914405",
+        "return_fraction": "0.9868264661395318412204277523778170141191849445404"
+      },
+      "candidate_return_excluding_largest_roundtrip_hindsight_diagnostic": "0.2618808495970112904957524493777465580371880696440",
+      "candidate_return_improvement_fraction": "0.1046238258693498696492327340459699237812347783118",
+      "cost_scenario": "stress",
+      "fee_bps_each_fill": "80",
+      "models": {
+        "buy_hold_at80bps": {
+          "calendar_years": [
+            {
+              "complete_calendar_year": true,
+              "ending_equity": "3508.6883842070147773695713411039741859414844709165",
+              "equity_path_complete": true,
+              "final_mark_epoch": 1672531200,
+              "hourly_price_path_complete": true,
+              "net_pnl_quote_units": "-6491.3116157929852226304286588960258140585155290835",
+              "return_fraction": "-0.64913116157929852226304286588960258140585155290835",
+              "start_epoch": 1640995200,
+              "starting_equity": "10000",
+              "year": 2022
+            },
+            {
+              "complete_calendar_year": true,
+              "ending_equity": "8968.4632210977878602916420451250834709106075264022",
+              "equity_path_complete": false,
+              "final_mark_epoch": 1704067200,
+              "hourly_price_path_complete": false,
+              "net_pnl_quote_units": "5459.7748368907730829220707040211092849691230554857",
+              "return_fraction": "1.5560728793887223135699777541348292871651030080279",
+              "start_epoch": 1672531200,
+              "starting_equity": "3508.6883842070147773695713411039741859414844709165",
+              "year": 2023
+            },
+            {
+              "complete_calendar_year": true,
+              "ending_equity": "19847.726100236701736576011208479149846676440592084",
+              "equity_path_complete": true,
+              "final_mark_epoch": 1735689600,
+              "hourly_price_path_complete": true,
+              "net_pnl_quote_units": "10879.262879138913876284369163354066375765833065682",
+              "return_fraction": "1.2130576455446771536374166993428654811158374007121",
+              "start_epoch": 1704067200,
+              "starting_equity": "8968.4632210977878602916420451250834709106075264022",
+              "year": 2024
+            },
+            {
+              "complete_calendar_year": true,
+              "ending_equity": "18590.427713658293642406132738343660673404109321107",
+              "equity_path_complete": true,
+              "final_mark_epoch": 1767225600,
+              "hourly_price_path_complete": true,
+              "net_pnl_quote_units": "-1257.298386578408094169878470135489173272331270977",
+              "return_fraction": "-0.06334722578438915961357613063178592801573052919552",
+              "start_epoch": 1735689600,
+              "starting_equity": "19847.726100236701736576011208479149846676440592084",
+              "year": 2025
+            },
+            {
+              "complete_calendar_year": false,
+              "ending_equity": "16275.768922369254307828064220119284256603602426926",
+              "equity_path_complete": true,
+              "final_mark_epoch": 1793487600,
+              "hourly_price_path_complete": true,
+              "net_pnl_quote_units": "-2314.658791289039334578068518224376416800506894181",
+              "return_fraction": "-0.12450809776627523068922563401743925889196608898621",
+              "start_epoch": 1767225600,
+              "starting_equity": "18590.427713658293642406132738343660673404109321107",
+              "year": 2026
+            }
+          ],
+          "closed_roundtrips": 1,
+          "daily_marked_max_drawdown_fraction": "-0.66931237054103240285273345046848823357462337066361",
+          "equity_path_complete": false,
+          "exposed_hours": 42358,
+          "fees_quote_units": "210.62128035192819014249462952733165747132961506610",
+          "fill_assumptions": 2,
+          "final_quote_units": "16275.768922369254307828064220119284256603602426926",
+          "hourly_price_path_complete": false,
+          "known_cash_gap_hours": 0,
+          "missing_price_hours": 2,
+          "modeled_hours": 42359,
+          "positive_roundtrips": 1,
+          "sampled_max_drawdown_fraction": "-0.67377116878346684110542642542920210735696720038507",
+          "terminal_units": "0",
+          "total_return_fraction": "0.6275768922369254307828064220119284256603602426926",
+          "unknown_equity_hours": 2,
+          "worst_calendar_week_return_fraction": "-0.22580004237139847816687632857476689145584136389241"
+        },
+        "cash": {
+          "calendar_years": [
+            {
+              "complete_calendar_year": true,
+              "ending_equity": "10000.00000000",
+              "equity_path_complete": true,
+              "final_mark_epoch": 1672531200,
+              "hourly_price_path_complete": true,
+              "net_pnl_quote_units": "0E-8",
+              "return_fraction": "0E-8",
+              "start_epoch": 1640995200,
+              "starting_equity": "10000",
+              "year": 2022
+            },
+            {
+              "complete_calendar_year": true,
+              "ending_equity": "10000.00000000",
+              "equity_path_complete": true,
+              "final_mark_epoch": 1704067200,
+              "hourly_price_path_complete": false,
+              "net_pnl_quote_units": "0E-8",
+              "return_fraction": "0",
+              "start_epoch": 1672531200,
+              "starting_equity": "10000.00000000",
+              "year": 2023
+            },
+            {
+              "complete_calendar_year": true,
+              "ending_equity": "10000.00000000",
+              "equity_path_complete": true,
+              "final_mark_epoch": 1735689600,
+              "hourly_price_path_complete": true,
+              "net_pnl_quote_units": "0E-8",
+              "return_fraction": "0",
+              "start_epoch": 1704067200,
+              "starting_equity": "10000.00000000",
+              "year": 2024
+            },
+            {
+              "complete_calendar_year": true,
+              "ending_equity": "10000.00000000",
+              "equity_path_complete": true,
+              "final_mark_epoch": 1767225600,
+              "hourly_price_path_complete": true,
+              "net_pnl_quote_units": "0E-8",
+              "return_fraction": "0",
+              "start_epoch": 1735689600,
+              "starting_equity": "10000.00000000",
+              "year": 2025
+            },
+            {
+              "complete_calendar_year": false,
+              "ending_equity": "10000",
+              "equity_path_complete": true,
+              "final_mark_epoch": 1793487600,
+              "hourly_price_path_complete": true,
+              "net_pnl_quote_units": "0E-8",
+              "return_fraction": "0",
+              "start_epoch": 1767225600,
+              "starting_equity": "10000.00000000",
+              "year": 2026
+            }
+          ],
+          "closed_roundtrips": 0,
+          "daily_marked_max_drawdown_fraction": "0",
+          "equity_path_complete": true,
+          "exposed_hours": 0,
+          "fees_quote_units": "0",
+          "fill_assumptions": 0,
+          "final_quote_units": "10000",
+          "hourly_price_path_complete": false,
+          "known_cash_gap_hours": 2,
+          "missing_price_hours": 2,
+          "modeled_hours": 42359,
+          "positive_roundtrips": 0,
+          "sampled_max_drawdown_fraction": "0",
+          "terminal_units": "0",
+          "total_return_fraction": "0",
+          "unknown_equity_hours": 0,
+          "worst_calendar_week_return_fraction": "0"
+        },
+        "original_sma200_at80bps": {
+          "calendar_years": [
+            {
+              "complete_calendar_year": true,
+              "ending_equity": "10000.00000000",
+              "equity_path_complete": true,
+              "final_mark_epoch": 1672531200,
+              "hourly_price_path_complete": true,
+              "net_pnl_quote_units": "0E-8",
+              "return_fraction": "0E-8",
+              "start_epoch": 1640995200,
+              "starting_equity": "10000",
+              "year": 2022
+            },
+            {
+              "complete_calendar_year": true,
+              "ending_equity": "17895.500344526891435819265601170782393024856264501",
+              "equity_path_complete": false,
+              "final_mark_epoch": 1704067200,
+              "hourly_price_path_complete": false,
+              "net_pnl_quote_units": "7895.500344526891435819265601170782393024856264501",
+              "return_fraction": "0.7895500344526891435819265601170782393024856264501",
+              "start_epoch": 1672531200,
+              "starting_equity": "10000.00000000",
+              "year": 2023
+            },
+            {
+              "complete_calendar_year": true,
+              "ending_equity": "29568.705250078155256839444708444907917771948132985",
+              "equity_path_complete": true,
+              "final_mark_epoch": 1735689600,
+              "hourly_price_path_complete": true,
+              "net_pnl_quote_units": "11673.204905551263821020179107274125524747091868484",
+              "return_fraction": "0.6522983253229554641508527292780222461348346061999",
+              "start_epoch": 1704067200,
+              "starting_equity": "17895.500344526891435819265601170782393024856264501",
+              "year": 2024
+            },
+            {
+              "complete_calendar_year": true,
+              "ending_equity": "21963.436651207797516618136128762306905923751025355",
+              "equity_path_complete": true,
+              "final_mark_epoch": 1767225600,
+              "hourly_price_path_complete": true,
+              "net_pnl_quote_units": "-7605.268598870357740221308579682601011848197107630",
+              "return_fraction": "-0.25720668303020321411767806108807690478157145220705",
+              "start_epoch": 1735689600,
+              "starting_equity": "29568.705250078155256839444708444907917771948132985",
+              "year": 2025
+            },
+            {
+              "complete_calendar_year": false,
+              "ending_equity": "24025.144432246301551536111458679996705609125584908",
+              "equity_path_complete": true,
+              "final_mark_epoch": 1793487600,
+              "hourly_price_path_complete": true,
+              "net_pnl_quote_units": "2061.707781038504034917975329917689799685374559553",
+              "return_fraction": "0.0938699992073020176917736389842641068508982992437",
+              "start_epoch": 1767225600,
+              "starting_equity": "21963.436651207797516618136128762306905923751025355",
+              "year": 2026
+            }
+          ],
+          "closed_roundtrips": 17,
+          "daily_marked_max_drawdown_fraction": "-0.35494071791340326289988271865520462396149187281996",
+          "equity_path_complete": false,
+          "exposed_hours": 22246,
+          "fees_quote_units": "5864.7399206768947863622596635849821106420328482546",
+          "fill_assumptions": 34,
+          "final_quote_units": "24025.144432246301551536111458679996705609125584908",
+          "hourly_price_path_complete": false,
+          "known_cash_gap_hours": 0,
+          "missing_price_hours": 2,
+          "modeled_hours": 42359,
+          "positive_roundtrips": 5,
+          "sampled_max_drawdown_fraction": "-0.37918955474494967206527031063526361168672829286447",
+          "terminal_units": "0",
+          "total_return_fraction": "1.4025144432246301551536111458679996705609125584908",
+          "unknown_equity_hours": 2,
+          "worst_calendar_week_return_fraction": "-0.14358364272833351013047629150312930943035960538878"
+        },
+        "sma200_symmetric_80bps": {
+          "calendar_years": [
+            {
+              "complete_calendar_year": true,
+              "ending_equity": "10000.00000000",
+              "equity_path_complete": true,
+              "final_mark_epoch": 1672531200,
+              "hourly_price_path_complete": true,
+              "net_pnl_quote_units": "0E-8",
+              "return_fraction": "0E-8",
+              "start_epoch": 1640995200,
+              "starting_equity": "10000",
+              "year": 2022
+            },
+            {
+              "complete_calendar_year": true,
+              "ending_equity": "17126.251256261146349650833085571672304100074632554",
+              "equity_path_complete": false,
+              "final_mark_epoch": 1704067200,
+              "hourly_price_path_complete": false,
+              "net_pnl_quote_units": "7126.251256261146349650833085571672304100074632554",
+              "return_fraction": "0.7126251256261146349650833085571672304100074632554",
+              "start_epoch": 1672531200,
+              "starting_equity": "10000.00000000",
+              "year": 2023
+            },
+            {
+              "complete_calendar_year": true,
+              "ending_equity": "27614.697801861332654898815407201225233381592457181",
+              "equity_path_complete": true,
+              "final_mark_epoch": 1735689600,
+              "hourly_price_path_complete": true,
+              "net_pnl_quote_units": "10488.446545600186305247982321629552929281517824627",
+              "return_fraction": "0.6124192847962416489592385245159323643156306837670",
+              "start_epoch": 1704067200,
+              "starting_equity": "17126.251256261146349650833085571672304100074632554",
+              "year": 2024
+            },
+            {
+              "complete_calendar_year": true,
+              "ending_equity": "24335.570499568917492865445896309286159519039252029",
+              "equity_path_complete": true,
+              "final_mark_epoch": 1767225600,
+              "hourly_price_path_complete": true,
+              "net_pnl_quote_units": "-3279.127302292415162033369510891939073862553205152",
+              "return_fraction": "-0.11874572467968090047530613475175367210609185164127",
+              "start_epoch": 1735689600,
+              "starting_equity": "27614.697801861332654898815407201225233381592457181",
+              "year": 2025
+            },
+            {
+              "complete_calendar_year": false,
+              "ending_equity": "25071.382690939800248028438799139695943421473368026",
+              "equity_path_complete": true,
+              "final_mark_epoch": 1793487600,
+              "hourly_price_path_complete": true,
+              "net_pnl_quote_units": "735.812191370882755162992902830409783902434115997",
+              "return_fraction": "0.0302360773249148607049147026501070618774149056844",
+              "start_epoch": 1767225600,
+              "starting_equity": "24335.570499568917492865445896309286159519039252029",
+              "year": 2026
+            }
+          ],
+          "closed_roundtrips": 12,
+          "daily_marked_max_drawdown_fraction": "-0.33570678703811624042073876912955044553228216454900",
+          "equity_path_complete": false,
+          "exposed_hours": 22150,
+          "fees_quote_units": "3925.2454260279646857451145566612797796764088022424",
+          "fill_assumptions": 24,
+          "final_quote_units": "25071.382690939800248028438799139695943421473368026",
+          "hourly_price_path_complete": false,
+          "known_cash_gap_hours": 0,
+          "missing_price_hours": 2,
+          "modeled_hours": 42359,
+          "positive_roundtrips": 5,
+          "sampled_max_drawdown_fraction": "-0.35274608371225602718278511690302154280607434765006",
+          "terminal_units": "0",
+          "total_return_fraction": "1.5071382690939800248028438799139695943421473368026",
+          "unknown_equity_hours": 2,
+          "worst_calendar_week_return_fraction": "-0.14358364272833351013047629150312930943035960538875"
+        }
+      },
+      "period": "later_seen_exploratory"
+    }
+  ],
+  "coverage": {
+    "passed": true,
+    "periods": {
+      "historical_development": {
+        "end_exclusive_epoch": 1640995200,
+        "inactive_required_hour_epochs": [],
+        "mandatory_unique_hour_count": 2392,
+        "missing_required_hour_epochs": [],
+        "passed": true,
+        "potential_execution_hour_count": 1097,
+        "reporting_hour_count": 1096,
+        "signal_reference_hour_count": 1295,
+        "start_epoch": 1546300800,
+        "theoretical_decision_count": 1096
+      },
+      "later_historical_validation": {
+        "end_exclusive_epoch": 1793491200,
+        "inactive_required_hour_epochs": [],
+        "mandatory_unique_hour_count": 3730,
+        "missing_required_hour_epochs": [],
+        "passed": true,
+        "potential_execution_hour_count": 1766,
+        "reporting_hour_count": 1765,
+        "signal_reference_hour_count": 1964,
+        "start_epoch": 1640995200,
+        "theoretical_decision_count": 1765
+      }
+    },
+    "scope": "Coverage and activity only; no signals, rankings, returns or price aggregates."
+  },
+  "created_at_utc": "2026-11-11T00:51:48.013550+00:00",
+  "full_report": {
+    "path": "/home/seed/.codex/visualizations/2026/11/08/01a1bc70-6841-7ad3-8e86-a336e606f882/defi-btc-sma200-cost-band-exploratory-results-20261111.json",
+    "sha256": "dcf2cf7149dc39612990004f28499189ea90010574fbc70116fe43a3200e7d22"
+  },
+  "historical_reproduction": {
+    "prior_backtest_sha256": "6ebd17b3a518ea5cb98f6d67c4c004f380b2039b6ed88e18529f37a2c7ac2343",
+    "prior_historical_commit": "05574607047802c0aa6055a263a7a82336a401c7",
+    "prior_source_command": "git show 05574607047802c0aa6055a263a7a82336a401c7:research/btc_trend/backtest.py",
+    "regression": "Default 10bps outputs for all 12 prior cases must exactly match retained report periods before candidate evaluation. Updated research source gets a separate freeze receipt."
+  },
+  "independent_actual_reconciliation": {
+    "absolute_tolerance": "1e-38",
+    "fills_checked": 96,
+    "numeric_fields_checked": 29330,
+    "path": "/home/seed/.codex/visualizations/2026/11/08/01a1bc70-6841-7ad3-8e86-a336e606f882/btc_cost_band_independent_actual_reconciliation_20261111.json",
+    "result": "PASS",
+    "sha256": "4d13d7fa34593d392807f14922947f7e3331b2de67a0f7170acaa9d8861281d4",
+    "signals_checked": 5722
+  },
+  "independent_review_receipts": [
+    {
+      "path": "/home/seed/.codex/visualizations/2026/11/08/01a1bc70-6841-7ad3-8e86-a336e606f882/btc_cost_band_independent_source_review_20261111.json",
+      "sha256": "107394cadd314540361cde02fbba49a45d7e33003dffcedb7f9ecd6a4a12bef8"
+    },
+    {
+      "path": "/home/seed/.codex/visualizations/2026/11/08/01a1bc70-6841-7ad3-8e86-a336e606f882/defi-btc-cost-band-independent-source-review-20261111.json",
+      "sha256": "9ab11b38c784b95ee0b4ee1e1ae69bd0787ab4fece8e567acda85e3f90d66f2b"
+    }
+  ],
+  "interpretation": [
+    "Both periods were already seen. This single fixed cost-band comparison is exploratory and carries strategy-selection bias.",
+    "The band reduced fills and modestly improved net returns and sampled drawdowns in all four cases. Severe development drawdown, adverse years and return concentration remain.",
+    "The largest-roundtrip exclusion is a hindsight concentration diagnostic with the whole trip multiplicatively removed.",
+    "The 80bps fee is a Kraken planning assumption applied here to retained Binance BTCUSDT price proxies. Venue, quote currency and feasible observed execution differ from the prospective Kraken study.",
+    "Both-period mandatory coverage passed through the frozen execution-only amendment. Original malformed-hour coverage remains failed and its held mark remains unknown.",
+    "The historical report establishes a cost-aware exploratory improvement. Profit-goal completion remains subject to credible net-positive evidence after applicable costs and the existing source and accounting rules."
+  ],
+  "original_v2_coverage": {
+    "passed": false,
+    "periods": {
+      "historical_development": {
+        "end_exclusive_epoch": 1640995200,
+        "inactive_required_hour_epochs": [],
+        "mandatory_unique_hour_count": 2392,
+        "missing_required_hour_epochs": [
+          1628816400
+        ],
+        "passed": false,
+        "potential_execution_hour_count": 1097,
+        "reporting_hour_count": 1096,
+        "signal_reference_hour_count": 1295,
+        "start_epoch": 1546300800,
+        "theoretical_decision_count": 1096
+      },
+      "later_historical_validation": {
+        "end_exclusive_epoch": 1793491200,
+        "inactive_required_hour_epochs": [],
+        "mandatory_unique_hour_count": 3730,
+        "missing_required_hour_epochs": [],
+        "passed": true,
+        "potential_execution_hour_count": 1766,
+        "reporting_hour_count": 1765,
+        "signal_reference_hour_count": 1964,
+        "start_epoch": 1640995200,
+        "theoretical_decision_count": 1765
+      }
+    },
+    "scope": "Coverage and activity only; no signals, rankings, returns or price aggregates."
+  },
+  "registration_sha256": "31bd9d38870e977985a7875c01723f3cec6522b9acb2b9bebb70d1cc05fde7b9",
+  "research_basis": {
+    "interpretation": "The papers support position retention inside transaction-cost no-trade regions under specified predictive-process models. The 80bps half-band, SMA200 indicator, long/cash states and strict equality convention are exploratory design choices. Profitability, optimal band width and BTC drawdown improvement require empirical evaluation.",
+    "sources": [
+      {
+        "authors": "Joachim de Lataillade, Cyril Deremble, Marc Potters, Jean-Philippe Bouchaud",
+        "mechanism": "Proposition 1 retains positions inside cost-dependent thresholds under a symmetric Markov predictor, linear costs and capped long/short positions.",
+        "title": "Optimal Trading with Linear Costs",
+        "url": "https://arxiv.org/abs/1203.5957",
+        "year": 2012
+      },
+      {
+        "authors": "Chutian Ma, Paul Smith",
+        "mechanism": "Equation 4 uses hysteresis under a Gaussian predictive-input model with EMA and long/short positions.",
+        "title": "Optimal two-parameter portfolio management strategy with transaction costs",
+        "url": "https://arxiv.org/abs/2411.07949",
+        "year": 2024
+      }
+    ]
+  },
+  "schema": "btc-cost-band-exploratory-summary-v1",
+  "source_freeze": {
+    "path": "/home/seed/.codex/visualizations/2026/11/08/01a1bc70-6841-7ad3-8e86-a336e606f882/defi-btc-sma200-cost-band-source-freeze-20261111.json",
+    "sha256": "274ee1544774d840d31a7218a7544db46d678753334fa87912464ed2e5052354"
+  },
+  "source_sha256": {
+    "research/__init__.py": "1eeba0955c03c29c9fe321883e15a9bdc857c15a4a2e4d4512a27e620d9ad981",
+    "research/btc_cost_band/__init__.py": "b6e8ba017c7cfe477e283d783cf683d8813ea6040afa1fe7f483379000ce6691",
+    "research/btc_cost_band/backtest.py": "fbd850e3caa3e50346dfff4334bde8422f74d4ab7c55004c400e1ab76d2d0382",
+    "research/btc_cost_band/tests/test_backtest.py": "a98067900a35c9cfe5e76eeb5a5994d56f3614c27672193b6bf138a65fb12092",
+    "research/btc_trend/__init__.py": "dc30324a31e134bfcdc7ce40185ef4d086bf14dc7e547f6f0a13d948030e452e",
+    "research/btc_trend/backtest.py": "494da6d78f8fa447bfcbeb784cb87dea05f73a8cc75a6f58bf337adb8d35d99a",
+    "research/btc_trend/download.py": "0e4f564e68c95008cd376ab7a9f6e074b14bc0862789c05d3a0cc394c9733e65",
+    "research/btc_trend/execution_reference.py": "e58836fc4aa1beaf7b1d6411ea48e04ade25ff760ae98cf064b7225e170ceaee",
+    "research/btc_trend/tests/test_backtest.py": "df8601891b37a3445dc65214199d5a90b6667c307853ee6330f0cb37bde8327d",
+    "research/btc_trend/tests/test_download.py": "039d73864f54798c5c47e4b7f4959932fd422dba1bbf30f6d9401ed560d3a792",
+    "research/btc_trend/tests/test_execution_reference.py": "961f18efeec9a07a717b2d9a52e0ada56257ff0c6c8e9e8aacb4c79ee0546127"
+  },
+  "verification": {
+    "candidate_tests_passed": 13,
+    "cost_diagnostic_absolute_tolerance": "1e-35",
+    "cost_diagnostic_path": "/home/seed/.codex/visualizations/2026/11/08/01a1bc70-6841-7ad3-8e86-a336e606f882/btc_retained_report_80bps_daily_risk_20261111.json",
+    "cost_diagnostic_sha256": "f0185f159949ab2a7df477700bb9158bb841c03f80761d69958e17510f45fcb2",
+    "existing_btc_trend_tests_passed": 65,
+    "independent_80bps_cost_diagnostic_fields_matched": 36,
+    "original_10bps_cases_exactly_match_retained_report": 12
+  }
+}
