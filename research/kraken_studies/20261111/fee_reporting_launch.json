@@ -1,0 +1,77 @@
+{
+  "checkpoint_source_sha256": "0f4210ea7323357928c22cfa71b2940ea1dda27ba1dc28d08f424fe66a31d562",
+  "collector": {
+    "ActiveState": "active",
+    "ExecMainStatus": "0",
+    "InvocationID": "785a6af4e9ec424382dda680f434205d",
+    "MainPID": "947483",
+    "NRestarts": "0",
+    "Result": "success",
+    "SubState": "running"
+  },
+  "completed_real_checkpoint_count_at_deployment": 0,
+  "created_at_ns": 1794420725918481662,
+  "deployment_validation_limit": "The actual scheduled scan had an empty backlog. Synthetic normal-entry tests cover completed report conversion, concurrency and interrupted publication. The installed fee evaluator also processed a retained prestart report.",
+  "fee_registration_sha256": "769611a48017f32732c6945620da67e10e76c33730163d6d1b75c9af6abb1b79",
+  "fee_source_freeze_sha256": "2d44e155bd4560c865a68214edc77e6eed4bcc14c3720df8b63b00e44df793cb",
+  "forward_profitability": "unverified",
+  "installed_unit_sha256": {
+    "defi-kraken-sma200-20261111-fees.service": "0ca05b20d604b6a38060d380bfe738ddaa2ccf5db49132b89a09233a49053221",
+    "defi-kraken-sma200-20261111-fees.timer": "793b7096b159f7a04eb2cbde4d71d5b180b4ca869ab3016d05d80fb1e6319a47"
+  },
+  "live_orders": false,
+  "reviews": {
+    "implementation": {
+      "path": "/home/seed/.codex/visualizations/2026/11/08/01a1bc70-6841-7ad3-8e86-a336e606f882/kraken_completed_fee_consumer_implementation_v2_20261111.json",
+      "sha256": "bcda61928ccba6a9fe5d8515a0bf159231ae2bb0b7804728a61502bf323e06f2"
+    },
+    "independent_code_review": {
+      "path": "/home/seed/.codex/visualizations/2026/11/08/01a1bc70-6841-7ad3-8e86-a336e606f882/kraken_completed_fee_consumer_independent_review_20261111.json",
+      "sha256": "4a4dbfc8a3bcc5cd3e26581aa72b5b93aada655fc42f8beff896707ff6bbf121"
+    },
+    "independent_installed_audit": {
+      "path": "/home/seed/.codex/visualizations/2026/11/08/01a1bc70-6841-7ad3-8e86-a336e606f882/kraken_fee_consumer_independent_installed_audit_20261111.json",
+      "sha256": "dfc98717a4946706cfe0abcf672f8b2b09c32f9906bc0a69a0926b6d57aa5b91"
+    },
+    "install_preflight": {
+      "path": "/home/seed/.codex/visualizations/2026/11/08/01a1bc70-6841-7ad3-8e86-a336e606f882/kraken_fee_consumer_install_preflight_20261111.json",
+      "sha256": "8ee7b126a5bf801e2e145408ec3d7bdba0195e4a34075428f26f260f1d29b7e8"
+    },
+    "service_activation": {
+      "path": "/home/seed/.codex/visualizations/2026/11/08/01a1bc70-6841-7ad3-8e86-a336e606f882/kraken_fee_consumer_service_activation_20261111.json",
+      "sha256": "4f59d708034b97cf6ed0075e0434dd59d0a61c7e8add336572eef570dfeb9ff1"
+    }
+  },
+  "runtime_path": "/home/seed/.local/share/defi-paper-studies/kraken-btcusd-sma200-20261111/runtime/bin/python",
+  "runtime_resolved_path": "/usr/bin/python3.13",
+  "runtime_sha256": "acfbfa2b6823e922c244b5640583780aa00007a9f743a6ede721b28abac09f2d",
+  "schedule": {
+    "calendar_utc": "*-*-* *:00/5:00 UTC",
+    "first_expected_completed_checkpoint_utc": "2026-11-12T02:00:00Z",
+    "natural_first_observed_trigger_utc": "2026-11-11T18:10:00Z",
+    "persistent": true
+  },
+  "schema": "kraken-paper-fee-reporting-launch-v1",
+  "scope": "Offline current-volume fee accounting from completed forward reports.",
+  "source_directory": "/home/seed/.local/share/defi-paper-studies/kraken-btcusd-sma200-20261111/source-fees-20261111",
+  "source_parent_commit": "588e7f16edd9db7664160aa59b6c931803393dfb",
+  "source_sha256": {
+    "research/__init__.py": "1eeba0955c03c29c9fe321883e15a9bdc857c15a4a2e4d4512a27e620d9ad981",
+    "research/kraken_fee_replay/__init__.py": "7a8127c58e37efbc283983c4c24fa687a56371e3a97864d5ce24c9b5a37858ad",
+    "research/kraken_fee_replay/registration.json": "769611a48017f32732c6945620da67e10e76c33730163d6d1b75c9af6abb1b79",
+    "research/kraken_fee_replay/replay.py": "5b33d83214aa51c357ccc7ab54dcdcb96b653f67647d72f3637514e8712e76fa",
+    "research/kraken_fee_replay/source_freeze.json": "2d44e155bd4560c865a68214edc77e6eed4bcc14c3720df8b63b00e44df793cb",
+    "research/kraken_fee_replay/tests/test_replay.py": "cfb3cc0a401dd48e8b9e9b7e39b314ae0333130d1a23e5265118e586ee7fd5cb",
+    "research/kraken_source/validate.py": "e18c7d0d3f63bbef88ec7dcf2d04b00e5e7bfa89a3ac6fd1d29a48bf29f2e3c6",
+    "research/kraken_studies/20261111/ops/consume_completed_fee_reports.py": "73b63b7819c3133f23d4436374ce2ce3daf821619ae3eba448ab1cc34721bb94",
+    "research/kraken_studies/20261111/ops/tests/test_consume_completed_fee_reports.py": "b80d23c2c08c162dd3d9ad40d69f300f2a4851c941704a7febb8f5d69b3519ba"
+  },
+  "tests": {
+    "additional_independent_methods": 12,
+    "installed_manual_scan": "passed",
+    "installed_prestart_fee_models": 8,
+    "natural_timer_scan": "passed",
+    "new_consumer_tests": 22,
+    "repository_passed": 257
+  }
+}

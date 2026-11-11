@@ -45,3 +45,21 @@ the fixed 80 bps SMA200 band, original SMA200, buy-and-hold and cash under
 both cost scenarios using the same collected observations. Its 89-day period
 ends at the original February 8 terminal window. Derived decisions retain
 their source-evidence and offline-computation timestamps.
+
+## Current-volume fee reporting
+
+The fee-reporting service checks completed checkpoint receipts every five
+minutes. It runs the registered current-volume fee replay against each
+receipt's hash-bound forward report and writes a fee report with a completion
+receipt. Each simulated account funds its own orders and accumulates its own
+rolling 30-day volume.
+
+The consumer retains source coverage, unresolved states, checkpoint outcomes,
+and the original report's observation time. Its calculation time is recorded
+separately. Interrupted publication is recoverable, and matching reruns retain
+the existing result. The service uses the pinned Python runtime and a separate
+source copy under `source-fees-20261111`.
+
+The fee registration declares its volume-only schedule and assumptions,
+including its omission of balance-based discounts. The timer also processes
+completed reports after a missed invocation.

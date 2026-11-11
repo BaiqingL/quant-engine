@@ -1,0 +1,15 @@
+[Unit]
+Description=Current-volume fee accounting for completed Kraken paper reports
+
+[Service]
+Type=oneshot
+WorkingDirectory=/home/seed/.local/share/defi-paper-studies/kraken-btcusd-sma200-20261111/source-fees-20261111
+UMask=0077
+NoNewPrivileges=yes
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/home/seed/.local/share/defi-paper-studies/kraken-btcusd-sma200-20261111/runtime/bin/python -B -u -s -m research.kraken_studies.20261111.ops.consume_completed_fee_reports --reports-dir /home/seed/.local/share/defi-paper-studies/kraken-btcusd-sma200-20261111/reports --fee-freeze /home/seed/.local/share/defi-paper-studies/kraken-btcusd-sma200-20261111/source-fees-20261111/research/kraken_fee_replay/source_freeze.json
+TimeoutStartSec=1200
+TimeoutStopSec=10
+KillMode=control-group
+Restart=no

@@ -1,0 +1,11 @@
+[Unit]
+Description=Process completed Kraken paper reports every five minutes
+
+[Timer]
+OnCalendar=*-*-* *:00/5:00 UTC
+AccuracySec=1s
+Persistent=true
+Unit=defi-kraken-sma200-20261111-fees.service
+
+[Install]
+WantedBy=timers.target
