@@ -1,0 +1,42 @@
+{
+  "schema": "kraken-paper-storage-capacity-amendment-v1",
+  "status": "Forward collection implementation amendment requiring a source-pinned registration or explicit source amendment",
+  "legacy_evidence": {
+    "header_schema": "kraken-paper-evidence-v1",
+    "header_metadata_bytes_per_job": 8388608,
+    "study_bytes": 4294967296,
+    "raw_bytes_per_job": 16777216,
+    "continuation": "Existing header bytes and claims retain their original interpretation. Already claimed jobs remain consumed. Each new amended claim declares its own exact storage policy. Full replay checks both claim forms and the original complete hash chain."
+  },
+  "claim_storage_policy": {
+    "schema": "kraken-paper-storage-capacity-v1",
+    "metadata_bytes_per_job": 67108864,
+    "finalization_metadata_bytes": 1048576,
+    "finalization_study_bytes": 3145728,
+    "terminal_metadata_bytes": 16384
+  },
+  "collection": {
+    "metadata_soft_cap_bytes": 66060288,
+    "receipt_headroom_check_bytes_before_receive": 65536,
+    "maximum_messages": 20000,
+    "maximum_raw_bytes": 16777216,
+    "maximum_frame_bytes": 2097152,
+    "maximum_trade_rows": 50000,
+    "capacity_basis": "20000 receipt pairs at the first-window observed mean of approximately 1830 metadata bytes consume approximately 36.6 MB. The 64 MiB cap supplies headroom. Trade batches and per-row audit expansion remain subject to explicit byte-based stopping even when the message-count cap has room.",
+    "enforcement": "The worker checks remaining metadata capacity before each receive. Every event and blob preflight checks the collection allowance and total-study reserve. Any capacity exception ends collection with failed coverage. A complete retained raw frame remains available for bounded local salvage even when its normalized audit events cannot fit. There is one source attempt and no replacement candidate."
+  },
+  "finalization": {
+    "transition_record_type": "finalize_job",
+    "transition": "A durable single transition ends collection for the active amended job. Full replay checks that earlier records preserved the declared reserves. Local finalization may then use the reserved capacity under the existing fixed archive deadline.",
+    "global_reserve_basis": "1 MiB metadata plus one maximum 2 MiB already-dequeued frame. The lifecycle stops on the first callback exception. All earlier raw frames are already durable. A separately tracked raw acknowledgement prevents duplicate blob storage after a failed companion receipt.",
+    "summary_basis": "The lifecycle summary excludes the records array. The execution summary contains one arm and one candidate, fixed counters, bounded error messages and latest-book audit fields. It excludes the accumulated trade-ID map and raw book history. Decimal fields allow at most 64 significant digits and exponent magnitude 32. A valid complete synthetic window and the capacity-failure fixtures measure the resulting final metadata below the 1 MiB allowance.",
+    "terminal_fallback": "Finalization operations preserve 16 KiB for a job_failed, job_finished or job_missed event whose canonical payload is at most 8192 bytes. An oversized summary fails before consuming this terminal reserve. Failed writes, filesystem failures and archive-deadline expiry still leave the original claim consumed and may prevent a completion record.",
+    "fresh_claim_at_global_limit": "A fresh bounded claim may enter the global collection reserve only while retaining at least 24 KiB for its finalization and terminal failure. The worker checks collection capacity immediately after the claim and before any source request. If unavailable, it persists finalize_job and job_failed with zero source I/O. A study lacking this minimum remaining capacity rejects the claim before writing and preserves the absolute 4 GiB cap.",
+    "report_semantics": "A durable reference selected before a later budget stop retains its price validity when the final report and completion link persist. Coverage is false. A selected reference without a completed report remains unavailable to the ledger under the original completion-link rule."
+  },
+  "activation": {
+    "worker_argument": "storage_limits_amendment=True",
+    "default_component_behavior": "Legacy claim limits when the argument is omitted",
+    "authority": "The CLI validates the new registration or explicit source-amendment pins before enabling the argument."
+  }
+}

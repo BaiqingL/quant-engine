@@ -374,6 +374,92 @@ class StorageTests(unittest.TestCase):
                         break
                 self.assertLessEqual(store.snapshot()["study_bytes"], 5000)
 
+    def test_legacy_full_job_with_final_blob_reopens_before_new_declared_policy(self):
+        with self.create() as store:
+            store.claim_job("day-000-execution")
+            store.append({"padding": "x" * (s.MAX_METADATA_BYTES - 2048)})
+            ref = store.store_blob(b"last frame before companion receipt failed", "websocket")
+            with self.assertRaises(s.StorageLimitExceeded):
+                store.append({"kind": "websocket_receipt", "padding": "x" * 2048})
+        original = (self.path / "events.jsonl").read_bytes()
+        original_header = original.splitlines()[0]
+        with self.reopen() as store:
+            with self.assertRaises(s.JobAlreadyClaimed):
+                store.claim_job("day-000-execution", storage_policy=s.STORAGE_POLICY)
+            store.claim_job("day-001-execution", storage_policy=s.STORAGE_POLICY)
+            store.append({"padding": "x" * (s.MAX_METADATA_BYTES + 1)})
+            store.begin_finalization()
+            store.append({"kind": "job_finished"})
+            self.assertEqual(store.read_blob(ref), b"last frame before companion receipt failed")
+        amended = (self.path / "events.jsonl").read_bytes()
+        self.assertTrue(amended.startswith(original))
+        self.assertEqual(amended.splitlines()[0], original_header)
+        with self.reopen() as store:
+            state = store.snapshot()
+            self.assertIsNone(state["storage_policies_by_job"]["day-000-execution"])
+            self.assertEqual(state["storage_policies_by_job"]["day-001-execution"], s.STORAGE_POLICY)
+            self.assertEqual(state["finalizing_jobs"], ["day-001-execution"])
+
+    def test_reserved_metadata_is_available_only_after_durable_finalization(self):
+        policy = {**s.STORAGE_POLICY, "metadata_bytes_per_job": 32_768,
+                  "finalization_metadata_bytes": 8192, "terminal_metadata_bytes": 512}
+        with mock.patch.object(s, "STORAGE_POLICY", policy), self.create() as store:
+            store.claim_job("job", storage_policy=policy)
+            store.append({"padding": "x" * 22_000})
+            prefix = (self.path / "events.jsonl").read_bytes()
+            with self.assertRaises(s.CollectionBudgetExceeded):
+                store.append({"padding": "x" * 2048})
+            self.assertEqual((self.path / "events.jsonl").read_bytes(), prefix)
+            self.assertFalse(store._poisoned)
+            store.begin_finalization()
+            ref = store.store_blob(b"already dequeued", "interrupted-websocket")
+            store.append({"kind": "failed_lifecycle", "padding": "x" * 2048})
+            store.append({"kind": "job_finished"})
+            self.assertEqual(store.read_blob(ref), b"already dequeued")
+            self.assertEqual(store.snapshot()["finalizing_jobs"], ["job"])
+            with self.assertRaises(s.StorageError):
+                store.check_collection_budget()
+            store.close()
+            with self.reopen() as reopened:
+                self.assertEqual(reopened.snapshot()["finalizing_jobs"], ["job"])
+
+    def test_global_reserve_stops_collection_and_preserves_raw_plus_failure(self):
+        policy = {**s.STORAGE_POLICY, "metadata_bytes_per_job": 64_000,
+                  "finalization_metadata_bytes": 8192, "finalization_study_bytes": 16_384,
+                  "terminal_metadata_bytes": 512}
+        with mock.patch.object(s, "STORAGE_POLICY", policy), \
+             mock.patch.object(s, "MAX_STUDY_BYTES", 48_000), self.create() as store:
+            store.claim_job("job", storage_policy=policy)
+            store.append({"padding": "x" * 29_000})
+            with self.assertRaises(s.CollectionBudgetExceeded):
+                store.store_blob(b"x" * 2048, "websocket")
+            self.assertEqual(len(list((self.path / "blobs").iterdir())), 0)
+            store.begin_finalization()
+            store.store_blob(b"x" * 2048, "interrupted-websocket")
+            store.append({"kind": "job_failed", "reason": "collection budget"})
+            self.assertLessEqual(store.snapshot()["study_bytes"], 48_000)
+
+    def test_unexpected_large_final_report_leaves_terminal_failure_capacity(self):
+        policy = {**s.STORAGE_POLICY, "metadata_bytes_per_job": 32_768,
+                  "finalization_metadata_bytes": 8192, "terminal_metadata_bytes": 2048}
+        with mock.patch.object(s, "STORAGE_POLICY", policy), self.create() as store:
+            store.claim_job("job", storage_policy=policy)
+            store.append({"padding": "x" * 22_000})
+            store.begin_finalization()
+            store.append({"kind": "lifecycle_report", "padding": "x" * 6000})
+            with self.assertRaises(s.StorageLimitExceeded):
+                store.append({"kind": "execution_report", "padding": "x" * 1800})
+            store.append({"kind": "job_failed", "reason": "summary exceeds reserved budget"})
+            self.assertEqual(list(store.iter_events())[-1]["payload"]["kind"], "job_failed")
+
+    def test_unknown_claim_policy_rejected_without_writes(self):
+        with self.create() as store:
+            original = (self.path / "events.jsonl").read_bytes()
+            with self.assertRaises(s.CorruptStore):
+                store.claim_job("job", storage_policy={**s.STORAGE_POLICY, "metadata_bytes_per_job": 65 * 1024**2})
+            self.assertEqual((self.path / "events.jsonl").read_bytes(), original)
+            self.assertFalse(store.claimed_jobs)
+
     def test_whole_chain_corruption_and_duplicate_json_keys_rejected(self):
         with self.create() as store:
             store.claim_job("job")

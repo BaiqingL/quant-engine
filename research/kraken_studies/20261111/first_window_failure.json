@@ -1,0 +1,139 @@
+{
+  "execution_metadata_bytes": 8388303,
+  "execution_raw_blobs": 4583,
+  "execution_raw_bytes": 1442613,
+  "final_report_present": false,
+  "frozen_offline_report_path": "/home/seed/.codex/visualizations/2026/11/08/01a1bc70-6841-7ad3-8e86-a336e606f882/kraken-20261111-failed-first-window-report.json",
+  "frozen_offline_report_sha256": "4667561a0e8d971082b19df384c8cf83bd8f11046037f9fdf748f95201f45ba5",
+  "interpretation": "The selected reference passed its local validation and durable acknowledgement. Metadata exhaustion prevented final reporting. The original four invested-policy models therefore retain unknown required execution state. This job remains consumed and its bytes are preserved.",
+  "job_finished_present": false,
+  "job_id": "day-000-execution",
+  "journal_bytes": 8493303,
+  "journal_lines": 9443,
+  "journal_sha256": "ac06bf41c7391da6aeb2c36a60b748ce3bc25d5892fc0aa04226d1a1835d96be",
+  "legacy_metadata_limit": 8388608,
+  "retained_reference_acknowledgement": {
+    "appended_monotonic_ns": 336037398699155,
+    "appended_ns": 1794358800230155808,
+    "job_id": "day-000-execution",
+    "payload": {
+      "acknowledged_kind": "execution_reference",
+      "acknowledgement": {
+        "chain_sha256": "3b73fd021664f94c66f34e11df80c25507e5b60962e5fd7d76f6a84c0cea715a",
+        "durable": true,
+        "event_sha256": "f870c080ca62751fca65aa2c43a4a74653165163061f813c03d043fead054e79",
+        "job_id": "day-000-execution",
+        "persisted_at": {
+          "monotonic_ns": 336037398551707,
+          "wall_ns": 1794358800230008270
+        },
+        "sequence": 4516
+      },
+      "contract_sha256": "5564f0d31c55b836dcdb52ae798a56f1507d31c1a10460ab32b0d2cc2128ce86",
+      "deadline_ns": 1794358860000000000,
+      "execution_venue": "international",
+      "kind": "execution_acknowledgement",
+      "schema": "kraken-paper-execution-event-v1",
+      "source_mode": "unverified_external",
+      "symbol": "BTC/USD",
+      "venue": "kraken_spot",
+      "window_end_ns": 1794358860000000000,
+      "window_start_ns": 1794358800000000000
+    },
+    "prev_sha256": "3b73fd021664f94c66f34e11df80c25507e5b60962e5fd7d76f6a84c0cea715a",
+    "record_type": "event",
+    "sequence": 4517,
+    "sha256": "19a99f21e95fe76387f47be52203e0713b77a49f3e0332f6d0a857cfa46edc1f"
+  },
+  "retained_selected_reference": {
+    "appended_monotonic_ns": 336037398013221,
+    "appended_ns": 1794358800229469894,
+    "job_id": "day-000-execution",
+    "payload": {
+      "arm_linked_ack": {
+        "chain_sha256": "6ed03c56426e8e812b2431f8e89d0fbd658bea9a0b39f2b3537ab6ad757f3db5",
+        "durable": true,
+        "event_sha256": "b59d1f947ffdecf13f2b55e585b6cb127d41253625bf3f2f4b9b251974cbc84d",
+        "job_id": "day-000-execution",
+        "persisted_at": {
+          "monotonic_ns": 335977254321830,
+          "wall_ns": 1794358740085778181
+        },
+        "sequence": 251
+      },
+      "candidate": {
+        "ack": null,
+        "book_audit": {
+          "ask_price": "73444.1",
+          "ask_qty": "0.02772447",
+          "bid_price": "73444.0",
+          "bid_qty": "0.22514391",
+          "clock": {
+            "monotonic_ns": 336037316747878,
+            "wall_ns": 1794358800148203614
+          },
+          "observed_at_ns": 1794358800148203614,
+          "raw_ack": {
+            "bytes": 182,
+            "chain_sha256": "04b09cd2374ca4611af6dcbab303cf644a1405e05b2f8c6577ccd212be4afdb6",
+            "durable": true,
+            "event_sha256": "531b6a37dc9a059c5f9aa45c1c405330b56f0110e993c4df2661181981789f6e",
+            "job_id": "day-000-execution",
+            "kind": "websocket",
+            "path": "blob-000000004510.bin",
+            "persisted_at": {
+              "monotonic_ns": 336037318065404,
+              "wall_ns": 1794358800149522088
+            },
+            "sequence": 4510,
+            "sha256": "1563299bde18a01eb2d69209df7f48584c823138ad6c69d8b75b7887dce7365b",
+            "stored_at": {
+              "monotonic_ns": 336037317578501,
+              "wall_ns": 1794358800149035108
+            }
+          },
+          "raw_sequence": 2326,
+          "raw_sha256": "1563299bde18a01eb2d69209df7f48584c823138ad6c69d8b75b7887dce7365b",
+          "reasons": [],
+          "receipt_age_ns": 77872853,
+          "receipt_time_ns": 1794358800148203614,
+          "source_age_ns": 166462467,
+          "source_time_ns": 1794358800059614000,
+          "valid": true
+        },
+        "consumed": true,
+        "errors": [],
+        "linked_ack": null,
+        "observed_at_ns": 1794358800226076467,
+        "price": "73444.1",
+        "qty": "0.00001631",
+        "raw_sequence": 2327,
+        "raw_sha256": "7dc58a34f5916cde021e1ff44f9d5aae052ef27f002ba269af70805c7a8f53cc",
+        "row_index": 0,
+        "source_time_ns": 1794358800119810000,
+        "status": "invalid_reference",
+        "trade_id": 115203132,
+        "valid": false
+      },
+      "contract_sha256": "5564f0d31c55b836dcdb52ae798a56f1507d31c1a10460ab32b0d2cc2128ce86",
+      "execution_venue": "international",
+      "kind": "execution_reference",
+      "schema": "kraken-paper-execution-event-v1",
+      "source_mode": "unverified_external",
+      "symbol": "BTC/USD",
+      "validation_passed": true,
+      "venue": "kraken_spot",
+      "window_end_ns": 1794358860000000000,
+      "window_start_ns": 1794358800000000000
+    },
+    "prev_sha256": "6d9fa1dc7cd765d4eb47c0f5486d215a2c6b534812a058d9ef7c3ef8553f42d7",
+    "record_type": "event",
+    "sequence": 4516,
+    "sha256": "3b73fd021664f94c66f34e11df80c25507e5b60962e5fd7d76f6a84c0cea715a"
+  },
+  "schema": "kraken-first-execution-storage-failure-v1",
+  "status": "incomplete",
+  "websocket_receipts": 4582,
+  "worker_error": "StorageLimitExceeded",
+  "worker_exit_code": 1
+}

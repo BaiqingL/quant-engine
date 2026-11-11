@@ -1,0 +1,72 @@
+{
+  "checkpoint_script": {
+    "path": "/home/seed/.local/share/defi-paper-studies/kraken-btcusd-sma200-20261111/ops/report_checkpoint_amended_20261111.py",
+    "sha256": "d308e2e931468bf9d15fa2ddd914e4c14c15b0409cdf0b78943a63572b15d37b"
+  },
+  "checkpoint_times_utc": {
+    "day30": "2026-12-11T02:00:00Z",
+    "final": "2027-02-09T00:00:00Z"
+  },
+  "copied_source_directory": "/home/seed/.local/share/defi-paper-studies/kraken-btcusd-sma200-20261111/source-amended-20261111",
+  "copied_source_files": 39,
+  "deployment_correction": "The first unit-file update failed because the files were read-only and an old-source process was briefly started. That process was stopped. The unit files were updated with owner write permission then restored to0444, validated, reloaded and the amended source was started. The evidence journal stayed byte-identical.",
+  "failed_first_window_bytes_preserved": true,
+  "failed_first_window_journal_sha256": "ac06bf41c7391da6aeb2c36a60b748ce3bc25d5892fc0aa04226d1a1835d96be",
+  "forward_models": 8,
+  "forward_registration_sha256": "c31031a81e50b7488747297f67e0bf644f50dc6c04166fd5a109921ccda48118",
+  "forward_source_freeze": {
+    "path": "/home/seed/.local/share/defi-paper-studies/kraken-btcusd-sma200-20261111/forward-source-freeze-20261111.json",
+    "sha256": "41acc6898155c47594890f9df6989bbbabe8a5136ff74a730ad4711c31f87443"
+  },
+  "forward_start_ns": 1794441600000000000,
+  "forward_terminal_ns": 1802127600000000000,
+  "live_orders": false,
+  "normal_entry_points": {
+    "actual_process_cwd_and_invocation_verified": true,
+    "amended_offline_original_report_passed": true,
+    "registered_forward_prestart_report_passed": true,
+    "service_and_timers_enabled": true,
+    "systemd_unit_validation_passed": true
+  },
+  "original_registration_sha256": "680aca6167dc768580d8a389cf58b80c011bbca120f61adf2d0559cecd222ed0",
+  "prior_claims_retried": false,
+  "production_trading_process_changed": false,
+  "research_status": "Historical band results are exploratory. The future comparison is pending. The original first-window invested-policy state remains unresolved.",
+  "schema": "kraken-source-recovery-and-forward-launch-v1",
+  "service_state": {
+    "ActiveState": "active",
+    "ExecMainStartTimestamp": "Tue 2026-11-10 17:22:14 PST",
+    "InvocationID": "6bd9b2dc2e81435ab79102cdbb7fdbc2",
+    "MainPID": "828794",
+    "NRestarts": "0",
+    "Result": "success",
+    "SubState": "running",
+    "WorkingDirectory": "/home/seed/.local/share/defi-paper-studies/kraken-btcusd-sma200-20261111/source-amended-20261111"
+  },
+  "source_amendment": {
+    "path": "/home/seed/.local/share/defi-paper-studies/kraken-btcusd-sma200-20261111/source-amendment-20261111.json",
+    "sha256": "a18c587a18f5bd54f4f695bf7dc6ca5f071951183fd002b76a9d53f56ad5b8ac"
+  },
+  "tests": {
+    "checkpoint_mock_cases": 13,
+    "forward": 19,
+    "historical_btc_and_cost_band": 78,
+    "kraken_paper": 178,
+    "passed": true
+  },
+  "unit_files": {
+    "defi-kraken-sma200-20261111-day30.service": {
+      "path": "/home/seed/.config/systemd/user/defi-kraken-sma200-20261111-day30.service",
+      "sha256": "2783e1c7432bf2204e732f21481d1dc8796ffcd00a0c307a8d9cb4da0c95c53d"
+    },
+    "defi-kraken-sma200-20261111-final.service": {
+      "path": "/home/seed/.config/systemd/user/defi-kraken-sma200-20261111-final.service",
+      "sha256": "8763b73d9f33a2ccb936c4d3e85895ae75e586697bff52e57f643956cd2e53d4"
+    },
+    "defi-kraken-sma200-20261111.service": {
+      "path": "/home/seed/.config/systemd/user/defi-kraken-sma200-20261111.service",
+      "sha256": "95fe328e12e2d41e213fcc578c8ebc8756deef4997481ede60295f713015841e"
+    }
+  },
+  "verified_at_ns": 1794360217080962637
+}

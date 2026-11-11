@@ -116,6 +116,67 @@ class CliTests(unittest.TestCase):
         with self.assertRaises(c.RegistrationError):
             c.load_registration(self.registration)
 
+    def amendment(self):
+        value = {"schema": "kraken-paper-source-amendment-v1",
+                 "registration_sha256": hashlib.sha256(self.registration.read_bytes()).hexdigest(),
+                 "created_at_ns": self.now, "reason": "Synthetic storage-capacity fix",
+                 "source_pins": c.source_pins()}
+        path = self.root / "source-amendment.json"
+        path.write_text(json.dumps(value))
+        return path, value
+
+    def test_explicit_source_amendment_preserves_store_identity_and_claims(self):
+        self.register()
+        with self.make_store() as store:
+            store.claim_job("previously-consumed")
+        before = (self.evidence / "events.jsonl").read_bytes()
+        changed = self.repo / "research/kraken_paper/storage.py"
+        changed.write_bytes(changed.read_bytes() + b"capacity fix")
+        amendment, _ = self.amendment()
+        with self.assertRaises(c.RegistrationError):
+            c.load_registration(self.registration)
+        with mock.patch.object(c.worker, "Worker") as worker:
+            result = c.run(self.registration, self.evidence, collect_public_data=True,
+                           source_amendment=amendment)
+            worker.return_value.run.assert_called_once()
+        self.assertEqual(result["source_amendment_sha256"], hashlib.sha256(amendment.read_bytes()).hexdigest())
+        self.assertEqual((self.evidence / "events.jsonl").read_bytes(), before)
+        with storage.read_store(self.evidence) as store:
+            self.assertIn("previously-consumed", store.claimed_jobs)
+            self.assertEqual(store.header["protocol_sha256"], result["registration_sha256"])
+        status, report = self.invoke(["report", "--registration", str(self.registration),
+            "--evidence", str(self.evidence), "--as-of", START, "--source-amendment", str(amendment)])
+        self.assertEqual(status, 0)
+        self.assertEqual(report["source_amendment_sha256"], result["source_amendment_sha256"])
+
+    def test_source_amendment_rejects_wrong_parent_clock_shape_and_inventory(self):
+        self.register()
+        amendment, value = self.amendment()
+        invalid = [dict(value, registration_sha256="0" * 64),
+                   dict(value, created_at_ns=self.now + 1),
+                   dict(value, created_at_ns=True), dict(value, reason=" "),
+                   dict(value, source_pins={}), dict(value, extra=True)]
+        for supplied in invalid:
+            with self.subTest(supplied=supplied.keys()):
+                amendment.write_text(json.dumps(supplied))
+                with mock.patch.object(c.worker, "Worker") as worker, self.assertRaises(c.RegistrationError):
+                    c.run(self.registration, self.evidence, collect_public_data=True,
+                          source_amendment=amendment)
+                worker.assert_not_called()
+                self.assertFalse(self.evidence.exists())
+
+    def test_source_amendment_does_not_override_runtime_or_store_binding(self):
+        self.register()
+        with self.make_store(start_delta=86_400_000):
+            pass
+        amendment, _ = self.amendment()
+        with mock.patch.object(c.worker, "Worker") as worker, self.assertRaises(c.RegistrationError):
+            c.run(self.registration, self.evidence, collect_public_data=True, source_amendment=amendment)
+        worker.assert_not_called()
+        self.runtime.return_value = {**RUNTIME, "python": "changed runtime"}
+        with self.assertRaises(c.RegistrationError):
+            c.load_registration(self.registration, source_amendment=amendment)
+
     def test_executed_parent_initializer_and_required_crc_fixture_changes_reject(self):
         self.register()
         for name in ("research/__init__.py", "research/btc_paper/__init__.py",

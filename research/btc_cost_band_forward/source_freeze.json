@@ -1,0 +1,45 @@
+{
+  "collector_source_amendment_path": "/home/seed/.local/share/defi-paper-studies/kraken-btcusd-sma200-20261111/source-amendment-20261111.json",
+  "collector_source_amendment_sha256": "a18c587a18f5bd54f4f695bf7dc6ca5f071951183fd002b76a9d53f56ad5b8ac",
+  "frozen_at_ns": 1794360048251030802,
+  "independent_review_passed": true,
+  "independent_reviews": [
+    {
+      "path": "/home/seed/.codex/visualizations/2026/11/08/01a1bc70-6841-7ad3-8e86-a336e606f882/btc_cost_band_forward_independent_review_20261111.json",
+      "sha256": "4335ddc940cbc8792fa868d5855e3d6a14b0163840cd67fd23be6fd179fc5478"
+    },
+    {
+      "path": "/home/seed/.codex/visualizations/2026/11/08/01a1bc70-6841-7ad3-8e86-a336e606f882/kraken_storage_capacity_forward_independent_final_review_20261111.json",
+      "sha256": "5411e3f4bff9528bcfe3fc85885b54585fb4835866757009c2559c014060b82c"
+    },
+    {
+      "path": "/home/seed/.codex/visualizations/2026/11/08/01a1bc70-6841-7ad3-8e86-a336e606f882/kraken_storage_fresh_claim_independent_addendum_20261111.json",
+      "sha256": "dc439bf05839f2ca0cbbe7c5e57231e2fd9e3ba968ca686c0d2a96d3a373a6c7"
+    },
+    {
+      "path": "/home/seed/.codex/visualizations/2026/11/08/01a1bc70-6841-7ad3-8e86-a336e606f882/defi-kraken-source-amendment-cli-independent-review-20261111.json",
+      "sha256": "6d1081ca425cc43e2c0fa6e37cc3c41a530b86064d9b228c6b448a498bd1b139"
+    }
+  ],
+  "interpretation": "The fixed future comparison uses November12UTC through the original February8 terminal. Both cost scenarios use the same rule and source observations. Source evidence clocks and offline computation clocks remain separate.",
+  "registration_sha256": "c31031a81e50b7488747297f67e0bf644f50dc6c04166fd5a109921ccda48118",
+  "root_tests": {
+    "forward_comparison": 19,
+    "kraken_paper": 178,
+    "passed": true
+  },
+  "schema": "btc-cost-band-forward-source-freeze-v1",
+  "source_sha256": {
+    "research/__init__.py": "1eeba0955c03c29c9fe321883e15a9bdc857c15a4a2e4d4512a27e620d9ad981",
+    "research/btc_cost_band_forward/__init__.py": "c429d1ebd4699de142c967986053458b250d5a53920b994ab73e470e12e5e3db",
+    "research/btc_cost_band_forward/forward.py": "e94d0c5af76912771b33386c449224f15da3cd3bd13403cb756b187d99243403",
+    "research/btc_cost_band_forward/tests/test_forward.py": "db1a30c7de69c7f110f7d68606b23c9b8317493d2500543fb22e89be2c718549",
+    "research/btc_paper/__init__.py": "89b3871e6290b505afc331f95a3b13e751d37770c0d989705433bd13d9e28dee",
+    "research/btc_paper/journal.py": "07a5d137114593b33947f76f1b5d370d9a3871a61f06d4a15e7c6e0936813ded",
+    "research/kraken_paper/ledger.py": "76dad26ac2aaa31b7cd837226a4b7e4ec908c0fb223abe447b5ea177c9ece64c",
+    "research/kraken_paper/native_daily.py": "d456104919f58bc221cfa2b910cfd64f1d42ff26c3c938fc8804346a29c1c77f",
+    "research/kraken_paper/storage.py": "4fe5e688a21ed458a16ec4db74262f1fd9c1857cdb7cf6af2805a4e70c742f64",
+    "research/kraken_source/validate.py": "e18c7d0d3f63bbef88ec7dcf2d04b00e5e7bfa89a3ac6fd1d29a48bf29f2e3c6"
+  },
+  "synthetic_tests_passed": true
+}

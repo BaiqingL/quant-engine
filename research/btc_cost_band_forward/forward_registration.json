@@ -1,0 +1,45 @@
+{
+  "accounting": "Eight dependent models begin independently in 10000USD cash on November12. Same 89 daily windows, 88 ordinary daily mark boundaries and shared February8 23:00 terminal. Funded buys, retained units, 80bps fees, 5/25bps adverse prices, zero interest/leverage/lot rounding. Missing or invalid needed decision/reference makes the affected model permanently unresolved; unused reference gaps remain coverage failures.",
+  "candidate": {
+    "cost_independence": "The fixed half-band is identical in both execution-cost scenarios.",
+    "flat_to_long": "200000 * latest_completed_daily_close > 1008 * sum_of_200_completed_daily_closes",
+    "half_band_fraction": "0.008",
+    "initial_state": "cash",
+    "inside_and_equality": "Retain actual funded state.",
+    "level_test": "A flat state above the threshold enters at the next eligible scheduled 01:00 reference; prior crossing is unnecessary.",
+    "long_to_cash": "200000 * latest_completed_daily_close < 992 * sum_of_200_completed_daily_closes",
+    "lookback_days": 200
+  },
+  "cash_currency": "USD",
+  "clocks": "This is a prospectively specified paper decision rule computed offline from timely captured observations. Source acknowledgement times remain source evidence; computed_at is the actual later report clock. No band decision, order or arm is claimed to have been durably committed live.",
+  "collector_registration_sha256": "680aca6167dc768580d8a389cf58b80c011bbca120f61adf2d0559cecd222ed0",
+  "collector_study_start_ns": 1794355200000000000,
+  "contemporaneous_validation": false,
+  "costs": {
+    "base_adverse_bps_each_fill": "5",
+    "fee_bps_each_fill": "80",
+    "stress_adverse_bps_each_fill": "25"
+  },
+  "created_at_utc": "2026-11-11T00:56:18.802936+00:00",
+  "duration_days": 89,
+  "initial_cash_each_model": "10000",
+  "live_orders": false,
+  "market": "Kraken BTC/USD spot",
+  "policies": [
+    "sma200_symmetric_80bps",
+    "sma200",
+    "buy_hold",
+    "cash"
+  ],
+  "reporting": "Available as-of prefixes are reportable before terminal, with pending/unknown/missing distinctions and same-start controls. Require a separately reviewed source freeze before external snapshot evaluation. No parameter or date grid.",
+  "schema": "kraken-btc-cost-band-forward-registration-v1",
+  "source": "Only existing immutable validated collector snapshots. Replay native_input raw OHLC with original receipt and decision clocks, including earlier first-observation history. Join completed daily_report to the original daily_decision and acknowledgement chain. Reuse the originally selected execution candidate; never reselect from later raw trades.",
+  "source_admission": false,
+  "source_mode": "unverified_external",
+  "study_end_exclusive_ns": 1802131200000000000,
+  "study_end_exclusive_utc": "2027-02-09T00:00:00Z",
+  "study_start_ns": 1794441600000000000,
+  "study_start_utc": "2026-11-12T00:00:00Z",
+  "terminal_utc": "2027-02-08T23:00:00Z",
+  "terminal_window_start_ns": 1802127600000000000
+}

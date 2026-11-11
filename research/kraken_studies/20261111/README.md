@@ -10,3 +10,24 @@ Frozen before the first scheduled request. Source commit `247958c` is copied to 
 `registration.json` contains the exact source/test/protocol and runtime pins; `launch.json` binds the scope, isolated paths and reviewed service/checkpoint scripts. The interpretation memo preserves the existing profit screen and its limits. Evidence remains unverified and no profitability is claimed. Reporting cannot silently revive a failed process, and missing jobs remain missing.
 
 The copied runtime still depends on system Python and libraries. Boot/checkpoint restarts revalidate the registration and preserve every consumed claim. The prior failed v2 source probe is unchanged.
+
+## First window and recovery
+
+The November 11 daily decision completed successfully. The first execution
+connection retained a validated and acknowledged reference at 01:00:00 UTC.
+At 01:00:47 UTC the original 8 MiB metadata allowance was exhausted before
+the final execution report. The original invested-policy models consequently
+have unresolved execution state. The failed job and its raw evidence are
+preserved in [the failure receipt](first_window_failure.json).
+
+The source amendment binds reviewed replacement code to the original dated
+registration. Future claims declare larger metadata capacity and reserve
+space for final reports and terminal status. The worker continues with the
+next scheduled job after verifying the existing journal.
+
+The [cost-band forward comparison](../../btc_cost_band_forward/README.md)
+starts November 12 UTC with eight separate $10,000 paper models. It compares
+the fixed 80 bps SMA200 band, original SMA200, buy-and-hold and cash under
+both cost scenarios using the same collected observations. Its 89-day period
+ends at the original February 8 terminal window. Derived decisions retain
+their source-evidence and offline-computation timestamps.

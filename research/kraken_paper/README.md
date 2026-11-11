@@ -7,11 +7,13 @@ adverse price movement, retained units between cash/long transitions, and no
 leverage. These are funded trade-price proxies, not verified account fees,
 lot-rounded orders or executable quote fills.
 
-**No dated study is active. No new market data or trading return was evaluated
-to build this worker.** The prior Kraken v2 source probe remains failed;
-its source, plans and evidence have not been altered. A separately registered
-prospective collection remains `unverified_external`, with
-`source_admission=false`. Passing engineering tests does not establish profit.
+The [dated November 11 study](../kraken_studies/20261111/README.md) uses an
+isolated source snapshot. Its first execution job exhausted the original
+metadata allowance after retaining a candidate and before final reporting.
+The incomplete job remains in the evidence history. The reviewed storage
+amendment supports larger, explicitly declared future claims and reserves
+capacity for final reports. Collection remains `unverified_external` with
+`source_admission=false`.
 
 ## Flow
 
@@ -51,8 +53,11 @@ financial eligibility. Failed cleanup remains failed coverage.
 ## Evidence and accounting
 
 The evidence directory has an exclusive writer lock, immutable raw files and a
-hash-chained journal. Limits are 4 GiB per study, 16 MiB raw and 8 MiB metadata
-per job. Failed writes poison the writer; truncated/orphaned evidence is never
+hash-chained journal. Limits are 4 GiB per study and 16 MiB raw per job.
+Legacy claims retain their 8 MiB metadata allowance. Amended worker claims
+declare 64 MiB metadata, including reserved finalization capacity and a
+separate terminal-status allowance. The original header and consumed claims
+remain intact. Failed writes poison the writer; truncated/orphaned evidence is never
 repaired. Opening, reporting and replaying validate the whole chain and all raw
 hashes. Ordinary writes check fixed identities, directory/journal stamps and the
 current blob, avoiding a growing scan of old blobs on every message. Unrelated
@@ -93,9 +98,11 @@ quadratic historical-inventory scans; this is not a live throughput guarantee.
 `cli.py` provides offline registration and reporting and an explicit public-data
 run command. Registration freezes future dates, source/test/protocol hashes and
 runtime versions. Registering or reporting never connects to a service; running
-requires `--collect-public-data`. No actual dated registration was produced as
-part of implementation. Use `python -m research.kraken_paper.cli --help` for
-arguments. Changing frozen source files invalidates the registration.
+requires `--collect-public-data`. Use `python -m research.kraken_paper.cli --help`
+for arguments. A source amendment explicitly binds the original registration
+hash to a reviewed replacement source inventory. Pass `--source-amendment` to
+run or report with that inventory. Runtime, schedule and evidence-header
+bindings continue to be checked against the original registration.
 
 The original [component validation](validation_summary.json) preserves the
 pre-integration lifecycle/native review. The separate worker validation receipt

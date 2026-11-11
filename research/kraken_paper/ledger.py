@@ -49,16 +49,17 @@ def _price(raw, valid):
     return value
 
 
-def _facts(events, start, as_of):
+def _facts(events, start, as_of, duration_days=90):
     if (not _integer(start) or start % DAY or not _integer(as_of) or as_of < start
-            or not isinstance(events, (list, tuple))):
+            or not isinstance(events, (list, tuple))
+            or type(duration_days) is not int or not 1 <= duration_days <= 90):
         raise LedgerError("invalid_report_arguments")
     try:
-        datetime.fromtimestamp((start + 90 * DAY) // SECOND, timezone.utc)
+        datetime.fromtimestamp((start + duration_days * DAY) // SECOND, timezone.utc)
     except (ValueError, OverflowError, OSError):
         raise LedgerError("unrepresentable_calendar") from None
-    days = {start + i * DAY for i in range(90)}
-    windows = {d + HOUR for d in days} | {start + 89 * DAY + 23 * HOUR}
+    days = {start + i * DAY for i in range(duration_days)}
+    windows = {d + HOUR for d in days} | {start + (duration_days - 1) * DAY + 23 * HOUR}
     decisions, references, marks = {}, {}, {}
     ids, previous = set(), -1
     for supplied in events:
@@ -213,11 +214,11 @@ def _return(left, right):
     return None if left is None or right is None else right / left - 1
 
 
-def _path(model, start, as_of, marks, terminal_cash):
-    terminal = start + 89 * DAY + 23 * HOUR
+def _path(model, start, as_of, marks, terminal_cash, duration_days=90):
+    terminal = start + (duration_days - 1) * DAY + 23 * HOUR
     slots = [{"kind": "initial", "boundary_ns": start, "status": "known", "equity": INITIAL}]
     slots.extend(_daily_slot(model, start + i * DAY, as_of, marks.get(start + i * DAY))
-                 for i in range(1, 90))
+                 for i in range(1, duration_days))
     slots.append({"kind": "terminal", "boundary_ns": terminal,
                   "status": "pending" if as_of < terminal else ("known" if terminal_cash is not None else "unknown"),
                   "equity": terminal_cash})
@@ -236,7 +237,7 @@ def _path(model, start, as_of, marks, terminal_cash):
             peak = max(peak, value)
             drawdown = max(drawdown, 1 - value / peak)
     endpoints = {s["boundary_ns"]: s["equity"] for s in slots}
-    weekly = [start] + [start + i * DAY for i in range(7, 90, 7)] + [terminal]
+    weekly = [start] + [start + i * DAY for i in range(7, duration_days, 7)] + [terminal]
     # Year boundaries are ordinary daily source boundaries, never later prices.
     years = [start] + [s["boundary_ns"] for s in slots[1:-1]
                        if datetime.fromtimestamp(s["boundary_ns"] // SECOND, timezone.utc).strftime("%m-%d") == "01-01"] + [terminal]
@@ -250,19 +251,19 @@ def _path(model, start, as_of, marks, terminal_cash):
             "weekly_returns": intervals(weekly), "calendar_year_returns": intervals(years)}
 
 
-def _coverage(decisions, references, marks, start, as_of):
+def _coverage(decisions, references, marks, start, as_of, duration_days=90):
     decision_slots, reference_slots = [], []
-    for day in [start + i * DAY for i in range(90)]:
+    for day in [start + i * DAY for i in range(duration_days)]:
         event = decisions.get(day)
         status = "pending" if as_of < day + MINUTE else ("missing" if event is None else ("valid" if event["_valid"] else "invalid"))
         decision_slots.append({"day_start_ns": day, "status": status})
-    for window in [start + i * DAY + HOUR for i in range(90)] + [start + 89 * DAY + 23 * HOUR]:
+    for window in [start + i * DAY + HOUR for i in range(duration_days)] + [start + (duration_days - 1) * DAY + 23 * HOUR]:
         event = references.get(window)
         status = "pending" if as_of < window + MINUTE else ("missing" if event is None else ("valid" if event["_valid"] and event["coverage_valid"] else "invalid"))
         reference_slots.append({"window_start_ns": window, "status": status,
                                 "financial_reference_valid": bool(event and event["_valid"])})
     mark_slots = []
-    for boundary in [start + i * DAY for i in range(1, 90)]:
+    for boundary in [start + i * DAY for i in range(1, duration_days)]:
         mark = marks.get(boundary)
         if as_of < boundary + MINUTE:
             status = "pending"
@@ -294,17 +295,25 @@ def _strings(value):
     return value
 
 
-def build_report(events, *, study_start_ns, as_of_ns):
+def build_report(events, *, study_start_ns, as_of_ns, duration_days=90,
+                 signal_policy=None, signal_policy_label=None):
     """Replay fixed funded proxy ledgers using declared facts available as of now."""
-    decisions, references, marks = _facts(events, study_start_ns, as_of_ns)
-    terminal = study_start_ns + 89 * DAY + 23 * HOUR
+    if signal_policy is not None:
+        if (not callable(signal_policy) or not isinstance(signal_policy_label, str)
+                or not signal_policy_label.strip() or signal_policy_label in ("sma200", "buy_hold", "cash")):
+            raise LedgerError("invalid_signal_policy")
+    elif signal_policy_label is not None:
+        raise LedgerError("signal_policy_label_without_policy")
+    decisions, references, marks = _facts(events, study_start_ns, as_of_ns, duration_days)
+    terminal = study_start_ns + (duration_days - 1) * DAY + 23 * HOUR
     with localcontext() as context:
         context.prec = 80
         models = {}
         for policy in ("sma200", "buy_hold", "cash"):
             for scenario in SLIPPAGE:
-                model = _new_model(policy, scenario)
-                for i in range(90):
+                label = signal_policy_label if policy == "sma200" and signal_policy is not None else policy
+                model = _new_model(label, scenario)
+                for i in range(duration_days):
                     day, window = study_start_ns + i * DAY, study_start_ns + i * DAY + HOUR
                     if window > as_of_ns:
                         break
@@ -314,6 +323,12 @@ def build_report(events, *, study_start_ns, as_of_ns):
                             _unresolve(model, window, "missing_decision" if decision is None else "invalid_decision")
                             continue
                         target = decision["target_long"]
+                        if signal_policy is not None:
+                            if model["unresolved_since_ns"] is not None:
+                                continue
+                            target = signal_policy(day, bool(model["units"]))
+                            if type(target) is not bool:
+                                raise LedgerError("nonboolean_signal_policy_target")
                     else:
                         target = policy == "buy_hold"
                     _transition(model, target, references.get(window), window, as_of_ns)
@@ -322,8 +337,8 @@ def build_report(events, *, study_start_ns, as_of_ns):
                     _transition(model, False, references.get(terminal), terminal, as_of_ns, terminal=True)
                     if model["unresolved_since_ns"] is None and not model["units"]:
                         terminal_cash = model["cash"]
-                models[f"{policy}/{scenario}"] = {
-                    "policy": policy, "scenario": scenario,
+                models[f"{label}/{scenario}"] = {
+                    "policy": label, "scenario": scenario,
                     "financial_state_known": model["unresolved_since_ns"] is None,
                     "last_known_cash": model["cash"], "last_known_units": model["units"],
                     "unresolved_since_ns": model["unresolved_since_ns"],
@@ -335,7 +350,7 @@ def build_report(events, *, study_start_ns, as_of_ns):
                     "terminal_net_cash": terminal_cash,
                     "net_pnl": None if terminal_cash is None else terminal_cash - INITIAL,
                     "total_return": _return(INITIAL, terminal_cash),
-                    "valuation": _path(model, study_start_ns, as_of_ns, marks, terminal_cash),
+                    "valuation": _path(model, study_start_ns, as_of_ns, marks, terminal_cash, duration_days),
                 }
         return _strings({"schema": "kraken-paper-ledger-report-v1", "protocol_sha256": PROTOCOL_SHA256,
                          "coverage_clarification_sha256": COVERAGE_CLARIFICATION_SHA256,
@@ -344,5 +359,5 @@ def build_report(events, *, study_start_ns, as_of_ns):
                          "fee_bps": "80", "adverse_bps": {"base": "5", "stress": "25"},
                          "provenance": "supplied normalized durable facts; adapter validity and durability trusted",
                          "contemporaneous_validation": False, "execution_model": "trade-reference funded proxy; no lot or quote fills",
-                         "coverage": _coverage(decisions, references, marks, study_start_ns, as_of_ns),
+                         "coverage": _coverage(decisions, references, marks, study_start_ns, as_of_ns, duration_days),
                          "models": models})

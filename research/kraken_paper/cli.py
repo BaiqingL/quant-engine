@@ -101,7 +101,23 @@ def register(start, output):
             "study_start_ns": study_start, "study_end_exclusive_ns": registration["study_end_exclusive_ns"]}
 
 
-def load_registration(path):
+def load_source_amendment(path, registration_digest):
+    raw = read_file(path, 1_048_576)
+    value = _decode(raw)
+    keys = {"schema", "registration_sha256", "created_at_ns", "reason", "source_pins"}
+    _require(type(value) is dict and set(value) == keys, "source amendment shape mismatch")
+    _require(value["schema"] == "kraken-paper-source-amendment-v1"
+             and value["registration_sha256"] == registration_digest,
+             "source amendment registration mismatch")
+    _require(type(value["created_at_ns"]) is int
+             and 0 <= value["created_at_ns"] <= time.time_ns()
+             and type(value["reason"]) is str and bool(value["reason"].strip()),
+             "source amendment clock or reason invalid")
+    _require(value["source_pins"] == source_pins(), "amended source inventory or hashes changed")
+    return hashlib.sha256(raw).hexdigest()
+
+
+def load_registration(path, *, source_amendment=None):
     raw = read_file(path, 1_048_576)
     value = _decode(raw)
     keys = {"schema", "created_at_ns", "study_start_ns", "study_end_exclusive_ns",
@@ -122,8 +138,12 @@ def load_registration(path):
              and all(value[key] is False for key in ("source_admission", "contemporaneous_validation", "live_orders")),
              "registration scope mismatch")
     _require(value["runtime"] == runtime(), "registered runtime mismatch")
-    _require(value["source_pins"] == source_pins(), "registered source inventory or hashes changed")
-    return value, hashlib.sha256(raw).hexdigest()
+    digest = hashlib.sha256(raw).hexdigest()
+    if source_amendment is None:
+        _require(value["source_pins"] == source_pins(), "registered source inventory or hashes changed")
+    else:
+        load_source_amendment(source_amendment, digest)
+    return value, digest
 
 
 def _bind_store(store, registration, digest):
@@ -134,9 +154,9 @@ def _bind_store(store, registration, digest):
              and header["clock_source"] == "system", "evidence registration binding mismatch")
 
 
-def run(registration_path, evidence_path, *, collect_public_data=False):
+def run(registration_path, evidence_path, *, collect_public_data=False, source_amendment=None):
     _require(collect_public_data is True, "public collection requires --collect-public-data")
-    registration, digest = load_registration(registration_path)
+    registration, digest = load_registration(registration_path, source_amendment=source_amendment)
     path = Path(evidence_path)
     bindings = {"protocol_sha256": digest, "source_mode": "unverified_external", "market": storage.MARKET}
     if path.exists():
@@ -146,16 +166,23 @@ def run(registration_path, evidence_path, *, collect_public_data=False):
                                              **bindings)
     with store:
         _bind_store(store, registration, digest)
-        worker.Worker(store, fetch=http.fetch, connection_factory=lifecycle.public_connection_factory).run()
-    return {"status": "worker_returned", "registration_sha256": digest}
+        worker.Worker(store, fetch=http.fetch, connection_factory=lifecycle.public_connection_factory,
+                      storage_limits_amendment=True).run()
+    result = {"status": "worker_returned", "registration_sha256": digest}
+    if source_amendment is not None:
+        result["source_amendment_sha256"] = load_source_amendment(source_amendment, digest)
+    return result
 
 
-def report(registration_path, evidence_path, *, as_of=None):
-    registration, digest = load_registration(registration_path)
+def report(registration_path, evidence_path, *, as_of=None, source_amendment=None):
+    registration, digest = load_registration(registration_path, source_amendment=source_amendment)
     at = time.time_ns() if as_of is None else utc_ns(as_of)
     with storage.read_store(evidence_path) as store:
         _bind_store(store, registration, digest)
-        return worker.build_report(store, as_of_ns=at)
+        result = worker.build_report(store, as_of_ns=at)
+    if source_amendment is not None:
+        result["source_amendment_sha256"] = load_source_amendment(source_amendment, digest)
+    return result
 
 
 def main(argv=None):
@@ -168,6 +195,7 @@ def main(argv=None):
         command = commands.add_parser(name)
         command.add_argument("--registration", required=True)
         command.add_argument("--evidence", required=True)
+        command.add_argument("--source-amendment")
         if name == "run":
             command.add_argument("--collect-public-data", action="store_true")
         else:
@@ -177,9 +205,11 @@ def main(argv=None):
         if args.command == "register":
             result = register(args.start, args.output)
         elif args.command == "run":
-            result = run(args.registration, args.evidence, collect_public_data=args.collect_public_data)
+            result = run(args.registration, args.evidence, collect_public_data=args.collect_public_data,
+                         source_amendment=args.source_amendment)
         else:
-            result = report(args.registration, args.evidence, as_of=args.as_of)
+            result = report(args.registration, args.evidence, as_of=args.as_of,
+                            source_amendment=args.source_amendment)
         result = {**result, "source_admission": False, "contemporaneous_validation": False, "live_orders": False}
         print(json.dumps(worker.plain(result), sort_keys=True, ensure_ascii=False, allow_nan=False))
         return 0

@@ -185,9 +185,7 @@ class WorkerTests(unittest.TestCase):
         report = w.build_report(self.store, as_of_ns=self.clock.now)
         self.assertFalse(report["source_admission"])
 
-    def test_integrated_real_lifecycle_observer_store_and_accounting(self):
-        self.daily()
-        job = self.worker.jobs[1]
+    def execution_connection(self, job):
         window = job.window_start_ns
         self.clock.now = job.scheduled_ns
         events = []
@@ -205,6 +203,14 @@ class WorkerTests(unittest.TestCase):
         events.append((window, json.dumps(trades(trade(window)))))
         connection = Connection(self.clock, events)
         self.worker.connection_factory = lambda _limits: connection
+        return connection
+
+    def test_integrated_real_lifecycle_observer_store_and_accounting(self):
+        self.worker.storage_limits_amendment = True
+        self.daily()
+        job = self.worker.jobs[1]
+        window = job.window_start_ns
+        self.execution_connection(job)
         result = self.worker.run_job(job)
         self.assertEqual(result["kind"], "execution_report", result)
         self.assertTrue(result["report"]["candidate"]["valid"], result)
@@ -218,6 +224,133 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(report["models"]["buy_hold/base"]["entries"], 1)
         self.assertEqual(report["models"]["cash/base"]["entries"], 0)
         self.assertFalse(report["contemporaneous_validation"])
+
+    def test_budget_stop_preserves_valid_candidate_and_completed_failed_coverage(self):
+        self.worker.storage_limits_amendment = True
+        self.daily()
+        job = self.worker.jobs[1]
+        connection = self.execution_connection(job)
+        original_check = self.store.check_collection_budget
+        stop_at = job.window_start_ns + w.SECOND
+        stopped_calls = []
+
+        def fill_budget_before_next_receive():
+            if self.clock.now >= stop_at:
+                used = self.store._metadata[job.job_id]
+                soft = storage.AMENDED_METADATA_BYTES - storage.FINALIZATION_METADATA_BYTES
+                self.store.append({"synthetic_padding": "x" * (soft - used - 4096)})
+                stopped_calls.append(len(connection.recv_calls))
+            original_check()
+
+        with mock.patch.object(self.store, "check_collection_budget", side_effect=fill_budget_before_next_receive):
+            result = self.worker.run_job(job)
+        self.assertEqual(result["kind"], "execution_report", result)
+        self.assertTrue(result["report"]["candidate"]["valid"])
+        self.assertFalse(result["report"]["coverage_valid"])
+        self.assertEqual(len(connection.recv_calls), stopped_calls[0])
+        rows = list(self.store.iter_events())
+        events = [row["payload"] for row in rows if row["job_id"] == job.job_id and row["record_type"] == "event"]
+        lifecycle_report = next(event["report"] for event in events if event.get("kind") == "lifecycle_report")
+        self.assertEqual(lifecycle_report["failures"][0]["type"], "CollectionBudgetExceeded")
+        self.assertEqual(events[-1]["kind"], "job_finished")
+        facts = w.normalized_facts(self.store, as_of_ns=self.clock.now)
+        reference = next(fact for fact in facts if fact["kind"] == "reference")
+        self.assertTrue(reference["valid"])
+        self.assertFalse(reference["coverage_valid"])
+        self.assertIn(job.job_id, self.store.snapshot()["finalizing_jobs"])
+        transition = next(row["sequence"] for row in rows
+                          if row["job_id"] == job.job_id and row["record_type"] == "finalize_job")
+        final_bytes = sum(len(storage._encode(row)) + 1 for row in rows if row["sequence"] >= transition)
+        self.assertLess(final_bytes, 128 * 1024)
+
+    def test_budget_failure_between_blob_and_receipt_salvages_existing_blob_once(self):
+        self.worker.storage_limits_amendment = True
+        self.daily()
+        job = self.worker.jobs[1]
+        connection = self.execution_connection(job)
+        original_append = self.store.append
+        interrupted = []
+
+        def stop_companion_receipt(event):
+            if event.get("kind") == "websocket_receipt" and not interrupted:
+                interrupted.append(event["raw_reference"])
+                used = self.store._metadata[job.job_id]
+                soft = storage.AMENDED_METADATA_BYTES - storage.FINALIZATION_METADATA_BYTES
+                original_append({"synthetic_padding": "x" * (soft - used - 512)})
+            return original_append(event)
+
+        with mock.patch.object(self.store, "append", side_effect=stop_companion_receipt):
+            result = self.worker.run_job(job)
+        self.assertEqual(result["kind"], "execution_report", result)
+        self.assertFalse(result["report"]["coverage_valid"])
+        self.assertIsNone(result["report"]["candidate"])
+        self.assertEqual(len(connection.recv_calls), 1)
+        rows = [row for row in self.store.iter_events() if row["job_id"] == job.job_id]
+        blobs = [row for row in rows if row["record_type"] == "blob"]
+        self.assertEqual(len(blobs), 1)
+        self.assertEqual(blobs[0]["payload"]["path"], interrupted[0]["path"])
+        salvage = next(row["payload"] for row in rows if row["payload"].get("kind") == "interrupted_websocket_receipt")
+        self.assertEqual(salvage["raw_reference"], interrupted[0])
+        self.assertEqual(rows[-1]["payload"]["kind"], "job_finished")
+        transition = next(row["sequence"] for row in rows if row["record_type"] == "finalize_job")
+        self.assertLess(sum(len(storage._encode(row)) + 1 for row in rows
+                            if row["sequence"] >= transition), 128 * 1024)
+
+    def test_large_ordinary_failure_uses_reserved_finalization(self):
+        self.worker.storage_limits_amendment = True
+        job = self.worker.jobs[0]
+        self.clock.now = job.scheduled_ns
+
+        def exhaust(_job):
+            soft = storage.AMENDED_METADATA_BYTES - storage.FINALIZATION_METADATA_BYTES
+            self.store.append({"synthetic_padding": "x" * (soft - 2048)})
+            self.store.append({"too_large": "x" * 4096})
+
+        with mock.patch.object(self.worker, "_daily", side_effect=exhaust):
+            result = self.worker.run_job(job)
+        self.assertEqual(result["status"], "failed")
+        self.assertEqual(result["error"], "CollectionBudgetExceeded")
+        rows = list(self.store.iter_events())
+        self.assertEqual(rows[-2]["record_type"], "finalize_job")
+        self.assertEqual(rows[-1]["payload"]["kind"], "job_failed")
+        self.assertFalse(self.requests)
+
+    def test_fresh_claim_at_global_soft_limit_records_failure_without_source_io(self):
+        hard_cap = storage.FINALIZATION_STUDY_BYTES
+        with mock.patch.object(storage, "MAX_STUDY_BYTES", hard_cap):
+            self.store.close()
+            self.store = self.enterContext(storage.EvidenceStore.create(Path(self.tmp) / "global-boundary",
+                protocol_sha256=w.protocol_sha256(), source_mode="synthetic",
+                study_start_ms=START // 1_000_000, clock=self.clock))
+            connection_factory = mock.Mock(side_effect=AssertionError("no source connection"))
+            self.worker = w.Worker(self.store, clock=self.clock, sleep=self.clock.sleep,
+                fetch=self.fetch, connection_factory=connection_factory, guard=self.clock.guard,
+                storage_limits_amendment=True)
+            job = self.worker.jobs[0]
+            self.clock.now = job.scheduled_ns
+            result = self.worker.run_job(job)
+            self.assertEqual(result["status"], "failed")
+            self.assertEqual(result["error"], "CollectionBudgetExceeded")
+            self.assertFalse(self.requests)
+            connection_factory.assert_not_called()
+            rows = list(self.store.iter_events())
+            self.assertEqual([row["record_type"] for row in rows], ["claim_job", "finalize_job", "event"])
+            self.assertEqual(rows[-1]["payload"]["kind"], "job_failed")
+            self.assertIn(job.job_id, self.store.claimed_jobs)
+            self.assertLess(self.store.snapshot()["study_bytes"], hard_cap)
+            with self.assertRaises(storage.JobAlreadyClaimed):
+                self.worker.run_job(job)
+
+    def test_truly_full_study_cannot_claim_or_start_source_io(self):
+        self.worker.storage_limits_amendment = True
+        self.clock.now = self.worker.jobs[0].scheduled_ns
+        prefix = (self.path / "events.jsonl").read_bytes()
+        with mock.patch.object(storage, "MAX_STUDY_BYTES", len(prefix)):
+            with self.assertRaises(storage.StorageLimitExceeded):
+                self.worker.run_job(self.worker.jobs[0])
+        self.assertEqual((self.path / "events.jsonl").read_bytes(), prefix)
+        self.assertFalse(self.store.claimed_jobs)
+        self.assertFalse(self.requests)
 
 
 if __name__ == "__main__":

@@ -31,6 +31,17 @@ MARKET = "Kraken BTC/USD spot"
 MAX_STUDY_BYTES = 4 * 1024**3
 MAX_METADATA_BYTES = 8 * 1024**2
 MAX_RAW_BYTES = 16 * 1024**2
+AMENDED_METADATA_BYTES = 64 * 1024**2
+FINALIZATION_METADATA_BYTES = 1024**2
+FINALIZATION_STUDY_BYTES = FINALIZATION_METADATA_BYTES + 2 * 1024**2
+TERMINAL_METADATA_BYTES = 16 * 1024
+MAX_TERMINAL_EVENT_BYTES = 8192
+COLLECTION_CHECK_BYTES = 64 * 1024
+STORAGE_POLICY = {"schema": "kraken-paper-storage-capacity-v1",
+                  "metadata_bytes_per_job": AMENDED_METADATA_BYTES,
+                  "finalization_metadata_bytes": FINALIZATION_METADATA_BYTES,
+                  "finalization_study_bytes": FINALIZATION_STUDY_BYTES,
+                  "terminal_metadata_bytes": TERMINAL_METADATA_BYTES}
 MAX_CLOCK = 2**63 - 1
 _HASH = re.compile(r"[0-9a-f]{64}\Z")
 _NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}\Z")
@@ -57,6 +68,10 @@ class StorageLimitExceeded(StorageError):
     pass
 
 
+class CollectionBudgetExceeded(StorageLimitExceeded):
+    """Collection stopped before consuming the finalization allowance."""
+
+
 class JobAlreadyClaimed(StorageError):
     pass
 
@@ -73,6 +88,19 @@ def _clock_valid(value):
 def _limits():
     return {"study_bytes": MAX_STUDY_BYTES, "metadata_bytes_per_job": MAX_METADATA_BYTES,
             "raw_bytes_per_job": MAX_RAW_BYTES}
+
+
+def _claim_policy(payload, job):
+    if payload == {"job_id": job}:
+        return None
+    if payload == {"job_id": job, "storage_policy": STORAGE_POLICY}:
+        return dict(STORAGE_POLICY)
+    raise CorruptStore("malformed job claim or storage policy")
+
+
+def _terminal_event(record_type, payload):
+    return (record_type == "event" and payload.get("kind") in ("job_failed", "job_finished", "job_missed")
+            and len(_encode(payload)) <= MAX_TERMINAL_EVENT_BYTES)
 
 
 def _binding(protocol_sha256, source_mode, market):
@@ -289,9 +317,9 @@ class EvidenceStore:
         with os.fdopen(fd, "rb") as handle:
             if _identity(self._regular(handle.fileno())) != self._file_identity:
                 raise CorruptStore("journal reader identity changed")
-            while raw := handle.readline(MAX_METADATA_BYTES + 1):
+            while raw := handle.readline(AMENDED_METADATA_BYTES + 1):
                 scanned += len(raw)
-                if len(raw) > MAX_METADATA_BYTES or scanned > MAX_STUDY_BYTES:
+                if len(raw) > AMENDED_METADATA_BYTES or scanned > MAX_STUDY_BYTES:
                     raise StorageLimitExceeded("metadata read bound exceeded")
                 if not raw.endswith(b"\n"):
                     raise CorruptStore("truncated journal; no repair performed")
@@ -339,8 +367,10 @@ class EvidenceStore:
         if before[1] > MAX_STUDY_BYTES:
             raise StorageLimitExceeded("study byte limit exceeded")
         header, previous, sequence, metadata, raw_usage, refs, stamps = None, None, 0, {}, {}, {}, {}
-        raw_total, current_job = 0, None
+        raw_total, current_job, scanned_bytes = 0, None, 0
+        policies, finalizing = {}, set()
         for item, size in self._rows():
+            scanned_bytes += size
             if header is None:
                 if (set(item) != _HEADER_KEYS or item["schema"] != SCHEMA or item["limits"] != _limits()
                         or not _clock_valid(item["created_at"])
@@ -361,12 +391,18 @@ class EvidenceStore:
                     raise CorruptStore("invalid event envelope or chain")
                 job = _name(item["job_id"])
                 if item["record_type"] == "claim_job":
-                    if job in metadata or item["payload"] != {"job_id": job}:
+                    if job in metadata:
                         raise CorruptStore("duplicate or malformed job claim")
+                    policies[job] = _claim_policy(item["payload"], job)
                     metadata[job], raw_usage[job] = 0, 0
                     current_job = job
-                elif job != current_job or item["record_type"] not in ("event", "blob"):
+                elif job != current_job or item["record_type"] not in ("event", "blob", "finalize_job"):
                     raise CorruptStore("event lacks a valid job claim")
+                if item["record_type"] == "finalize_job":
+                    if (policies[job] is None or job in finalizing
+                            or item["payload"] != {"job_id": job}):
+                        raise CorruptStore("invalid finalization transition")
+                    finalizing.add(job)
                 metadata[job] += size
                 if item["record_type"] == "blob":
                     reference = item["payload"]
@@ -381,10 +417,24 @@ class EvidenceStore:
                     refs[reference["path"]], stamps[reference["path"]] = reference, stamp
                     raw_usage[job] += reference["bytes"]
                     raw_total += reference["bytes"]
-                if metadata[job] > MAX_METADATA_BYTES or raw_usage[job] > MAX_RAW_BYTES:
+                policy = policies[job]
+                cap = policy["metadata_bytes_per_job"] if policy else MAX_METADATA_BYTES
+                if metadata[job] > cap or raw_usage[job] > MAX_RAW_BYTES:
                     raise StorageLimitExceeded("job storage limit exceeded")
                 if before[1] + raw_total > MAX_STUDY_BYTES:
                     raise StorageLimitExceeded("study storage limit exceeded")
+                if policy and job not in finalizing:
+                    if (metadata[job] > cap - policy["finalization_metadata_bytes"]
+                            or item["record_type"] != "claim_job" and
+                            scanned_bytes + raw_total > MAX_STUDY_BYTES - policy["finalization_study_bytes"]):
+                        raise CorruptStore("collection consumed reserved finalization capacity")
+                    if item["record_type"] == "claim_job" and scanned_bytes + raw_total > (
+                            MAX_STUDY_BYTES - policy["terminal_metadata_bytes"] - MAX_TERMINAL_EVENT_BYTES):
+                        raise CorruptStore("claim lacks bounded failure capacity")
+                if policy and job in finalizing and not _terminal_event(item["record_type"], item["payload"]):
+                    reserve = policy["terminal_metadata_bytes"]
+                    if metadata[job] > cap - reserve or scanned_bytes + raw_total > MAX_STUDY_BYTES - reserve:
+                        raise CorruptStore("finalization consumed reserved terminal capacity")
             previous = item["sha256"]
         if header is None:
             raise CorruptStore("study header is missing")
@@ -396,6 +446,7 @@ class EvidenceStore:
             raise CorruptStore("raw evidence directory changed during validation")
         self._header, self._sequence, self._head_hash = header, sequence, previous
         self._metadata, self._raw_usage, self._raw_total = metadata, raw_usage, raw_total
+        self._job_policies, self._finalizing = policies, finalizing
         self._refs, self._blob_stamps, self._expected_stamp = refs, stamps, before
         self._expected_blob_dir_stamp = blob_dir_before
 
@@ -419,7 +470,9 @@ class EvidenceStore:
                         "sequence": self._sequence, "chain_sha256": self._head_hash,
                         "study_bytes": self._expected_stamp[1] + self._raw_total,
                         "metadata_bytes_by_job": dict(self._metadata),
-                        "raw_bytes_by_job": dict(self._raw_usage)}
+                        "raw_bytes_by_job": dict(self._raw_usage),
+                        "storage_policies_by_job": _strict(self._job_policies),
+                        "finalizing_jobs": sorted(self._finalizing)}
             except BaseException as error:
                 self._poisoned = True
                 if isinstance(error, StorageError) or not isinstance(error, Exception):
@@ -474,11 +527,25 @@ class EvidenceStore:
                       "appended_ns": receipt["wall_ns"],
                       "appended_monotonic_ns": receipt["monotonic_ns"]})
 
-    def _preflight(self, job, size, raw_bytes=0):
-        if (size > MAX_METADATA_BYTES or self._metadata.get(job, 0) + size > MAX_METADATA_BYTES
+    def _preflight(self, job, size, raw_bytes=0, *, finalizing=False, terminal=False, claiming=False):
+        policy = self._job_policies.get(job)
+        cap = policy["metadata_bytes_per_job"] if policy else MAX_METADATA_BYTES
+        metadata = self._metadata.get(job, 0) + size
+        total = self._expected_stamp[1] + self._raw_total + size + raw_bytes
+        if (size > cap or metadata > cap
                 or self._raw_usage.get(job, 0) + raw_bytes > MAX_RAW_BYTES
-                or self._expected_stamp[1] + self._raw_total + size + raw_bytes > MAX_STUDY_BYTES):
+                or total > MAX_STUDY_BYTES):
             raise StorageLimitExceeded("evidence storage limit exceeded")
+        if policy and job not in self._finalizing and not finalizing:
+            if (metadata > cap - policy["finalization_metadata_bytes"]
+                    or not claiming and total > MAX_STUDY_BYTES - policy["finalization_study_bytes"]):
+                raise CollectionBudgetExceeded("collection budget exhausted; finalization capacity reserved")
+            if claiming and total > MAX_STUDY_BYTES - policy["terminal_metadata_bytes"] - MAX_TERMINAL_EVENT_BYTES:
+                raise StorageLimitExceeded("study lacks bounded claim failure capacity")
+        if policy and (job in self._finalizing or finalizing) and not terminal:
+            reserve = policy["terminal_metadata_bytes"]
+            if metadata > cap - reserve or total > MAX_STUDY_BYTES - reserve:
+                raise StorageLimitExceeded("finalization budget exhausted; terminal capacity reserved")
 
     def _commit(self, record_type, job, payload, *, blob_stamp=None):
         item = self._item(record_type, job, payload, self._now())
@@ -486,7 +553,8 @@ class EvidenceStore:
             raise StorageError("storage monotonic clock reversed")
         raw = _encode(item) + b"\n"
         extra_bytes = payload["bytes"] if record_type == "blob" else 0
-        self._preflight(job, len(raw), extra_bytes)
+        self._preflight(job, len(raw), extra_bytes, finalizing=record_type == "finalize_job",
+                        terminal=_terminal_event(record_type, payload), claiming=record_type == "claim_job")
         extra = {payload["path"]: blob_stamp} if record_type == "blob" else None
         try:
             self._unchanged(extra)
@@ -502,6 +570,8 @@ class EvidenceStore:
             self._metadata[job] = self._metadata.get(job, 0) + len(raw)
             self._raw_usage[job] = self._raw_usage.get(job, 0) + extra_bytes
             self._raw_total += extra_bytes
+            if record_type == "finalize_job":
+                self._finalizing.add(job)
             if record_type == "blob":
                 self._refs[payload["path"]], self._blob_stamps[payload["path"]] = payload, blob_stamp
             persisted = self._now()
@@ -516,21 +586,47 @@ class EvidenceStore:
                 raise
             raise StorageError("durable evidence append failed; no retry permitted") from None
 
-    def claim_job(self, job_id):
+    def claim_job(self, job_id, *, storage_policy=None):
         with self._mutex:
             self._ensure_open(write=True)
             job = _name(job_id)
             if job in self._metadata:
                 raise JobAlreadyClaimed("scheduled job was already claimed; no retry permitted")
+            payload = {"job_id": job}
+            if storage_policy is not None:
+                payload["storage_policy"] = _strict(storage_policy)
+            policy = _claim_policy(payload, job)
             previous_sequence = self._sequence
+            self._job_policies[job] = policy
             try:
-                ack = self._commit("claim_job", job, {"job_id": job})
+                ack = self._commit("claim_job", job, payload)
                 self._active_job = job
                 return ack
             except BaseException:
                 if self._sequence != previous_sequence:
                     self._poisoned = True
+                else:
+                    self._job_policies.pop(job, None)
                 raise
+
+    def check_collection_budget(self):
+        """Check bounded receipt headroom before initiating another source read."""
+        with self._mutex:
+            self._ensure_open(write=True)
+            if self._active_job is None or self._active_job in self._finalizing:
+                raise StorageError("collection requires an active collecting job")
+            self._preflight(self._active_job, COLLECTION_CHECK_BYTES)
+
+    def begin_finalization(self):
+        """Durably stop collection and unlock only the declared remaining capacity."""
+        with self._mutex:
+            self._ensure_open(write=True)
+            job = self._active_job
+            if job is None:
+                raise StorageError("finalization requires an active job")
+            if self._job_policies[job] is None or job in self._finalizing:
+                return None
+            return self._commit("finalize_job", job, {"job_id": job})
 
     def append(self, event):
         with self._mutex:

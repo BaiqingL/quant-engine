@@ -14,7 +14,7 @@ import json
 from pathlib import Path
 import time
 
-from research.kraken_paper import execution, http, ledger, lifecycle, native_daily
+from research.kraken_paper import execution, http, ledger, lifecycle, native_daily, storage
 from research.kraken_source.validate import parse, metadata_pair, server_clock_evidence
 
 SECOND = 1_000_000_000
@@ -113,7 +113,10 @@ def _rest_payload(record):
 class Worker:
     def __init__(self, store, *, clock=lifecycle.system_clock, sleep=time.sleep,
                  fetch=None, connection_factory=None, collect=lifecycle.collect,
-                 guard=lifecycle.absolute_deadline):
+                 guard=lifecycle.absolute_deadline, storage_limits_amendment=False):
+        if type(storage_limits_amendment) is not bool:
+            raise WorkerError("invalid_storage_limits_amendment")
+        self.storage_limits_amendment = storage_limits_amendment
         self.store, self.clock, self.sleep = store, ClockMonitor(clock), sleep
         self.fetch, self.connection_factory = fetch, connection_factory
         self.collect, self.guard = collect, guard
@@ -163,6 +166,13 @@ class Worker:
             return nullcontext()
         return self.guard(self._job_deadline_ns)
 
+    def _finalize_storage(self):
+        if self.storage_limits_amendment:
+            with self._storage_guard():
+                ack = self.store.begin_finalization()
+            if ack is not None:
+                self.clock.validate(ack["persisted_at"])
+
     def _wait(self, until):
         while True:
             now = self.clock()
@@ -182,20 +192,26 @@ class Worker:
             wall_deadline = now["wall_ns"] + 5 * SECOND  # Missed-job metadata only.
         self._job_deadline_ns = now["monotonic_ns"] + wall_deadline - now["wall_ns"]
         with self._storage_guard():
-            claim = self.store.claim_job(job.job_id)
+            claim = self.store.claim_job(job.job_id, storage_policy=
+                storage.STORAGE_POLICY if self.storage_limits_amendment else None)
         self.clock.validate(claim["persisted_at"])
         if self.clock()["wall_ns"] >= job.scheduled_ns + SECOND:
+            self._finalize_storage()
             self._append({"kind": "job_missed", "job_id": job.job_id, "scheduled_ns": job.scheduled_ns})
             return {"status": "missed", "job_id": job.job_id}
         try:
             self._report_ack = None
+            if self.storage_limits_amendment:
+                self.store.check_collection_budget()
             report = self._daily(job) if job.kind == "rest" else self._execution(job)
         except Exception as error:
             # Storage failure poisons the writer: this append then also fails,
             # leaving the original claim consumed. There is no repair path.
+            self._finalize_storage()
             self._append({"kind": "job_failed", "job_id": job.job_id, "error_type": type(error).__name__,
                           "reason": str(error)[:512]})
             return {"status": "failed", "job_id": job.job_id, "error": type(error).__name__}
+        self._finalize_storage()
         self._append({"kind": "job_finished", "job_id": job.job_id, "report_ack": self._report_ack})
         return report
 
@@ -302,9 +318,16 @@ class Worker:
         limits = lifecycle.Limits(observation_ns=135 * SECOND, cleanup_ns=5 * SECOND,
             max_payload_bytes=16 * 1024 * 1024, max_messages=20_000)
         persisted_sequences = set()
+        raw_acknowledgements = {}
+
+        def on_tick(clock):
+            if self.storage_limits_amendment:
+                self.store.check_collection_budget()
+            observer.tick(clock)
 
         def on_record(record):
             raw_ack = self._raw(record["raw"], "websocket")
+            raw_acknowledgements[record["sequence"]] = raw_ack
             metadata = {key: value for key, value in record.items() if key != "raw"}
             self._append({"kind": "websocket_receipt", "record": metadata, "raw_reference": raw_ack})
             persisted_sequences.add(record["sequence"])
@@ -314,15 +337,18 @@ class Worker:
         try:
             receipt = self.collect(self.connection_factory, limits=limits, clock=self.clock, guard=self.guard,
                 observation_cutoff_ns=self.clock.monotonic_for(cutoff), subscriptions=execution.SUBSCRIPTIONS,
-                on_tick=observer.tick, on_record=on_record)
+                on_tick=on_tick, on_record=on_record)
         finally:
             self._inside_collection = False
         self._job_deadline_ns = min(self._job_deadline_ns, receipt["emergency_deadline_ns"] + 2 * SECOND)
+        self._finalize_storage()
         # A hard interruption can retain an incomplete frame without invoking
         # the callback. Preserve those bytes too, without source interpretation.
         for record in receipt["records"]:
             if record["sequence"] not in persisted_sequences:
-                raw_ack = self._raw(record["raw"], "interrupted-websocket")
+                raw_ack = raw_acknowledgements.get(record["sequence"])
+                if raw_ack is None:
+                    raw_ack = self._raw(record["raw"], "interrupted-websocket")
                 self._append({"kind": "interrupted_websocket_receipt",
                     "record": {key: value for key, value in record.items() if key != "raw"}, "raw_reference": raw_ack})
         lifecycle_summary = {key: value for key, value in receipt.items() if key != "records"}
