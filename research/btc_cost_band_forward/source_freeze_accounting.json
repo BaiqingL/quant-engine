@@ -1,0 +1,45 @@
+{
+  "accounting_recovery_amendment_sha256": "83d752a1602293c426cac8d60c85abc23fe11b3074f885caca2e9c163a9c1ead",
+  "collector_source_amendment_path": "/home/seed/.local/share/defi-paper-studies/kraken-btcusd-sma200-20261111/source-amendment-accounting-20261111.json",
+  "collector_source_amendment_sha256": "79ca66258fc2b619de4e90742ec97cd46c04dd193c1085b57a24fe353f1fa597",
+  "frozen_at_ns": 1794362208981658826,
+  "independent_review_passed": true,
+  "independent_reviews": [
+    {
+      "path": "/home/seed/.codex/visualizations/2026/11/08/01a1bc70-6841-7ad3-8e86-a336e606f882/kraken_reference_recovery_execution_review_20261111.json",
+      "sha256": "9dab291b284b43919ce8dc783a8b59159eb79cc887a295a9eb651c3a63765741"
+    },
+    {
+      "path": "/home/seed/.codex/visualizations/2026/11/08/01a1bc70-6841-7ad3-8e86-a336e606f882/kraken_accounting_checkpoint_execution_review_20261111.json",
+      "sha256": "3c8ab36a9345c4516d2589582623f5906e4b6bad90d358607abced90d40c0051"
+    }
+  ],
+  "interpretation": "The fixed November12 start,89-day comparison and original terminal remain specified by the original registration. The versioned accounting recovery verifies original retained references and explicitly records failed coverage and critical completion bounds. This source freeze precedes the comparison start.",
+  "registration_sha256": "c31031a81e50b7488747297f67e0bf644f50dc6c04166fd5a109921ccda48118",
+  "root_tests": {
+    "btc_cost_band": 13,
+    "btc_trend": 65,
+    "forward_comparison": 19,
+    "kraken_paper": 197,
+    "passed": true
+  },
+  "schema": "btc-cost-band-forward-source-freeze-v1",
+  "source_sha256": {
+    "research/__init__.py": "1eeba0955c03c29c9fe321883e15a9bdc857c15a4a2e4d4512a27e620d9ad981",
+    "research/btc_cost_band_forward/__init__.py": "c429d1ebd4699de142c967986053458b250d5a53920b994ab73e470e12e5e3db",
+    "research/btc_cost_band_forward/forward.py": "9e65f238184c0b68283d6f4aabf6d69e0979eedcdf32a61e68186c47d0ceda93",
+    "research/btc_cost_band_forward/tests/test_forward.py": "db1a30c7de69c7f110f7d68606b23c9b8317493d2500543fb22e89be2c718549",
+    "research/btc_paper/__init__.py": "89b3871e6290b505afc331f95a3b13e751d37770c0d989705433bd13d9e28dee",
+    "research/btc_paper/journal.py": "07a5d137114593b33947f76f1b5d370d9a3871a61f06d4a15e7c6e0936813ded",
+    "research/kraken_paper/accounting_recovery_amendment.json": "83d752a1602293c426cac8d60c85abc23fe11b3074f885caca2e9c163a9c1ead",
+    "research/kraken_paper/execution.py": "fa899da93bd5d521c249283d987e0e83c61f7f9863519f360a5a7b78b122015c",
+    "research/kraken_paper/ledger.py": "76dad26ac2aaa31b7cd837226a4b7e4ec908c0fb223abe447b5ea177c9ece64c",
+    "research/kraken_paper/native_daily.py": "d456104919f58bc221cfa2b910cfd64f1d42ff26c3c938fc8804346a29c1c77f",
+    "research/kraken_paper/reference_recovery.py": "14866ab5d3ba636afa77e208ec5674d57ba90367afca99f527597e598d36d603",
+    "research/kraken_paper/storage.py": "4fe5e688a21ed458a16ec4db74262f1fd9c1857cdb7cf6af2805a4e70c742f64",
+    "research/kraken_paper/tests/test_reference_recovery.py": "af55bbf5049b96d4f62c4a084cbb6c394d703744d4e347daa9ab9b570815587f",
+    "research/kraken_source/validate.py": "e18c7d0d3f63bbef88ec7dcf2d04b00e5e7bfa89a3ac6fd1d29a48bf29f2e3c6"
+  },
+  "supersedes_source_freeze_sha256": "41acc6898155c47594890f9df6989bbbabe8a5136ff74a730ad4711c31f87443",
+  "synthetic_tests_passed": true
+}

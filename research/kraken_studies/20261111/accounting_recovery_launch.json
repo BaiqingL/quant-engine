@@ -1,0 +1,128 @@
+{
+  "checkpoint": {
+    "path": "/home/seed/.local/share/defi-paper-studies/kraken-btcusd-sma200-20261111/ops/report_checkpoint_accounting_20261111.py",
+    "sha256": "0f4210ea7323357928c22cfa71b2940ea1dda27ba1dc28d08f424fe66a31d562"
+  },
+  "created_at_ns": 1794362344515747219,
+  "forward_cli_report": {
+    "path": "/home/seed/.codex/visualizations/2026/11/08/01a1bc70-6841-7ad3-8e86-a336e606f882/btc_cost_band_forward_accounting_prestart_20261111.json",
+    "sha256": "1a87bac9d4e57dd79c228fc632d29091b3c3d9a7e75a2afdf23a7e11e2a6c487"
+  },
+  "forward_freeze": {
+    "path": "/home/seed/.local/share/defi-paper-studies/kraken-btcusd-sma200-20261111/forward-source-freeze-accounting-20261111.json",
+    "sha256": "5d9141aa5bd89bac9bd6ffb780d1eb82a27a2f0eafad1a0cce0909adc82f9414"
+  },
+  "forward_profitability": "unverified",
+  "independent_reviews": [
+    {
+      "path": "/home/seed/.codex/visualizations/2026/11/08/01a1bc70-6841-7ad3-8e86-a336e606f882/kraken_reference_recovery_execution_review_20261111.json",
+      "sha256": "9dab291b284b43919ce8dc783a8b59159eb79cc887a295a9eb651c3a63765741"
+    },
+    {
+      "path": "/home/seed/.codex/visualizations/2026/11/08/01a1bc70-6841-7ad3-8e86-a336e606f882/kraken_reference_recovery_independent_code_review_20261111.json",
+      "sha256": "880adb9c93a7b0ac21e7cbddbf1d30d643f5b688bbf14aa844eccfbef45d3322"
+    },
+    {
+      "path": "/home/seed/.codex/visualizations/2026/11/08/01a1bc70-6841-7ad3-8e86-a336e606f882/kraken_reference_recovery_ohlc_join_review_addendum_20261111.json",
+      "sha256": "2e39c9aeec60fe94b65b6557d9d544d1374a4a0aa14de1ae72a5165efb43d814"
+    },
+    {
+      "path": "/home/seed/.codex/visualizations/2026/11/08/01a1bc70-6841-7ad3-8e86-a336e606f882/kraken_accounting_checkpoint_execution_review_20261111.json",
+      "sha256": "3c8ab36a9345c4516d2589582623f5906e4b6bad90d358607abced90d40c0051"
+    },
+    {
+      "path": "/home/seed/.codex/visualizations/2026/11/08/01a1bc70-6841-7ad3-8e86-a336e606f882/defi-kraken-reference-recovery-implementation-20261111.json",
+      "sha256": "4bd0731b514aeac800392ae28c5431be25836419cbcd2449245827f701296e40"
+    }
+  ],
+  "installed_unit_sha256": {
+    "defi-kraken-sma200-20261111-daily.service": "09881e6dd1acf5babd874477b3472b1c537a3754dbac70f39da9195281d5cb65",
+    "defi-kraken-sma200-20261111-daily.timer": "82e5601fdc8f7963105889bef0a4291cff956eedc3ddd534b2cf448e4a58ee10",
+    "defi-kraken-sma200-20261111-day30.service": "58f56103576ceb6a415db70c5983fca936de0c3197369374a035c2c4885548e4",
+    "defi-kraken-sma200-20261111-final.service": "036f9b7df8297a8f7af605c9828a1a2b54f7f865cb4eddd9b57b2cd04258b61e",
+    "defi-kraken-sma200-20261111.service": "75b3d9bcbecf1962737aa84f100218eafcea2e5f03e7bc1d76179e6eaa9d8008"
+  },
+  "journal_sha256": "ac06bf41c7391da6aeb2c36a60b748ce3bc25d5892fc0aa04226d1a1835d96be",
+  "journal_unchanged": true,
+  "live_orders": false,
+  "original_cli_report": {
+    "path": "/home/seed/.codex/visualizations/2026/11/08/01a1bc70-6841-7ad3-8e86-a336e606f882/kraken-20261111-accounting-recovered-cli-report.json",
+    "sha256": "e911664bb7c9d55c5c68710c1523c94b88158dc624cabfd211c09681efad6301"
+  },
+  "original_registration": {
+    "path": "/home/seed/.local/share/defi-paper-studies/kraken-btcusd-sma200-20261111/registration.json",
+    "sha256": "680aca6167dc768580d8a389cf58b80c011bbca120f61adf2d0559cecd222ed0"
+  },
+  "preflight": {
+    "path": "/home/seed/.local/share/defi-paper-studies/kraken-btcusd-sma200-20261111/ops/accounting-deployment-preflight-20261111.json",
+    "sha256": "7a8f4f22ae4436a2958f28fa773cb421845bd1336d82b218bb0ef38a0dadff09"
+  },
+  "prior_cleanly_stopped_pid": 828794,
+  "root_financial_reconciliation": {
+    "actual_link_post_fsync_ns": null,
+    "completion_upper_bound_ns": 1794358800231330180,
+    "coverage_valid": false,
+    "independent_decimal_precision": 100,
+    "matched_fields": 12,
+    "reference_price_usd": "73444.1"
+  },
+  "schedule": {
+    "daily_count": 87,
+    "dedicated_day30_utc": "2026-12-11T02:00:00Z",
+    "final_day_morning_restart": false,
+    "final_report_utc": "2027-02-09T00:00:00Z",
+    "first_daily_report_utc": "2026-11-12T02:00:00Z",
+    "next_execution_utc": "2026-11-12T01:00:00Z",
+    "next_rest_utc": "2026-11-12T00:00:05Z"
+  },
+  "schema": "kraken-paper-accounting-recovery-launch-v1",
+  "source_admission": false,
+  "source_amendment": {
+    "path": "/home/seed/.local/share/defi-paper-studies/kraken-btcusd-sma200-20261111/source-amendment-accounting-20261111.json",
+    "sha256": "79ca66258fc2b619de4e90742ec97cd46c04dd193c1085b57a24fe353f1fa597"
+  },
+  "source_directory": "/home/seed/.local/share/defi-paper-studies/kraken-btcusd-sma200-20261111/source-accounting-20261111",
+  "source_files_verified": 39,
+  "tests": {
+    "btc_cost_band": 13,
+    "btc_trend": 65,
+    "checkpoint_mock_cases": 22,
+    "daily_report_dates": 87,
+    "forward": 19,
+    "kraken_paper": 197,
+    "passed": true,
+    "total": 294
+  },
+  "timers": {
+    "daily": {
+      "ActiveState": "active",
+      "InvocationID": "21e645847bee4be5b905648f4d8c581c",
+      "Result": "success",
+      "SubState": "waiting",
+      "enabled": "enabled"
+    },
+    "day30": {
+      "ActiveState": "active",
+      "InvocationID": "19f86e6ccb944b1dafd72a565425c4a6",
+      "Result": "success",
+      "SubState": "waiting",
+      "enabled": "enabled"
+    },
+    "final": {
+      "ActiveState": "active",
+      "InvocationID": "294c09b28339439aa71a843ff297d15b",
+      "Result": "success",
+      "SubState": "waiting",
+      "enabled": "enabled"
+    }
+  },
+  "worker": {
+    "ActiveState": "active",
+    "ExecMainStartTimestamp": "Tue 2026-11-10 17:58:07 PST",
+    "InvocationID": "785a6af4e9ec424382dda680f434205d",
+    "MainPID": "947483",
+    "NRestarts": "0",
+    "Result": "success",
+    "SubState": "running"
+  }
+}

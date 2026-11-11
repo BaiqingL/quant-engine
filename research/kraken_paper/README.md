@@ -37,7 +37,9 @@ is tested with synthetic messages, clocks and real temporary evidence files.
 - Raw inputs are fsynced before interpretation. Decisions, arms and references
   have durable acknowledgement links that must finish before their respective
   deadlines. Final report acknowledgements are linked by a job completion
-  record; historical reports require this proof of completion.
+  record. The accounting recovery amendment also admits an earlier original
+  reference whose timely durability is independently proved from retained
+  evidence when final reporting was interrupted.
 - Every scheduled job is claimed once. Late, failed and interrupted jobs stay
   consumed. A clock discontinuity poisons the process monitor. Restart loses
   that day's clock qualification; it cannot create an extra Time request or
@@ -110,6 +112,14 @@ records the integration tests, independent reviews and preserved failures. The
 [original draft](paper_study_draft.json) remains unchanged as development history;
 worker protocol clarifications govern the new adapter, including separate book
 coverage and price validity, archive deadlines and report completion evidence.
+
+The versioned [accounting recovery amendment](accounting_recovery_amendment.json)
+preserves completed-report priority and adds a narrowly validated fallback for
+the original selected reference. Recovery replays the raw prefix and checks the
+daily attempt, source clocks, arm and reference links. Its audit distinguishes
+an exact retained acknowledgement from a conservative storage-owned completion
+bound. Proof rows use the journal's append-clock as-of filter and are checked
+offline. Every recovered reference retains failed source coverage.
 
 Primary source semantics: [REST OHLC](https://docs.kraken.com/api-reference/market-data/get-ohlc-data),
 [WebSocket trades](https://docs.kraken.com/exchange/api-reference/spot-websocket-v2/trade),

@@ -11,7 +11,7 @@ import os
 from pathlib import Path
 import time
 
-from research.kraken_paper import ledger, native_daily, storage
+from research.kraken_paper import ledger, native_daily, storage, reference_recovery
 from research.kraken_source.validate import parse, read_file
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -61,7 +61,9 @@ def source_hashes():
     paths.update(ROOT / name for name in (
         "research/__init__.py", "research/btc_paper/__init__.py", "research/btc_paper/journal.py",
         "research/kraken_paper/ledger.py", "research/kraken_paper/storage.py",
-        "research/kraken_paper/native_daily.py", "research/kraken_source/validate.py"))
+        "research/kraken_paper/native_daily.py", "research/kraken_paper/execution.py",
+        "research/kraken_paper/reference_recovery.py", "research/kraken_paper/accounting_recovery_amendment.json",
+        "research/kraken_paper/tests/test_reference_recovery.py", "research/kraken_source/validate.py"))
     for folder in ("kraken_paper", "kraken_source"):
         optional = ROOT / "research" / folder / "__init__.py"
         if optional.exists():
@@ -199,6 +201,7 @@ def extract(store, *, as_of_ns):
     decider = native_daily.NativeDailyDecider(source_mode=header["source_mode"])
     facts, aggregates, rows = [], {}, {}
     replayed, finished, prior_wall = None, False, -1
+    completed_windows = set()
     head = as_of_head = header["sha256"]
     for row in store.iter_events():
         head = row["sha256"]
@@ -228,9 +231,14 @@ def extract(store, *, as_of_ns):
                 if aggregate is not None:
                     aggregates[day] = aggregate
             elif kind == "execution_report":
+                completed_windows.add(report_row["payload"]["report"]["window_start_ns"])
                 facts.extend(_reference(report_row, rows))
             else:
                 raise ForwardError("unexpected_completed_report")
+    recovered, audit = reference_recovery.recover_references(store, as_of_ns=as_of_ns,
+                                                           completed_windows=completed_windows)
+    facts.extend(recovered)
+    facts.sort(key=lambda fact: fact["recorded_at_ns"])
     selected = []
     for fact in facts:
         key = {"decision": "day_start_ns", "reference": "window_start_ns", "daily_mark": "period_end_ns"}[fact["kind"]]
@@ -238,7 +246,8 @@ def extract(store, *, as_of_ns):
         if START <= value < END and (fact["kind"] != "daily_mark" or START < value):
             selected.append(fact)
     return selected, {day: value for day, value in aggregates.items() if START <= day < END}, {
-        "header": header, "snapshot_chain_sha256": head, "as_of_chain_sha256": as_of_head}
+        "header": header, "snapshot_chain_sha256": head, "as_of_chain_sha256": as_of_head,
+        "recovered_references": [entry for entry in audit if START <= entry["window_start_ns"] < END]}
 
 
 def band_target(aggregate, held):
@@ -260,6 +269,8 @@ def build_report(store, *, as_of_ns, clock=time.time_ns):
         "initial_cash_each_model": "10000", "cash_currency": "USD", "model_count": 8,
         "dependent_models_share_source_evidence": True, "costs": definition["costs"],
         "snapshot": snapshot, "source_mode": store.header["source_mode"],
+        "recovered_references": snapshot["recovered_references"],
+        "accounting_recovery_amendment_sha256": reference_recovery.amendment_sha256(),
         "source_admission": False, "contemporaneous_validation": False, "live_orders": False,
         "interpretation": definition["clocks"],
         "accounting_reuse": {"base_protocol_sha256": ledger.PROTOCOL_SHA256,

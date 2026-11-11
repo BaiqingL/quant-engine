@@ -14,7 +14,7 @@ import json
 from pathlib import Path
 import time
 
-from research.kraken_paper import execution, http, ledger, lifecycle, native_daily, storage
+from research.kraken_paper import execution, http, ledger, lifecycle, native_daily, storage, reference_recovery
 from research.kraken_source.validate import parse, metadata_pair, server_clock_evidence
 
 SECOND = 1_000_000_000
@@ -382,10 +382,10 @@ def _completed_reports(store, *, as_of_ns):
         yield report_row
 
 
-def normalized_facts(store, *, as_of_ns):
-    """Trust only complete durable worker reports; never select a new raw row."""
+def _facts_and_recovery(store, *, as_of_ns):
     facts = []
-    for row in _completed_reports(store, as_of_ns=as_of_ns):
+    reports = list(_completed_reports(store, as_of_ns=as_of_ns))
+    for row in reports:
         payload, identity = row["payload"], row["sha256"]
         if payload.get("kind") == "daily_report":
             recorded = payload["decision_ack"]["linked_ack"]["persisted_at"]["wall_ns"]
@@ -404,12 +404,24 @@ def normalized_facts(store, *, as_of_ns):
                 "window_start_ns": report["window_start_ns"], "observed_at_ns": candidate["observed_at_ns"],
                 "price": candidate["price"] if candidate["valid"] else None,
                 "valid": candidate["valid"], "coverage_valid": report["coverage_valid"]})
-    return facts
+    completed_windows = {row["payload"]["report"]["window_start_ns"] for row in reports
+                         if row["payload"].get("kind") == "execution_report"}
+    recovered, audit = reference_recovery.recover_references(store, as_of_ns=as_of_ns,
+                                                           completed_windows=completed_windows)
+    return sorted(facts + recovered, key=lambda fact: fact["recorded_at_ns"]), audit
+
+
+def normalized_facts(store, *, as_of_ns):
+    """Prefer completed reports, with separately audited original-reference recovery."""
+    return _facts_and_recovery(store, as_of_ns=as_of_ns)[0]
 
 
 def build_report(store, *, as_of_ns):
-    report = ledger.build_report(normalized_facts(store, as_of_ns=as_of_ns),
+    facts, recovered = _facts_and_recovery(store, as_of_ns=as_of_ns)
+    report = ledger.build_report(facts,
         study_start_ns=store.header["study_start_ms"] * 1_000_000, as_of_ns=as_of_ns)
     report.update(source_mode=store.header["source_mode"], source_admission=False,
-                  contemporaneous_validation=False, worker_protocol_sha256=protocol_sha256())
+                  contemporaneous_validation=False, worker_protocol_sha256=protocol_sha256(),
+                  accounting_recovery_amendment_sha256=reference_recovery.amendment_sha256(),
+                  recovered_references=recovered)
     return report

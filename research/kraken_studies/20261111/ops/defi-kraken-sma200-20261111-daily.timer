@@ -1,0 +1,16 @@
+[Unit]
+Description=Daily paper reporting after completed execution windows
+
+[Timer]
+OnCalendar=2026-11-12..30 02:00:00 UTC
+OnCalendar=2026-12-01..10 02:00:00 UTC
+OnCalendar=2026-12-12..31 02:00:00 UTC
+OnCalendar=2027-01-* 02:00:00 UTC
+OnCalendar=2027-02-01..07 02:00:00 UTC
+AccuracySec=1s
+RandomizedDelaySec=0
+Persistent=false
+Unit=defi-kraken-sma200-20261111-daily.service
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,14 @@
+{
+  "schema": "kraken-paper-accounting-recovery-amendment-v1",
+  "created_at_utc": "2026-11-11T01:43:34Z",
+  "original_worker_protocol_sha256": "c8b2482779cee1442c81b93c59da6e3077b39a747cfaae9c9e8372798bd9fd25",
+  "original_execution_contract_sha256": "5564f0d31c55b836dcdb52ae798a56f1507d31c1a10460ab32b0d2cc2128ce86",
+  "original_ledger_protocol_sha256": "f19a452c5c88b4a632cc201d23b97675845e4aca1ea44af63530c76719ba3b5d",
+  "original_forward_registration_sha256": "c31031a81e50b7488747297f67e0bf644f50dc6c04166fd5a109921ccda48118",
+  "reason": "Correct the worker-specific full-report completion gate where an earlier original price selection and its timely durability can be independently proved. The original execution and ledger contracts preserve known references through later coverage faults.",
+  "priority": "Completed execution reports retain priority, including invalid reports. Fallback requires the exact original first selection, durable daily attempt with qualified Time and metadata, complete raw prefix, matching emitted events, arm and both reference links.",
+  "time": "Prefer a verified exact link acknowledgement retained in execution_finish or execution_report. Otherwise use the nearest later same-job ordinary websocket blob with a matching retained receipt. Its storage-owned post-fsync stored_at clock bounds prior synchronous callback completion. Completion upper bound must precede the original deadline. Clock qualification is checked through the selected critical link and at its exact completion receipt or bound. Later faults preserve a proved selection.",
+  "proof_as_of": "Retained proof journal rows are filtered by their append clocks at as_of and validated offline at report generation. proof_append_cutoff_ns is the latest append clock among the receipt-proof rows. It makes no claim about their exact post-fsync availability. Original selected-link timeliness uses its separately verified actual acknowledgement or storage-owned completion bound.",
+  "recorded_at_ns": "For a recovered fact, this field is the verified exact receipt time or a conservative completion upper bound. recovered_references identifies which, retains actual_link_post_fsync_ns=null for a bound, and records lower bound and proof record sequences. No exact historical receipt is fabricated.",
+  "scope": "Offline accounting only. Original failed snapshots, reports, claims and source coverage are preserved. Recovered references have coverage_valid=false. Source admission remains false. Signals, dates, original reference price, costs and model definitions are unchanged. No source I/O, journal mutation, retry, reselection or replacement price is performed."
+}

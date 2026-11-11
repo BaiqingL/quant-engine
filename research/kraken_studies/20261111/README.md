@@ -16,14 +16,28 @@ The copied runtime still depends on system Python and libraries. Boot/checkpoint
 The November 11 daily decision completed successfully. The first execution
 connection retained a validated and acknowledged reference at 01:00:00 UTC.
 At 01:00:47 UTC the original 8 MiB metadata allowance was exhausted before
-the final execution report. The original invested-policy models consequently
-have unresolved execution state. The failed job and its raw evidence are
+the final execution report. The original report recorded unresolved execution
+state for the invested-policy models. The failed job and its raw evidence are
 preserved in [the failure receipt](first_window_failure.json).
 
 The source amendment binds reviewed replacement code to the original dated
 registration. Future claims declare larger metadata capacity and reserve
 space for final reports and terminal status. The worker continues with the
 next scheduled job after verifying the existing journal.
+
+The accounting recovery amendment adds a read-only proof of the originally
+selected reference when final reporting was interrupted. Recovery requires
+the native daily attempt, qualified clock and instrument metadata, raw
+execution prefix, matching observer events, and timely durable reference
+links. Completed execution reports retain priority. A retained exact receipt
+or an explicitly identified conservative completion bound establishes the
+link timing. Recovered references retain failed source coverage.
+
+Daily offline reports run at 02:00 UTC from November 12 through February 7.
+The December 11 fixed checkpoint owns that date. Each planned reporting stop
+resumes the same healthy worker after reporting, including report errors.
+February 8 has no morning restart because the final 23:00 observation needs
+that day's midnight clock qualification. Reports add no market requests.
 
 The [cost-band forward comparison](../../btc_cost_band_forward/README.md)
 starts November 12 UTC with eight separate $10,000 paper models. It compares

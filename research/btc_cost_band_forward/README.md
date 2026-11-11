@@ -53,6 +53,16 @@ A source freeze may additionally bind `collector_source_amendment_path` and
 carries the verified amendment hash. Earlier snapshots can use a freeze without
 these fields. An amendment preserves the recorded failures of earlier jobs.
 
+The separately versioned `accounting_recovery_amendment.json` permits an original
+selected reference to support accounting when its timely durability is proved
+and final reporting failed. Completed reports retain priority. Each recovered
+reference carries failed source coverage and an audit identifying either its
+retained exact acknowledgement or conservative storage-owned completion bound.
+Proof rows use the existing append-clock as-of filter and are validated offline.
+The original November 12 start, 89-day horizon, February 8 terminal, signal and
+cost definition remain fixed. Using this accounting amendment requires a new
+source-freeze version that pins the helper, amendment and updated adapter.
+
 ## Synthetic verification
 
 ```sh
