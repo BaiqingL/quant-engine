@@ -1,0 +1,88 @@
+{
+  "arithmetic": "Decimal precision80. Recompute cash, units, gross notional, commissions and adverse costs from selected reference prices. Unlevered, zero-interest, fractional-unit models with full cash-funded entries, retained units and a whole-fill preorder fee.",
+  "collector_registration_sha256": "680aca6167dc768580d8a389cf58b80c011bbca120f61adf2d0559cecd222ed0",
+  "comparison": "Compare the original static80bps cases with supplemental current-volume fees for every policy under the same convention. Report commission differences separately from the funded cash ledger.",
+  "coverage": "Carry original source admission, contemporaneous validation, coverage and recovery evidence unchanged. Missing data does not create a zero-cost fill, zero outcome or restored source coverage.",
+  "created_at_ns": 1794413562938898181,
+  "created_at_utc": "2026-11-11T16:12:42.938878+00:00",
+  "duration_days": 89,
+  "evidence_motivation": {
+    "comparable_native_history_sha256": "5c80a496c616c037588a063c7f8ca2c49d5a1386913547dd796de7de8f63db12",
+    "finding": "Comparable rolling-volume fees reverse the band/original historical terminal ranking. This motivates prospective cost-model comparison while preserving both signals."
+  },
+  "fee_schedule": {
+    "official_sources": [
+      "https://www.kraken.com/pro/fees",
+      "https://support.kraken.com/articles/202966886-how-are-trading-volume-discounts-calculated-"
+    ],
+    "taker_bps": [
+      80,
+      60,
+      38,
+      35,
+      30,
+      25,
+      22,
+      20,
+      18,
+      15,
+      12,
+      10,
+      9,
+      8,
+      7,
+      6,
+      5
+    ],
+    "thresholds_usd": [
+      0,
+      2500,
+      10000,
+      25000,
+      50000,
+      100000,
+      250000,
+      500000,
+      1000000,
+      2500000,
+      5000000,
+      10000000,
+      50000000,
+      100000000,
+      250000000,
+      400000000,
+      500000000
+    ],
+    "verified_at_date": "2026-11-11"
+  },
+  "forward_registration_sha256": "c31031a81e50b7488747297f67e0bf644f50dc6c04166fd5a109921ccda48118",
+  "initial_btc": "0",
+  "initial_cash_usd": "10000",
+  "initial_prior_volume_usd": "0",
+  "input": "Completed forward report plus exact expected SHA256. Validate original registration, dates, horizon, base costs, model inventory and selected fill chronology. Retain older valid source provenance without requiring current collector source files.",
+  "limits": [
+    "Current published schedule is a frozen fee counterfactual. Actual account commissions, Assets-on-Platform benefits, pair discounts and exchange volume timing remain unverified.",
+    "Selected reference fills remain the original paper proxy.",
+    "Policies and execution-cost scenarios share price evidence.",
+    "Strict30-day expiry is the fixed modeling convention. Published venue guidance allows a few hours for old volume to leave the rolling total, so this replay may remove fee credit earlier."
+  ],
+  "live_orders": false,
+  "marks": "Event accounting of cash, units, fees and completed cycles. Valuation requires independently observed prices, which this supplement does not derive from source equity.",
+  "new_market_requests": false,
+  "policies": [
+    "sma200_symmetric_80bps",
+    "sma200",
+    "buy_hold",
+    "cash"
+  ],
+  "scenarios": {
+    "base_adverse_bps": "5",
+    "stress_adverse_bps": "25"
+  },
+  "schema": "kraken-forward-current-fee-registration-v1",
+  "state": "Preserve pending, valid open inventory, known flat and permanently unresolved source states. Known preterminal flat cash supports fee-net cash PnL. Open inventory has no account net PnL without a mark. Report completed cycle PnL and current open entry fees separately. Terminal PnL requires the source terminal balance to be known.",
+  "study_end_exclusive_ns": 1802131200000000000,
+  "study_start_ns": 1794441600000000000,
+  "terminal_window_start_ns": 1802127600000000000,
+  "volume_rule": "Each policy and cost case owns its hypothetical USD gross execution notionals. Use source fill observed_at_ns. Before each order, expire timestamps <= observed_at_ns\u221230days, sum strictly earlier surviving fills, select one whole-order fee, and add its newly funded gross notional afterward. No credit from Nov11 or other model/account activity."
+}

@@ -1,0 +1,19 @@
+{
+  "frozen_at_ns": 1794414288213107405,
+  "frozen_at_utc": "2026-11-11T16:24:48.213109+00:00",
+  "independent_normal_entry_addendum_sha256": "e49b470d3f6c39a1370224c35b6ddb9748aad2566db69ca45a0fff040281b866",
+  "independent_review_passed": true,
+  "independent_review_sha256": "194a3e6d73e708a32d1cac04a275ef74bf98253c6cf406d7594b0ec1e302d9a5",
+  "primary_schedule_review_sha256": "044597008ce5a588b0be039d3091cb09d569aba09afc6afebf16013df4f0b04e",
+  "registration_sha256": "769611a48017f32732c6945620da67e10e76c33730163d6d1b75c9af6abb1b79",
+  "repository_test_count": 235,
+  "schema": "kraken-fee-replay-source-freeze-v1",
+  "source_sha256": {
+    "research/__init__.py": "1eeba0955c03c29c9fe321883e15a9bdc857c15a4a2e4d4512a27e620d9ad981",
+    "research/kraken_fee_replay/__init__.py": "7a8127c58e37efbc283983c4c24fa687a56371e3a97864d5ce24c9b5a37858ad",
+    "research/kraken_fee_replay/replay.py": "5b33d83214aa51c357ccc7ab54dcdcb96b653f67647d72f3637514e8712e76fa",
+    "research/kraken_fee_replay/tests/test_replay.py": "cfb3cc0a401dd48e8b9e9b7e39b314ae0333130d1a23e5265118e586ee7fd5cb",
+    "research/kraken_source/validate.py": "e18c7d0d3f63bbef88ec7dcf2d04b00e5e7bfa89a3ac6fd1d29a48bf29f2e3c6"
+  },
+  "synthetic_tests_passed": true
+}
