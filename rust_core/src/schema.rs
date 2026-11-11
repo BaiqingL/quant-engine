@@ -719,6 +719,12 @@ pub struct PortfolioSummary {
     pub mode: String,
     pub total_equity_usd: f64,
     pub net_pnl_usd: f64,
+    /// HFT ledger cash, marked inventory and transferred profit reserve.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trading_equity_usd: Option<f64>,
+    /// HFT realized PnL after fees plus marked open PnL.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trading_net_pnl_usd: Option<f64>,
     pub total_fees_paid_usd: f64,
     pub gross_pnl_before_fees_usd: f64,
     pub initial_capital_usd: f64,

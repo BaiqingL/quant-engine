@@ -2,8 +2,6 @@ import { escapeHtml } from './html.js';
 import type { ChartGeometry, ChartPoint, ChartRange, EquityPoint } from './types.js';
 
 let initialCapital = 10000;
-let latestUnrealizedPnl = 0;
-let latestRealizedPnl = 0;
 let currentChartRange: ChartRange = 'ALL';
 let rawEquityHistory: EquityPoint[] = [];
 let activeChartGeom: ChartGeometry | null = null;
@@ -17,12 +15,8 @@ export function setChartContext(ctx: {
   if (ctx.initialCapital != null && Number.isFinite(ctx.initialCapital)) {
     initialCapital = ctx.initialCapital;
   }
-  if (ctx.unrealizedPnl != null && Number.isFinite(ctx.unrealizedPnl)) {
-    latestUnrealizedPnl = ctx.unrealizedPnl;
-  }
-  if (ctx.realizedPnl != null && Number.isFinite(ctx.realizedPnl)) {
-    latestRealizedPnl = ctx.realizedPnl;
-  }
+  // Legacy callers may supply current PnL. Historical tooltips use only
+  // components stored on the selected point.
 }
 
 export function setRawEquityHistory(hist: EquityPoint[]): void {
@@ -251,15 +245,8 @@ export function handleChartPointer(clientX: number): void {
   const eqVal = Number(item.total_equity_usd ?? pEq.v);
   const benchmarkVal = Number(item.btc_benchmark_usd ?? pBenchmark.v);
   const netPnl = item.net_pnl_usd != null ? Number(item.net_pnl_usd) : eqVal - initialCapital;
-  const upnlVal = Number(
-    item.unrealized_pnl_usd ?? (bestIdx === ptsEq.length - 1 ? latestUnrealizedPnl : 0)
-  );
-  const rpnlVal = Number(
-    item.realized_pnl_usd ??
-      (bestIdx === ptsEq.length - 1 && latestRealizedPnl !== 0
-        ? latestRealizedPnl
-        : netPnl - upnlVal)
-  );
+  const upnlVal = item.unrealized_pnl_usd;
+  const rpnlVal = item.realized_pnl_usd;
   const netAlpha = eqVal - benchmarkVal;
 
   cross.setAttribute('x1', pEq.x.toFixed(1));
@@ -285,24 +272,21 @@ export function handleChartPointer(clientX: number): void {
   dotBenchmark.setAttribute('cy', pBenchmark.y.toFixed(1));
   dotBenchmark.setAttribute('visibility', 'visible');
 
-  const hasSplitPnl =
-    bestIdx === ptsEq.length - 1 || item.unrealized_pnl_usd != null || item.realized_pnl_usd != null;
-  const splitRowsHtml = hasSplitPnl
-    ? `
+  const openPnlRow = typeof upnlVal === 'number' && Number.isFinite(upnlVal) ? `
     <div class="tt-row">
-      <span class="tt-label">Unrealized PnL (Open)</span>
+      <span class="tt-label">Recorded Open PnL</span>
       <span class="mono ${upnlVal >= 0 ? 'pos' : 'neg'}">${fmtUsd(upnlVal, true)}</span>
-    </div>
+    </div>` : '';
+  const realizedPnlRow = typeof rpnlVal === 'number' && Number.isFinite(rpnlVal) ? `
     <div class="tt-row">
-      <span class="tt-label">Realized PnL (Closed)</span>
+      <span class="tt-label">Recorded Realized PnL</span>
       <span class="mono ${rpnlVal >= 0 ? 'pos' : 'neg'}">${fmtUsd(rpnlVal, true)}</span>
-    </div>`
-    : '';
+    </div>` : '';
 
   tt.innerHTML = `
     <div class="tt-time mono">${escapeHtml(fmtTimeFull(item.timestamp))}</div>
     <div class="tt-row">
-      <span class="tt-label"><span class="legend-dot" style="background:var(--green);"></span>Portfolio Equity</span>
+      <span class="tt-label"><span class="legend-dot" style="background:var(--green);"></span>Recorded Portfolio Equity</span>
       <span class="mono"><b>${fmtUsd(eqVal)}</b></span>
     </div>
     <div class="tt-row">
@@ -311,11 +295,11 @@ export function handleChartPointer(clientX: number): void {
     </div>
     <div class="tt-divider"></div>
     <div class="tt-row">
-      <span class="tt-label">Net Alpha</span>
+      <span class="tt-label">Recorded Difference vs. Benchmark</span>
       <span class="mono ${netAlpha >= 0 ? 'pos' : 'neg'}"><b>${fmtUsd(netAlpha, true)}</b></span>
-    </div>${splitRowsHtml}
+    </div>${openPnlRow}${realizedPnlRow}
     <div class="tt-row">
-      <span class="tt-label">Total Net PnL</span>
+      <span class="tt-label">Recorded Total Net PnL</span>
       <span class="mono ${netPnl >= 0 ? 'pos' : 'neg'}"><b>${fmtUsd(netPnl, true)}</b></span>
     </div>
   `;

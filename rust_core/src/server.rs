@@ -298,7 +298,7 @@ fn generate_prometheus_metrics(summary: &PortfolioSummary) -> String {
 
     add_metric(
         "q5_portfolio_total_equity_usd",
-        "Total Portfolio Equity in USD",
+        "Reported Portfolio Equity in USD Including Modeled Sweep and Legacy Balances",
         "gauge",
         vec![format!(
             "q5_portfolio_total_equity_usd {:.2}",
@@ -307,7 +307,7 @@ fn generate_prometheus_metrics(summary: &PortfolioSummary) -> String {
     );
     add_metric(
         "q5_portfolio_net_pnl_usd",
-        "Total Portfolio Net PnL in USD",
+        "Reported Portfolio Net PnL in USD Including Modeled Sweep and Legacy Balances",
         "gauge",
         vec![format!(
             "q5_portfolio_net_pnl_usd {:.2}",
@@ -316,13 +316,29 @@ fn generate_prometheus_metrics(summary: &PortfolioSummary) -> String {
     );
     add_metric(
         "q5_portfolio_gross_pnl_usd",
-        "Total Portfolio Gross PnL before Fees in USD",
+        "Reported Portfolio Gross PnL Including Modeled Sweep and Retained Fees in USD",
         "gauge",
         vec![format!(
             "q5_portfolio_gross_pnl_usd {:.2}",
             summary.gross_pnl_before_fees_usd
         )],
     );
+    for (name, help, value) in [
+        (
+            "q5_trading_equity_usd",
+            "HFT Ledger Equity Including Transferred Profit Reserve in USD",
+            summary.trading_equity_usd,
+        ),
+        (
+            "q5_trading_net_pnl_usd",
+            "HFT Realized PnL After Fees Plus Marked Open PnL in USD",
+            summary.trading_net_pnl_usd,
+        ),
+    ] {
+        if let Some(value) = value.filter(|v| v.is_finite()) {
+            add_metric(name, help, "gauge", vec![format!("{name} {value:.2}")]);
+        }
+    }
     add_metric(
         "q5_portfolio_total_fees_paid_usd",
         "Fees Paid in Retained Events in USD",
@@ -358,7 +374,7 @@ fn generate_prometheus_metrics(summary: &PortfolioSummary) -> String {
     );
     add_metric(
         "q5_annual_sweep_yield_usd",
-        "Annualized Run-Rate Yield from Cash Sweep in USD/yr",
+        "Modeled Annualized Run-Rate Yield from Cash Sweep in USD/yr",
         "gauge",
         vec![format!(
             "q5_annual_sweep_yield_usd {:.2}",
@@ -681,7 +697,7 @@ fn generate_prometheus_metrics(summary: &PortfolioSummary) -> String {
     );
     add_metric(
         "q5_scorecard_fee_drag_pct",
-        "Fee drag in percent; NaN when gross PnL is nonpositive",
+        "Retained Fees Relative to Reported Gross PnL Including Modeled Sweep, NaN When Nonpositive",
         "gauge",
         vec![format!(
             "q5_scorecard_fee_drag_pct {}",
@@ -692,7 +708,7 @@ fn generate_prometheus_metrics(summary: &PortfolioSummary) -> String {
     );
     add_metric(
         "q5_scorecard_max_drawdown_usd",
-        "Maximum drawdown in USD",
+        "Maximum Recorded Portfolio Drawdown in USD with Legacy Basis Unreconstructed and Current Modeled Sweep",
         "gauge",
         vec![format!(
             "q5_scorecard_max_drawdown_usd {}",
@@ -701,7 +717,7 @@ fn generate_prometheus_metrics(summary: &PortfolioSummary) -> String {
     );
     add_metric(
         "q5_scorecard_max_drawdown_pct",
-        "Maximum drawdown in percent",
+        "Maximum Recorded Portfolio Drawdown in Percent with Legacy Basis Unreconstructed and Current Modeled Sweep",
         "gauge",
         vec![format!(
             "q5_scorecard_max_drawdown_pct {}",
@@ -1574,6 +1590,8 @@ mod tests {
         summary.cross_chain_sensor.sol_mid_px_usd = Some(89.5);
         summary.cross_chain_sensor.veto_active = Some(true);
         summary.ws_stream_telemetry.network_rtt_ms = Some(35.15);
+        summary.trading_net_pnl_usd = Some(-12.5);
+        summary.trading_equity_usd = Some(9987.5);
         let metrics = generate_prometheus_metrics(&summary);
         for sample in [
             "q5_hft_position_upnl_usd{symbol=\"SOL\"} -12.5",
@@ -1582,6 +1600,10 @@ mod tests {
             "q5_sol_sensor_mid_usd 89.5",
             "q5_sol_sensor_veto_active 1",
             "q5_network_rtt_ms 35.15",
+            "q5_trading_net_pnl_usd -12.50",
+            "q5_trading_equity_usd 9987.50",
+            "q5_portfolio_total_equity_usd 10000.00",
+            "q5_portfolio_net_pnl_usd 0.00",
         ] {
             assert!(metrics.lines().any(|line| line == sample), "{sample}");
         }
@@ -1625,6 +1647,13 @@ mod tests {
         assert!(metrics.contains("q5_rust_tick_processing_ns"));
         assert!(metrics.contains("q5_io_uring_flush_ns"));
         assert!(metrics.contains("q5_portfolio_total_equity_usd"));
+        assert!(metrics.contains("Legacy Basis Unreconstructed"));
+        summary.trading_equity_usd = None;
+        summary.trading_net_pnl_usd = None;
+        let old_metrics = generate_prometheus_metrics(&summary);
+        assert!(!old_metrics.contains("q5_trading_equity_usd"));
+        assert!(!old_metrics.contains("q5_trading_net_pnl_usd"));
+        assert!(old_metrics.contains("q5_portfolio_total_equity_usd 10000.00"));
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 

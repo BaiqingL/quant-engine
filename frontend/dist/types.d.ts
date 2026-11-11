@@ -200,6 +200,8 @@ export interface PortfolioSummary {
     mode: string;
     total_equity_usd: number;
     net_pnl_usd: number;
+    trading_equity_usd?: number | null;
+    trading_net_pnl_usd?: number | null;
     total_fees_paid_usd: number;
     gross_pnl_before_fees_usd: number;
     initial_capital_usd: number;

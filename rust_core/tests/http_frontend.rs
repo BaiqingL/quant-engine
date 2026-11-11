@@ -103,6 +103,8 @@ fn actual_frontend_login_status_metrics_and_websocket() {
     let value: serde_json::Value =
         serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap();
     assert_eq!(value["mode"], "PAPER");
+    assert_eq!(value["trading_equity_usd"], 10000.0);
+    assert_eq!(value["trading_net_pnl_usd"], 0.0);
     // An independent RFC 6455 client validates the server handshake and push framing.
     use tungstenite::client::IntoClientRequest;
     let (client, thread) = connection(server.clone());
@@ -113,6 +115,8 @@ fn actual_frontend_login_status_metrics_and_websocket() {
     let push: serde_json::Value =
         serde_json::from_str(ws.read().unwrap().to_text().unwrap()).unwrap();
     assert_eq!(push["total_equity_usd"], value["total_equity_usd"]);
+    assert_eq!(push["trading_equity_usd"], value["trading_equity_usd"]);
+    assert_eq!(push["trading_net_pnl_usd"], value["trading_net_pnl_usd"]);
     ws.send(tungstenite::Message::Ping(b"audit".to_vec()))
         .unwrap();
     loop {

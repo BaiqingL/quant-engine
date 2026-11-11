@@ -38,6 +38,14 @@ function setText(id: string, text: string): void {
   if (el) el.textContent = text;
 }
 
+function finiteNumber(value: unknown): number | null {
+  return typeof value === 'number' && Number.isFinite(value) ? value : null;
+}
+
+function knownUsd(value: number | null, signed = false): string {
+  return value === null ? '—' : fmtUsd(value, signed);
+}
+
 function isHftEntry(action?: string | null): boolean {
   const a = String(action || '').toUpperCase();
   return a.includes('BUY') || a.endsWith('_LONG') || a.endsWith('_SHORT') || a.endsWith('_ENTRY');
@@ -718,19 +726,27 @@ export function applySnapshot(d: PortfolioSummary): void {
     throw new Error('Snapshot unavailable');
   }
   const initialCapital = Number(d.initial_capital_usd ?? 10000);
-  const eq = Number(d.total_equity_usd ?? initialCapital);
-  const pnl = Number(d.net_pnl_usd || 0);
-  const alpha = eq - initialCapital;
-  const benchmarkEq = initialCapital;
-  const combUpnl = Number(d.unrealized_hft_pnl_usd ?? 0);
   const b: Partial<Balances> = d.balances || {};
-  const combRpnl = Number(b.realized_pnl_usd ?? (pnl - combUpnl));
+  const hft = d.strategy_pods?.find(pod => pod.pod_id === 'HFT_ENGINE');
+  const combUpnl = finiteNumber(d.unrealized_hft_pnl_usd) ?? finiteNumber(hft?.unrealized_pnl_usd);
+  const combRpnl = finiteNumber(b.realized_pnl_usd) ?? finiteNumber(hft?.realized_pnl_usd);
+  const cashUsd = finiteNumber(b.hft_cash_usd);
+  const invested = finiteNumber(b.hft_invested_usd);
+  const reserve = finiteNumber(b.profit_reserve_usd);
+  let tradingPnl = finiteNumber(d.trading_net_pnl_usd) ?? finiteNumber(hft?.net_pnl_usd);
+  if (tradingPnl === null && combRpnl !== null && combUpnl !== null) {
+    tradingPnl = finiteNumber(combRpnl + combUpnl);
+  }
+  let tradingEquity = finiteNumber(d.trading_equity_usd);
+  const podEquity = finiteNumber(hft?.current_equity_usd);
+  if (tradingEquity === null && podEquity !== null && reserve !== null) {
+    tradingEquity = finiteNumber(podEquity + reserve);
+  }
+  if (tradingEquity === null && cashUsd !== null && invested !== null && combUpnl !== null && reserve !== null) {
+    tradingEquity = finiteNumber(cashUsd + invested + combUpnl + reserve);
+  }
 
-  setChartContext({
-    initialCapital,
-    unrealizedPnl: combUpnl,
-    realizedPnl: combRpnl,
-  });
+  setChartContext({ initialCapital });
 
   if (d.mode) {
     setText('mode-badge', String(d.mode));
@@ -766,18 +782,21 @@ export function applySnapshot(d: PortfolioSummary): void {
     for (const id of ['pf', 'wr', 'payoff', 'wavetp', 'feedrag', 'dd']) setText(`sc-${id}`, '—');
   }
 
-  setText('kpi-equity', fmtUsd(eq));
-  const cashUsd = Number(b.hft_cash_usd ?? initialCapital);
-  setText('kpi-pnl', `Cash: ${fmtUsd(cashUsd)} · Base: ${fmtUsd(benchmarkEq)}`);
+  setText('kpi-equity', knownUsd(tradingEquity));
+  setText('kpi-pnl', `Cash ${knownUsd(cashUsd)} · Reserved ${knownUsd(reserve)}`);
+  setText('kpi-reported-total', `Reported total ${knownUsd(finiteNumber(d.total_equity_usd))} · includes modeled sweep`);
 
   const alphaEl = document.getElementById('kpi-alpha');
   if (alphaEl) {
-    const pct = initialCapital ? (pnl / initialCapital) * 100 : 0;
-    alphaEl.textContent = `${fmtUsd(alpha, true)} (${pct >= 0 ? '+' : ''}${pct.toFixed(2)}%)`;
-    alphaEl.className = 'kpi-val mono ' + (alpha >= 0 ? 'pos' : 'neg');
+    const capital = finiteNumber(d.initial_capital_usd);
+    const pct = tradingPnl !== null && capital !== null && capital > 0 ? tradingPnl / capital * 100 : null;
+    const percent = pct !== null && Number.isFinite(pct) ? ` (${pct >= 0 ? '+' : ''}${pct.toFixed(2)}%)` : '';
+    alphaEl.textContent = knownUsd(tradingPnl, true) + percent;
+    alphaEl.className = 'kpi-val mono' + (tradingPnl === null ? '' : tradingPnl >= 0 ? ' pos' : ' neg');
   }
-  const grossPnl = Number(d.gross_pnl_before_fees_usd ?? (pnl + Number(d.total_fees_paid_usd || 0)));
-  setText('kpi-benchmark', `Gross: ${fmtUsd(grossPnl, true)} · Fees: -${fmtUsd(d.total_fees_paid_usd || 0)}`);
+  setText('kpi-benchmark', `Realized ${knownUsd(combRpnl, true)} · Open ${knownUsd(combUpnl, true)}`);
+  setText('kpi-trading-fees', `Retained fees ${knownUsd(finiteNumber(d.total_fees_paid_usd))}`);
+  setText('kpi-modeled-accrual', `Modeled carry accrual ${knownUsd(finiteNumber(b.accrued_yield_usd), true)}`);
 
   const executionStatus = document.getElementById('execution-status');
   if (executionStatus) {
@@ -815,7 +834,7 @@ export function applySnapshot(d: PortfolioSummary): void {
 
   const investedUsd = Number(b.hft_invested_usd || 0);
   setText('kpi-hft-eq', `${hfts.length} Open (${fmtUsd(investedUsd)})`);
-  setText('kpi-hft-sub', `Open uPnL: ${fmtUsd(combUpnl, true)} · Cap: 100% (No Reserve)`);
+  setText('kpi-hft-sub', `Open uPnL: ${knownUsd(combUpnl, true)} · Cap: 100% (No Reserve)`);
 
   const eps = Number(d.ws_stream_telemetry?.events_per_second || 0);
   const procUs = (Number(d.ws_stream_telemetry?.last_tick_processing_ns || 0) / 1000).toFixed(2);

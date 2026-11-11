@@ -97,6 +97,20 @@ cash and is never added to equity a second time. Yield and reserve fields are
 Yield accrual retains fractional precision across ticks and persisted snapshots.
 Displayed currency totals apply rounding at presentation.
 
+The dashboard's trading performance uses `trading_net_pnl_usd`, the HFT ledger's
+fee-net realized PnL plus marked open PnL. `trading_equity_usd` includes HFT cash,
+marked inventory and transferred profit reserve. Reserve transfers preserve this
+equity. Modeled carry accrual is displayed separately. Legacy funding and balance
+migrations can make trading equity minus the initial capital differ from trading
+PnL, so the latter comes directly from the HFT ledger.
+
+Existing reported total equity, total PnL, friction drag and drawdown retain their
+accounting conventions, including modeled sweep in the current total. Historical
+equity points are displayed as recorded with their accounting basis unreconstructed.
+Historical realized/open PnL appears only when stored on that point. New derived
+summary fields are optional when reading older API snapshots. The same trading
+metrics are available as `q5_trading_equity_usd` and `q5_trading_net_pnl_usd`.
+
 HTTP status and `/ws` share one summary: balances, HFT positions,
 pod metrics, sensor/telemetry, sweep, one `trade_log` and `equity_history`.
 The Prometheus endpoints export pod PnL, ROI and retained trade counts, position

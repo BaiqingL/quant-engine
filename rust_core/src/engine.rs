@@ -1611,6 +1611,11 @@ fn build_portfolio_summary(
     );
     let completed = completed_hft_trades(&state.trade_log);
     let pods = compute_all_pod_metrics(state, &positions, upnl, &completed);
+    let hft = pods.iter().find(|pod| pod.pod_id == "HFT_ENGINE");
+    let trading_net_pnl = hft.map(|pod| pod.net_pnl_usd).filter(|v| v.is_finite());
+    let trading_equity = hft
+        .map(|pod| round2(pod.current_equity_usd + b.profit_reserve_usd))
+        .filter(|v| v.is_finite());
     let total_fees = round2(pods.iter().map(|p| p.fees_paid_usd).sum());
     let net_pnl = round2(total_equity - DEFAULT_INITIAL_CAPITAL_USD);
 
@@ -1690,6 +1695,8 @@ fn build_portfolio_summary(
         mode: state.mode.clone(),
         total_equity_usd: total_equity,
         net_pnl_usd: net_pnl,
+        trading_equity_usd: trading_equity,
+        trading_net_pnl_usd: trading_net_pnl,
         total_fees_paid_usd: total_fees,
         gross_pnl_before_fees_usd: gross_pnl_before_fees,
         initial_capital_usd: DEFAULT_INITIAL_CAPITAL_USD,
@@ -1834,6 +1841,104 @@ mod tests {
         let engine =
             HftExecutionEngine::new_with_mirror(dir.join("state.json"), dir.join("mirror.json"));
         (engine, dir)
+    }
+
+    #[test]
+    fn trading_summary_excludes_modeled_accrual_and_preserves_recorded_totals() {
+        let (engine, dir) = execution_test_engine("trading-summary-idle");
+        let start = 1_760_000_000.0;
+        engine.state.write().unwrap().balances.last_yield_accrual_epoch = Some(start);
+        let before = engine.get_portfolio_summary();
+        engine.sync_portfolio_on_tick(start + 3600.0);
+        let after = engine.get_portfolio_summary();
+        assert!(after.balances.accrued_yield_usd > before.balances.accrued_yield_usd);
+        assert!(after.total_equity_usd > before.total_equity_usd);
+        assert!(after.net_pnl_usd > before.net_pnl_usd);
+        assert_eq!(after.trading_equity_usd, Some(10_000.0));
+        assert_eq!(after.trading_net_pnl_usd, Some(0.0));
+        assert_eq!(before.trading_equity_usd, after.trading_equity_usd);
+        assert_eq!(before.trading_net_pnl_usd, after.trading_net_pnl_usd);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn trading_summary_reserve_transfers_and_fee_net_stages() {
+        let mut state = PortfolioState::default();
+        // Entry fee, partial exit and final exit already reside in realized PnL.
+        for (cash, cost, realized, open, expected_net) in [
+            (9899.0, 100.0, -1.0, -1.0, -2.0),
+            (9958.0, 50.0, 8.0, 5.0, 13.0),
+            (10002.0, 0.0, 2.0, 0.0, 2.0),
+        ] {
+            state.balances.hft_cash_usd = cash;
+            state.balances.hft_invested_usd = cost;
+            state.balances.realized_pnl_usd = realized;
+            state.balances.profit_reserve_usd = 0.0;
+            state.balances.sweep_cash_usd = 150.0;
+            state.balances.accrued_yield_usd = 5.0;
+            state.hft_positions.clear();
+            if cost > 0.0 {
+                state.hft_positions.insert("synthetic".into(), HftPosition {
+                    unrealized_pnl_usd: open,
+                    ..Default::default()
+                });
+            }
+            let before = build_portfolio_summary(&state, vec![]);
+            let hft = before.strategy_pods.iter().find(|pod| pod.pod_id == "HFT_ENGINE").unwrap();
+            assert_eq!(before.trading_net_pnl_usd, Some(expected_net));
+            assert_eq!(before.trading_net_pnl_usd, Some(hft.net_pnl_usd));
+            assert_eq!(before.trading_equity_usd, Some(10_000.0 + expected_net));
+            assert_eq!(before.total_equity_usd, 10_150.0 + expected_net);
+            assert!(before.net_pnl_usd > 0.0);
+            state.balances.hft_cash_usd -= 450.0;
+            state.balances.profit_reserve_usd = 450.0;
+            let after = build_portfolio_summary(&state, vec![]);
+            assert_eq!(before.trading_net_pnl_usd, after.trading_net_pnl_usd);
+            assert_eq!(before.trading_equity_usd, after.trading_equity_usd);
+            assert_eq!(before.total_equity_usd, after.total_equity_usd);
+        }
+    }
+
+    #[test]
+    fn trading_summary_legacy_state_and_missing_api_fields_are_preserved() {
+        let (engine, dir) = execution_test_engine("trading-summary-legacy");
+        drop(engine);
+        let mut legacy = serde_json::to_value(PortfolioState::default()).unwrap();
+        let balances = legacy["balances"].as_object_mut().unwrap();
+        balances.insert("hft_cash_usd".into(), serde_json::json!(9700.0));
+        balances.insert("spot_cash_usd".into(), serde_json::json!(100.0));
+        balances.remove("sweep_cash_usd");
+        balances.insert("sleeve5_core_cash_usd".into(), serde_json::json!(150.0));
+        balances.insert("accrued_yield_usd".into(), serde_json::json!(5.0));
+        balances.insert("profit_reserve_usd".into(), serde_json::json!(50.0));
+        balances.insert("realized_pnl_usd".into(), serde_json::json!(-100.0));
+        let history = vec![EquityPoint { epoch: 1.0, total_equity_usd: 10_154.76, net_pnl_usd: 154.76 }];
+        let state_bytes = serde_json::to_vec(&legacy).unwrap();
+        let history_bytes = serde_json::to_vec(&history).unwrap();
+        std::fs::write(dir.join("state.json"), &state_bytes).unwrap();
+        std::fs::write(dir.join("equity_history.json"), &history_bytes).unwrap();
+        let summary = HftExecutionEngine::read_portfolio_summary_from_disk(
+            &dir.join("state.json"), &dir.join("equity_history.json")
+        ).unwrap();
+        assert_eq!(summary.balances.hft_cash_usd, 9800.0);
+        assert_eq!(summary.balances.sweep_cash_usd, 150.0);
+        assert_eq!(summary.balances.accrued_yield_usd, 5.0);
+        assert_eq!(summary.trading_equity_usd, Some(9850.0));
+        assert_eq!(summary.trading_net_pnl_usd, Some(-100.0));
+        assert_eq!(summary.total_equity_usd, 10_000.0);
+        assert_eq!(summary.net_pnl_usd, 0.0);
+        assert_eq!(summary.equity_history, history);
+        assert_eq!(summary.quant_scorecard.max_drawdown_usd, 10_154.76 - 10_000.0);
+        assert_eq!(std::fs::read(dir.join("state.json")).unwrap(), state_bytes);
+        assert_eq!(std::fs::read(dir.join("equity_history.json")).unwrap(), history_bytes);
+        let mut old_api = serde_json::to_value(&summary).unwrap();
+        old_api.as_object_mut().unwrap().remove("trading_equity_usd");
+        old_api.as_object_mut().unwrap().remove("trading_net_pnl_usd");
+        let parsed: PortfolioSummary = serde_json::from_value(old_api).unwrap();
+        assert_eq!(parsed.trading_equity_usd, None);
+        assert_eq!(parsed.trading_net_pnl_usd, None);
+        assert!(serde_json::to_value(parsed).unwrap().get("trading_net_pnl_usd").is_none());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

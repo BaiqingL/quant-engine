@@ -1,8 +1,94 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { escapeHtml } from '../dist/html.js';
-import { renderChart, handleChartPointer } from '../dist/chart.js';
+import { renderChart, handleChartPointer, setChartContext } from '../dist/chart.js';
 import { applySnapshot } from '../dist/app.js';
+
+test('trading headlines retain losses while modeled accrual and reported totals are separate', () => {
+  const ids = ['kpi-equity', 'kpi-alpha', 'kpi-pnl', 'kpi-benchmark', 'kpi-trading-fees',
+    'kpi-reported-total', 'kpi-modeled-accrual'];
+  const elements = new Map(ids.map(id => [id, { textContent: '', className: '' }]));
+  globalThis.document = {
+    getElementById(id) { return elements.get(id) ?? null; },
+    querySelectorAll() { return []; },
+  };
+  try {
+    const snapshot = {
+      initial_capital_usd: 10000, total_equity_usd: 10040, net_pnl_usd: 40,
+      trading_equity_usd: 9890, trading_net_pnl_usd: -110,
+      total_fees_paid_usd: 12, unrealized_hft_pnl_usd: -10,
+      balances: { hft_cash_usd: 9650, hft_invested_usd: 200, profit_reserve_usd: 50,
+        realized_pnl_usd: -100, sweep_cash_usd: 150, accrued_yield_usd: 5 },
+    };
+    applySnapshot(snapshot);
+    assert.equal(elements.get('kpi-equity').textContent, '$9,890.00');
+    assert.equal(elements.get('kpi-alpha').textContent, '-$110.00 (-1.10%)');
+    assert.equal(elements.get('kpi-alpha').className, 'kpi-val mono neg');
+    assert.equal(elements.get('kpi-benchmark').textContent, 'Realized -$100.00 · Open -$10.00');
+    assert.equal(elements.get('kpi-trading-fees').textContent, 'Retained fees $12.00');
+    assert.equal(elements.get('kpi-modeled-accrual').textContent, 'Modeled carry accrual +$5.00');
+    assert.equal(elements.get('kpi-reported-total').textContent, 'Reported total $10,040.00 · includes modeled sweep');
+    applySnapshot({ ...snapshot, total_equity_usd: 10041,
+      balances: { ...snapshot.balances, accrued_yield_usd: 6, sweep_cash_usd: 151 } });
+    assert.equal(elements.get('kpi-alpha').textContent, '-$110.00 (-1.10%)');
+    assert.equal(elements.get('kpi-equity').textContent, '$9,890.00');
+
+    // Old summaries derive trading values from finite ledger evidence.
+    delete snapshot.trading_equity_usd;
+    delete snapshot.trading_net_pnl_usd;
+    applySnapshot(snapshot);
+    assert.equal(elements.get('kpi-equity').textContent, '$9,890.00');
+    assert.equal(elements.get('kpi-alpha').textContent, '-$110.00 (-1.10%)');
+    applySnapshot({ initial_capital_usd: 10000, balances: { profit_reserve_usd: 50 },
+      strategy_pods: [{ pod_id: 'HFT_ENGINE', current_equity_usd: 9840, net_pnl_usd: -110,
+        realized_pnl_usd: -100, unrealized_pnl_usd: -10 }] });
+    assert.equal(elements.get('kpi-equity').textContent, '$9,890.00');
+    assert.equal(elements.get('kpi-alpha').textContent, '-$110.00 (-1.10%)');
+
+    for (const missing of [{}, { trading_net_pnl_usd: null, trading_equity_usd: null },
+      { trading_net_pnl_usd: NaN, trading_equity_usd: Infinity },
+      { net_pnl_usd: 50, total_equity_usd: 10050 },
+      { balances: { realized_pnl_usd: -10, hft_cash_usd: 9990 } }]) {
+      applySnapshot(missing);
+      assert.equal(elements.get('kpi-equity').textContent, '—');
+      assert.equal(elements.get('kpi-alpha').textContent, '—');
+      assert.equal(elements.get('kpi-alpha').className, 'kpi-val mono');
+    }
+    applySnapshot({ initial_capital_usd: 10000, trading_net_pnl_usd: 0, trading_equity_usd: 10000 });
+    assert.equal(elements.get('kpi-alpha').textContent, '+$0.00 (+0.00%)');
+  } finally { delete globalThis.document; }
+});
+
+test('recorded chart components require point evidence and preserve recorded total values', () => {
+  const elements = new Map();
+  for (const id of ['chart-box', 'chart-tooltip', 'chart-crosshair', 'chart-dot-eq', 'chart-dot-benchmark']) {
+    elements.set(id, { innerHTML: '', textContent: '', clientWidth: 920, offsetWidth: 235, style: {},
+      classList: { add() {}, remove() {} }, setAttribute() {},
+      getBoundingClientRect() { return { left: 0, width: 920 }; } });
+  }
+  globalThis.document = { getElementById(id) { return elements.get(id) ?? null; } };
+  try {
+    setChartContext({ initialCapital: 10000, realizedPnl: 0, unrealizedPnl: 0 });
+    const history = [0, 1].map(epoch => ({ epoch, total_equity_usd: 10050, net_pnl_usd: 50 }));
+    renderChart(history);
+    handleChartPointer(920);
+    let tooltip = elements.get('chart-tooltip').innerHTML;
+    assert(tooltip.includes('Recorded Portfolio Equity'));
+    assert(tooltip.includes('$10,050.00'));
+    assert(tooltip.includes('Recorded Total Net PnL'));
+    assert(!tooltip.includes('Recorded Realized PnL'));
+    assert(!tooltip.includes('Recorded Open PnL'));
+    assert(!tooltip.includes('Net Alpha'));
+    const recorded = history.map(point => ({ ...point, realized_pnl_usd: 0, unrealized_pnl_usd: -10 }));
+    renderChart(recorded);
+    handleChartPointer(920);
+    tooltip = elements.get('chart-tooltip').innerHTML;
+    assert(tooltip.includes('Recorded Realized PnL'));
+    assert(tooltip.includes('+$0.00'));
+    assert(tooltip.includes('-$10.00'));
+    assert.deepEqual(history, [0, 1].map(epoch => ({ epoch, total_equity_usd: 10050, net_pnl_usd: 50 })));
+  } finally { delete globalThis.document; }
+});
 
 test('untrusted trade reasons and timestamps remain text in HTML and SVG', () => {
   const malicious = '<svg/>';
