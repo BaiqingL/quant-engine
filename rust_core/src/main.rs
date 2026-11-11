@@ -16,19 +16,37 @@ use web3_quant_core::util::{format_utc_iso, now_epoch_seconds};
 
 fn write_live_status_markdown(engine: &HftExecutionEngine, report_path: &std::path::Path) {
     let summary = engine.get_portfolio_summary();
+    let trading_equity = summary
+        .trading_equity_usd
+        .map(|value| format!("${value:.2}"))
+        .unwrap_or_else(|| "unavailable".into());
+    let trading_pnl = summary
+        .trading_net_pnl_usd
+        .map(|value| format!("${value:+.2}"))
+        .unwrap_or_else(|| "unavailable".into());
     let mut lines = vec![
         format!("# Quantum V{} — {}", summary.version, summary.architecture),
+        String::new(),
+        format!("- **Mode** `{}`", summary.mode),
+        format!("- **Trading equity** `{trading_equity}`"),
+        format!("- **Trading net PnL** `{trading_pnl}`"),
         format!(
-            "- **Total Equity:** `${:.2}` (`${:+.2}` Net PnL | `-${:.2}` Fees)",
+            "- **Modeled carry accrual** `${:+.4}`",
+            summary.balances.accrued_yield_usd
+        ),
+        format!(
+            "- **Reported portfolio total including modeled sweep** `${:.2}` (reported net PnL `${:+.2}`, retained fees `${:.2}`)",
             summary.total_equity_usd, summary.net_pnl_usd, summary.total_fees_paid_usd
         ),
         String::new(),
         "## Active Strategy Pods".to_string(),
+        String::new(),
     ];
     for p in &summary.strategy_pods {
         lines.push(format!(
-            "- **{}**: Equity `${:.2}` (Net `${:+.2}` | Fees `-${:.2}` | Open `{}`)",
+            "- **{}** (`{}`) equity `${:.2}` (net `${:+.2}`, retained fees `${:.2}`, open `{}`)",
             p.short_name,
+            p.status,
             p.current_equity_usd,
             p.net_pnl_usd,
             p.fees_paid_usd,
@@ -39,6 +57,42 @@ fn write_live_status_markdown(engine: &HftExecutionEngine, report_path: &std::pa
         let _ = std::fs::create_dir_all(parent);
     }
     let _ = std::fs::write(report_path, lines.join("\n") + "\n");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn live_status_report_labels_trading_and_modeled_performance() {
+        let directory = std::env::temp_dir()
+            .join(format!("q5-trading-report-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let engine = HftExecutionEngine::new_with_mirror(
+            directory.join("state.json"),
+            directory.join("mirror.json"),
+        );
+        {
+            let mut state = engine.state.write().unwrap();
+            state.balances.hft_cash_usd = 9850.0;
+            state.balances.profit_reserve_usd = 50.0;
+            state.balances.realized_pnl_usd = -100.0;
+            state.balances.sweep_cash_usd = 150.0;
+            state.balances.accrued_yield_usd = 5.0;
+        }
+        let before = engine.state.read().unwrap().clone();
+        let path = directory.join("reports/latest_discovery_report.md");
+        write_live_status_markdown(&engine, &path);
+        let report = std::fs::read_to_string(&path).unwrap();
+        assert!(report.contains("**Mode** `PAPER`"));
+        assert!(report.contains("**Trading equity** `$9900.00`"));
+        assert!(report.contains("**Trading net PnL** `$-100.00`"));
+        assert!(report.contains("**Modeled carry accrual** `$+5.0000`"));
+        assert!(report.contains("including modeled sweep** `$10050.00`"));
+        assert!(report.contains("Cash Sweep & Reserve** (`MODELED_ONLY`)"));
+        assert_eq!(*engine.state.read().unwrap(), before);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
 }
 
 fn main() {
