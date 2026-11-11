@@ -94,6 +94,8 @@ Equity is HFT cash + invested cost + unrealized PnL + sweep earnings cash + prof
 reserve. The modeled 70/30 Kamino/JitoSOL allocation describes existing idle HFT
 cash and is never added to equity a second time. Yield and reserve fields are
 `accrued_yield_usd` and `profit_reserve_usd`; breakdown keys do not embed APYs.
+Yield accrual retains fractional precision across ticks and persisted snapshots.
+Displayed currency totals apply rounding at presentation.
 
 HTTP status and `/ws` share one summary: balances, HFT positions,
 pod metrics, sensor/telemetry, sweep, one `trade_log` and `equity_history`.

@@ -603,6 +603,9 @@ impl HftExecutionEngine {
     /// Kamino/JitoSOL yield sweep & profit ratchet. Timing excludes lock acquisition,
     /// timestamps, notifications, serialization, network and persistence.
     pub fn sync_portfolio_on_tick(&self, now_epoch: f64) -> TickSyncOutcome {
+        if !now_epoch.is_finite() {
+            return TickSyncOutcome::default();
+        }
         // Serialize financial decisions through publication. Otherwise a second
         // tick can trade after the first releases state but before its I/O fails.
         let _decision = self.decision_lock.lock().expect("decision lock poisoned");
@@ -1174,15 +1177,12 @@ impl HftExecutionEngine {
             + jitosol_before * (JITOSOL_APY_PCT / 100.0);
         let last_epoch = state.balances.last_yield_accrual_epoch.unwrap_or(now_epoch);
         let dt = (now_epoch - last_epoch).clamp(0.0, 7200.0);
-        let accrued = round4(annual_before * dt / (365.0 * 86400.0));
-        if accrued > 0.0
-            || state.balances.last_yield_accrual_epoch.is_none()
-            || (now_epoch - last_epoch) > 7200.0
-        {
-            state.balances.last_yield_accrual_epoch = Some(now_epoch);
-            state.balances.accrued_yield_usd = round4(state.balances.accrued_yield_usd + accrued);
-            state.balances.sweep_cash_usd = round4(state.balances.sweep_cash_usd + accrued);
-        }
+        let accrued = annual_before * dt / (365.0 * 86400.0);
+        // Preserve fractional accrual through persistence; reporting rounds the totals.
+        // Advance through zero-cash intervals without rewinding an already earned interval.
+        state.balances.last_yield_accrual_epoch = Some(last_epoch.max(now_epoch));
+        state.balances.accrued_yield_usd += accrued;
+        state.balances.sweep_cash_usd += accrued;
 
         let upnl: f64 = round2(
             state
@@ -1834,6 +1834,211 @@ mod tests {
         let engine =
             HftExecutionEngine::new_with_mirror(dir.join("state.json"), dir.join("mirror.json"));
         (engine, dir)
+    }
+
+    #[test]
+    fn modeled_sweep_yield_is_independent_of_tick_cadence() {
+        let start = 1_760_000_000.0;
+        let annual = 6943.30 * 0.0845 + 2975.70 * 0.0486;
+        let rate = annual / (365.0 * 86400.0);
+        let initial_yield = 7.8314;
+        let regular: Vec<f64> = (1..=2400).map(|tick| tick as f64 * 0.25).collect();
+        let mut irregular = Vec::new();
+        let mut elapsed = 0.0;
+        for _ in 0..150 {
+            for step in [0.125, 0.375, 1.25, 0.25, 2.0] {
+                elapsed += step;
+                irregular.push(elapsed);
+            }
+        }
+        let expected = rate * 600.0;
+        let mut legacy_last = 0.0;
+        let mut legacy_yield = 0.0;
+        for elapsed in &regular {
+            let credited = round4(rate * (elapsed - legacy_last));
+            if credited > 0.0 {
+                legacy_yield = round4(legacy_yield + credited);
+                legacy_last = *elapsed;
+            }
+        }
+        assert!(legacy_yield > expected * 1.8);
+
+        for (name, ticks) in [
+            ("regular", regular),
+            ("single", vec![600.0]),
+            ("irregular", irregular),
+        ] {
+            let (engine, dir) = execution_test_engine(&format!("sweep-cadence-{name}"));
+            engine.state.write().unwrap().balances = crate::schema::Balances {
+                hft_cash_usd: 9919.0,
+                accrued_yield_usd: initial_yield,
+                sweep_cash_usd: initial_yield,
+                last_yield_accrual_epoch: Some(start),
+                ..Default::default()
+            };
+            for elapsed in ticks {
+                engine.sync_portfolio_on_tick(start + elapsed);
+            }
+            let state = engine.state.read().unwrap();
+            let accrued = state.balances.accrued_yield_usd - initial_yield;
+            assert!(
+                (accrued - expected).abs() < 1e-10,
+                "{name}: modeled={accrued:.12}, expected={expected:.12}"
+            );
+            assert_eq!(
+                state.balances.accrued_yield_usd,
+                state.balances.sweep_cash_usd
+            );
+            assert_eq!(state.balances.last_yield_accrual_epoch, Some(start + 600.0));
+            assert!(state.trade_log.is_empty());
+            drop(state);
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn modeled_sweep_yield_tracks_zero_cash_and_cash_changes() {
+        let (engine, dir) = execution_test_engine("sweep-cash-changes");
+        let start = 1_760_000_000.0;
+        engine.state.write().unwrap().balances = crate::schema::Balances {
+            hft_cash_usd: 0.0,
+            last_yield_accrual_epoch: Some(start),
+            ..Default::default()
+        };
+        engine.sync_portfolio_on_tick(start + 1.0);
+        assert_eq!(
+            engine
+                .state
+                .read()
+                .unwrap()
+                .balances
+                .last_yield_accrual_epoch,
+            Some(start + 1.0)
+        );
+        engine.state.write().unwrap().balances.hft_cash_usd = 10_000.0;
+        engine.sync_portfolio_on_tick(start + 1.25);
+        engine.state.write().unwrap().balances.hft_cash_usd = 0.0;
+        engine.sync_portfolio_on_tick(start + 1.5);
+        engine.state.write().unwrap().balances.hft_cash_usd = 5000.0;
+        engine.sync_portfolio_on_tick(start + 2.0);
+        let annual = 7000.0 * 0.0845 + 3000.0 * 0.0486;
+        let expected = annual * (0.25 + 0.5 * 0.5) / (365.0 * 86400.0);
+        let state = engine.state.read().unwrap();
+        assert!((state.balances.accrued_yield_usd - expected).abs() < 1e-12);
+        assert_eq!(
+            state.balances.accrued_yield_usd,
+            state.balances.sweep_cash_usd
+        );
+        assert_eq!(state.balances.last_yield_accrual_epoch, Some(start + 2.0));
+        drop(state);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn modeled_sweep_yield_caps_gaps_and_never_rewinds_its_clock() {
+        let (engine, dir) = execution_test_engine("sweep-clock-boundaries");
+        let start = 1_760_000_000.0;
+        engine.state.write().unwrap().balances = crate::schema::Balances::default();
+        engine.sync_portfolio_on_tick(start);
+        assert_eq!(engine.state.read().unwrap().balances.accrued_yield_usd, 0.0);
+        engine.sync_portfolio_on_tick(start + 10_000.0);
+        let before = engine.state.read().unwrap().balances.clone();
+        engine.sync_portfolio_on_tick(start + 10_000.0);
+        engine.sync_portfolio_on_tick(start + 9999.0);
+        assert_eq!(engine.state.read().unwrap().balances, before);
+        engine.sync_portfolio_on_tick(start + 10_000.5);
+        let annual = 7000.0 * 0.0845 + 3000.0 * 0.0486;
+        let expected = annual * 7200.5 / (365.0 * 86400.0);
+        let state = engine.state.read().unwrap();
+        assert!((state.balances.accrued_yield_usd - expected).abs() < 1e-12);
+        assert_eq!(
+            state.balances.last_yield_accrual_epoch,
+            Some(start + 10_000.5)
+        );
+        drop(state);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn modeled_sweep_yield_preserves_subquantum_precision_across_reload() {
+        let (engine, dir) = execution_test_engine("sweep-reload-precision");
+        let start = 1_760_000_000.0;
+        let legacy_yield = 7.8314;
+        engine.state.write().unwrap().balances = crate::schema::Balances {
+            hft_cash_usd: 9919.0,
+            accrued_yield_usd: legacy_yield,
+            sweep_cash_usd: legacy_yield,
+            last_yield_accrual_epoch: Some(start),
+            ..Default::default()
+        };
+        engine.sync_portfolio_on_tick(start + 0.125);
+        let before = engine.state.read().unwrap().balances.clone();
+        assert!(before.accrued_yield_usd > legacy_yield);
+        assert_ne!(before.accrued_yield_usd, round4(before.accrued_yield_usd));
+        let disk: PortfolioState =
+            serde_json::from_slice(&std::fs::read(dir.join("state.json")).unwrap()).unwrap();
+        assert_eq!(disk.balances, before);
+        drop(engine);
+        let engine =
+            HftExecutionEngine::new_with_mirror(dir.join("state.json"), dir.join("mirror.json"));
+        assert_eq!(engine.state.read().unwrap().balances, before);
+        engine.sync_portfolio_on_tick(start + 0.375);
+        let annual = 6943.30 * 0.0845 + 2975.70 * 0.0486;
+        let expected = legacy_yield + annual * 0.375 / (365.0 * 86400.0);
+        assert!((engine.state.read().unwrap().balances.accrued_yield_usd - expected).abs() < 1e-12);
+        let summary = engine.get_portfolio_summary();
+        let sweep = summary
+            .strategy_pods
+            .iter()
+            .find(|pod| pod.pod_id == "CASH_SWEEP_OVERLAY")
+            .unwrap();
+        assert_eq!(sweep.realized_pnl_usd, round4(expected));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn modeled_sweep_yield_rejects_nonfinite_ticks_without_publication() {
+        for pending in [false, true] {
+            let (engine, dir) = execution_test_engine(&format!("sweep-invalid-clock-{pending}"));
+            let start = 1_760_000_000.0;
+            {
+                let mut state = engine.state.write().unwrap();
+                state.balances = crate::schema::Balances {
+                    last_yield_accrual_epoch: Some(start),
+                    ..Default::default()
+                };
+            }
+            engine.save_state().unwrap();
+            if pending {
+                let mut state = engine.state.write().unwrap();
+                state.balances.hft_cash_usd = 9999.0;
+                state.persistence_error = Some("Synthetic publication pending".into());
+            }
+            let before = serde_json::to_vec(&*engine.state.read().unwrap()).unwrap();
+            let disk = std::fs::read(dir.join("state.json")).unwrap();
+            let mirror = std::fs::read(dir.join("mirror.json")).unwrap();
+            for invalid in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+                let outcome = engine.sync_portfolio_on_tick(invalid);
+                assert!(outcome.opened.is_empty());
+                assert!(outcome.closed_or_trimmed.is_empty());
+                assert_eq!(outcome.flush_ns, 0);
+                assert_eq!(
+                    serde_json::to_vec(&*engine.state.read().unwrap()).unwrap(),
+                    before
+                );
+                assert_eq!(std::fs::read(dir.join("state.json")).unwrap(), disk);
+                assert_eq!(std::fs::read(dir.join("mirror.json")).unwrap(), mirror);
+            }
+            if pending {
+                engine.sync_portfolio_on_tick(start);
+                assert!(engine.state.read().unwrap().persistence_error.is_none());
+                let published: PortfolioState =
+                    serde_json::from_slice(&std::fs::read(dir.join("state.json")).unwrap())
+                        .unwrap();
+                assert_eq!(published.balances.hft_cash_usd, 9999.0);
+            }
+            std::fs::remove_dir_all(dir).unwrap();
+        }
     }
 
     fn execution_quote(token: &str, pool: &str, price: f64, now: f64) -> PoolTapeObservation {
@@ -2646,7 +2851,12 @@ mod tests {
         assert!(result.opened.is_empty() && result.closed_or_trimmed.is_empty());
         {
             let state = engine.state.read().unwrap();
-            assert_eq!(state.balances, before.balances);
+            let mut expected_balances = before.balances.clone();
+            let accrued = (6929.65 * (8.45 / 100.0) + 2969.85 * (4.86 / 100.0)) / (365.0 * 86400.0);
+            expected_balances.accrued_yield_usd += accrued;
+            expected_balances.sweep_cash_usd += accrued;
+            expected_balances.last_yield_accrual_epoch = Some(now + 1.0);
+            assert_eq!(state.balances, expected_balances);
             assert_eq!(state.trade_log, before.trade_log);
             let pos = &state.hft_positions["mint"];
             assert_eq!(pos.quote_age_seconds, Some(0.0));
