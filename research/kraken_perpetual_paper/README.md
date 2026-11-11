@@ -1,8 +1,9 @@
 # Kraken perpetual research
 
-This package captures public PF_XBTUSD observations and provides exact paper
-accounting for a USD-funded long position. Prices and balances use USD, quantities
-use BTC, and event timestamps use integer UTC nanoseconds.
+This package captures public BTCUSD and PF_XBTUSD observations and provides exact
+paper accounting for USD-funded long positions and matched spot/perpetual carry.
+Prices and balances use USD, quantities use BTC, and event timestamps use integer
+UTC nanoseconds.
 
 ## Public observations
 
@@ -29,6 +30,24 @@ recorded separately from its current funding. These field meanings follow the
 exchange schemas. [Ticker documentation](https://docs.kraken.com/api-reference/market-data/get-ticker-by-symbol.md)
 [Historical funding documentation](https://docs.kraken.com/api-reference/historical-funding-rates/historical-funding-rates.md)
 
+## Paired observations
+
+Capture adjacent spot and perpetual books, spot metadata, response clocks and
+the perpetual ticker. Include historical funding with `--funding`.
+
+```sh
+python3 -m research.kraken_perpetual_paper.paired_capture \
+  --output /tmp/kraken-paired-observation --funding
+```
+
+Optional `--mark-from-epoch` and `--mark-to-epoch` arguments request an inclusive
+window of hourly perpetual mark candles. Both values use hour-aligned UTC epoch
+seconds, with at most 500 hour starts. The capture retains missing hours,
+pagination and uncommitted candles. Response qualification and candle coverage
+have separate fields. Spot book level timestamps describe individual updates.
+HTTP Date provides a one-second response-generation interval. Sequential REST
+books retain their measured timing gap and asynchronous execution assumption.
+
 ## Accounting
 
 `ledger.py` uses immutable state and `Fraction` inputs. Entries use 0.0001 BTC
@@ -47,6 +66,50 @@ Margin calculations accept the caller's entry-notional requirement. For a
 partially held candle, pass `low_attained_while_held=False` when the low's timing
 is unknown. The result retains that uncertainty in its headroom bounds.
 
+`carry.py` provides immutable paired wallets and exact book-depth VWAPs. Entry
+selects the largest common 0.0001 BTC lot that fits the spot wallet and the short's
+funded and marked one-times leverage constraints. Positive funding credits the
+short. Closing quotes validate both complete legs before returning a flat model
+state. Short margin envelopes use the hourly HIGH, with explicit qualification
+for a partially held candle. Default spot/perpetual taker fees are 80/5 bps.
+
+## Prospective carry observations
+
+`observe.py` records a fixed-quantity cohort from its first eligible capture
+after a frozen policy. Each cost scenario has separate $5,000 spot and $5,000
+derivatives wallets. The policy pins implementation files, fees, execution
+allowances, margin assumptions and source-clock bounds.
+
+```sh
+python3 -m research.kraken_perpetual_paper.observe \
+  --directory /path/to/new-study \
+  --policy /path/to/frozen-policy.json \
+  --policy-sha256 POLICY_SHA256
+```
+
+Each invocation holds the study's exclusive writer lock, captures current books
+and funding, and publishes an immutable report. The first successful daily
+funding capture supplies the canonical history. Current-hour ticker observations
+cover subsequent invocations. Missing held funding triggers a fresh history
+request. A 48-hour completed mark window supports margin checks between
+observations. Older gaps use bounded 500-hour recovery requests, with daily
+retries for unresolved previously requested hours. Revisions produce explicit
+conflicts. A missing required funding hour leaves the financial ledger at its
+known prefix.
+
+Reports rebuild from retained captures and the fixed entry. They include current
+cash-liquidation wealth with closing costs, funding cashflows, completed-hour
+margin bounds and sampled current-hour margin. A confirmed primary margin
+threshold leaves the liquidation outcome unresolved. Retained observations keep
+an earlier breach visible after prices recover. The cohort remains open.
+A future exit requires a prospectively recorded policy amendment and execution
+handling. All checkpoints remain available for evaluation.
+
+The trailing 30 completed UTC days provide a funding forecast and cost-recovery
+diagnostic. These estimates assume future funding, basis and execution costs
+follow the declared scenario. Historical missing-rate cap intervals retain
+their source qualifications. This lookback is a forecasting parameter.
+
 ## Validation
 
 ```sh
@@ -55,5 +118,7 @@ python3 -B -m unittest discover -s research/kraken_perpetual_paper/tests -v
 
 Tests cover exact partial-hour funding, duplicate settlement, missing rates,
 lot sizing, fee windows, margin bounds, public parsing, response limits and
-capture publication. Historical parity checks compare the ledger with the
-independently audited SMA200 research cases.
+capture publication. Paired tests cover depth, wallet chronology, atomic
+publication, restart recovery, source conflicts and fixed-entry replay.
+Historical parity checks compare the ledgers with the independently audited
+SMA200 and matched carry research cases.

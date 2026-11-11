@@ -1,0 +1,451 @@
+"""Record a prospective fixed-unit carry cohort using public observations.
+
+Every report rebuilds from the immutable entry and retained source captures.
+Liquidation quotes are valuation observations. The cohort stays open until a
+separate prospective exit policy is recorded and implemented.
+"""
+from __future__ import annotations
+
+import argparse
+from dataclasses import asdict, is_dataclass
+from decimal import Decimal, localcontext
+import fcntl
+from fractions import Fraction
+import hashlib
+import json
+import os
+from pathlib import Path
+import uuid
+
+from research.kraken_paper.lifecycle import system_clock
+from research.kraken_perpetual_paper import capture, carry, paired_capture, source
+
+
+DAY = 24 * source.HOUR
+CORE_SOURCES = ('spot_time', 'spot_metadata', 'spot_book', 'perpetual_book', 'perpetual_ticker')
+
+
+def encode(value):
+    if isinstance(value, Fraction):
+        with localcontext() as context:
+            context.prec = 80
+            return str(Decimal(value.numerator) / Decimal(value.denominator))
+    if is_dataclass(value):
+        return encode(asdict(value))
+    if isinstance(value, dict):
+        return {str(key): encode(item) for key, item in value.items()}
+    if isinstance(value, (tuple, list)):
+        return [encode(item) for item in value]
+    return value
+
+
+def pin(path):
+    body = path.read_bytes()
+    return {'path': str(path), 'bytes': len(body), 'sha256': hashlib.sha256(body).hexdigest()}
+
+
+def publish(path, value):
+    descriptor = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+    temporary = '.' + path.name + '.pending-' + uuid.uuid4().hex
+    try:
+        result = capture._write(descriptor, temporary, capture._encode(encode(value)))
+        os.link(temporary, path.name, src_dir_fd=descriptor, dst_dir_fd=descriptor,
+                follow_symlinks=False)
+        os.unlink(temporary, dir_fd=descriptor)
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+    return {**result, 'path': path.name}
+
+
+def read_capture(path):
+    """Verify retained bytes and reproduce every successful source parser."""
+    manifest = json.loads(path.read_text())
+    window = manifest.get('mark_window') or {}
+    receipts = {}
+    for kind, record in manifest['sources'].items():
+        for field in ('body', 'receipt'):
+            reference = record[field]
+            name = reference['path']
+            if Path(name).name != name:
+                raise ValueError('Capture reference escapes its directory')
+            actual = pin(path.parent / name)
+            if (actual['bytes'], actual['sha256']) != (reference['bytes'], reference['sha256']):
+                raise ValueError('Capture evidence hash mismatch')
+        receipt = json.loads((path.parent / record['receipt']['path']).read_text())
+        receipts[kind] = receipt
+        if record['parsed'] is not None:
+            parsed, qualification = paired_capture._parse(
+                kind, (path.parent / record['body']['path']).read_bytes(), receipt,
+                window.get('from_epoch'), window.get('to_epoch_inclusive'))
+            if parsed != record['parsed'] or qualification != record['qualification']:
+                raise ValueError('Capture interpretation differs from retained evidence')
+    try:
+        pair, pair_error = paired_capture._pair_clock(receipts), None
+    except (ValueError, TypeError, KeyError, OverflowError) as error:
+        pair, pair_error = None, str(error)
+    if pair != manifest['pair_clock'] or pair_error != manifest.get('pair_clock_error'):
+        raise ValueError('Paired clock evidence mismatch')
+    return manifest
+
+
+def eligibility(manifest, policy):
+    reasons = []
+    for kind in CORE_SOURCES:
+        record = manifest['sources'][kind]
+        if record['qualification'] is None or not record['qualification']['server_clock_qualified']:
+            reasons.append(kind + '_unqualified')
+    if reasons:
+        return reasons
+    pair = manifest['pair_clock']
+    if not pair['request_order_qualified'] or pair['book_request_span_ns'] > policy['max_book_age_ns']:
+        reasons.append('paired_request_span')
+    completed = manifest['completed']['wall_ns']
+    for kind in ('spot_book', 'perpetual_book'):
+        age = completed - pair['book_request_wall_intervals_ns'][kind][1]
+        if not 0 <= age <= policy['max_book_age_ns']:
+            reasons.append(kind + '_age')
+    ticker_record = manifest['sources']['perpetual_ticker']
+    ticker = ticker_record['parsed']
+    if ticker['suspended'] or ticker['post_only']:
+        reasons.append('perpetual_trading_status')
+    effective = ticker_record['qualification']['current_funding_period_start_ns']
+    if effective != completed // source.HOUR * source.HOUR:
+        reasons.append('entry_funding_hour_ambiguous')
+    rules = manifest['sources']['spot_metadata']['parsed']['rules']
+    if (Fraction(rules['qty_min']) > carry.SPOT_MIN_QUANTITY
+            or Fraction(rules['cost_min']) > carry.SPOT_MIN_NOTIONAL
+            or carry.LOT % Fraction(rules['qty_increment'])):
+        reasons.append('spot_rules_exceed_declared_model')
+    return reasons
+
+
+def sizeable_entry(manifest, policy):
+    sources = manifest['sources']
+    books = [carry.Book.from_parsed(sources[kind]['parsed'])
+             for kind in ('spot_book', 'perpetual_book')]
+    mark = Fraction(sources['perpetual_ticker']['parsed']['mark_price'])
+    for value in policy['adverse_fractions'].values():
+        ledger, _ = carry.open_carry(
+            carry.CarryLedger(Fraction(5000), Fraction(5000)), *books,
+            mark, manifest['completed']['wall_ns'], adverse=Fraction(value),
+            spot_fee=Fraction(policy['spot_fee_fraction']),
+            perpetual_fee=Fraction(policy['perpetual_fee_fraction']))
+        if ledger.position is None:
+            return False
+    return True
+
+
+def merge_observations(captures):
+    """Revisions remain explicit conflicts and leave the affected rate unknown."""
+    rate_values, mark_values = {}, {}
+    for _, manifest in captures:
+        for kind, record in manifest['sources'].items():
+            if record['qualification'] is None or not record['qualification']['server_clock_qualified']:
+                continue
+            parsed = record['parsed']
+            if kind == 'perpetual_funding':
+                for row in parsed['rows']:
+                    rate_values.setdefault(row['period_start_ns'], set()).add(
+                        Fraction(row['absolute_rate_usd_per_btc_hour']))
+            if kind == 'perpetual_ticker':
+                at = record['qualification']['current_funding_period_start_ns']
+                if at is not None:
+                    rate_values.setdefault(at, set()).add(
+                        Fraction(parsed['current_funding']['absolute_rate_usd_per_btc_hour']))
+            if kind == 'perpetual_mark':
+                for row in parsed['candles']:
+                    at = row['time'] * 1_000_000
+                    if at + source.HOUR <= record['qualification']['server_time_ns']:
+                        values = tuple(Fraction(row[key]) for key in ('open', 'high', 'low', 'close'))
+                        mark_values.setdefault(at, set()).add(values)
+    rates = {at: next(iter(values)) for at, values in rate_values.items() if len(values) == 1}
+    marks = {at: dict(zip(('open', 'high', 'low', 'close'), next(iter(values))))
+             for at, values in mark_values.items() if len(values) == 1}
+    conflicts = {
+        'funding': {at: sorted(values) for at, values in rate_values.items() if len(values) > 1},
+        'marks': {at: sorted(values) for at, values in mark_values.items() if len(values) > 1},
+    }
+    return rates, marks, conflicts
+
+
+def funding_diagnostic(rates, at_ns, policy):
+    end = at_ns // DAY * DAY
+    start = end - 30 * DAY
+    hours = range(start, end, source.HOUR)
+    missing = [at for at in hours if at not in rates]
+    known = sum((rates[at] for at in hours if at in rates), Fraction(0))
+    caps = policy['historical_missing_rate_caps']
+    bounded = all(str(at) in caps for at in missing)
+    allowance = sum((Fraction(caps[str(at)]) for at in missing), Fraction(0)) if bounded else None
+    return {'start_ns': start, 'end_exclusive_ns': end, 'hours': 720,
+            'known_hours': 720 - len(missing), 'missing_hours': missing,
+            'known_rate_sum_usd_per_btc': known,
+            'zero_missing_mean_usd_per_btc_hour': known / 720,
+            'conditional_mean_lower': (known - allowance) / 720 if bounded else None,
+            'conditional_mean_upper': (known + allowance) / 720 if bounded else None,
+            'interpretation': 'Trailing observations provide conditional forecasts. Future funding and basis can change. Historical cap and index-envelope assumptions qualify the interval.'}
+
+
+def evaluate(entry_manifest, current, rates, marks, policy, *, sampled_marks=()):
+    entry_at, at = entry_manifest['completed']['wall_ns'], current['completed']['wall_ns']
+    if at < entry_at:
+        raise ValueError('Observation precedes the fixed entry')
+    entry_sources, latest_sources = entry_manifest['sources'], current['sources']
+    entry_books = [carry.Book.from_parsed(entry_sources[kind]['parsed'])
+                   for kind in ('spot_book', 'perpetual_book')]
+    exit_books = [carry.Book.from_parsed(latest_sources[kind]['parsed'])
+                  for kind in ('spot_book', 'perpetual_book')]
+    entry_mark = Fraction(entry_sources['perpetual_ticker']['parsed']['mark_price'])
+    current_mark = Fraction(latest_sources['perpetual_ticker']['parsed']['mark_price'])
+    diagnostic = funding_diagnostic(rates, at, policy)
+    fees = {'spot_fee': Fraction(policy['spot_fee_fraction']),
+            'perpetual_fee': Fraction(policy['perpetual_fee_fraction'])}
+    samples = sorted((sample for sample in sampled_marks if entry_at <= sample['at_ns'] <= at),
+                     key=lambda sample: sample['at_ns'])
+    models = {}
+    for name, fraction in policy['adverse_fractions'].items():
+        adverse = Fraction(fraction)
+        ledger, entry_fills = carry.open_carry(
+            carry.CarryLedger(Fraction(5000), Fraction(5000)), *entry_books,
+            entry_mark, entry_at, adverse=adverse, **fees)
+        if ledger.position is None:
+            models[name] = {'status': 'flat_below_minimum', 'net_liquidation_wealth_usd': Fraction(10000)}
+            continue
+        initial_cost, initial_cost_error = None, None
+        try:
+            initial_exit, _ = carry.close_carry(ledger, *entry_books, entry_at, adverse=adverse, **fees)
+            initial_cost = Fraction(10000) - carry.equity(initial_exit)
+        except ValueError as error:
+            initial_cost_error = str(error)
+        quantity = ledger.position.quantity
+        risk, funding, missing_marks, sample_risk = [], [], [], []
+        sample_index = 0
+        cursor = entry_at
+        while cursor < at:
+            hour = cursor // source.HOUR * source.HOUR
+            endpoint = min(at, hour + source.HOUR)
+            if hour not in rates:
+                break
+            period = carry.FundingPeriod(hour, rates[hour])
+            while sample_index < len(samples) and samples[sample_index]['at_ns'] <= endpoint:
+                sample = samples[sample_index]
+                sample_index += 1
+                sampled_ledger, _ = carry.accrue_short(ledger, period, sample['at_ns'])
+                sample_risk.append({**sample, 'headroom_usd': {
+                    value: carry.margin_headroom(sampled_ledger, sample['mark'], Fraction(value))
+                    for value in policy['maintenance_fractions']}})
+            updated, change = carry.accrue_short(ledger, period, endpoint)
+            funding.append({'start_ns': cursor, 'end_ns': endpoint, 'rate': rates[hour], 'cashflow_usd': change})
+            if endpoint == hour + source.HOUR:
+                bar = marks.get(hour)
+                if bar is None:
+                    missing_marks.append(hour)
+                else:
+                    opening = ledger.position.entry_perpetual_mark if cursor != hour else bar['open']
+                    try:
+                        envelopes = {value: carry.margin_envelope(
+                            ledger, opening, bar['high'], bar['close'], change, Fraction(value),
+                            high_attained_while_held=cursor == hour)
+                            for value in policy['maintenance_fractions']}
+                        risk.append({'hour_ns': hour, 'envelopes': envelopes})
+                    except ValueError as error:
+                        risk.append({'hour_ns': hour, 'error': str(error)})
+            ledger, cursor = updated, endpoint
+        report = {'status': 'open', 'quantity_btc': quantity, 'entry_fills': entry_fills,
+                  'initial_round_trip_cost_usd': initial_cost,
+                  'initial_round_trip_cost_error': initial_cost_error,
+                  'funding_accrued_through_ns': cursor, 'cumulative_funding_usd': ledger.cumulative_funding,
+                  'funding_ledger': funding, 'completed_hour_risk': risk,
+                  'retained_sampled_margin': sample_risk,
+                  'missing_completed_mark_hours': missing_marks,
+                  'net_liquidation_wealth_usd': None, 'net_liquidation_pnl_usd': None,
+                  'current_partial_hour_risk': 'sampled_mark_only',
+                  'zero_missing_forecast_recovery_hours': None,
+                  'conditional_forecast_recovery_hours_lower': None,
+                  'conditional_forecast_recovery_hours_upper': None}
+        current_hour = at // source.HOUR * source.HOUR
+        current_rate = rates.get(current_hour)
+        report['current_hour_absolute_rate_usd_per_btc'] = current_rate
+        report['current_hour_remaining_funding_if_held_usd'] = (
+            quantity * current_rate * Fraction(current_hour + source.HOUR - at, source.HOUR)
+            if current_rate is not None else None)
+        report['constant_current_rate_recovery_hours'] = (
+            initial_cost / (quantity * current_rate)
+            if initial_cost is not None and current_rate is not None and current_rate > 0 else None)
+        mean = diagnostic['zero_missing_mean_usd_per_btc_hour']
+        if initial_cost is not None and mean > 0:
+            report['zero_missing_forecast_recovery_hours'] = initial_cost / (quantity * mean)
+        for mean_key, result_key in (('conditional_mean_upper', 'conditional_forecast_recovery_hours_lower'),
+                                     ('conditional_mean_lower', 'conditional_forecast_recovery_hours_upper')):
+            estimate = diagnostic[mean_key]
+            if initial_cost is not None and estimate is not None and estimate > 0:
+                report[result_key] = initial_cost / (quantity * estimate)
+        if cursor != at:
+            report['status'] = 'open_funding_unresolved'
+            report['first_missing_funding_hour_ns'] = cursor // source.HOUR * source.HOUR
+        else:
+            report['sampled_margin_headroom_usd'] = {
+                value: carry.margin_headroom(ledger, current_mark, Fraction(value))
+                for value in policy['maintenance_fractions']}
+            try:
+                liquidated, exit_fills = carry.close_carry(ledger, *exit_books, at, adverse=adverse, **fees)
+                report['exit_quote_fills'] = exit_fills
+                report['net_liquidation_wealth_usd'] = carry.equity(liquidated)
+                report['net_liquidation_pnl_usd'] = carry.equity(liquidated) - 10000
+            except ValueError as error:
+                report['status'] = 'open_liquidation_quote_unresolved'
+                report['liquidation_quote_error'] = str(error)
+        qualifications = {}
+        for schedule in policy['maintenance_fractions']:
+            statuses = [row['envelopes'][schedule].status for row in risk if 'envelopes' in row]
+            sampled = report.get('sampled_margin_headroom_usd', {}).get(schedule)
+            if (any(status in ('maintenance_breached_under_mark_and_funding_assumptions',
+                               'maintenance_threshold_reached') for status in statuses)
+                    or any(sample['headroom_usd'][schedule] <= 0 for sample in sample_risk)
+                    or sampled is not None and sampled <= 0):
+                qualifications[schedule] = 'margin_threshold_observed_liquidation_outcome_unresolved'
+            elif (missing_marks or any('error' in row for row in risk)
+                  or cursor != at or any(status != 'clear_under_mark_and_funding_assumptions' for status in statuses)):
+                qualifications[schedule] = 'completed_margin_path_unresolved'
+            else:
+                qualifications[schedule] = 'completed_hours_clear_current_partial_hour_sampled'
+        report['margin_qualification'] = qualifications
+        primary = qualifications[policy['primary_maintenance_fraction']]
+        if primary == 'margin_threshold_observed_liquidation_outcome_unresolved':
+            report['status'] = 'liquidation_outcome_unresolved'
+            report['hypothetical_fixed_hold_liquidation_wealth_usd'] = report['net_liquidation_wealth_usd']
+            report['net_liquidation_wealth_usd'] = None
+            report['net_liquidation_pnl_usd'] = None
+        report['valuation_qualification'] = primary
+        models[name] = report
+    return {'models': models, 'funding_diagnostic': diagnostic}
+
+
+def run_once(directory, policy_path, expected_hash, *, collector=paired_capture.capture_paired, clock=system_clock):
+    directory, policy_path = Path(directory), Path(policy_path)
+    raw = policy_path.read_bytes()
+    if hashlib.sha256(raw).hexdigest() != expected_hash:
+        raise ValueError('Policy hash mismatch')
+    policy = json.loads(raw)
+    repository = Path(__file__).resolve().parents[2]
+    for relative, expected in policy['code_pins'].items():
+        if pin(repository / relative)['sha256'] != expected:
+            raise ValueError('Frozen implementation hash mismatch')
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    lock = os.open(directory / '.writer.lock', os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        local_policy = directory / 'policy.json'
+        if local_policy.exists():
+            if json.loads(local_policy.read_text()) != policy:
+                raise ValueError('Study policy changed')
+        else:
+            publish(local_policy, policy)
+        observations, reports = directory / 'observations', directory / 'reports'
+        observations.mkdir(exist_ok=True)
+        reports.mkdir(exist_ok=True)
+        before = clock()
+        existing_paths = sorted(observations.glob('*/manifest.json'))
+        captures = [(path, read_capture(path)) for path in existing_paths]
+        if any(manifest['completed']['wall_ns'] > before['wall_ns'] for _, manifest in captures):
+            raise ValueError('Local clock precedes a retained completed capture')
+        midnight = before['wall_ns'] // DAY * DAY
+        daily_funding_present = any(
+            manifest['completed']['wall_ns'] >= midnight
+            and (record := manifest['sources'].get('perpetual_funding')) is not None
+            and record['qualification'] is not None and record['qualification']['server_clock_qualified']
+            and bool(record['parsed']['rows'])
+            for _, manifest in captures)
+        hour_seconds = before['wall_ns'] // source.HOUR * 3600
+        entry_path = directory / 'entry.json'
+        prior_rates, prior_marks, _ = merge_observations(captures)
+        missing_funding = False
+        mark_from = hour_seconds - 48 * 3600
+        if entry_path.exists():
+            entry = json.loads(entry_path.read_text())
+            entry_hour = entry['entry_at_ns'] // source.HOUR * source.HOUR
+            completed_hours = range(entry_hour, hour_seconds * source.SECOND, source.HOUR)
+            missing_funding = any(hour not in prior_rates for hour in completed_hours)
+            recently_requested_missing = set()
+            for _, manifest in captures:
+                record = manifest['sources'].get('perpetual_mark')
+                if (manifest['completed']['wall_ns'] > before['wall_ns'] - DAY and record is not None
+                        and record['qualification'] is not None and record['qualification']['server_clock_qualified']):
+                    recently_requested_missing.update(
+                        epoch * source.SECOND for epoch in record['parsed']['missing_requested_epochs'])
+                    recently_requested_missing.update(
+                        row['time'] * 1_000_000 for row in record['parsed']['candles']
+                        if row['time'] * 1_000_000 not in prior_marks)
+            missing_marks = [hour for hour in completed_hours
+                             if hour not in prior_marks and hour not in recently_requested_missing]
+            if missing_marks:
+                mark_from = min(mark_from, missing_marks[0] // source.SECOND)
+        mark_to = min(hour_seconds - 3600, mark_from + 499 * 3600)
+        destination = observations / str(before['wall_ns'])
+        collector(destination, include_funding=not daily_funding_present or missing_funding,
+                  mark_from_epoch=mark_from, mark_to_epoch=mark_to)
+        current_path = destination / 'manifest.json'
+        current = read_capture(current_path)
+        captures.append((current_path, current))
+        captures.sort(key=lambda item: (item[1]['completed']['wall_ns'], str(item[0])))
+        if not entry_path.exists():
+            eligible = [(path, manifest) for path, manifest in captures
+                        if manifest['created']['wall_ns'] >= policy['created_wall_ns']
+                        and not eligibility(manifest, policy) and sizeable_entry(manifest, policy)]
+            if eligible:
+                path, entry = eligible[0]
+                publish(entry_path, {'policy_sha256': expected_hash, 'capture': pin(path),
+                                     'entry_at_ns': entry['completed']['wall_ns']})
+        report = {'schema': 'kraken-carry-prospective-observation-v1', 'policy_sha256': expected_hash,
+                  'created': clock(), 'current_capture': pin(current_path),
+                  'capture_pins': [pin(path) for path, _ in captures],
+                  'entry': None, 'entry_eligibility_reasons': eligibility(current, policy),
+                  'status': 'awaiting_qualified_entry', 'models': {}}
+        if entry_path.exists():
+            entry = json.loads(entry_path.read_text())
+            if entry['policy_sha256'] != expected_hash or pin(Path(entry['capture']['path'])) != entry['capture']:
+                raise ValueError('Fixed entry evidence changed')
+            report['entry'] = entry
+            if report['entry_eligibility_reasons']:
+                report['status'] = 'open_current_execution_source_unresolved'
+            else:
+                rates, marks, conflicts = merge_observations(captures)
+                samples = []
+                for path, manifest in captures:
+                    record = manifest['sources']['perpetual_ticker']
+                    if record['qualification'] is not None and record['qualification']['server_clock_qualified']:
+                        samples.append({'at_ns': manifest['completed']['wall_ns'],
+                                        'mark': Fraction(record['parsed']['mark_price']),
+                                        'capture_sha256': pin(path)['sha256']})
+                report.update(evaluate(read_capture(Path(entry['capture']['path'])), current, rates, marks,
+                                       policy, sampled_marks=samples))
+                report['source_conflicts'] = conflicts
+                report['status'] = 'open_observation'
+        report_path = reports / (str(before['wall_ns']) + '.json')
+        publish(report_path, report)
+        return report_path, report
+    finally:
+        os.close(lock)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description='Capture and value a fixed-unit public PAPER carry cohort.')
+    parser.add_argument('--directory', required=True, type=Path)
+    parser.add_argument('--policy', required=True, type=Path)
+    parser.add_argument('--policy-sha256', required=True)
+    args = parser.parse_args(argv)
+    try:
+        path, report = run_once(args.directory, args.policy, args.policy_sha256)
+    except (OSError, ValueError, KeyError) as error:
+        print(json.dumps({'status': 'failed', 'error': type(error).__name__, 'message': str(error)}))
+        return 1
+    print(json.dumps({'report': str(path), 'status': report['status'], 'models': {
+        name: {key: encode(model.get(key)) for key in ('status', 'quantity_btc',
+              'cumulative_funding_usd', 'net_liquidation_wealth_usd', 'net_liquidation_pnl_usd')}
+        for name, model in report['models'].items()}}))
+    return 0
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())
