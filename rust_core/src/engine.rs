@@ -2265,6 +2265,7 @@ mod tests {
             lp_locked_pct: if is_safe { 100.0 } else { 0.0 },
             verdict: reason.into(),
             checked_at_epoch: now,
+            rugcheck_provenance: None,
         }
     }
 
@@ -3667,6 +3668,103 @@ mod tests {
                 .unwrap()
                 .quote_slot,
             quote.slot
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn rugcheck_provenance_survives_entry_latched_exit_and_restart() {
+        let (engine, dir) = execution_test_engine("rugcheck-provenance-persistence");
+        let now = 1_760_000_000.0;
+        let mut approved = security_check("mint", true, "PASSED_SOLANA_CONTRACT_SHIELD", now);
+        approved.rugcheck_provenance = Some(crate::discovery::RugCheckProvenance {
+            source: "rugcheck_token_summary".into(),
+            scope: "token_mint".into(),
+            source_reported_at_epoch: None,
+            request_started_at_epoch: now - 1.0,
+            response_received_at_epoch: Some(now - 0.5),
+            http_status: Some(200),
+            body_bytes: 72,
+            body_sha256: Some("a".repeat(64)),
+            body_hash_scope: "complete".into(),
+            failure_category: None,
+            lp_input_kind: "string".into(),
+            accepted_lp_locked_pct: Some(99.46123456789),
+        });
+        engine.update_cross_chain_sensor(0.45, 0.35, 185.0, now);
+        engine.update_discovery_and_security_checks(
+            vec![execution_candidate("mint", "pool")],
+            HashMap::from([("mint".into(), approved.clone())]),
+        );
+        engine.update_live_tape(HashMap::from([(
+            "mint".into(),
+            execution_quote("mint", "pool", 1.0, now),
+        )]));
+        assert_eq!(engine.sync_portfolio_on_tick(now).opened, ["mint"]);
+        let mut failed = security_check("mint", false, "UNLOCKED_LP (0.0%)", now + 10.0);
+        let mut evidence = approved.rugcheck_provenance.clone().unwrap();
+        evidence.request_started_at_epoch = now + 9.0;
+        evidence.response_received_at_epoch = Some(now + 9.5);
+        evidence.body_sha256 = Some("b".repeat(64));
+        evidence.accepted_lp_locked_pct = Some(0.00001);
+        failed.rugcheck_provenance = Some(evidence);
+        assert!(engine.update_security_check("mint".into(), failed.clone()));
+        let unavailable = security_check(
+            "mint",
+            false,
+            "RUGCHECK_UNAVAILABLE (body_read)",
+            now + 11.0,
+        );
+        assert!(!engine.update_security_check("mint".into(), unavailable));
+        let mut later_approval = approved.clone();
+        later_approval.checked_at_epoch = now + 12.0;
+        assert!(!engine.update_security_check("mint".into(), later_approval));
+        // The old quote cannot execute the latched exit, so its evidence persists on the position.
+        assert!(engine
+            .sync_portfolio_on_tick(now + 12.0)
+            .closed_or_trimmed
+            .is_empty());
+        drop(engine);
+        let engine =
+            HftExecutionEngine::new_with_mirror(dir.join("state.json"), dir.join("mirror.json"));
+        assert_eq!(
+            engine.state.read().unwrap().hft_positions["mint"]
+                .pending_security_check
+                .as_ref(),
+            Some(&failed)
+        );
+        engine.update_live_tape(HashMap::from([(
+            "mint".into(),
+            execution_quote("mint", "pool", 1.0, now + 13.0),
+        )]));
+        assert_eq!(
+            engine.sync_portfolio_on_tick(now + 13.0).closed_or_trimmed,
+            ["mint"]
+        );
+        let saved: PortfolioState =
+            serde_json::from_slice(&std::fs::read(dir.join("state.json")).unwrap()).unwrap();
+        assert_eq!(saved.trade_log.len(), 2);
+        assert_eq!(
+            saved.trade_log[0]
+                .diagnostics
+                .as_ref()
+                .unwrap()
+                .security_check
+                .as_ref(),
+            Some(&approved)
+        );
+        assert_eq!(
+            saved.trade_log[1]
+                .diagnostics
+                .as_ref()
+                .unwrap()
+                .security_check
+                .as_ref(),
+            Some(&failed)
+        );
+        assert_eq!(
+            std::fs::read(dir.join("state.json")).unwrap(),
+            std::fs::read(dir.join("mirror.json")).unwrap()
         );
         std::fs::remove_dir_all(dir).unwrap();
     }

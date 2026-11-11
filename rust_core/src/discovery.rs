@@ -15,6 +15,7 @@ use crate::util::load_dotenv_map;
 use crate::util::{now_epoch_seconds, parse_f64};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::io::Read;
 use std::sync::RwLock;
@@ -35,6 +36,26 @@ pub struct DexMarketsDiscovery {
     pub solana_breakout_tokens: Vec<DiscoveredTokenCandidate>,
 }
 
+/// Bounded evidence from the token-summary request already used for verification.
+/// Local clocks identify receipt. RugCheck's cached summary has no source report time.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct RugCheckProvenance {
+    pub source: String,
+    pub scope: String,
+    pub source_reported_at_epoch: Option<f64>,
+    pub request_started_at_epoch: f64,
+    pub response_received_at_epoch: Option<f64>,
+    pub http_status: Option<u16>,
+    pub body_bytes: usize,
+    pub body_sha256: Option<String>,
+    /// `complete`, `prefix`, or `none`. Prefix bytes can include the limit sentinel.
+    pub body_hash_scope: String,
+    pub failure_category: Option<String>,
+    pub lp_input_kind: String,
+    /// The exact finite f64 accepted by the existing parser, before display rounding.
+    pub accepted_lp_locked_pct: Option<f64>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct TokenSecurityVerdict {
     pub chain: String,
@@ -48,6 +69,8 @@ pub struct TokenSecurityVerdict {
     /// Local verification completion time; missing legacy timestamps cannot authorize reuse.
     #[serde(default)]
     pub checked_at_epoch: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rugcheck_provenance: Option<RugCheckProvenance>,
 }
 
 impl TokenSecurityVerdict {
@@ -634,17 +657,36 @@ impl ContractSecurityShield {
         Self::decode_binary_mint_authorities(&owner, &raw)
     }
 
-    fn rugcheck_summary(&self, mint_address: &str) -> (i64, f64, Vec<String>) {
+    fn rugcheck_summary(
+        &self,
+        mint_address: &str,
+    ) -> (i64, f64, Vec<String>, Option<RugCheckProvenance>) {
         let mut danger_risks = Vec::new();
+        let mut provenance = RugCheckProvenance {
+            source: "rugcheck_token_summary".into(),
+            scope: "token_mint".into(),
+            source_reported_at_epoch: None,
+            request_started_at_epoch: now_epoch_seconds(),
+            response_received_at_epoch: None,
+            http_status: None,
+            body_bytes: 0,
+            body_sha256: None,
+            body_hash_scope: "none".into(),
+            failure_category: None,
+            lp_input_kind: "not_parsed".into(),
+            accepted_lp_locked_pct: None,
+        };
         let url = self.rugcheck_url_template.replace("{mint}", mint_address);
-        let resp = match self
+        let (resp, http_failure) = match self
             .agent
             .get(&url)
             .set("Accept", "application/json")
             .call()
         {
-            Ok(resp) => resp,
+            Ok(resp) => (resp, None),
+            Err(ureq::Error::Status(status, resp)) => (resp, Some(format!("HTTP {status}"))),
             Err(error) => {
+                provenance.failure_category = Some("transport".into());
                 return (
                     1,
                     0.0,
@@ -652,17 +694,86 @@ impl ContractSecurityShield {
                         "RugCheck verification unavailable ({})",
                         Self::safe_http_error(&error)
                     )],
+                    Some(provenance),
                 );
             }
         };
-        let Ok(rc) = resp.into_json::<Value>() else {
+        provenance.http_status = Some(resp.status());
+        let mut bytes = Vec::new();
+        let read_result = resp
+            .into_reader()
+            .take(MAX_DISCOVERY_PAGE_BYTES + 1)
+            .read_to_end(&mut bytes);
+        provenance.response_received_at_epoch = Some(now_epoch_seconds());
+        provenance.body_bytes = bytes.len();
+        provenance.body_sha256 = Some(format!("{:x}", Sha256::digest(&bytes)));
+        let oversized = bytes.len() as u64 > MAX_DISCOVERY_PAGE_BYTES;
+        provenance.body_hash_scope = if read_result.is_ok() && !oversized {
+            "complete"
+        } else {
+            "prefix"
+        }
+        .into();
+        let read_failure = if oversized {
+            Some("body_too_large")
+        } else if read_result.is_err() {
+            Some("body_read")
+        } else {
+            None
+        };
+        if let Some(reason) = http_failure {
+            provenance.failure_category = Some("http_status".into());
+            return (
+                1,
+                0.0,
+                vec![format!("RugCheck verification unavailable ({reason})")],
+                Some(provenance),
+            );
+        }
+        if let Some(reason) = read_failure {
+            provenance.failure_category = Some(reason.into());
+            return (
+                1,
+                0.0,
+                vec![format!("RugCheck verification unavailable ({reason})")],
+                Some(provenance),
+            );
+        }
+        let Ok(rc) = serde_json::from_slice::<Value>(&bytes) else {
+            provenance.failure_category = Some("invalid_json".into());
             return (
                 1,
                 0.0,
                 vec!["RugCheck verification unavailable (invalid JSON)".to_string()],
+                Some(provenance),
             );
         };
-        Self::parse_rugcheck_json(&rc, &mut danger_risks)
+        provenance.lp_input_kind = match rc.get("lpLockedPct") {
+            None => "missing",
+            Some(Value::Null) => "null",
+            Some(Value::Number(_)) => "number",
+            Some(Value::String(_)) => "string",
+            Some(_) => "other",
+        }
+        .into();
+        provenance.accepted_lp_locked_pct = Self::parse_rugcheck_lp(&rc);
+        let (score, lp, risks) = Self::parse_rugcheck_json(&rc, &mut danger_risks);
+        if provenance.accepted_lp_locked_pct.is_none() {
+            provenance.failure_category = Some("invalid_lp".into());
+        } else if !risks.is_empty() {
+            provenance.failure_category = Some("summary_risk_or_invalid_data".into());
+        }
+        (score, lp, risks, Some(provenance))
+    }
+
+    fn parse_rugcheck_lp(rc: &Value) -> Option<f64> {
+        rc.get("lpLockedPct")
+            .and_then(|value| {
+                value
+                    .as_f64()
+                    .or_else(|| value.as_str().and_then(|s| s.parse::<f64>().ok()))
+            })
+            .filter(|v| v.is_finite() && (0.0..=100.0).contains(v))
     }
 
     fn parse_rugcheck_json(rc: &Value, danger_risks: &mut Vec<String>) -> (i64, f64, Vec<String>) {
@@ -683,14 +794,7 @@ impl ContractSecurityShield {
             danger_risks.push("Invalid RugCheck normalized score".to_string());
         }
         let score = score_opt.unwrap_or(1);
-        let lp_opt = rc
-            .get("lpLockedPct")
-            .and_then(|value| {
-                value
-                    .as_f64()
-                    .or_else(|| value.as_str().and_then(|s| s.parse::<f64>().ok()))
-            })
-            .filter(|v| v.is_finite() && (0.0..=100.0).contains(v));
+        let lp_opt = Self::parse_rugcheck_lp(rc);
         if lp_opt.is_none() {
             danger_risks.push("Invalid RugCheck LP percentage".to_string());
         }
@@ -800,6 +904,7 @@ impl ContractSecurityShield {
                 reasons.join("; ")
             },
             checked_at_epoch: now_epoch_seconds(),
+            rugcheck_provenance: None,
         }
     }
 
@@ -841,13 +946,13 @@ impl ContractSecurityShield {
             });
             let rc_out = h_rc
                 .join()
-                .unwrap_or_else(|_| (1, 0.0, vec!["RugCheck worker failed".to_string()]));
+                .unwrap_or_else(|_| (1, 0.0, vec!["RugCheck worker failed".to_string()], None));
             (rpc_out, rc_out)
         });
 
         let (mint_auth, freeze_auth, rpc_err) = rpc_res;
-        let (rugcheck_score, lp_locked_pct, danger_risks) = rc_res;
-        let verdict = Self::build_verdict(
+        let (rugcheck_score, lp_locked_pct, danger_risks, provenance) = rc_res;
+        let mut verdict = Self::build_verdict(
             mint_address,
             mint_auth,
             freeze_auth,
@@ -856,6 +961,7 @@ impl ContractSecurityShield {
             lp_locked_pct,
             &danger_risks,
         );
+        verdict.rugcheck_provenance = provenance;
 
         if let Ok(mut cache) = self.cache.write() {
             cache.insert(mint_address.to_string(), verdict.clone());
@@ -878,6 +984,208 @@ mod tests {
         let (score, lp, risks) =
             ContractSecurityShield::parse_rugcheck_json(&report, &mut Vec::new());
         ContractSecurityShield::build_verdict("mint", None, None, None, score, lp, &risks)
+    }
+
+    fn verdict_from_http_summary(
+        status: u16,
+        body: &[u8],
+        declared_length: usize,
+    ) -> TokenSecurityVerdict {
+        use std::io::Write;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!(
+            "http://{}/summary?api-key=private-sentinel",
+            listener.local_addr().unwrap()
+        );
+        let response_body = body.to_vec();
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                let mut byte = [0];
+                socket.read_exact(&mut byte).unwrap();
+                request.push(byte[0]);
+                assert!(request.len() < 8192);
+            }
+            write!(socket, "HTTP/1.1 {status} Fixture\r\nContent-Type: application/json\r\nX-Private: private-sentinel\r\nContent-Length: {declared_length}\r\nConnection: close\r\n\r\n").unwrap();
+            // The bounded reader may close an oversized response early.
+            let _ = socket.write_all(&response_body);
+        });
+        let mut shield = ContractSecurityShield::new(Some(url.clone()));
+        shield.rugcheck_url_template = url;
+        let (score, lp, risks, provenance) = shield.rugcheck_summary("mint");
+        server.join().unwrap();
+        let mut verdict =
+            ContractSecurityShield::build_verdict("mint", None, None, None, score, lp, &risks);
+        verdict.rugcheck_provenance = provenance;
+        verdict
+    }
+
+    #[test]
+    fn rugcheck_provenance_preserves_accepted_values_and_excludes_unknown_content() {
+        for (value, kind, accepted) in [
+            (json!(99.46123456789), "number", 99.46123456789),
+            (json!("99.46123456789"), "string", 99.46123456789),
+            (json!(0), "number", 0.0),
+            (json!("0"), "string", 0.0),
+            (json!(0.00001), "number", 0.00001),
+        ] {
+            let report = json!({"score_normalised": 1, "lpLockedPct": value,
+                "risks": [], "unknown": "private-sentinel"});
+            let body = serde_json::to_vec(&report).unwrap();
+            let verdict = verdict_from_http_summary(200, &body, body.len());
+            let expected = verdict_from_report(report);
+            assert_eq!(verdict.is_safe, expected.is_safe);
+            assert_eq!(verdict.verdict, expected.verdict);
+            assert_eq!(verdict.lp_locked_pct, expected.lp_locked_pct);
+            let evidence = verdict.rugcheck_provenance.as_ref().unwrap();
+            assert_eq!(evidence.source, "rugcheck_token_summary");
+            assert_eq!(evidence.scope, "token_mint");
+            assert_eq!(evidence.source_reported_at_epoch, None);
+            assert!(evidence.request_started_at_epoch > 0.0);
+            assert!(
+                evidence.response_received_at_epoch.unwrap() >= evidence.request_started_at_epoch
+            );
+            assert_eq!(evidence.http_status, Some(200));
+            assert_eq!(evidence.body_bytes, body.len());
+            assert_eq!(
+                evidence.body_sha256,
+                Some(format!("{:x}", Sha256::digest(&body)))
+            );
+            assert_eq!(evidence.body_hash_scope, "complete");
+            assert_eq!(evidence.failure_category, None);
+            assert_eq!(evidence.lp_input_kind, kind);
+            assert_eq!(evidence.accepted_lp_locked_pct, Some(accepted));
+            let serialized = serde_json::to_string(&evidence).unwrap();
+            assert!(serialized.len() < 1024);
+            assert!(!serialized.contains("private-sentinel"));
+            assert!(!serialized.contains("127.0.0.1"));
+        }
+    }
+
+    #[test]
+    fn rugcheck_provenance_distinguishes_invalid_and_missing_lp_without_changing_denials() {
+        for (value, kind) in [
+            (None, "missing"),
+            (Some(Value::Null), "null"),
+            (Some(json!("NaN")), "string"),
+            (Some(json!("private-sentinel")), "string"),
+            (Some(json!(-1)), "number"),
+            (Some(json!(101)), "number"),
+            (Some(json!({"value": 100})), "other"),
+        ] {
+            let mut report = json!({"score_normalised": 1, "risks": []});
+            if let Some(value) = value {
+                report["lpLockedPct"] = value;
+            }
+            let body = serde_json::to_vec(&report).unwrap();
+            let verdict = verdict_from_http_summary(200, &body, body.len());
+            assert!(!verdict.is_safe);
+            assert!(!verdict.is_transient_failure());
+            assert_eq!(verdict.verdict, verdict_from_report(report).verdict);
+            let evidence = verdict.rugcheck_provenance.as_ref().unwrap();
+            assert_eq!(evidence.lp_input_kind, kind);
+            assert_eq!(evidence.accepted_lp_locked_pct, None);
+            assert_eq!(evidence.failure_category.as_deref(), Some("invalid_lp"));
+            assert_eq!(evidence.body_hash_scope, "complete");
+            assert!(!serde_json::to_string(evidence)
+                .unwrap()
+                .contains("private-sentinel"));
+        }
+    }
+
+    #[test]
+    fn rugcheck_provenance_marks_partial_oversize_http_and_json_failures() {
+        let valid = br#"{"score_normalised":1,"lpLockedPct":100,"risks":[]}"#.to_vec();
+        let mut oversized = valid.clone();
+        oversized.resize(MAX_DISCOVERY_PAGE_BYTES as usize + 2, b' ');
+        for (status, body, declared, category, scope, hashed_length) in [
+            (
+                200,
+                valid.clone(),
+                valid.len() + 10,
+                "body_read",
+                "prefix",
+                valid.len(),
+            ),
+            (
+                200,
+                oversized.clone(),
+                oversized.len(),
+                "body_too_large",
+                "prefix",
+                MAX_DISCOVERY_PAGE_BYTES as usize + 1,
+            ),
+            (
+                429,
+                valid.clone(),
+                valid.len(),
+                "http_status",
+                "complete",
+                valid.len(),
+            ),
+            (
+                200,
+                b"invalid JSON".to_vec(),
+                12,
+                "invalid_json",
+                "complete",
+                12,
+            ),
+        ] {
+            let verdict = verdict_from_http_summary(status, &body, declared);
+            assert!(!verdict.is_safe);
+            assert!(verdict.is_transient_failure());
+            let evidence = verdict.rugcheck_provenance.as_ref().unwrap();
+            assert_eq!(evidence.failure_category.as_deref(), Some(category));
+            assert_eq!(evidence.body_hash_scope, scope);
+            assert_eq!(evidence.body_bytes, hashed_length);
+            assert_eq!(
+                evidence.body_sha256,
+                Some(format!("{:x}", Sha256::digest(&body[..hashed_length])))
+            );
+            assert_eq!(evidence.accepted_lp_locked_pct, None);
+            assert_eq!(evidence.lp_input_kind, "not_parsed");
+        }
+        let mut shield = ContractSecurityShield::new(Some("http://127.0.0.1:0".into()));
+        shield.rugcheck_url_template = "http://127.0.0.1:0/?api-key=private-sentinel".into();
+        let (_, _, _, provenance) = shield.rugcheck_summary("mint");
+        let evidence = provenance.unwrap();
+        assert_eq!(evidence.failure_category.as_deref(), Some("transport"));
+        assert_eq!(evidence.http_status, None);
+        assert_eq!(evidence.body_sha256, None);
+        assert_eq!(evidence.body_hash_scope, "none");
+        assert!(!serde_json::to_string(&evidence)
+            .unwrap()
+            .contains("private-sentinel"));
+    }
+
+    #[test]
+    fn rugcheck_provenance_accepts_the_exact_response_byte_limit() {
+        let mut body = br#"{"score_normalised":1,"lpLockedPct":100,"risks":[]}"#.to_vec();
+        body.resize(MAX_DISCOVERY_PAGE_BYTES as usize, b' ');
+        let verdict = verdict_from_http_summary(200, &body, body.len());
+        assert!(verdict.is_safe);
+        let evidence = verdict.rugcheck_provenance.unwrap();
+        assert_eq!(evidence.body_bytes, body.len());
+        assert_eq!(evidence.body_hash_scope, "complete");
+        assert_eq!(evidence.failure_category, None);
+        assert!(serde_json::to_vec(&evidence).unwrap().len() < 1024);
+    }
+
+    #[test]
+    fn rugcheck_provenance_is_optional_for_legacy_verdicts() {
+        let legacy =
+            verdict_from_report(json!({"score_normalised":1,"lpLockedPct":100,"risks":[]}));
+        let value = serde_json::to_value(&legacy).unwrap();
+        assert!(value.get("rugcheck_provenance").is_none());
+        assert_eq!(
+            serde_json::from_value::<TokenSecurityVerdict>(value).unwrap(),
+            legacy
+        );
     }
 
     #[test]
@@ -1144,9 +1452,13 @@ mod tests {
         assert!(!denied.is_transient_failure());
         denied.checked_at_epoch = now_epoch_seconds() - SECURITY_CACHE_TTL_SECONDS;
         shield.cache.write().unwrap().insert("mint".into(), denied);
-        assert!(shield.verify_solana_token("mint").is_safe);
+        let verified = shield.verify_solana_token("mint");
+        assert!(verified.is_safe);
+        let evidence = verified.rugcheck_provenance.as_ref().unwrap();
+        assert_eq!(evidence.body_hash_scope, "complete");
+        assert_eq!(evidence.accepted_lp_locked_pct, Some(85.0));
         server.join().unwrap();
-        assert!(shield.verify_solana_token("mint").is_safe);
+        assert_eq!(shield.verify_solana_token("mint"), verified);
     }
 
     #[test]

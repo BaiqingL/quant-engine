@@ -51,6 +51,7 @@ fn historical_diagnostics_keep_exact_float_bits_across_state_publication_and_res
                 lp_locked_pct: 100.0,
                 verdict: "PASSED_SOLANA_CONTRACT_SHIELD".into(),
                 checked_at_epoch: 1794289970.7774925,
+                rugcheck_provenance: None,
             }),
             ..Default::default()
         }),
