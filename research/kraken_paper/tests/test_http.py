@@ -67,6 +67,14 @@ class HTTPTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             http.request_url('account', day)
 
+    def test_content_length_validation_survives_header_projection(self):
+        result = http.bounded_get('https://example.org/public', kind='test', retain_headers=('date',),
+            clock=lambda: {'wall_ns': 100, 'monotonic_ns': 100}, guard=lambda _end: nullcontext(),
+            opener=SimpleNamespace(open=lambda *args, **kw: Response(headers={'Content-Length': '9'})))
+        self.assertFalse(result['complete'])
+        self.assertEqual(result['failure'], 'content_length_invalid_or_mismatch')
+        self.assertNotIn('content-length', result['headers'])
+
 
 if __name__ == '__main__':
     unittest.main()
