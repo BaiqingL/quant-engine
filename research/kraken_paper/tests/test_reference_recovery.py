@@ -80,6 +80,11 @@ class RecoveryTests(unittest.TestCase):
         self.assertEqual(report["models"]["sma200/base"]["entries"], 1)
         self.assertEqual(report["models"]["buy_hold/base"]["entries"], 1)
         self.assertEqual(report["recovered_references"], audit)
+        diagnostic = report["diagnostics"]["references"][0]
+        self.assertEqual(diagnostic["financial_reference_status"], "qualified")
+        self.assertEqual(diagnostic["qualification_method"], "storage_owned_completion_upper_bound")
+        self.assertEqual(diagnostic["full_window_coverage_status"], "invalid")
+        self.assertEqual(report["diagnostics"]["jobs"][-1]["status"], "claimed")
 
     def test_exact_retained_link_receipt_preferred(self):
         view = self.fixture(exact=True)

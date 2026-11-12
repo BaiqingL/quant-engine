@@ -416,6 +416,57 @@ def normalized_facts(store, *, as_of_ns):
     return _facts_and_recovery(store, as_of_ns=as_of_ns)[0]
 
 
+def _report_diagnostics(store, coverage, recovered, *, as_of_ns):
+    """Describe financial qualification and retained job outcomes at the report cutoff."""
+    start = store.header["study_start_ms"] * 1_000_000
+    execution_jobs = {job.window_start_ns: job.job_id for job in schedule(start)
+                      if job.kind == "execution"}
+    recovery_by_window = {item["window_start_ns"]: item for item in recovered}
+    financial_counts = {"qualified": 0, "unqualified": 0, "pending": 0}
+    references = []
+    for reference in coverage["references"]:
+        window = reference["window_start_ns"]
+        financial_valid = reference["financial_reference_valid"]
+        if financial_valid:
+            financial_status = "qualified"
+            method = recovery_by_window.get(window, {}).get("kind", "completed_execution_report")
+        else:
+            financial_status = "pending" if reference["status"] == "pending" else "unqualified"
+            method = None
+        financial_counts[financial_status] += 1
+        references.append({"job_id": execution_jobs[window], "window_start_ns": window,
+            "financial_reference_status": financial_status,
+            "financial_reference_valid": financial_valid, "qualification_method": method,
+            "full_window_coverage_status": reference["status"]})
+
+    jobs = {}
+    terminal_status = {"job_finished": "finished", "job_failed": "failed", "job_missed": "missed"}
+    diagnostic_kinds = {"lifecycle_report", "execution_failure", *terminal_status}
+    for row in store.iter_events():
+        if row["appended_ns"] > as_of_ns:
+            continue
+        job_id = row["job_id"]
+        if row["record_type"] == "claim_job":
+            jobs[job_id] = {"job_id": job_id, "status": "claimed", "claim_sequence": row["sequence"],
+                "claim_sha256": row["sha256"], "claim_appended_ns": row["appended_ns"], "events": []}
+            continue
+        event = row["payload"]
+        kind = event.get("kind")
+        if row["record_type"] != "event" or kind not in diagnostic_kinds:
+            continue
+        job = jobs[job_id]
+        job["events"].append({"sequence": row["sequence"], "sha256": row["sha256"],
+            "appended_ns": row["appended_ns"], "payload": event})
+        if kind in terminal_status:
+            job["status"] = terminal_status[kind]
+    return {"schema": "kraken-paper-report-diagnostics-v1",
+        "as_of_semantics": "Retained job events use the journal append-time prefix and are examined offline. "
+            "Financial qualification follows the completed-report and recovered-reference proofs.",
+        "financial_reference_counts": financial_counts,
+        "full_window_coverage_counts": dict(coverage["reference_counts"]),
+        "references": references, "jobs": list(jobs.values())}
+
+
 def build_report(store, *, as_of_ns):
     facts, recovered = _facts_and_recovery(store, as_of_ns=as_of_ns)
     report = ledger.build_report(facts,
@@ -423,5 +474,6 @@ def build_report(store, *, as_of_ns):
     report.update(source_mode=store.header["source_mode"], source_admission=False,
                   contemporaneous_validation=False, worker_protocol_sha256=protocol_sha256(),
                   accounting_recovery_amendment_sha256=reference_recovery.amendment_sha256(),
-                  recovered_references=recovered)
+                  recovered_references=recovered,
+                  diagnostics=_report_diagnostics(store, report["coverage"], recovered, as_of_ns=as_of_ns))
     return report

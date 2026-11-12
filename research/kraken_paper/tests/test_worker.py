@@ -151,6 +151,39 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(restored.run_job(job)["status"], "failed")
         restored.connection_factory.assert_not_called()
 
+    def test_report_exports_job_failure_and_respects_append_time_cutoff(self):
+        self.daily()
+        job = self.worker.jobs[1]
+        self.clock.now = job.scheduled_ns
+        append = self.worker._append
+
+        def delayed_failure(event):
+            if event["kind"] == "job_failed":
+                self.clock.advance(w.SECOND)
+            return append(event)
+
+        with mock.patch.object(self.worker, "_append", side_effect=delayed_failure):
+            result = self.worker.run_job(job)
+        self.assertEqual(result["status"], "failed")
+        failed = list(self.store.iter_events())[-1]
+        before = w.build_report(self.store, as_of_ns=failed["appended_ns"] - 1)
+        prior_job = before["diagnostics"]["jobs"][-1]
+        self.assertEqual(prior_job["job_id"], job.job_id)
+        self.assertEqual(prior_job["status"], "claimed")
+        self.assertEqual(prior_job["events"], [])
+        report = w.build_report(self.store, as_of_ns=failed["appended_ns"])
+        diagnostic = report["diagnostics"]["jobs"][-1]
+        self.assertEqual(diagnostic["status"], "failed")
+        self.assertEqual(diagnostic["events"], [{"sequence": failed["sequence"],
+            "sha256": failed["sha256"], "appended_ns": failed["appended_ns"],
+            "payload": failed["payload"]}])
+        self.assertEqual(diagnostic["events"][0]["payload"]["reason"], "public_transport_not_enabled")
+        due = w.build_report(self.store, as_of_ns=job.window_start_ns + w.MINUTE)
+        reference = due["diagnostics"]["references"][0]
+        self.assertEqual(reference["financial_reference_status"], "unqualified")
+        self.assertEqual(reference["full_window_coverage_status"], "missing")
+        self.assertIsNone(reference["qualification_method"])
+
     def test_uncompleted_report_does_not_hide_late_marks_after_restart(self):
         self.daily()
         append = self.worker._append
@@ -224,6 +257,21 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(report["models"]["buy_hold/base"]["entries"], 1)
         self.assertEqual(report["models"]["cash/base"]["entries"], 0)
         self.assertFalse(report["contemporaneous_validation"])
+        diagnostics = report["diagnostics"]
+        self.assertEqual(diagnostics["financial_reference_counts"],
+                         {"qualified": 1, "unqualified": 0, "pending": 90})
+        self.assertEqual(diagnostics["full_window_coverage_counts"], report["coverage"]["reference_counts"])
+        reference = diagnostics["references"][0]
+        self.assertEqual(reference["financial_reference_status"], "qualified")
+        self.assertEqual(reference["qualification_method"], "completed_execution_report")
+        self.assertEqual(reference["full_window_coverage_status"], "valid")
+        job_diagnostic = diagnostics["jobs"][-1]
+        self.assertEqual(job_diagnostic["job_id"], job.job_id)
+        self.assertEqual(job_diagnostic["status"], "finished")
+        retained = next(event for event in job_diagnostic["events"]
+                        if event["payload"]["kind"] == "lifecycle_report")
+        self.assertEqual(retained["payload"]["report"]["status"],
+                         "lifecycle_complete_pending_source_validation")
 
     def test_budget_stop_preserves_valid_candidate_and_completed_failed_coverage(self):
         self.worker.storage_limits_amendment = True
@@ -262,6 +310,13 @@ class WorkerTests(unittest.TestCase):
                           if row["job_id"] == job.job_id and row["record_type"] == "finalize_job")
         final_bytes = sum(len(storage._encode(row)) + 1 for row in rows if row["sequence"] >= transition)
         self.assertLess(final_bytes, 128 * 1024)
+        report = w.build_report(self.store, as_of_ns=job.window_start_ns + w.MINUTE)
+        reference_diagnostic = report["diagnostics"]["references"][0]
+        self.assertEqual(reference_diagnostic["financial_reference_status"], "qualified")
+        self.assertEqual(reference_diagnostic["full_window_coverage_status"], "invalid")
+        diagnostic_events = report["diagnostics"]["jobs"][-1]["events"]
+        retained = next(event for event in diagnostic_events if event["payload"]["kind"] == "lifecycle_report")
+        self.assertEqual(retained["payload"]["report"], lifecycle_report)
 
     def test_budget_failure_between_blob_and_receipt_salvages_existing_blob_once(self):
         self.worker.storage_limits_amendment = True

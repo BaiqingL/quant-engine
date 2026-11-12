@@ -249,6 +249,25 @@ class CliTests(unittest.TestCase):
             worker.assert_not_called()
         self.assertEqual((self.evidence / "events.jsonl").read_bytes(), before)
 
+    def test_checkpoint_cli_report_exports_readonly_job_diagnostics(self):
+        self.register()
+        with self.make_store() as store:
+            store.claim_job("day-000-execution")
+            failure = {"kind": "job_failed", "job_id": "day-000-execution",
+                       "error_type": "WorkerError", "reason": "synthetic finalization failure"}
+            store.append(failure)
+        before = (self.evidence / "events.jsonl").read_bytes()
+        status, report = self.invoke(["report", "--registration", str(self.registration),
+            "--evidence", str(self.evidence), "--as-of", "2035-01-02T02:00:00Z"])
+        self.assertEqual(status, 0)
+        diagnostics = report["diagnostics"]
+        self.assertEqual(diagnostics["schema"], "kraken-paper-report-diagnostics-v1")
+        self.assertEqual(diagnostics["jobs"][0]["status"], "failed")
+        self.assertEqual(diagnostics["jobs"][0]["events"][0]["payload"], failure)
+        self.assertEqual(diagnostics["financial_reference_counts"],
+                         {"qualified": 0, "unqualified": 1, "pending": 90})
+        self.assertEqual((self.evidence / "events.jsonl").read_bytes(), before)
+
     def test_changed_registration_raw_hash_cannot_rebind_existing_evidence(self):
         self.register()
         with self.make_store():

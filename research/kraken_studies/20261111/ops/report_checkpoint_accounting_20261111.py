@@ -1,4 +1,5 @@
 """Daily and fixed offline reporting checkpoints for the registered paper study."""
+import argparse
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -58,7 +59,38 @@ def checkpoint(mode, now):
     return 'daily-' + date, date + 'T02:00:00Z'
 
 
-def main(mode):
+def diagnostic_supplement(config_path, config_sha256, label, as_of_ns, original_report, original_sha256):
+    from research.btc_paper.journal import _decode
+    from research.kraken_source.validate import read_file
+
+    if not isinstance(config_sha256, str) or len(config_sha256) != 64:
+        raise ValueError('diagnostic configuration hash required')
+    config = _decode(read_file(config_path, 1024 * 1024, config_sha256))
+    if (set(config) != {'schema', 'source_directory', 'source_amendment', 'source_freeze', 'source_freeze_sha256'}
+            or config['schema'] != 'kraken-paper-diagnostic-checkpoint-config-v1'):
+        raise ValueError('invalid diagnostic checkpoint configuration')
+    for name in ('source_directory', 'source_amendment', 'source_freeze'):
+        if not isinstance(config[name], str) or not Path(config[name]).is_absolute():
+            raise ValueError('diagnostic paths must be absolute')
+    output = ROOT / 'reports' / (label + '-diagnostics.json')
+    result = subprocess.run([str(PYTHON), '-B', '-u', '-s', '-m', 'research.kraken_paper.report_diagnostics',
+        '--registration', str(REGISTRATION), '--evidence', str(ROOT / 'evidence'),
+        '--collector-amendment', str(AMENDMENT), '--report-amendment', config['source_amendment'],
+        '--freeze', config['source_freeze'], '--freeze-sha256', config['source_freeze_sha256'],
+        '--original-report', str(original_report), '--original-report-sha256', original_sha256,
+        '--as-of-ns', str(as_of_ns), '--output', str(output)],
+        cwd=config['source_directory'], capture_output=True, text=True, timeout=90)
+    if result.returncode != 0:
+        return {'status': 'failed', 'exit_code': result.returncode, 'config_sha256': config_sha256,
+                'error': result.stderr[-2048:]}
+    summary = _decode(result.stdout.encode())
+    if summary.get('status') != 'completed' or summary.get('original_report_sha256') != original_sha256:
+        raise ValueError('invalid diagnostic export summary')
+    read_file(output, 16 * 1024 * 1024, summary['output_sha256'])
+    return {**summary, 'config_sha256': config_sha256, 'output_path': str(output)}
+
+
+def main(mode, *, diagnostics_config=None, diagnostics_config_sha256=None):
     now = time.time_ns()
     selected = checkpoint(mode, now)
     if selected is None:
@@ -126,6 +158,15 @@ def main(mode):
         failure = error
         details['report_error_type'] = type(error).__name__
     finally:
+        if diagnostics_config is not None or diagnostics_config_sha256 is not None:
+            try:
+                if details['report_exit_code'] == 0:
+                    details['diagnostic_supplement'] = diagnostic_supplement(diagnostics_config,
+                        diagnostics_config_sha256, label, scheduled, output, details['report_sha256'])
+                else:
+                    details['diagnostic_supplement'] = {'status': 'skipped_original_report_failed'}
+            except Exception as error:
+                details['diagnostic_supplement'] = {'status': 'failed', 'error_type': type(error).__name__}
         try:
             directory_fd = os.open(ROOT / 'reports', os.O_RDONLY | os.O_DIRECTORY)
             try:
@@ -162,4 +203,10 @@ def main(mode):
 
 
 if __name__ == '__main__':
-    main(sys.argv[1] if len(sys.argv) == 2 else '')
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('mode')
+    parser.add_argument('--diagnostics-config')
+    parser.add_argument('--diagnostics-config-sha256')
+    args = parser.parse_args()
+    main(args.mode, diagnostics_config=args.diagnostics_config,
+         diagnostics_config_sha256=args.diagnostics_config_sha256)
