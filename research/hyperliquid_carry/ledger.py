@@ -1,6 +1,6 @@
-"""Exact event-sourced UBTC spot and native BTC perpetual paper accounting.
+"""Exact event-sourced spot and perpetual paper accounting.
 
-Each wallet starts prefunded in USDC. Spot purchases pay fees in received UBTC.
+Each wallet starts prefunded in USDC. Spot purchases pay fees in received base.
 Perpetual funding is a discrete signed payment at its native event timestamp.
 Funding at the same timestamp as a fill precedes that fill. Missing funding
 evidence leaves total cash unresolved while completed closing fills remain
@@ -15,6 +15,7 @@ from research.kraken_perpetual_paper.carry import Book, quote_book
 from research.kraken_perpetual_paper.ledger import (
     exact_nonnegative, exact_positive, rate, timestamp_ns,
 )
+from research.hyperliquid_carry.instruments import instrument, outward_price
 
 
 ZERO = F(0)
@@ -39,6 +40,7 @@ class Trade:
     price: F
     fee_rate: F
     mark: F | None = None
+    market: str = "BTC"
 
     def __post_init__(self):
         if not isinstance(self.operation_id, str) or not self.operation_id:
@@ -49,8 +51,10 @@ class Trade:
         for value in (self.quantity, self.raw_price, self.price):
             exact_positive(value, "Trade amount")
         rate(self.fee_rate, "Trade fee")
-        if self.quantity % LOT:
-            raise ValueError("Trade quantity must use the BTC lot")
+        profile = instrument(self.market)
+        lot = profile.spot_lot if self.leg == "spot" else profile.perpetual_lot
+        if self.quantity % lot:
+            raise ValueError("Trade quantity must use the instrument lot")
         if self.mark is not None:
             exact_positive(self.mark, "Perpetual mark")
 
@@ -60,11 +64,13 @@ class Trade:
 
     @property
     def fee_asset(self):
-        return "UBTC" if self.leg == "spot" and self.side == "buy" else "USDC"
+        if self.leg == "spot" and self.side == "buy":
+            return instrument(self.market).spot_asset
+        return "USDC"
 
     @property
     def fee_amount(self):
-        basis = self.quantity if self.fee_asset == "UBTC" else self.notional
+        basis = self.quantity if self.leg == "spot" and self.side == "buy" else self.notional
         return basis * self.fee_rate
 
 
@@ -76,10 +82,12 @@ class FundingEvent:
     oracle_upper: F | None
     available_at_ns: int
     payment_error_usdc: F = ZERO
+    market: str = "BTC"
 
     def __post_init__(self):
         timestamp_ns(self.timestamp_ns)
         timestamp_ns(self.available_at_ns)
+        instrument(self.market)
         if not isinstance(self.rate, F):
             raise ValueError("Funding rate must be an exact Fraction")
         if (self.oracle_lower is None) != (self.oracle_upper is None):
@@ -106,14 +114,18 @@ class Ledger:
     initial_derivative_cash: F = F(5000)
     trades: tuple[Trade, ...] = ()
     funding_events: tuple[FundingEvent, ...] = ()
+    market: str = "BTC"
 
     def __post_init__(self):
         exact_nonnegative(self.initial_spot_cash, "Initial spot cash")
         exact_nonnegative(self.initial_derivative_cash, "Initial derivative cash")
+        instrument(self.market)
         if type(self.trades) is not tuple or any(not isinstance(t, Trade) for t in self.trades):
             raise ValueError("Trades must be an immutable tuple")
         if type(self.funding_events) is not tuple or any(not isinstance(e, FundingEvent) for e in self.funding_events):
             raise ValueError("Funding events must be an immutable tuple")
+        if any(item.market != self.market for item in self.trades + self.funding_events):
+            raise ValueError("Ledger entries must use the ledger market")
         ids = [trade.operation_id for trade in self.trades]
         clocks = [trade.timestamp_ns for trade in self.trades]
         if len(ids) != len(set(ids)) or clocks != sorted(clocks):
@@ -164,16 +176,17 @@ def balances(ledger: Ledger, at_ns: int | None = None) -> Balances:
 
 def quote_trade(book: Book, leg: str, side: str, quantity: F, at_ns: int,
                 operation_id: str, adverse: F = ZERO, fee_rate: F | None = None,
-                mark: F | None = None) -> Trade:
-    """Use depth VWAP followed by adverse movement and outward integer pricing."""
+                mark: F | None = None, market: str = "BTC") -> Trade:
+    """Use depth VWAP followed by adverse movement and outward grid pricing."""
     rate(adverse, "Adverse execution")
-    raw = quote_book(book, "UBTC" if leg == "spot" else "BTC", side, quantity, ZERO, ZERO, at_ns)
+    profile = instrument(market)
+    raw = quote_book(book, profile.spot_asset if leg == "spot" else market,
+                     side, quantity, ZERO, ZERO, at_ns)
     adjusted = raw.raw_price * (1 + adverse if side == "buy" else 1 - adverse)
-    integer_price = adjusted.numerator // adjusted.denominator
-    if side == "buy" and adjusted != integer_price:
-        integer_price += 1
+    price = outward_price(adjusted, side, leg, market)
     fee = fee_rate if fee_rate is not None else SPOT_FEE if leg == "spot" else PERPETUAL_FEE
-    return Trade(operation_id, leg, side, at_ns, quantity, raw.raw_price, F(integer_price), fee, mark)
+    return Trade(operation_id, leg, side, at_ns, quantity, raw.raw_price,
+                 price, fee, mark, market)
 
 
 def _required_funding_hours(ledger, at_ns):
@@ -265,6 +278,8 @@ def merge_funding(ledger: Ledger, events: tuple[FundingEvent, ...]) -> Ledger:
     for event in events:
         if not isinstance(event, FundingEvent):
             raise ValueError("Funding input must contain FundingEvent values")
+        if event.market != ledger.market:
+            raise ValueError("Funding event must use the ledger market")
         key = event.financial_key()
         prior = merged.get(key)
         if prior is None or event.available_at_ns < prior.available_at_ns:
@@ -289,6 +304,8 @@ def apply_trade(ledger: Ledger, trade: Trade) -> Ledger:
     """Commit one funded fill, with exact operation-ID retry behavior."""
     if not isinstance(trade, Trade):
         raise ValueError("A fill requires a Trade")
+    if trade.market != ledger.market:
+        raise ValueError("Trade must use the ledger market")
     for prior in ledger.trades:
         if prior.operation_id == trade.operation_id:
             if prior != trade:
@@ -308,23 +325,24 @@ def apply_trade(ledger: Ledger, trade: Trade) -> Ledger:
     return replace(ledger, trades=ledger.trades + (trade,))
 
 
-def _largest_lots(upper, feasible):
+def _largest_lots(upper, feasible, lot=LOT):
     low = 0
     while low < upper:
         middle = (low + upper + 1) // 2
-        if feasible(middle * LOT):
+        if feasible(middle * lot):
             low = middle
         else:
             upper = middle - 1
-    return low * LOT
+    return low * lot
 
 
-def _hedge_upper_bound(balance, cash, book, mark, adverse, available):
+def _hedge_upper_bound(balance, cash, book, mark, adverse, available, market="BTC"):
     """Bound feasible quantity before exact checks of rounded VWAP prices."""
     exact_positive(mark, "Perpetual mark")
     rate(adverse, "Adverse execution")
-    best = F((book.bids[0][0] * (1 - adverse)) // 1)
-    worst = F((book.bids[-1][0] * (1 - adverse)) // 1)
+    lot = instrument(market).perpetual_lot
+    best = outward_price(book.bids[0][0] * (1 - adverse), "sell", "perpetual", market)
+    worst = outward_price(book.bids[-1][0] * (1 - adverse), "sell", "perpetual", market)
     executed_cash = cash - balance.short_quantity * mark
     if executed_cash <= 0:
         return 0
@@ -334,13 +352,13 @@ def _hedge_upper_bound(balance, cash, book, mark, adverse, available):
     if marked_denominator > 0:
         marked_cash = cash + balance.short_entry_notional - 2 * balance.short_quantity * mark
         upper = min(upper, max(ZERO, marked_cash / marked_denominator))
-    return max(0, int(upper // LOT))
+    return max(0, int(upper // lot))
 
 
-def _greatest_feasible(upper, feasible):
+def _greatest_feasible(upper, feasible, lot=LOT):
     # Rounded sell VWAP can make fee constraints non-monotone at a price step.
     for lots in range(upper, 0, -1):
-        quantity = lots * LOT
+        quantity = lots * lot
         if feasible(quantity):
             return quantity
     return ZERO
@@ -349,32 +367,40 @@ def _greatest_feasible(upper, feasible):
 def plan_entry(ledger, spot_book, perpetual_book, mark, at_ns, adverse=ZERO):
     """Choose gross spot size whose net hedge fits both decision-time wallets."""
     _validate_new_trade_time(ledger, at_ns)
+    profile = instrument(ledger.market)
+    spot_lot, perpetual_lot = profile.spot_lot, profile.perpetual_lot
     balance = balances(ledger)
     funding = funding_summary(ledger, at_ns)
     if funding["cash_lower"] is None:
         raise UnresolvedFunding("Decision-time derivative cash is unresolved")
     spot_depth = sum((quantity for _, quantity in spot_book.asks), ZERO)
     perpetual_depth = sum((quantity for _, quantity in perpetual_book.bids), ZERO)
-    upper = int(min(spot_depth, balance.spot_cash / spot_book.asks[0][0]) // LOT)
-    possible_inventory = max(ZERO, balance.spot_quantity + upper * LOT * (1 - SPOT_FEE) - balance.short_quantity)
+    upper = int(min(spot_depth, balance.spot_cash / spot_book.asks[0][0]) // spot_lot)
+    possible_inventory = max(
+        ZERO, balance.spot_quantity + upper * spot_lot * (1 - SPOT_FEE) - balance.short_quantity)
     hedge_upper = _hedge_upper_bound(
         balance, balance.derivative_cash_without_funding + funding["cash_lower"],
-        perpetual_book, mark, adverse, possible_inventory) * LOT
-    strict_gross_limit = (hedge_upper + LOT - balance.spot_quantity + balance.short_quantity) / ((1 - SPOT_FEE) * LOT)
+        perpetual_book, mark, adverse, possible_inventory, ledger.market) * perpetual_lot
+    strict_gross_limit = ((hedge_upper + perpetual_lot - balance.spot_quantity + balance.short_quantity)
+                          / ((1 - SPOT_FEE) * spot_lot))
     upper = min(upper, max(0, (strict_gross_limit.numerator - 1) // strict_gross_limit.denominator))
 
     def feasible(gross):
-        spot = quote_trade(spot_book, "spot", "buy", gross, at_ns, "planned-spot", adverse)
-        hedge = ((balance.spot_quantity + gross - spot.fee_amount - balance.short_quantity) // LOT) * LOT
+        spot = quote_trade(spot_book, "spot", "buy", gross, at_ns,
+                           "planned-spot", adverse, market=ledger.market)
+        hedge = ((balance.spot_quantity + gross - spot.fee_amount - balance.short_quantity)
+                 // perpetual_lot) * perpetual_lot
         if spot.notional > balance.spot_cash or hedge > perpetual_depth:
             return False
         if hedge <= 0:
             return True
-        perpetual = quote_trade(perpetual_book, "perpetual", "sell", hedge, at_ns, "planned-perpetual", adverse, mark=mark)
+        perpetual = quote_trade(perpetual_book, "perpetual", "sell", hedge, at_ns,
+                                "planned-perpetual", adverse, mark=mark, market=ledger.market)
         return min(_short_headrooms(balance, funding["cash_lower"], perpetual).values()) >= 0
 
-    gross = _greatest_feasible(upper, feasible)
-    hedge = ((balance.spot_quantity + gross * (1 - SPOT_FEE) - balance.short_quantity) // LOT) * LOT
+    gross = _greatest_feasible(upper, feasible, spot_lot)
+    hedge = ((balance.spot_quantity + gross * (1 - SPOT_FEE) - balance.short_quantity)
+             // perpetual_lot) * perpetual_lot
     return {"gross_spot_quantity": gross, "planned_hedge_quantity": max(ZERO, hedge),
             "decision_at_ns": at_ns, "displayed_spot_depth": spot_depth,
             "displayed_perpetual_depth": perpetual_depth}
@@ -382,33 +408,39 @@ def plan_entry(ledger, spot_book, perpetual_book, mark, at_ns, adverse=ZERO):
 
 def spot_buy_trade(ledger, book, target_quantity, at_ns, operation_id, adverse=ZERO):
     _validate_new_trade_time(ledger, at_ns)
+    lot = instrument(ledger.market).spot_lot
     balance = balances(ledger)
     exact_nonnegative(target_quantity, "Planned spot quantity")
-    upper = int(min(target_quantity, sum((q for _, q in book.asks), ZERO)) // LOT)
-    quantity = _largest_lots(upper, lambda q: quote_trade(
-        book, "spot", "buy", q, at_ns, operation_id, adverse).notional <= balance.spot_cash)
-    return quote_trade(book, "spot", "buy", quantity, at_ns, operation_id, adverse) if quantity else None
+    upper = int(min(target_quantity, sum((q for _, q in book.asks), ZERO)) // lot)
+    quantity = _largest_lots(
+        upper, lambda q: quote_trade(book, "spot", "buy", q, at_ns, operation_id,
+                                     adverse, market=ledger.market).notional <= balance.spot_cash, lot)
+    return quote_trade(book, "spot", "buy", quantity, at_ns, operation_id,
+                       adverse, market=ledger.market) if quantity else None
 
 
 def hedge_trade(ledger, book, mark, at_ns, operation_id, adverse=ZERO):
     _validate_new_trade_time(ledger, at_ns)
+    lot = instrument(ledger.market).perpetual_lot
     balance = balances(ledger)
     available = max(ZERO, balance.spot_quantity - balance.short_quantity)
-    if available < LOT:
+    if available < lot:
         return None
     funding = funding_summary(ledger, at_ns)
     if funding["cash_lower"] is None:
         raise UnresolvedFunding("Hedge collateral funding is unresolved")
     upper = _hedge_upper_bound(
         balance, balance.derivative_cash_without_funding + funding["cash_lower"],
-        book, mark, adverse, available)
+        book, mark, adverse, available, ledger.market)
 
     def feasible(quantity):
-        trade = quote_trade(book, "perpetual", "sell", quantity, at_ns, operation_id, adverse, mark=mark)
+        trade = quote_trade(book, "perpetual", "sell", quantity, at_ns, operation_id,
+                            adverse, mark=mark, market=ledger.market)
         return min(_short_headrooms(balance, funding["cash_lower"], trade).values()) >= 0
 
-    quantity = _greatest_feasible(upper, feasible)
-    return quote_trade(book, "perpetual", "sell", quantity, at_ns, operation_id, adverse, mark=mark) if quantity else None
+    quantity = _greatest_feasible(upper, feasible, lot)
+    return quote_trade(book, "perpetual", "sell", quantity, at_ns, operation_id,
+                       adverse, mark=mark, market=ledger.market) if quantity else None
 
 
 def _validate_new_trade_time(ledger, at_ns):
@@ -418,17 +450,22 @@ def _validate_new_trade_time(ledger, at_ns):
 
 
 def liquidation_value(ledger, spot_book, perpetual_book, mark, at_ns, adverse=ZERO,
-                      maintenance_fraction=F(1, 80), evidence_at_ns: int | None = None):
+                      maintenance_fraction=None, evidence_at_ns: int | None = None):
     """Conditional full closing quotes with funding and retained dust separate."""
     timestamp_ns(at_ns)
+    profile = instrument(ledger.market)
+    maintenance_fraction = (profile.maintenance_fraction
+                            if maintenance_fraction is None else maintenance_fraction)
     rate(maintenance_fraction, "Maintenance fraction")
     balance = balances(ledger, at_ns)
     if balance.short_quantity:
         exact_positive(mark, "Perpetual mark")
     funding = funding_summary(ledger, at_ns, evidence_at_ns)
-    sell_quantity = (balance.spot_quantity // LOT) * LOT
-    spot = quote_trade(spot_book, "spot", "sell", sell_quantity, at_ns, "valuation-spot", adverse) if sell_quantity else None
-    cover = quote_trade(perpetual_book, "perpetual", "buy", balance.short_quantity, at_ns, "valuation-cover", adverse) if balance.short_quantity else None
+    sell_quantity = (balance.spot_quantity // profile.spot_lot) * profile.spot_lot
+    spot = quote_trade(spot_book, "spot", "sell", sell_quantity, at_ns,
+                       "valuation-spot", adverse, market=ledger.market) if sell_quantity else None
+    cover = quote_trade(perpetual_book, "perpetual", "buy", balance.short_quantity, at_ns,
+                        "valuation-cover", adverse, market=ledger.market) if balance.short_quantity else None
     fixed_cash = balance.spot_cash + balance.derivative_cash_without_funding + balance.short_entry_notional
     if spot:
         fixed_cash += spot.notional - spot.fee_amount
@@ -458,16 +495,31 @@ def liquidation_value(ledger, spot_book, perpetual_book, mark, at_ns, adverse=ZE
 def to_dict(ledger):
     def encode(value):
         return str(value) if isinstance(value, F) else value
-    return {"schema": "hyperliquid-carry-ledger-v1",
-            "initial_spot_cash": str(ledger.initial_spot_cash),
-            "initial_derivative_cash": str(ledger.initial_derivative_cash),
-            "trades": [{key: encode(value) for key, value in vars(trade).items()} for trade in ledger.trades],
-            "funding_events": [{key: encode(value) for key, value in vars(event).items()} for event in ledger.funding_events]}
+
+    def record(item):
+        return {key: encode(value) for key, value in vars(item).items()
+                if key != "market" or ledger.market != "BTC"}
+
+    value = {"schema": "hyperliquid-carry-ledger-v1",
+             "initial_spot_cash": str(ledger.initial_spot_cash),
+             "initial_derivative_cash": str(ledger.initial_derivative_cash),
+             "trades": [record(trade) for trade in ledger.trades],
+             "funding_events": [record(event) for event in ledger.funding_events]}
+    if ledger.market != "BTC":
+        value.update(schema="hyperliquid-carry-ledger-v2", market=ledger.market)
+    return value
 
 
 def from_dict(value):
-    if value.get("schema") != "hyperliquid-carry-ledger-v1":
+    schema = value.get("schema")
+    if schema not in ("hyperliquid-carry-ledger-v1", "hyperliquid-carry-ledger-v2"):
         raise ValueError("Unsupported carry ledger schema")
+    market = value.get("market", "BTC")
+    if schema == "hyperliquid-carry-ledger-v1" and market != "BTC":
+        raise ValueError("Legacy carry ledgers require the BTC market")
+    if schema == "hyperliquid-carry-ledger-v2" and "market" not in value:
+        raise ValueError("Carry ledger v2 requires an explicit market")
+    instrument(market)
 
     def fraction(item):
         if not isinstance(item, str):
@@ -477,16 +529,20 @@ def from_dict(value):
     trades, events = [], []
     for record in value["trades"]:
         fields = dict(record)
+        if schema == "hyperliquid-carry-ledger-v2" and "market" not in fields:
+            raise ValueError("Carry ledger v2 trades require an explicit market")
         for key in ("quantity", "raw_price", "price", "fee_rate"):
             fields[key] = fraction(fields[key])
         fields["mark"] = None if fields["mark"] is None else fraction(fields["mark"])
         trades.append(Trade(**fields))
     for record in value["funding_events"]:
         fields = dict(record)
+        if schema == "hyperliquid-carry-ledger-v2" and "market" not in fields:
+            raise ValueError("Carry ledger v2 funding requires an explicit market")
         for key in ("rate", "payment_error_usdc"):
             fields[key] = fraction(fields[key])
         for key in ("oracle_lower", "oracle_upper"):
             fields[key] = None if fields[key] is None else fraction(fields[key])
         events.append(FundingEvent(**fields))
     return Ledger(fraction(value["initial_spot_cash"]), fraction(value["initial_derivative_cash"]),
-                  tuple(trades), tuple(events))
+                  tuple(trades), tuple(events), market)

@@ -11,7 +11,7 @@ import urllib.request
 
 from research.kraken_paper.lifecycle import EmergencyDeadline, absolute_deadline, system_clock
 from research.kraken_source.capture import NoRedirect
-from research.hyperliquid_carry import source
+from research.hyperliquid_carry import instruments, source
 
 
 ENDPOINT = "https://api.hyperliquid.xyz/info"
@@ -117,11 +117,13 @@ def start_capture(output, stage, options, clock):
     directory.mkdir(mode=0o700, parents=False, exist_ok=False)
     sync_directory(directory.parent)
     plan = {"schema": "hyperliquid-forward-source-plan-v1", "stage": stage, "created": clock(),
-            "options": options, "code_pins": [source.pin(Path(__file__)), source.pin(Path(source.__file__))],
+            "options": options, "code_pins": [source.pin(Path(__file__)), source.pin(Path(source.__file__)),
+                                               source.pin(Path(instruments.__file__))],
             "transport_bounds": {"bytes_per_body_with_overflow_sentinel": MAX_BYTES + 1, "seconds_per_request": 10}}
     plan_pin = write_record(directory, "plan.json", plan)
     return directory, {"schema": "hyperliquid-forward-source-capture-v1", "stage": stage,
-                       "plan": plan_pin, "created": plan["created"], "records": {}, "failure": None}
+                       "plan": plan_pin, "market": options.get("market", "BTC"),
+                       "created": plan["created"], "records": {}, "failure": None}
 
 
 def finish_capture(directory, manifest, clock):
@@ -138,8 +140,9 @@ def finish_capture(directory, manifest, clock):
     return manifest
 
 
-def capture_decision(output, *, history_start_ms=None, max_funding_pages=2, fetcher=fetch_public, clock=system_clock):
+def capture_decision(output, *, history_start_ms=None, max_funding_pages=2, fetcher=fetch_public, clock=system_clock, market="BTC"):
     """Collect public history and current decision references into a new directory."""
+    profile = instruments.instrument(market)
     if type(max_funding_pages) is not int or not 1 <= max_funding_pages <= 10:
         raise ValueError("invalid_funding_page_bound")
     end_ms = clock()["wall_ns"] // source.MILLISECOND_NS
@@ -148,18 +151,18 @@ def capture_decision(output, *, history_start_ms=None, max_funding_pages=2, fetc
     if start_ms > end_ms:
         raise ValueError("history_start_after_end")
     candle_start = start_ms // source.HOUR_MS * source.HOUR_MS
-    options = {"history_start_ms": start_ms, "history_end_ms": end_ms, "candle_start_ms": candle_start,
+    options = {"market": profile.market, "history_start_ms": start_ms, "history_end_ms": end_ms, "candle_start_ms": candle_start,
                "max_funding_pages": max_funding_pages, "maximum_requests": max_funding_pages + 6}
     directory, manifest = start_capture(output, "decision", options, clock)
     records = manifest["records"]
     try:
-        records["spot_metadata"] = parsed_record(directory, "spot_metadata", {"type": "spotMetaAndAssetCtxs"}, lambda body, receipt: source.parse_spot_metadata(body), fetcher)
-        records["perpetual_metadata"] = parsed_record(directory, "perpetual_metadata", {"type": "metaAndAssetCtxs"}, source.parse_perpetual_metadata, fetcher)
+        records["spot_metadata"] = parsed_record(directory, "spot_metadata", {"type": "spotMetaAndAssetCtxs"}, lambda body, receipt: source.parse_spot_metadata(body, market), fetcher)
+        records["perpetual_metadata"] = parsed_record(directory, "perpetual_metadata", {"type": "metaAndAssetCtxs"}, lambda body, receipt: source.parse_perpetual_metadata(body, receipt, market), fetcher)
         pages, cursor, exhausted = [], start_ms, False
         pagination_error = None
         for index in range(max_funding_pages):
             name = f"funding_{index:02d}"
-            payload = {"type": "fundingHistory", "coin": "BTC", "startTime": cursor, "endTime": end_ms}
+            payload = {"type": "fundingHistory", "coin": market, "startTime": cursor, "endTime": end_ms}
             records[name] = parsed_record(directory, name, payload, lambda body, receipt: source.parse_funding_page(body), fetcher)
             rows = records[name]["parsed"]
             if rows is None:
@@ -179,18 +182,18 @@ def capture_decision(output, *, history_start_ms=None, max_funding_pages=2, fetc
                 pagination_error = type(error).__name__ + ": " + str(error)
                 break
             cursor = next_cursor
-        manifest["funding"] = source.funding_coverage(pages, start_ms, end_ms)
+        manifest["funding"] = source.funding_coverage(pages, start_ms, end_ms, market)
         manifest["funding"]["pagination_exhausted"] = exhausted
         manifest["funding"]["next_start_ms"] = None if exhausted else cursor
         manifest["funding"]["pagination_error"] = pagination_error
-        payload = {"type": "candleSnapshot", "req": {"coin": "BTC", "interval": "1h", "startTime": candle_start, "endTime": end_ms}}
-        records["perpetual_candles"] = parsed_record(directory, "perpetual_candles", payload, lambda body, receipt: source.parse_candles(body, candle_start, end_ms, receipt["after"]["wall_ns"]), fetcher)
+        payload = {"type": "candleSnapshot", "req": {"coin": market, "interval": "1h", "startTime": candle_start, "endTime": end_ms}}
+        records["perpetual_candles"] = parsed_record(directory, "perpetual_candles", payload, lambda body, receipt: source.parse_candles(body, candle_start, end_ms, receipt["after"]["wall_ns"], market), fetcher)
         spot = records["spot_metadata"]["parsed"]
         if spot is not None:
             coin = spot["pair"]["name"]
             records["spot_book"] = parsed_record(directory, "spot_book", {"type": "l2Book", "coin": coin}, lambda body, receipt: source.parse_book(body, coin, receipt), fetcher)
-        records["perpetual_book"] = parsed_record(directory, "perpetual_book", {"type": "l2Book", "coin": "BTC"}, lambda body, receipt: source.parse_book(body, "BTC", receipt), fetcher)
-        records["perpetual_context_after"] = parsed_record(directory, "perpetual_context_after", {"type": "metaAndAssetCtxs"}, source.parse_perpetual_metadata, fetcher)
+        records["perpetual_book"] = parsed_record(directory, "perpetual_book", {"type": "l2Book", "coin": market}, lambda body, receipt: source.parse_book(body, market, receipt), fetcher)
+        records["perpetual_context_after"] = parsed_record(directory, "perpetual_context_after", {"type": "metaAndAssetCtxs"}, lambda body, receipt: source.parse_perpetual_metadata(body, receipt, market), fetcher)
     except (EmergencyDeadline, Exception) as error:
         manifest["failure"] = type(error).__name__ + ": " + str(error)
     required = ("spot_metadata", "spot_book", "perpetual_book", "perpetual_context_after")
@@ -198,7 +201,7 @@ def capture_decision(output, *, history_start_ms=None, max_funding_pages=2, fetc
     return finish_capture(directory, manifest, clock)
 
 
-def capture_execution(output, decision_manifest_path, *, leg_order, on_first_leg=None, fetcher=fetch_public, clock=system_clock):
+def capture_execution(output, decision_manifest_path, *, leg_order, on_first_leg=None, fetcher=fetch_public, clock=system_clock, market=None):
     """Persist the first reference before invoking the accounting callback."""
     if leg_order not in ("spot_first", "perpetual_first"):
         raise ValueError("invalid_leg_order")
@@ -206,16 +209,19 @@ def capture_execution(output, decision_manifest_path, *, leg_order, on_first_leg
     decision = load_capture(decision_manifest_path)
     if decision["stage"] != "decision" or not decision["decision_references_qualified"]:
         raise ValueError("decision_references_unqualified")
+    market = decision["market"] if market is None else instruments.instrument(market).market
+    if market != decision["market"]:
+        raise ValueError("execution_decision_market_mismatch")
     spot_coin = decision["records"]["spot_metadata"]["parsed"]["pair"]["name"]
     first, second = ("spot", "perpetual") if leg_order == "spot_first" else ("perpetual", "spot")
-    options = {"leg_order": leg_order, "decision_manifest": decision_pin, "spot_coin": spot_coin,
+    options = {"market": market, "leg_order": leg_order, "decision_manifest": decision_pin, "spot_coin": spot_coin,
                "maximum_requests": 4}
     directory, manifest = start_capture(output, "execution", options, clock)
     manifest.update(first_leg=first, second_leg=second, first_leg_callback_result=None, first_leg_callback_completed=False)
     records = manifest["records"]
     try:
-        records["context_before"] = parsed_record(directory, "context_before", {"type": "metaAndAssetCtxs"}, source.parse_perpetual_metadata, fetcher)
-        coin = spot_coin if first == "spot" else "BTC"
+        records["context_before"] = parsed_record(directory, "context_before", {"type": "metaAndAssetCtxs"}, lambda body, receipt: source.parse_perpetual_metadata(body, receipt, market), fetcher)
+        coin = spot_coin if first == "spot" else market
         records["first_book"] = parsed_record(directory, "first_book", {"type": "l2Book", "coin": coin}, lambda body, receipt: source.parse_book(body, coin, receipt), fetcher)
         if on_first_leg is not None:
             callback_result = on_first_leg(records["first_book"], manifest)
@@ -223,8 +229,8 @@ def capture_execution(output, decision_manifest_path, *, leg_order, on_first_leg
             manifest["first_leg_callback_result"] = callback_result
             manifest["first_leg_callback_completed"] = True
             write_record(directory, "first_leg_callback.json", {"result": manifest["first_leg_callback_result"], "completed": clock()})
-        records["context_between"] = parsed_record(directory, "context_between", {"type": "metaAndAssetCtxs"}, source.parse_perpetual_metadata, fetcher)
-        coin = spot_coin if second == "spot" else "BTC"
+        records["context_between"] = parsed_record(directory, "context_between", {"type": "metaAndAssetCtxs"}, lambda body, receipt: source.parse_perpetual_metadata(body, receipt, market), fetcher)
+        coin = spot_coin if second == "spot" else market
         records["second_book"] = parsed_record(directory, "second_book", {"type": "l2Book", "coin": coin}, lambda body, receipt: source.parse_book(body, coin, receipt), fetcher)
     except (EmergencyDeadline, Exception) as error:
         manifest["failure"] = type(error).__name__ + ": " + str(error)
@@ -238,10 +244,22 @@ def load_capture(manifest_path):
     if manifest["stage"] != plan["stage"]:
         raise ValueError("capture_stage_mismatch")
     options = plan["options"]
+    market = instruments.instrument(options.get("market", "BTC")).market
+    if manifest.get("market", market) != market:
+        raise ValueError("capture_market_mismatch")
+    manifest["market"] = market
     if manifest["stage"] == "execution":
         decision = source.read_pin(options["decision_manifest"])
         if decision["stage"] != "decision":
             raise ValueError("execution_decision_stage")
+        decision = load_capture(options["decision_manifest"]["path"])
+        if decision["market"] != market:
+            raise ValueError("execution_decision_market_mismatch")
+        metadata = decision["records"].get("spot_metadata", {}).get("parsed")
+        if metadata is None or options["spot_coin"] != metadata["pair"]["name"]:
+            raise ValueError("execution_decision_spot_mismatch")
+        if options["leg_order"] not in ("spot_first", "perpetual_first"):
+            raise ValueError("invalid_leg_order")
     for name, record in manifest["records"].items():
         receipt = source.read_pin(record["receipt"])
         request = source.read_pin(receipt["request"])
@@ -258,14 +276,18 @@ def load_capture(manifest_path):
             if request["url"] != ENDPOINT:
                 raise ValueError("public_endpoint_mismatch")
             if kind == "spotMetaAndAssetCtxs":
-                parsed = source.parse_spot_metadata(body)
+                parsed = source.parse_spot_metadata(body, market)
             elif kind == "metaAndAssetCtxs":
-                parsed = source.parse_perpetual_metadata(body, receipt)
+                parsed = source.parse_perpetual_metadata(body, receipt, market)
             elif kind == "l2Book":
                 parsed = source.parse_book(body, payload["coin"], receipt)
             elif kind == "candleSnapshot":
-                parsed = source.parse_candles(body, options["candle_start_ms"], options["history_end_ms"], receipt["after"]["wall_ns"])
+                if payload["req"]["coin"] != market or payload["req"]["interval"] != "1h":
+                    raise ValueError("candle_request_instrument_mismatch")
+                parsed = source.parse_candles(body, options["candle_start_ms"], options["history_end_ms"], receipt["after"]["wall_ns"], market)
             elif kind == "fundingHistory":
+                if payload["coin"] != market:
+                    raise ValueError("funding_request_instrument_mismatch")
                 parsed = source.parse_funding_page(body)
             else:
                 raise ValueError("unsupported_public_response")
@@ -276,7 +298,7 @@ def load_capture(manifest_path):
             record["error"] = str(error)
     if manifest["stage"] == "decision":
         pages = [record["parsed"] for name, record in manifest["records"].items() if name.startswith("funding_") and record["parsed"] is not None]
-        coverage = source.funding_coverage(pages, options["history_start_ms"], options["history_end_ms"])
+        coverage = source.funding_coverage(pages, options["history_start_ms"], options["history_end_ms"], market)
         prior = manifest.get("funding", {})
         coverage.update(pagination_exhausted=prior.get("pagination_exhausted", False),
                         next_start_ms=prior.get("next_start_ms", options["history_start_ms"]),
@@ -284,14 +306,14 @@ def load_capture(manifest_path):
         manifest["funding"] = coverage
         metadata = manifest["records"].get("spot_metadata", {}).get("parsed")
         for name, coin in (("spot_book", metadata["pair"]["name"] if metadata else None),
-                           ("perpetual_book", "BTC")):
+                           ("perpetual_book", market)):
             record = manifest["records"].get(name)
             if record and record["parsed"] is not None and record["parsed"].get("coin") != coin:
                 record.update(parsed=None, error="book_instrument_mismatch")
         required = ("spot_metadata", "spot_book", "perpetual_book", "perpetual_context_after")
         manifest["decision_references_qualified"] = all(name in manifest["records"] and manifest["records"][name]["parsed"] is not None for name in required)
     elif manifest["stage"] == "execution":
-        expected_coins = (options["spot_coin"], "BTC") if options["leg_order"] == "spot_first" else ("BTC", options["spot_coin"])
+        expected_coins = (options["spot_coin"], market) if options["leg_order"] == "spot_first" else (market, options["spot_coin"])
         for name, coin in zip(("first_book", "second_book"), expected_coins):
             record = manifest["records"].get(name)
             if record and record["parsed"] is not None and record["parsed"].get("coin") != coin:
@@ -304,8 +326,9 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--history-start-ms", type=int)
+    parser.add_argument("--market", choices=("BTC", "HYPE"), default="BTC")
     args = parser.parse_args(argv)
-    manifest = capture_decision(args.output, history_start_ms=args.history_start_ms)
+    manifest = capture_decision(args.output, history_start_ms=args.history_start_ms, market=args.market)
     print(json.dumps({"manifest": str((args.output / "manifest.json").resolve()), "failure": manifest["failure"],
                       "decision_references_qualified": manifest["decision_references_qualified"]}))
     return int(not manifest["decision_references_qualified"])

@@ -1,4 +1,4 @@
-"""Conditional historical margin checks for the funded UBTC/BTC paper cohort.
+"""Conditional historical margin checks for funded spot/perpetual paper cohorts.
 
 Completed hourly trade highs bound the mark only under the reported envelope
 assumption. A negative lower headroom or a missing source leaves survival
@@ -10,6 +10,7 @@ from bisect import bisect_right
 from dataclasses import replace
 from fractions import Fraction as F
 
+from research.hyperliquid_carry.instruments import instrument
 from research.hyperliquid_carry.ledger import (
     HOUR_NS, ZERO, Ledger, balances, funding_summary,
 )
@@ -19,12 +20,12 @@ from research.kraken_perpetual_paper.ledger import (
 )
 
 
-MAINTENANCE_FRACTION = F(1, 80)
-FIRST_TIER_LIMIT = F(150_000_000)
+MAINTENANCE_FRACTION = instrument().maintenance_fraction
+FIRST_TIER_LIMIT = instrument().first_tier_limit
 MILLISECOND_NS = 1_000_000
 
 
-def _completed_candles(candles, evidence_at_ns):
+def _completed_candles(candles, evidence_at_ns, market="BTC"):
     accepted, conflicts, rejected = {}, set(), []
     for row in candles:
         try:
@@ -33,7 +34,7 @@ def _completed_candles(candles, evidence_at_ns):
             low, high = exact(row["l"], "candle_low"), exact(row["h"], "candle_high")
             if hour % HOUR_NS or low <= 0 or high < low:
                 raise ValueError("invalid_hourly_range")
-            if row.get("s", "BTC") != "BTC" or row.get("i", "1h") != "1h":
+            if row.get("s", "BTC") != market or row.get("i", "1h") != "1h":
                 raise ValueError("wrong_candle_identity")
             if hour + HOUR_NS > evidence_at_ns:
                 continue
@@ -81,7 +82,8 @@ def _funding_prefix(ledger, at_ns, evidence_at_ns):
     return stamps, totals, min(unknown_from, default=None), summary
 
 
-def _check(balance, funding_lower, mark, stamp, phase, origin, operation_id=None):
+def _check(balance, funding_lower, mark, stamp, phase, origin, operation_id=None,
+           *, profile):
     if balance.short_quantity == 0:
         return None
     notional = balance.short_quantity * mark
@@ -89,14 +91,14 @@ def _check(balance, funding_lower, mark, stamp, phase, origin, operation_id=None
         balance.derivative_cash_without_funding + funding_lower
         + balance.short_entry_notional - notional
     )
-    maintenance = notional * MAINTENANCE_FRACTION
+    maintenance = notional * profile.maintenance_fraction
     return {
         "timestamp_ns": stamp, "phase": phase, "origin": origin,
         "operation_id": operation_id, "short_quantity": balance.short_quantity,
         "mark": mark, "funding_cash_lower": funding_lower,
         "equity_lower": equity, "maintenance_required": maintenance,
         "maintenance_headroom_lower": None if equity is None else equity - maintenance,
-        "first_margin_tier_supported": notional < FIRST_TIER_LIMIT,
+        "first_margin_tier_supported": notional < profile.first_tier_limit,
     }
 
 
@@ -111,6 +113,7 @@ def risk_summary(ledger, candles, at_ns, evidence_at_ns, mark=None, mark_eta=F(0
     """
     if not isinstance(ledger, Ledger):
         raise ValueError("Risk input must be a Ledger")
+    profile = instrument(ledger.market)
     timestamp_ns(at_ns)
     timestamp_ns(evidence_at_ns)
     if evidence_at_ns < at_ns:
@@ -118,7 +121,7 @@ def risk_summary(ledger, candles, at_ns, evidence_at_ns, mark=None, mark_eta=F(0
     exact_nonnegative(mark_eta, "Mark envelope eta")
     if mark is not None:
         exact_positive(mark, "Current mark")
-    candle_by_hour, conflicts, rejected = _completed_candles(candles, evidence_at_ns)
+    candle_by_hour, conflicts, rejected = _completed_candles(candles, evidence_at_ns, ledger.market)
     stamps, totals, unknown_from, funding = _funding_prefix(ledger, at_ns, evidence_at_ns)
 
     def cash_lower(stamp):
@@ -179,7 +182,7 @@ def risk_summary(ledger, candles, at_ns, evidence_at_ns, mark=None, mark_eta=F(0
         hour_checks = []
         for stamp, phase, balance, lower, operation_id in held_states:
             check = _check(balance, lower, upper_mark, stamp, phase,
-                           "completed_hour_high_envelope", operation_id)
+                           "completed_hour_high_envelope", operation_id, profile=profile)
             check["hour_ns"] = hour
             hour_checks.append(check)
         checks.extend(hour_checks)
@@ -196,7 +199,7 @@ def risk_summary(ledger, candles, at_ns, evidence_at_ns, mark=None, mark_eta=F(0
             after = balances(replace(ledger, trades=ledger.trades[:index + 1]))
             for phase, balance in (("before_fill", before), ("after_fill", after)):
                 check = _check(balance, cash_lower(stamp), trade.mark, stamp, phase,
-                               "trade_mark_sample", trade.operation_id)
+                               "trade_mark_sample", trade.operation_id, profile=profile)
                 if check is not None:
                     check["mark_reference_operation_id"] = trade.operation_id
                     trade_samples.append(check)
@@ -211,14 +214,14 @@ def risk_summary(ledger, candles, at_ns, evidence_at_ns, mark=None, mark_eta=F(0
             continue
         for phase, balance, lower, operation_id in states(stamp):
             check = _check(balance, lower, observed_mark, stamp, phase,
-                           "retained_mark_sample", operation_id)
+                           "retained_mark_sample", operation_id, profile=profile)
             if check is not None:
                 check["available_at_ns"] = available_at
                 retained_samples.append(check)
     current_balance = balances(ledger, at_ns)
     current = None if mark is None else _check(
         current_balance, cash_lower(at_ns), mark, at_ns, "after_all_events",
-        "current_mark_sample",
+        "current_mark_sample", profile=profile,
     )
     sampled = trade_samples + retained_samples + ([current] if current is not None else [])
     all_checks = checks + sampled
@@ -250,11 +253,11 @@ def risk_summary(ledger, candles, at_ns, evidence_at_ns, mark=None, mark_eta=F(0
         "minimum_maintenance_headroom_lower": None if minimum is None else minimum["maintenance_headroom_lower"],
         "binding_maintenance_check": minimum,
         "assumptions": {
-            "maintenance_fraction": MAINTENANCE_FRACTION,
-            "current_first_tier_limit_usdc": FIRST_TIER_LIMIT,
-            "margin_schedule": "Current 1.25% first-tier maintenance is applied conditionally throughout history.",
+            "maintenance_fraction": profile.maintenance_fraction,
+            "current_first_tier_limit_usdc": profile.first_tier_limit,
+            "margin_schedule": f"Current {float(profile.maintenance_fraction * 100):g}% first-tier maintenance is applied conditionally throughout history.",
             "mark_eta": mark_eta,
-            "historical_mark_envelope": "Mark <= completed native BTC hourly HIGH * (1 + eta), including partially held hours.",
+            "historical_mark_envelope": f"Mark <= completed native {ledger.market} hourly HIGH * (1 + eta), including partially held hours.",
             "sampled_marks": "Trade, retained and current marks are separate point observations, without the hourly trade-high eta adjustment. Receipt-time context samples have unknown native age.",
             "candle_availability": "Caller-supplied candle observations must be available by evidence_at_ns. Completion is checked independently.",
             "crossing_interpretation": "A negative lower bound or a source gap leaves survival unresolved. Liquidation and an exit are never inferred.",

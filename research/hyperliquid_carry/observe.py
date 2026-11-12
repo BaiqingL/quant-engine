@@ -1,4 +1,4 @@
-"""Restart-safe, public-data-only forward UBTC/BTC paper observations.
+"""Restart-safe, public-data-only forward spot/perpetual paper observations.
 
 Financial events are atomically published under an exclusive study lock. The
 spot fill is committed inside the first-reference callback, before the hedge
@@ -15,6 +15,7 @@ from pathlib import Path
 import uuid
 
 from research.hyperliquid_carry import capture, ledger as accounting, source
+from research.hyperliquid_carry.instruments import instrument
 from research.kraken_paper.lifecycle import system_clock
 from research.kraken_perpetual_paper.carry import Book
 from research.kraken_perpetual_paper.observe import publish as atomic_publish
@@ -61,8 +62,10 @@ class Study:
 
     def __init__(self, directory, policy, policy_pin):
         self.directory, self.policy, self.policy_pin = directory, policy, policy_pin
+        self.instrument = instrument(policy.get("market", "BTC"))
         self.models = {
-            name: {"ledger": accounting.Ledger(F(policy["spot_cash"]), F(policy["derivative_cash"])),
+            name: {"ledger": accounting.Ledger(F(policy["spot_cash"]), F(policy["derivative_cash"]),
+                                               market=self.instrument.market),
                    "phase": "unentered", "intent": None}
             for name in policy["scenarios"]
         }
@@ -87,11 +90,14 @@ class Study:
         kind, payload = event["kind"], event["payload"]
         if kind == "history":
             source.read_pin(payload["capture"])
-            capture.load_capture(payload["capture"]["path"])
+            manifest = capture.load_capture(payload["capture"]["path"])
+            qualify_capture_market(manifest, self.instrument.market)
             events = tuple(decode_funding(row) for row in payload["funding"])
             for model in self.models.values():
                 model["ledger"] = accounting.merge_funding(model["ledger"], events)
             for row in payload["candles"]:
+                if row.get("s", "BTC") != self.instrument.market:
+                    raise ValueError("history_candle_market_mismatch")
                 stamp = row["t"]
                 prior = self.candles.get(stamp)
                 combined = dict(row)
@@ -106,11 +112,14 @@ class Study:
                     self.mark_observations.append(observation)
         elif kind == "intent":
             for name, intent in payload.items():
+                source.read_pin(intent["decision"])
+                decision = capture.load_capture(intent["decision"]["path"])
+                qualify_capture_market(decision, self.instrument.market)
                 self.models[name]["intent"] = intent
         elif kind == "marks":
             for item in payload:
                 body, receipt, _ = verified_response(item["reference"], "metaAndAssetCtxs")
-                context = source.parse_perpetual_metadata(body, receipt)
+                context = source.parse_perpetual_metadata(body, receipt, self.instrument.market)
                 observation = (context["receipt"]["after"]["wall_ns"], context["mark"], item["available_at_ns"])
                 if observation[0] > observation[2] or observation[2] > event["created"]["wall_ns"]:
                     raise ValueError("mark_availability_clock_mismatch")
@@ -195,45 +204,64 @@ def verified_response(reference, expected_type):
 
 
 def verify_fill_reference(item, trade, model, policy, scenario):
+    market = policy.get("market", "BTC")
+    if trade.market != market:
+        raise ValueError("fill_market_mismatch")
     body, receipt, request = verified_response(item["reference"], "l2Book")
     parsed = source.parse_book(body, request["coin"], receipt)
     if trade.leg == "spot":
         decision = source.read_pin(model["intent"]["decision"])
+        qualify_capture_market(decision, market)
         expected_coin = decision["records"]["spot_metadata"]["parsed"]["pair"]["name"]
     else:
-        expected_coin = "BTC"
+        expected_coin = market
     if parsed["coin"] != expected_coin or item["fill_clock"]["wall_ns"] != trade.timestamp_ns:
         raise ValueError("fill_identity_or_clock_mismatch")
     fresh({"parsed": parsed}, item["fill_clock"], policy)
     if trade.leg == "perpetual" and trade.side == "sell":
         body, receipt, _ = verified_response(item["context_reference"], "metaAndAssetCtxs")
-        context = source.parse_perpetual_metadata(body, receipt)
+        context = source.parse_perpetual_metadata(body, receipt, market)
         fresh({"parsed": context}, item["fill_clock"], policy)
-        qualify_perpetual(context)
+        qualify_perpetual(context, market)
         if context["mark"] != trade.mark:
             raise ValueError("fill_mark_mismatch")
     expected = accounting.quote_trade(book({"parsed": parsed}), trade.leg, trade.side,
-        trade.quantity, trade.timestamp_ns, trade.operation_id, F(policy["scenarios"][scenario]), mark=trade.mark)
+        trade.quantity, trade.timestamp_ns, trade.operation_id, F(policy["scenarios"][scenario]),
+        mark=trade.mark, market=market)
     if expected != trade:
         raise ValueError("fill_accounting_does_not_match_reference")
 
 
-def qualify_instruments(manifest):
+def qualify_capture_market(manifest, market):
+    if manifest.get("market", "BTC") != market:
+        raise ValueError("capture_market_mismatch")
+
+
+def qualify_instruments(manifest, market="BTC"):
+    profile = instrument(market)
+    qualify_capture_market(manifest, market)
     records = manifest["records"]
     spot = records["spot_metadata"]["parsed"]
     perpetual = records["perpetual_context_after"]["parsed"]
-    if spot["base"]["szDecimals"] != 5:
+    if spot["base"]["tokenId"] != profile.spot_token_id:
+        raise ValueError("spot_identity_mismatch")
+    if spot["base"]["szDecimals"] != profile.spot_size_decimals:
         raise ValueError("changed_lot_precision")
-    qualify_perpetual(perpetual)
+    qualify_perpetual(perpetual, market)
 
 
-def qualify_perpetual(perpetual):
-    if perpetual["instrument"]["szDecimals"] != 5:
+def qualify_perpetual(perpetual, market="BTC"):
+    profile = instrument(market)
+    if perpetual["instrument"]["name"] != market:
+        raise ValueError("perpetual_identity_mismatch")
+    if perpetual["instrument"]["szDecimals"] != profile.perpetual_size_decimals:
         raise ValueError("changed_lot_precision")
     if perpetual["instrument"].get("isDelisted", False):
         raise ValueError("perpetual_delisted")
     tiers = perpetual["margin_table"]["marginTiers"]
-    if tiers[0]["maxLeverage"] != 40 or len(tiers) < 2 or F(tiers[1]["lowerBound"]) != 150_000_000:
+    if (F(tiers[0]["lowerBound"]) != 0
+            or tiers[0]["maxLeverage"] != 1 / (2 * profile.maintenance_fraction)
+            or len(tiers) < 2 or F(tiers[1]["lowerBound"]) != profile.first_tier_limit):
         raise ValueError("changed_maintenance_schedule")
 
 
@@ -255,6 +283,7 @@ def history_start(study, now_ns):
 
 
 def ingest_history(study, manifest, path, clock):
+    qualify_capture_market(manifest, study.instrument.market)
     records = manifest["records"]
     parsed_candles = records.get("perpetual_candles", {}).get("parsed") or {}
     candles = list(parsed_candles.get("completed_rows", []))
@@ -280,7 +309,7 @@ def ingest_history(study, manifest, path, clock):
         try:
             stamp_ms = source.integer(row["time"], "funding_time")
             funding_rate = source.exact(row["fundingRate"], "funding_rate")
-            if row["coin"] != "BTC" or not coverage["start_ms"] <= stamp_ms <= coverage["end_ms"]:
+            if row["coin"] != study.instrument.market or not coverage["start_ms"] <= stamp_ms <= coverage["end_ms"]:
                 continue
         except (KeyError, TypeError, ValueError):
             continue
@@ -291,7 +320,8 @@ def ingest_history(study, manifest, path, clock):
             stamp, funding_rate,
             F(candle["l"]) * (1 - delta) if candle else None,
             F(candle["h"]) * (1 + delta) if candle else None,
-            manifest["completed"]["wall_ns"], F(study.policy["payment_error_usdc"]))
+            manifest["completed"]["wall_ns"], F(study.policy["payment_error_usdc"]),
+            market=study.instrument.market)
         if event.financial_key() not in known:
             known.add(event.financial_key())
             events.append(event)
@@ -303,7 +333,8 @@ def ingest_history(study, manifest, path, clock):
             event = accounting.FundingEvent(prior.timestamp_ns, prior.rate,
                 F(candle["l"]) * (1 - F(study.policy["oracle_delta"])),
                 F(candle["h"]) * (1 + F(study.policy["oracle_delta"])),
-                manifest["completed"]["wall_ns"], prior.payment_error_usdc)
+                manifest["completed"]["wall_ns"], prior.payment_error_usdc,
+                market=study.instrument.market)
             if event.financial_key() not in known:
                 known.add(event.financial_key())
                 events.append(event)
@@ -318,7 +349,7 @@ def ingest_history(study, manifest, path, clock):
 
 
 def plan(study, manifest, path, clock):
-    qualify_instruments(manifest)
+    qualify_instruments(manifest, study.instrument.market)
     now = clock()
     if now["wall_ns"] < study.policy["effective_at_ns"]:
         return
@@ -361,6 +392,8 @@ def retain_execution_marks(study, manifest, clock):
 
 def execute(study, decision_path, output, *, clock=system_clock, execution_capture=capture.capture_execution):
     errors = []
+    profile = study.instrument
+    spot_lot, perpetual_lot = profile.spot_lot, profile.perpetual_lot
     exit_mode = closing(study, clock()["wall_ns"])
     minimum = F(study.policy["minimum_order_notional"])
 
@@ -390,10 +423,10 @@ def execute(study, decision_path, output, *, clock=system_clock, execution_captu
                 phase = "closing"
                 quantity = F(0)
                 if balance.short_quantity:
-                    quantity = min(balance.short_quantity, sum((q for _, q in reference.asks), F(0))) // accounting.LOT * accounting.LOT
+                    quantity = min(balance.short_quantity, sum((q for _, q in reference.asks), F(0))) // perpetual_lot * perpetual_lot
                 if quantity:
                     trade = accounting.quote_trade(reference, "perpetual", "buy", quantity,
-                        now["wall_ns"], output.name + "-" + name + "-cover", adverse)
+                        now["wall_ns"], output.name + "-" + name + "-cover", adverse, market=profile.market)
                     if balance.short_quantity * trade.price < minimum:
                         errors.append(name + ":subminimum_reduce_only_exception_unverified")
                         trade = None
@@ -409,7 +442,9 @@ def execute(study, decision_path, output, *, clock=system_clock, execution_captu
         return study.append("fills", payload, clock) if payload else None
 
     manifest = execution_capture(output, decision_path,
-        leg_order="perpetual_first" if exit_mode else "spot_first", on_first_leg=first_leg, clock=clock)
+        leg_order="perpetual_first" if exit_mode else "spot_first", on_first_leg=first_leg,
+        clock=clock, market=profile.market)
+    qualify_capture_market(manifest, profile.market)
     retain_execution_marks(study, manifest, clock)
     record = manifest["records"].get("second_book")
     if not manifest["first_leg_callback_completed"] or record is None:
@@ -423,7 +458,7 @@ def execute(study, decision_path, output, *, clock=system_clock, execution_captu
         context = manifest["records"]["context_between"]
         if not exit_mode:
             fresh(context, now, study.policy)
-            qualify_perpetual(context["parsed"])
+            qualify_perpetual(context["parsed"], profile.market)
         payload = {}
         for name, model in study.models.items():
             value = model["ledger"]
@@ -432,28 +467,28 @@ def execute(study, decision_path, output, *, clock=system_clock, execution_captu
             trade = None
             phase = model["phase"]
             if exit_mode:
-                target = max(F(0), balance.spot_quantity - balance.short_quantity) // accounting.LOT * accounting.LOT
-                quantity = min(target, sum((q for _, q in reference.bids), F(0))) // accounting.LOT * accounting.LOT
+                target = max(F(0), balance.spot_quantity - balance.short_quantity) // spot_lot * spot_lot
+                quantity = min(target, sum((q for _, q in reference.bids), F(0))) // spot_lot * spot_lot
                 intent_notional = F(0)
                 if quantity:
                     candidate = accounting.quote_trade(reference, "spot", "sell", quantity, now["wall_ns"],
-                        output.name + "-" + name + "-spot-exit", adverse)
+                        output.name + "-" + name + "-spot-exit", adverse, market=profile.market)
                     intent_notional = target * candidate.price
                     if intent_notional >= minimum:
                         trade = candidate
                 remaining = balance.spot_quantity - (trade.quantity if trade else 0)
-                phase = "closed" if not balance.short_quantity and remaining < accounting.LOT else "closing"
+                phase = "closed" if not balance.short_quantity and remaining < spot_lot else "closing"
                 if target and intent_notional < minimum:
                     errors.append(name + ":spot_residual_below_order_minimum")
             elif phase == "hedging":
-                target = (balance.spot_quantity - balance.short_quantity) // accounting.LOT * accounting.LOT
+                target = (balance.spot_quantity - balance.short_quantity) // perpetual_lot * perpetual_lot
                 try:
                     trade = accounting.hedge_trade(value, reference, context["parsed"]["mark"],
                         now["wall_ns"], output.name + "-" + name + "-hedge", adverse)
                 except accounting.UnresolvedFunding as error:
                     errors.append(name + ":" + str(error))
                     continue
-                depth = sum((q for _, q in reference.bids), F(0)) // accounting.LOT * accounting.LOT
+                depth = sum((q for _, q in reference.bids), F(0)) // perpetual_lot * perpetual_lot
                 if trade and trade.notional < minimum and (depth >= target or trade.quantity < depth):
                     trade = None
                 if trade and target * trade.price < minimum:
@@ -475,13 +510,14 @@ def execute(study, decision_path, output, *, clock=system_clock, execution_captu
 
 
 def valuation(study, manifest, at_ns, evidence_at_ns):
+    qualify_capture_market(manifest, study.instrument.market)
     records = manifest["records"]
     results = {}
     for name, model in study.models.items():
         try:
             balance = accounting.balances(model["ledger"], at_ns)
             required = []
-            if balance.spot_quantity >= accounting.LOT:
+            if balance.spot_quantity >= study.instrument.spot_lot:
                 required.append("spot_book")
             if balance.short_quantity:
                 required.extend(("perpetual_book", "perpetual_context_after"))
@@ -493,7 +529,7 @@ def valuation(study, manifest, at_ns, evidence_at_ns):
                     fresh(records["spot_book"], manifest["completed"], study.policy)
                     spot_book = book(records["spot_book"])
                 except (KeyError, TypeError, ValueError):
-                    if balance.spot_quantity >= accounting.LOT:
+                    if balance.spot_quantity >= study.instrument.spot_lot:
                         raise
             perpetual_book = book(records["perpetual_book"]) if balance.short_quantity else None
             context = records.get("perpetual_context_after", {}).get("parsed")
@@ -539,7 +575,7 @@ def observe(study, *, clock=system_clock, decision_capture=capture.capture_decis
     def decision(suffix):
         output = study.directory / "captures" / (run_id + suffix)
         manifest = decision_capture(output, history_start_ms=history_start(study, clock()["wall_ns"]),
-            max_funding_pages=study.policy["max_funding_pages"], clock=clock)
+            max_funding_pages=study.policy["max_funding_pages"], clock=clock, market=study.instrument.market)
         path = output / "manifest.json"
         ingest_history(study, manifest, path, clock)
         return manifest, path
@@ -591,7 +627,7 @@ def observe(study, *, clock=system_clock, decision_capture=capture.capture_decis
              for name, model in study.models.items()}
     metadata_error = None
     try:
-        qualify_instruments(manifest)
+        qualify_instruments(manifest, study.instrument.market)
     except (KeyError, TypeError, ValueError) as error:
         metadata_error = str(error)
     if metadata_error:
@@ -600,6 +636,7 @@ def observe(study, *, clock=system_clock, decision_capture=capture.capture_decis
             result["status"] = "survival_unresolved"
             result["current_metadata_qualification_error"] = metadata_error
     report = {"schema": "hyperliquid-carry-observation-v1", "created_wall_ns": now,
+              "market": study.instrument.market,
               "policy": study.policy_pin, "event_head": study.events[-1] if study.events else None,
               "valuation_capture": source.pin(path), "executions": executions, "errors": errors,
               "current_metadata_qualification_error": metadata_error,
@@ -616,7 +653,21 @@ def load_policy(path):
     policy = source.read_pin(reference)
     if policy["schema"] != "hyperliquid-carry-forward-policy-v1":
         raise ValueError("unsupported_policy")
-    source.read_pin(policy["economic_policy"])
+    profile = instrument(policy.get("market", "BTC"))
+    economic = source.read_pin(policy["economic_policy"])
+    declared_market = economic.get("market", economic.get("instruments", {}).get("perpetual_coin"))
+    if declared_market is not None and declared_market != profile.market:
+        raise ValueError("economic_policy_market_mismatch")
+    for runtime_key, economic_key in (("spot_cash", "spot_usdc"), ("derivative_cash", "perpetual_usdc")):
+        declared = economic.get("capital", {}).get(economic_key)
+        if declared is not None and F(policy[runtime_key]) != F(declared):
+            raise ValueError("economic_policy_capital_mismatch")
+    declared_scenarios = economic.get("costs", {}).get("adverse_per_fill")
+    if declared_scenarios is not None:
+        expected = {name: F(value) for name, value in declared_scenarios.items()}
+        actual = {name: F(value) for name, value in policy["scenarios"].items()}
+        if actual != expected:
+            raise ValueError("economic_policy_scenarios_mismatch")
     for item in policy["code_pins"]:
         if source.pin(item["path"]) != item:
             raise ValueError("implementation_pin_mismatch")

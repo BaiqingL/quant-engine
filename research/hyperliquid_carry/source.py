@@ -1,10 +1,12 @@
-"""Exact public source parsing for the native UBTC/BTC paper study."""
+"""Exact public source parsing for the native Hyperliquid paper studies."""
 from __future__ import annotations
 
 from fractions import Fraction
 import hashlib
 import json
 from pathlib import Path
+
+from research.hyperliquid_carry import instruments
 
 
 HOUR_MS = 3_600_000
@@ -71,15 +73,17 @@ def receipt_clock(receipt):
     return {"before": receipt["before"], "after": receipt["after"]}
 
 
-def parse_spot_metadata(body):
+def parse_spot_metadata(body, market="BTC"):
+    profile = instruments.instrument(market)
+    base_label = profile.spot_asset.lower()
     metadata, contexts = body
-    base = unique([row for row in metadata["tokens"] if row.get("tokenId") == UBTC_TOKEN_ID], "ubtc_identity")
+    base = unique([row for row in metadata["tokens"] if row.get("tokenId") == profile.spot_token_id], base_label + "_identity")
     quote = unique([row for row in metadata["tokens"] if row.get("tokenId") == USDC_TOKEN_ID], "usdc_identity")
-    pair = unique([row for row in metadata["universe"] if row["tokens"] == [base["index"], quote["index"]]], "ubtc_pair")
+    pair = unique([row for row in metadata["universe"] if row["tokens"] == [base["index"], quote["index"]]], base_label + "_pair")
     index = integer(pair["index"], "spot_pair_index")
     if pair["name"] != "@" + str(index):
         raise ValueError("spot_pair_name_index_mismatch")
-    context = unique([row for row in contexts if row.get("coin") == pair["name"]], "ubtc_context")
+    context = unique([row for row in contexts if row.get("coin") == pair["name"]], base_label + "_context")
     for row in (base, quote):
         integer(row["szDecimals"], "spot_size_precision")
         integer(row["weiDecimals"], "spot_balance_precision")
@@ -87,9 +91,10 @@ def parse_spot_metadata(body):
             "source_time_ns": None, "source_age_known": False}
 
 
-def parse_perpetual_metadata(body, receipt):
+def parse_perpetual_metadata(body, receipt, market="BTC"):
+    profile = instruments.instrument(market)
     metadata, contexts = body
-    index = unique([i for i, row in enumerate(metadata["universe"]) if row["name"] == "BTC"], "btc_perpetual")
+    index = unique([i for i, row in enumerate(metadata["universe"]) if row["name"] == profile.market], market.lower() + "_perpetual")
     if len(metadata["universe"]) != len(contexts):
         raise ValueError("perpetual_context_alignment")
     instrument, context = metadata["universe"][index], contexts[index]
@@ -99,7 +104,7 @@ def parse_perpetual_metadata(body, receipt):
     if min(mark, oracle) <= 0:
         raise ValueError("nonpositive_mark_or_oracle")
     funding = exact(context["funding"], "funding_estimate")
-    table = unique([row[1] for row in metadata["marginTables"] if row[0] == instrument["marginTableId"]], "btc_margin_table")
+    table = unique([row[1] for row in metadata["marginTables"] if row[0] == instrument["marginTableId"]], market.lower() + "_margin_table")
     lower_bounds = [exact(tier["lowerBound"], "margin_tier") for tier in table["marginTiers"]]
     if not lower_bounds or lower_bounds[0] != 0 or lower_bounds != sorted(set(lower_bounds)):
         raise ValueError("invalid_margin_tier_bounds")
@@ -139,14 +144,15 @@ def parse_book(body, coin, receipt):
             "source_clock_assumption": "Aligned exchange and local UTC, with millisecond native timestamp precision."}
 
 
-def funding_coverage(pages, start_ms, end_ms):
+def funding_coverage(pages, start_ms, end_ms, market="BTC"):
+    profile = instruments.instrument(market)
     by_time, conflicts, rejected = {}, {}, []
     duplicate_count = 0
     for page in pages:
         for row in page:
             try:
                 stamp = integer(row["time"], "funding_time")
-                if row["coin"] != "BTC" or not start_ms <= stamp <= end_ms:
+                if row["coin"] != profile.market or not start_ms <= stamp <= end_ms:
                     raise ValueError("funding_identity_or_range")
                 exact(row["fundingRate"], "funding_rate")
                 if stamp in by_time:
@@ -183,7 +189,8 @@ def parse_funding_page(body):
     return body
 
 
-def parse_candles(rows, start_ms, end_ms, observed_wall_ns):
+def parse_candles(rows, start_ms, end_ms, observed_wall_ns, market="BTC"):
+    profile = instruments.instrument(market)
     if not isinstance(rows, list):
         raise ValueError("candles_not_array")
     accepted, conflicts, rejected = {}, {}, []
@@ -192,7 +199,7 @@ def parse_candles(rows, start_ms, end_ms, observed_wall_ns):
     for row in rows:
         try:
             stamp = integer(row["t"], "candle_open")
-            if stamp % HOUR_MS or not start_ms <= stamp <= end_ms or row["s"] != "BTC" or row["i"] != "1h":
+            if stamp % HOUR_MS or not start_ms <= stamp <= end_ms or row["s"] != profile.market or row["i"] != "1h":
                 raise ValueError("candle_identity_or_range")
             if row["T"] != stamp + HOUR_MS - 1:
                 raise ValueError("candle_close_time")
