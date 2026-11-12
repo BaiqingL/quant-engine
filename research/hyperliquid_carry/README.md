@@ -1,6 +1,6 @@
 # Hyperliquid spot/perpetual forward paper cohorts
 
-This package models a funded spot purchase and a native perpetual short using public `/info` responses. It supports Unit UBTC/BTC and native HYPE/USDC with HYPE perpetuals. Each adverse-cost scenario has separately funded spot and derivatives wallets, with allocations fixed by its registered policy.
+This package models a funded spot purchase and a native perpetual short using public `/info` responses. It supports Unit UBTC/BTC, native HYPE/USDC with HYPE perpetuals, and Wagyu XMR1/USDC with XMR perpetuals. Each adverse-cost scenario has separately funded spot and derivatives wallets, with allocations fixed by its registered policy.
 
 The economic policy and Python implementation are pinned before the first decision. The initial spot quantity is planned before execution references arrive. The first-leg callback publishes the spot fill before requesting the hedge book. A failed hedge leaves the acquired spot inventory in the ledger. Subsequent attempts use the remaining exposure and available collateral.
 
@@ -35,6 +35,8 @@ python -m research.hyperliquid_carry.observe \
 - Historical candle mark envelopes and retained observed mark samples qualify maintenance-margin survival under the stated current schedule and containment assumptions. Earlier adverse samples remain in the report after a recovery.
 - UBTC custody, USDT-denominated perpetual economics settling in USDC, fee rounding and displayed-book execution remain model qualifications.
 - HYPE uses a USDC-denominated perpetual oracle. Its registered first-tier maintenance fraction is 5% below 20M USDC marked notional. The exploratory HYPE cohort allocates 2,500 USDC to spot and 7,500 USDC to derivative collateral, with returns measured against all 10,000 USDC. Historical selection and conditional execution remain explicit qualifications.
+
+The XMR fixed-inventory configuration uses `market="XMR"` and an explicit version-1 `margin_mode="marked_one_times"`. The pinned economic policy binds that mode, selected leverage one, fees, minimum order, funding uncertainty and mark envelope. Policies with an omitted margin mode use the legacy default. XMR1 spot quantities use 0.01 units and XMR perpetual quantities use 0.001 units. Native margin-table ID5 defines a single tier with 10% maintenance and an unbounded first tier, represented by `null`. XMR perpetuals use USDT numerical oracle prices with USDC settlement. XMR1 wrapper custody and redemption remain qualifications, including its published 2% bridge withdrawal fee. Exchange spot-USDC exits use the displayed orderbook.
 
 ## Regression checks
 

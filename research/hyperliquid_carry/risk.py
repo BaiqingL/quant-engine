@@ -98,7 +98,7 @@ def _check(balance, funding_lower, mark, stamp, phase, origin, operation_id=None
         "mark": mark, "funding_cash_lower": funding_lower,
         "equity_lower": equity, "maintenance_required": maintenance,
         "maintenance_headroom_lower": None if equity is None else equity - maintenance,
-        "first_margin_tier_supported": notional < profile.first_tier_limit,
+        "first_margin_tier_supported": profile.first_tier_limit is None or notional < profile.first_tier_limit,
     }
 
 

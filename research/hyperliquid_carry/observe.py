@@ -67,6 +67,8 @@ class Study:
         for name in policy["scenarios"]:
             settings = policy.get("portfolios", {}).get(name, policy)
             options = {"margin_mode": settings["margin_mode"]} if band.enabled(policy) else {}
+            if not band.enabled(policy) and "margin_mode" in policy:
+                options["margin_mode"] = policy["margin_mode"]
             if policy.get("schema") == band.SELECTED_LEVERAGE_POLICY:
                 options["selected_leverage"] = settings["selected_leverage"]
             model = {"ledger": accounting.Ledger(F(settings["spot_cash"]), F(settings["derivative_cash"]),
@@ -346,8 +348,15 @@ def qualify_perpetual(perpetual, market="BTC"):
         raise ValueError("perpetual_delisted")
     tiers = perpetual["margin_table"]["marginTiers"]
     if (F(tiers[0]["lowerBound"]) != 0
-            or tiers[0]["maxLeverage"] != 1 / (2 * profile.maintenance_fraction)
-            or len(tiers) < 2 or F(tiers[1]["lowerBound"]) != profile.first_tier_limit):
+            or tiers[0]["maxLeverage"] != 1 / (2 * profile.maintenance_fraction)):
+        raise ValueError("changed_maintenance_schedule")
+    if profile.first_tier_limit is None:
+        if (len(tiers) != 1
+                or perpetual["instrument"]["marginTableId"] != 1 / (2 * profile.maintenance_fraction)):
+            raise ValueError("changed_maintenance_schedule")
+        if perpetual["instrument"].get("onlyIsolated", False):
+            raise ValueError("perpetual_isolated_only")
+    elif len(tiers) < 2 or F(tiers[1]["lowerBound"]) != profile.first_tier_limit:
         raise ValueError("changed_maintenance_schedule")
 
 
@@ -771,6 +780,8 @@ def load_policy(path):
     declared_market = economic.get("market", economic.get("instruments", {}).get("perpetual_coin"))
     if declared_market is not None and declared_market != profile.market:
         raise ValueError("economic_policy_market_mismatch")
+    if policy["schema"] == "hyperliquid-carry-forward-policy-v1" and ("margin_mode" in policy or "margin_mode" in economic):
+        validate_fixed_margin_policy(policy, economic)
     for runtime_key, economic_key in (("spot_cash", "spot_usdc"), ("derivative_cash", "perpetual_usdc")):
         declared = economic.get("capital", {}).get(economic_key)
         if declared is not None and F(policy[runtime_key]) != F(declared):
@@ -785,6 +796,47 @@ def load_policy(path):
         if source.pin(item["path"]) != item:
             raise ValueError("implementation_pin_mismatch")
     return policy, reference
+
+
+def validate_fixed_margin_policy(policy, economic):
+    mode = policy.get("margin_mode", accounting.LEGACY_MARGIN)
+    if (mode not in (accounting.LEGACY_MARGIN, accounting.MARKED_MARGIN)
+            or mode != economic.get("margin_mode", accounting.LEGACY_MARGIN)):
+        raise ValueError("economic_policy_margin_mode_mismatch")
+    margin = economic["margin"]
+    for leverage in (margin["selected_leverage"], policy.get("selected_leverage", 1)):
+        if type(leverage) is not int or leverage != 1:
+            raise ValueError("fixed_policy_selected_leverage_mismatch")
+    profile = instrument(policy.get("market", "BTC"))
+    if source.exact(margin["maintenance_fraction"], "maintenance_fraction") != profile.maintenance_fraction:
+        raise ValueError("economic_policy_margin_schedule_mismatch")
+    limit = margin["first_tier_limit_usdc"]
+    if limit is not None:
+        limit = source.exact(limit, "first_tier_limit_usdc")
+    if limit != profile.first_tier_limit:
+        raise ValueError("economic_policy_margin_schedule_mismatch")
+    if profile.first_tier_limit is None and "margin_table_id" in margin:
+        table_id = source.integer(margin["margin_table_id"], "margin_table_id")
+        if table_id != 1 / (2 * profile.maintenance_fraction):
+            raise ValueError("economic_policy_margin_schedule_mismatch")
+    declared_instruments = economic.get("instruments", {})
+    for key, expected in (("perpetual_coin", profile.market), ("spot_token_id", profile.spot_token_id),
+                          ("spot_token_name", profile.spot_asset), ("spot_quote_token", "USDC"),
+                          ("spot_quote_token_id", source.USDC_TOKEN_ID)):
+        if key in declared_instruments and declared_instruments[key] != expected:
+            raise ValueError("economic_policy_instrument_mismatch")
+    for key, expected in (("spot_lot", profile.spot_lot), ("perpetual_lot", profile.perpetual_lot)):
+        if key in declared_instruments and source.exact(declared_instruments[key], key) != expected:
+            raise ValueError("economic_policy_instrument_mismatch")
+    for key, expected in (("spot_fee", accounting.SPOT_FEE), ("perpetual_fee", accounting.PERPETUAL_FEE)):
+        if source.exact(economic["costs"][key], key) != expected:
+            raise ValueError("economic_policy_fee_mismatch")
+    for key, section in (("oracle_delta", "funding"), ("payment_error_usdc", "funding"), ("mark_eta", "margin")):
+        if source.exact(economic[section][key], key) != source.exact(policy[key], key):
+            raise ValueError("economic_policy_uncertainty_mismatch")
+    minimum = source.exact(economic["minimum_order_notional_usdc"], "minimum_order_notional")
+    if minimum != source.exact(policy["minimum_order_notional"], "minimum_order_notional"):
+        raise ValueError("economic_policy_minimum_order_mismatch")
 
 
 def validate_band_policy(policy, economic):

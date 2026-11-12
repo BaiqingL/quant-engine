@@ -104,7 +104,17 @@ def parse_perpetual_metadata(body, receipt, market="BTC"):
     if min(mark, oracle) <= 0:
         raise ValueError("nonpositive_mark_or_oracle")
     funding = exact(context["funding"], "funding_estimate")
-    table = unique([row[1] for row in metadata["marginTables"] if row[0] == instrument["marginTableId"]], market.lower() + "_margin_table")
+    table_id = integer(instrument["marginTableId"], "margin_table_id")
+    if table_id == 0:
+        raise ValueError("zero_margin_table_id")
+    if table_id < 50:
+        if integer(instrument["maxLeverage"], "maximum_leverage") != table_id:
+            raise ValueError("implicit_margin_leverage_mismatch")
+        # Native IDs below50 define a single tier at that maximum leverage.
+        table = {"description": "Implicit single tier defined by native margin-table ID",
+                 "marginTiers": [{"lowerBound": "0", "maxLeverage": table_id}]}
+    else:
+        table = unique([row[1] for row in metadata["marginTables"] if row[0] == table_id], market.lower() + "_margin_table")
     lower_bounds = [exact(tier["lowerBound"], "margin_tier") for tier in table["marginTiers"]]
     if not lower_bounds or lower_bounds[0] != 0 or lower_bounds != sorted(set(lower_bounds)):
         raise ValueError("invalid_margin_tier_bounds")

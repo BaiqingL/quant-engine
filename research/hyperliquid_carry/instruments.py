@@ -1,4 +1,4 @@
-"""Frozen instrument assumptions for the BTC and HYPE paper cohorts."""
+"""Frozen instrument assumptions for the registered carry paper cohorts."""
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -15,7 +15,7 @@ class Instrument:
     spot_size_decimals: int
     perpetual_size_decimals: int
     maintenance_fraction: F
-    first_tier_limit: F
+    first_tier_limit: F | None
 
     @property
     def spot_lot(self):
@@ -31,6 +31,8 @@ _INSTRUMENTS = {
                       5, 5, F(1, 80), F(150_000_000)),
     "HYPE": Instrument("HYPE", "HYPE", "0x0d01dc56dcaaca66ad901c959b4011ec",
                        2, 2, F(1, 20), F(20_000_000)),
+    "XMR": Instrument("XMR", "XMR1", "0xbb2057659bd378d17e2e151bb04bdcaa",
+                      2, 3, F(1, 10), None),
 }
 
 
@@ -47,8 +49,8 @@ def _power_of_ten(exponent):
 def outward_price(value, side, leg, market="BTC"):
     """Round a positive price outward on the cohort's frozen execution grid.
 
-    BTC retains its original integer grid. HYPE uses at most five significant
-    figures and the native decimal limit, including the integer exception.
+    BTC retains its original integer grid. Other markets use at most five
+    significant figures and the native decimal limit, including the integer exception.
     A sell rounded to zero is returned as zero and rejected by Trade validation.
     This also permits its use as a conservative lower bound in sizing.
     """
