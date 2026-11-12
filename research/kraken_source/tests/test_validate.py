@@ -73,6 +73,29 @@ def messages():
     return result
 
 
+def book_checksum(asks, bids):
+    parts = []
+    for levels, reverse in ((asks, False), (bids, True)):
+        for price in sorted(levels, reverse=reverse)[:10]:
+            parts.extend(format(value, "f").replace(".", "").lstrip("0")
+                         for value in levels[price])
+    return zlib.crc32("".join(parts).encode()) & 0xffffffff
+
+
+def deep_snapshot(depth):
+    row = {"symbol": "BTC/USD", "asks": [], "bids": []}
+    sides = {}
+    for name, start, direction in (("asks", 1001, 1), ("bids", 1000, -1)):
+        sides[name] = {}
+        for index in range(depth):
+            price = Decimal(f"{start + direction * index}.0")
+            quantity = Decimal(f"{index + 1}.00000000")
+            row[name].append({"price": str(price), "qty": str(quantity)})
+            sides[name][price] = (price, quantity)
+    row["checksum"] = book_checksum(sides["asks"], sides["bids"])
+    return row, sides
+
+
 def synthetic_capture(directory, *, mutate_results=None, mutate_messages=None, mutate_manifest=None):
     directory.mkdir()
     results = [{"unixtime": v.BOUNDARY + 7200}, {"XXBTZUSD": pair()},
@@ -199,6 +222,101 @@ class OfflineTests(unittest.TestCase):
         self.assertNotIn(first, book.asks)
         self.assertNotIn(Decimal("45301.0"), book.asks)
         self.assertEqual(len(book.asks), 10)
+
+    def test_supported_book_depths_retain_complete_subscribed_sides(self):
+        for depth in (10, 25, 100, 500, 1000):
+            with self.subTest(depth=depth):
+                row, sides = deep_snapshot(depth)
+                book = v.Book(depth=depth)
+                book.apply("snapshot", row)
+                self.assertEqual(book.depth, depth)
+                self.assertEqual(book.asks, sides["asks"])
+                self.assertEqual(book.bids, sides["bids"])
+                self.assertEqual(v.crc32_book(book.asks, book.bids), row["checksum"])
+
+    def test_book_depth_rejects_unsupported_and_noninteger_values(self):
+        for depth in (True, False, None, "25", 25.0, Decimal(25), 0, -1, 1, 20, 1001):
+            with self.subTest(depth=depth):
+                with self.assertRaisesRegex(v.AuditError, "book_depth"):
+                    v.Book(depth=depth)
+
+    def test_default_depth_matches_explicit_ten(self):
+        default, explicit = v.Book(), v.Book(depth=10)
+        for book in (default, explicit):
+            book.apply("snapshot", REFERENCE["snapshot"]["data"][0])
+        self.assertEqual(default.depth, 10)
+        self.assertEqual(default.asks, explicit.asks)
+        self.assertEqual(default.bids, explicit.bids)
+        row, _ = deep_snapshot(25)
+        with self.assertRaisesRegex(v.AuditError, "book_snapshot_depth"):
+            v.Book().apply("snapshot", row)
+
+    def test_snapshot_cannot_exceed_selected_depth(self):
+        row, _ = deep_snapshot(26)
+        with self.assertRaisesRegex(v.AuditError, "book_snapshot_depth"):
+            v.Book(depth=25).apply("snapshot", row)
+
+    def test_deep_tail_updates_preserve_top_ten_checksum(self):
+        row, sides = deep_snapshot(25)
+        book = v.Book(depth=25)
+        book.apply("snapshot", row)
+        ask_price, bid_price = max(book.asks), min(book.bids)
+        book.apply("update", {"symbol": "BTC/USD", "checksum": row["checksum"],
+                              "asks": [{"price": str(ask_price), "qty": "999.00000000"}],
+                              "bids": [{"price": str(bid_price), "qty": "888.00000000"}]})
+        self.assertEqual(book.asks[ask_price][1], Decimal("999.00000000"))
+        self.assertEqual(book.bids[bid_price][1], Decimal("888.00000000"))
+        self.assertEqual(v.crc32_book(book.asks, book.bids), row["checksum"])
+        self.assertNotEqual(book.asks, sides["asks"])
+
+    def test_deletions_promote_deeper_levels_into_checksum(self):
+        row, sides = deep_snapshot(25)
+        book = v.Book(depth=25)
+        book.apply("snapshot", row)
+        ask_price, bid_price = min(sides["asks"]), max(sides["bids"])
+        del sides["asks"][ask_price]
+        del sides["bids"][bid_price]
+        checksum = book_checksum(sides["asks"], sides["bids"])
+        self.assertNotEqual(checksum, row["checksum"])
+        book.apply("update", {"symbol": "BTC/USD", "checksum": checksum,
+                              "asks": [{"price": str(ask_price), "qty": "0"}],
+                              "bids": [{"price": str(bid_price), "qty": "0"}]})
+        self.assertEqual(book.asks, sides["asks"])
+        self.assertEqual(book.bids, sides["bids"])
+        self.assertEqual(len(book.asks), 24)
+
+    def test_deep_updates_apply_sequentially_before_truncation(self):
+        row, sides = deep_snapshot(25)
+        book = v.Book(depth=25)
+        book.apply("snapshot", row)
+        # The transient better levels disappear within this message. Truncating
+        # after each individual update would incorrectly discard the old tails.
+        book.apply("update", {"symbol": "BTC/USD", "checksum": row["checksum"],
+                              "asks": [{"price": "1000.5", "qty": "5"},
+                                       {"price": "1000.5", "qty": "0"}],
+                              "bids": [{"price": "1000.4", "qty": "6"},
+                                       {"price": "1000.4", "qty": "0"}]})
+        self.assertEqual(book.asks, sides["asks"])
+        self.assertEqual(book.bids, sides["bids"])
+
+    def test_deep_update_truncates_only_worst_excess_levels(self):
+        row, sides = deep_snapshot(25)
+        book = v.Book(depth=25)
+        book.apply("snapshot", row)
+        sides["asks"][Decimal("1000.5")] = (Decimal("1000.5"), Decimal("5"))
+        sides["bids"][Decimal("1000.4")] = (Decimal("1000.4"), Decimal("6"))
+        del sides["asks"][max(sides["asks"])]
+        del sides["bids"][min(sides["bids"])]
+        book.apply("update", {"symbol": "BTC/USD",
+                              "checksum": book_checksum(sides["asks"], sides["bids"]),
+                              "asks": [{"price": "1000.5", "qty": "5"},
+                                       {"price": "9999", "qty": "7"}],
+                              "bids": [{"price": "1000.4", "qty": "6"},
+                                       {"price": "1", "qty": "8"}]})
+        self.assertEqual(book.asks, sides["asks"])
+        self.assertEqual(book.bids, sides["bids"])
+        self.assertEqual(len(book.asks), 25)
+        self.assertEqual(len(book.bids), 25)
 
     def test_fee_conflict_preserved_without_effective_fee_selection(self):
         report = self.audit(mutate_results=lambda data: data[1]["XXBTZUSD"].__setitem__("fees", [[0, "0.40"]]))

@@ -189,7 +189,9 @@ def crc32_book(asks, bids):
 
 
 class Book:
-    def __init__(self):
+    def __init__(self, depth=10):
+        require(type(depth) is int and depth in (10, 25, 100, 500, 1000), "book_depth")
+        self.depth = depth
         self.asks, self.bids = {}, {}
         self.snapshots = self.updates = 0
 
@@ -205,7 +207,7 @@ class Book:
             incoming = row.get(name, [])
             require(isinstance(incoming, list), "book_level_shape")
             if kind == "snapshot":
-                require(1 <= len(incoming) <= 10, "book_snapshot_depth")
+                require(1 <= len(incoming) <= self.depth, "book_snapshot_depth")
             for level in incoming:
                 price, quantity = number(level["price"]), number(level["qty"], zero=True)
                 if kind == "snapshot":
@@ -214,7 +216,7 @@ class Book:
                     levels.pop(price, None)
                 else:
                     levels[price] = (price, quantity)
-            keep = set(sorted(levels, reverse=reverse)[:10])
+            keep = set(sorted(levels, reverse=reverse)[:self.depth])
             for key in set(levels) - keep:
                 del levels[key]
         require(self.asks and self.bids and max(self.bids) < min(self.asks), "empty_or_crossed_book")
