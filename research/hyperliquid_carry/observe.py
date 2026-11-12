@@ -14,7 +14,7 @@ import json
 from pathlib import Path
 import uuid
 
-from research.hyperliquid_carry import capture, ledger as accounting, source
+from research.hyperliquid_carry import band, capture, ledger as accounting, source
 from research.hyperliquid_carry.instruments import instrument
 from research.kraken_paper.lifecycle import system_clock
 from research.kraken_perpetual_paper.carry import Book
@@ -63,12 +63,16 @@ class Study:
     def __init__(self, directory, policy, policy_pin):
         self.directory, self.policy, self.policy_pin = directory, policy, policy_pin
         self.instrument = instrument(policy.get("market", "BTC"))
-        self.models = {
-            name: {"ledger": accounting.Ledger(F(policy["spot_cash"]), F(policy["derivative_cash"]),
-                                               market=self.instrument.market),
-                   "phase": "unentered", "intent": None}
-            for name in policy["scenarios"]
-        }
+        self.models = {}
+        for name in policy["scenarios"]:
+            settings = policy.get("portfolios", {}).get(name, policy)
+            options = {"margin_mode": settings["margin_mode"]} if band.enabled(policy) else {}
+            model = {"ledger": accounting.Ledger(F(settings["spot_cash"]), F(settings["derivative_cash"]),
+                        market=self.instrument.market, **options), "phase": "unentered", "intent": None}
+            if band.enabled(policy):
+                model.update(rebalance=None, last_signal_boundary=-1, insolvent=False,
+                             last_rebalance_outcome=None)
+            self.models[name] = model
         self.candles = {}
         self.mark_observations = []
         self.events = []
@@ -133,9 +137,75 @@ class Study:
                 updated = model["ledger"]
                 if item.get("trade"):
                     trade = decode_trade(item["trade"])
+                    if trade.timestamp_ns > event["created"]["wall_ns"]:
+                        raise ValueError("fill_clock_after_event_creation")
                     verify_fill_reference(item, trade, model, self.policy, name)
+                    if item.get("band_action"):
+                        band.validate_fill(model, trade)
                     updated = accounting.apply_trade(updated, trade)
                 replacements[name] = {**model, "ledger": updated, "phase": item["phase"]}
+                if "rebalance" in item:
+                    validate_band_progress(model, item["rebalance"])
+                    replacements[name]["rebalance"] = item["rebalance"]
+            self.models.update(replacements)
+        elif kind == "band_decisions":
+            if not band.enabled(self.policy):
+                raise ValueError("band_event_requires_registered_portfolios")
+            manifest = capture.load_capture(payload["decision"]["path"])
+            source.read_pin(payload["decision"])
+            qualify_capture_market(manifest, self.instrument.market)
+            if payload["observed_at_ns"] > event["created"]["wall_ns"]:
+                raise ValueError("band_decision_clock_in_future")
+            expected = encode(band.signal_decisions(self, manifest, payload["decision"]["path"], payload["observed_at_ns"]))
+            if payload["decisions"] != expected:
+                raise ValueError("band_decision_does_not_match_sources")
+            for name, decision in expected.items():
+                self.models[name]["last_signal_boundary"] = decision["boundary_ns"]
+                if decision.get("insolvent"):
+                    self.models[name]["insolvent"] = True
+                if decision["target"] is not None:
+                    self.models[name]["rebalance"] = decision["target"]
+                    self.models[name]["insolvent"] = decision["target"]["insolvent"]
+        elif kind == "band_progress":
+            for name, item in payload.items():
+                validate_band_progress(self.models[name], item["rebalance"])
+                if item["rebalance"] is None:
+                    self.models[name]["last_rebalance_outcome"] = {
+                        "reason": item["reason"], "created_wall_ns": event["created"]["wall_ns"],
+                        "target_short": self.models[name]["rebalance"]["target_short"]}
+                self.models[name]["rebalance"] = item["rebalance"]
+                self.models[name]["last_signal_boundary"] = max(self.models[name]["last_signal_boundary"],
+                    event["created"]["wall_ns"] // accounting.HOUR_NS * accounting.HOUR_NS)
+        elif kind == "transfers":
+            replacements = {}
+            for name, item in payload.items():
+                model = self.models[name]
+                if not band.enabled(self.policy) or model["rebalance"] is None:
+                    raise ValueError("transfer_requires_registered_target")
+                fields = dict(item["transfer"])
+                fields["amount"] = source.exact(fields["amount"], "transfer_amount")
+                fields["mark"] = None if fields["mark"] is None else source.exact(fields["mark"], "transfer_mark")
+                transfer = accounting.Transfer(**fields)
+                expected_direction = ("spot_to_derivative" if model["rebalance"]["direction"] == "reduce"
+                                      else "derivative_to_spot")
+                if (transfer.direction != expected_direction
+                        or transfer.timestamp_ns < model["rebalance"]["due_at_ns"]):
+                    raise ValueError("transfer_target_mismatch")
+                if transfer.mark is not None:
+                    body, receipt, _ = verified_response(item["context_reference"], "metaAndAssetCtxs")
+                    context = source.parse_perpetual_metadata(body, receipt, self.instrument.market)
+                    fresh({"parsed": context}, item["transfer_clock"], self.policy)
+                    if transfer.direction == "derivative_to_spot":
+                        qualify_perpetual(context, self.instrument.market)
+                    if transfer.mark != context["mark"]:
+                        raise ValueError("transfer_mark_mismatch")
+                elif transfer.direction != "spot_to_derivative" or item["context_reference"] is not None:
+                    raise ValueError("withdrawal_requires_context_reference")
+                if (transfer.timestamp_ns != item["transfer_clock"]["wall_ns"]
+                        or transfer.timestamp_ns > event["created"]["wall_ns"]):
+                    raise ValueError("transfer_reference_mismatch")
+                updated = accounting.apply_transfer(model["ledger"], transfer)
+                replacements[name] = {**model, "ledger": updated}
             self.models.update(replacements)
         elif kind == "close_amendment":
             if self.close_amendment is not None:
@@ -166,6 +236,19 @@ class Study:
             raise PersistenceFailure("event_publication_failed") from error
         self.events.append(reference)
         return reference
+
+
+def validate_band_progress(model, state):
+    prior = model.get("rebalance")
+    if prior is None:
+        raise ValueError("band_progress_requires_pending_target")
+    if state is not None:
+        for key in ("target_short", "due_at_ns", "signal_boundary_ns", "decision", "direction",
+                    "initial_short", "initial_surplus", "insolvent"):
+            if state.get(key) != prior[key]:
+                raise ValueError("band_progress_changed_absolute_target")
+        if state["stage"] not in ("buy", "hedge", "cover"):
+            raise ValueError("invalid_band_stage")
 
 
 def book(record):
@@ -218,11 +301,12 @@ def verify_fill_reference(item, trade, model, policy, scenario):
     if parsed["coin"] != expected_coin or item["fill_clock"]["wall_ns"] != trade.timestamp_ns:
         raise ValueError("fill_identity_or_clock_mismatch")
     fresh({"parsed": parsed}, item["fill_clock"], policy)
-    if trade.leg == "perpetual" and trade.side == "sell":
+    if trade.leg == "perpetual" and (trade.side == "sell" or trade.mark is not None):
         body, receipt, _ = verified_response(item["context_reference"], "metaAndAssetCtxs")
         context = source.parse_perpetual_metadata(body, receipt, market)
         fresh({"parsed": context}, item["fill_clock"], policy)
-        qualify_perpetual(context, market)
+        if trade.side == "sell":
+            qualify_perpetual(context, market)
         if context["mark"] != trade.mark:
             raise ValueError("fill_mark_mismatch")
     expected = accounting.quote_trade(book({"parsed": parsed}), trade.leg, trade.side,
@@ -357,6 +441,8 @@ def plan(study, manifest, path, clock):
     for name in ("spot_book", "perpetual_book", "perpetual_context_after"):
         fresh(records[name], now, study.policy)
     mark = records["perpetual_context_after"]["parsed"]["mark"]
+    if not records["spot_book"]["parsed"]["asks"] or not records["perpetual_book"]["parsed"]["bids"]:
+        return
     intents = {}
     for name, model in study.models.items():
         if model["phase"] != "unentered" or model["intent"] is not None:
@@ -574,20 +660,27 @@ def observe(study, *, clock=system_clock, decision_capture=capture.capture_decis
 
     def decision(suffix):
         output = study.directory / "captures" / (run_id + suffix)
+        options = {"include_spot_candles": True} if band.enabled(study.policy) else {}
         manifest = decision_capture(output, history_start_ms=history_start(study, clock()["wall_ns"]),
-            max_funding_pages=study.policy["max_funding_pages"], clock=clock, market=study.instrument.market)
+            max_funding_pages=study.policy["max_funding_pages"], clock=clock, market=study.instrument.market, **options)
         path = output / "manifest.json"
         ingest_history(study, manifest, path, clock)
         return manifest, path
 
     manifest, path = decision("-decision")
-    before = sum(len(model["ledger"].trades) for model in study.models.values())
+    def operation_count():
+        return sum(len(model["ledger"].trades) + len(getattr(model["ledger"], "transfers", ()))
+                   for model in study.models.values())
+
+    before = operation_count()
     needs_plan = any(model["phase"] == "unentered" and model["intent"] is None for model in study.models.values())
     if manifest["decision_references_qualified"] and needs_plan and not closing(study, clock()["wall_ns"]):
         try:
             plan(study, manifest, path, clock)
         except (KeyError, TypeError, ValueError) as error:
             errors.append(type(error).__name__ + ":" + str(error))
+    if band.enabled(study.policy) and not closing(study, clock()["wall_ns"]):
+        band.schedule(study, manifest, path, clock)
     execution_decision = path if manifest["decision_references_qualified"] else None
     if execution_decision is None:
         for model in study.models.values():
@@ -602,13 +695,22 @@ def observe(study, *, clock=system_clock, decision_capture=capture.capture_decis
                 eligible = any(model["phase"] != "closed" if exit_mode else
                     model["phase"] == "hedging" or model["phase"] == "unentered" and model["intent"] is not None
                     for model in study.models.values())
-                if not eligible:
+                direction = band.eligible_direction(study, clock()["wall_ns"]) if band.enabled(study.policy) and not exit_mode else None
+                if not eligible and direction is None:
                     break
                 output = study.directory / "captures" / f"{run_id}-execution-{attempt}"
-                executions.append(execute(study, execution_decision, output, clock=clock, execution_capture=execution_capture))
+                if eligible:
+                    if exit_mode and band.enabled(study.policy):
+                        for name, model in study.models.items():
+                            if model["rebalance"] is not None:
+                                band.progress(study, name, None, "prospective_close_overrides_target", clock)
+                    executions.append(execute(study, execution_decision, output, clock=clock, execution_capture=execution_capture))
+                else:
+                    executions.append(band.execute(study, manifest, execution_decision, output, direction,
+                        clock=clock, execution_capture=execution_capture))
         except (KeyError, TypeError, ValueError) as error:
             errors.append(type(error).__name__ + ":" + str(error))
-    after = sum(len(model["ledger"].trades) for model in study.models.values())
+    after = operation_count()
     if after != before:
         manifest, path = decision("-valuation")
     report_clock = clock()
@@ -644,6 +746,11 @@ def observe(study, *, clock=system_clock, decision_capture=capture.capture_decis
               "current": current, "historical_quote_reconciliations": reconciled,
               "pending_quote_pins": pending, "risk": risks,
               "qualifications": study.policy["qualifications"]}
+    if band.enabled(study.policy):
+        report["allocation_targets"] = {name: {"pending": model["rebalance"],
+            "last_signal_boundary": model["last_signal_boundary"], "insolvent": model["insolvent"],
+            "last_outcome": model["last_rebalance_outcome"],
+            "transfer_count": len(model["ledger"].transfers)} for name, model in study.models.items()}
     reference = publish(study.directory / "reports" / (run_id + ".json"), report)
     return reference, report
 
@@ -651,10 +758,14 @@ def observe(study, *, clock=system_clock, decision_capture=capture.capture_decis
 def load_policy(path):
     reference = source.pin(path)
     policy = source.read_pin(reference)
-    if policy["schema"] != "hyperliquid-carry-forward-policy-v1":
+    if policy["schema"] not in ("hyperliquid-carry-forward-policy-v1", "hyperliquid-carry-forward-policy-v2"):
         raise ValueError("unsupported_policy")
     profile = instrument(policy.get("market", "BTC"))
     economic = source.read_pin(policy["economic_policy"])
+    if policy["schema"] == "hyperliquid-carry-forward-policy-v2":
+        validate_band_policy(policy, economic)
+    elif band.enabled(policy):
+        raise ValueError("portfolio_settings_require_policy_v2")
     declared_market = economic.get("market", economic.get("instruments", {}).get("perpetual_coin"))
     if declared_market is not None and declared_market != profile.market:
         raise ValueError("economic_policy_market_mismatch")
@@ -672,6 +783,30 @@ def load_policy(path):
         if source.pin(item["path"]) != item:
             raise ValueError("implementation_pin_mismatch")
     return policy, reference
+
+
+def validate_band_policy(policy, economic):
+    if policy.get("market") != "HYPE":
+        raise ValueError("band_policy_requires_hype")
+    portfolios = policy.get("portfolios", {})
+    if not portfolios or set(portfolios) != set(policy["scenarios"]):
+        raise ValueError("portfolio_scenarios_mismatch")
+    if portfolios != economic.get("portfolios"):
+        raise ValueError("economic_policy_portfolios_mismatch")
+    offset = policy.get("observation_offset_ns")
+    if type(offset) is not int or not 0 <= offset < accounting.HOUR_NS:
+        raise ValueError("invalid_observation_offset")
+    if offset != economic.get("observation_offset_ns"):
+        raise ValueError("economic_policy_schedule_mismatch")
+    rule = {"target": "1/2", "lower": "1/3", "upper": "2/3", "delay_hours": 1}
+    if economic.get("allocation_rule") != rule:
+        raise ValueError("economic_policy_allocation_rule_mismatch")
+    for settings in portfolios.values():
+        if settings["strategy"] not in ("band50", "fixed25") or settings["margin_mode"] != "marked_one_times":
+            raise ValueError("unsupported_portfolio_strategy_or_margin")
+        expected = (F(5000), F(5000)) if settings["strategy"] == "band50" else (F(2500), F(7500))
+        if (F(settings["spot_cash"]), F(settings["derivative_cash"])) != expected:
+            raise ValueError("portfolio_allocation_mismatch")
 
 
 def main():

@@ -191,6 +191,20 @@ def parse_funding_page(body):
 
 def parse_candles(rows, start_ms, end_ms, observed_wall_ns, market="BTC"):
     profile = instruments.instrument(market)
+    return _parse_candles(rows, start_ms, end_ms, observed_wall_ns, profile.market)
+
+
+def parse_spot_candles(rows, start_ms, end_ms, observed_wall_ns, coin):
+    """Parse a native spot pair selected from verified spot metadata."""
+    if not isinstance(coin, str) or not coin.startswith("@") or not coin[1:].isascii() or not coin[1:].isdecimal():
+        raise ValueError("invalid_spot_candle_coin")
+    if coin != "@" + str(int(coin[1:])):
+        raise ValueError("invalid_spot_candle_coin")
+    result = _parse_candles(rows, start_ms, end_ms, observed_wall_ns, coin)
+    return {"coin": coin, **result}
+
+
+def _parse_candles(rows, start_ms, end_ms, observed_wall_ns, coin):
     if not isinstance(rows, list):
         raise ValueError("candles_not_array")
     accepted, conflicts, rejected = {}, {}, []
@@ -199,7 +213,7 @@ def parse_candles(rows, start_ms, end_ms, observed_wall_ns, market="BTC"):
     for row in rows:
         try:
             stamp = integer(row["t"], "candle_open")
-            if stamp % HOUR_MS or not start_ms <= stamp <= end_ms or row["s"] != profile.market or row["i"] != "1h":
+            if stamp % HOUR_MS or not start_ms <= stamp <= end_ms or row["s"] != coin or row["i"] != "1h":
                 raise ValueError("candle_identity_or_range")
             if row["T"] != stamp + HOUR_MS - 1:
                 raise ValueError("candle_close_time")

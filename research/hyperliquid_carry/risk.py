@@ -12,7 +12,7 @@ from fractions import Fraction as F
 
 from research.hyperliquid_carry.instruments import instrument
 from research.hyperliquid_carry.ledger import (
-    HOUR_NS, ZERO, Ledger, balances, funding_summary,
+    HOUR_NS, MARKED_MARGIN, ZERO, Ledger, balances, funding_summary,
 )
 from research.hyperliquid_carry.source import exact, integer
 from research.kraken_perpetual_paper.ledger import (
@@ -134,13 +134,24 @@ def risk_summary(ledger, candles, at_ns, evidence_at_ns, mark=None, mark_eta=F(0
     for index, trade in enumerate(ledger.trades):
         if trade.leg == "perpetual" and trade.timestamp_ns <= at_ns:
             trades_by_time.setdefault(trade.timestamp_ns, []).append((index, trade))
+    transfers_by_time = {
+        transfer.timestamp_ns: transfer for transfer in ledger.transfers
+        if transfer.timestamp_ns <= at_ns
+    }
     funding_times = {
         event.timestamp_ns for event in ledger.funding_events
         if event.available_at_ns <= evidence_at_ns and event.timestamp_ns <= at_ns
     }
-    event_times = sorted(set(trades_by_time) | funding_times)
-    empty_balance = balances(replace(ledger, trades=()))
+    event_times = sorted(set(trades_by_time) | set(transfers_by_time) | funding_times)
+    empty_balance = balances(replace(ledger, trades=(), transfers=()))
     state_cache = {}
+
+    def trade_balance(index, inclusive):
+        stamp = ledger.trades[index].timestamp_ns
+        prefix = replace(ledger, trades=ledger.trades[:index + int(inclusive)],
+                         transfers=tuple(item for item in ledger.transfers
+                                         if item.timestamp_ns < stamp))
+        return balances(prefix)
 
     def states(stamp):
         if stamp not in state_cache:
@@ -148,8 +159,12 @@ def risk_summary(ledger, candles, at_ns, evidence_at_ns, mark=None, mark_eta=F(0
             result = [("before_funding", before, cash_lower(stamp - 1), None),
                       ("after_funding_before_fills", before, cash_lower(stamp), None)]
             for index, trade in trades_by_time.get(stamp, []):
-                after = balances(replace(ledger, trades=ledger.trades[:index + 1]))
+                after = trade_balance(index, True)
                 result.append(("after_fill", after, cash_lower(stamp), trade.operation_id))
+            if stamp in transfers_by_time:
+                transfer = transfers_by_time[stamp]
+                result.append(("after_transfer", balances(ledger, stamp), cash_lower(stamp),
+                               transfer.operation_id))
             state_cache[stamp] = result
         return state_cache[stamp]
 
@@ -160,10 +175,17 @@ def risk_summary(ledger, candles, at_ns, evidence_at_ns, mark=None, mark_eta=F(0
         first_event = bisect_right(event_times, hour - 1)
         last_event = bisect_right(event_times, end)
         points = sorted({hour, end, *event_times[first_event:last_event]})
+        boundary_mark_known = any(trade.mark is not None
+                                  for _, trade in trades_by_time.get(hour, []))
+        if hour in transfers_by_time:
+            boundary_mark_known |= transfers_by_time[hour].mark is not None
         held_states = [
             (stamp, phase, balance, lower, operation_id)
             for stamp in points
-            for phase, balance, lower, operation_id in states(stamp)
+            for phase, balance, lower, operation_id in (
+                states(stamp)[-1:] if (ledger.margin_mode == MARKED_MARGIN
+                                      and stamp == hour and boundary_mark_known)
+                else states(stamp))
             if balance.short_quantity > 0
         ]
         if not held_states:
@@ -195,14 +217,35 @@ def risk_summary(ledger, candles, at_ns, evidence_at_ns, mark=None, mark_eta=F(0
         for index, trade in trades:
             if trade.mark is None:
                 continue
-            before = balances(replace(ledger, trades=ledger.trades[:index]))
-            after = balances(replace(ledger, trades=ledger.trades[:index + 1]))
-            for phase, balance in (("before_fill", before), ("after_fill", after)):
-                check = _check(balance, cash_lower(stamp), trade.mark, stamp, phase,
+            before = trade_balance(index, False)
+            after = trade_balance(index, True)
+            observations = [("before_fill", before, cash_lower(stamp)),
+                            ("after_fill", after, cash_lower(stamp))]
+            if ledger.margin_mode == MARKED_MARGIN and stamp % HOUR_NS == 0:
+                _, prior, lower, _ = states(stamp)[0]
+                observations.insert(0, ("before_funding", prior, lower))
+            for phase, balance, lower in observations:
+                check = _check(balance, lower, trade.mark, stamp, phase,
                                "trade_mark_sample", trade.operation_id, profile=profile)
                 if check is not None:
                     check["mark_reference_operation_id"] = trade.operation_id
                     trade_samples.append(check)
+    transfer_samples = []
+    for stamp, transfer in sorted(transfers_by_time.items()):
+        if transfer.mark is None:
+            continue
+        before = balances(ledger, stamp - 1) if stamp else empty_balance
+        after = balances(ledger, stamp)
+        observations = [("before_transfer", before, cash_lower(stamp)),
+                        ("after_transfer", after, cash_lower(stamp))]
+        if ledger.margin_mode == MARKED_MARGIN and stamp % HOUR_NS == 0:
+            observations.insert(0, ("before_funding", before, cash_lower(stamp - 1)))
+        for phase, balance, lower in observations:
+            check = _check(balance, lower, transfer.mark, stamp, phase,
+                           "transfer_mark_sample", transfer.operation_id, profile=profile)
+            if check is not None:
+                check["mark_reference_operation_id"] = transfer.operation_id
+                transfer_samples.append(check)
     retained_samples = []
     for stamp, observed_mark, available_at in mark_observations:
         timestamp_ns(stamp)
@@ -223,7 +266,7 @@ def risk_summary(ledger, candles, at_ns, evidence_at_ns, mark=None, mark_eta=F(0
         current_balance, cash_lower(at_ns), mark, at_ns, "after_all_events",
         "current_mark_sample", profile=profile,
     )
-    sampled = trade_samples + retained_samples + ([current] if current is not None else [])
+    sampled = trade_samples + transfer_samples + retained_samples + ([current] if current is not None else [])
     all_checks = checks + sampled
     resolved = [check for check in all_checks if check["equity_lower"] is not None]
     crossings = [check for check in resolved if check["maintenance_headroom_lower"] < 0]
@@ -237,7 +280,7 @@ def risk_summary(ledger, candles, at_ns, evidence_at_ns, mark=None, mark_eta=F(0
     supported = (not unknown and not crossings and not tier_crossings and not envelope_violations
                  and all(check["equity_lower"] is not None for check in all_checks))
     minimum = min(resolved, key=lambda check: check["maintenance_headroom_lower"], default=None)
-    return {
+    result = {
         "at_ns": at_ns, "evidence_at_ns": evidence_at_ns,
         "conditional_survival_supported": supported,
         "status": "conditional_survival_supported" if supported else "survival_unresolved",
@@ -263,3 +306,12 @@ def risk_summary(ledger, candles, at_ns, evidence_at_ns, mark=None, mark_eta=F(0
             "crossing_interpretation": "A negative lower bound or a source gap leaves survival unresolved. Liquidation and an exit are never inferred.",
         },
     }
+    if ledger.transfers:
+        result["transfer_mark_samples"] = transfer_samples
+    if ledger.margin_mode == MARKED_MARGIN:
+        result["assumptions"]["hour_boundary_operations"] = (
+            "A boundary operation with an observed mark uses that point for pre-operation states, "
+            "including funding settlement. The subsequent hour HIGH applies to retained inventory. "
+            "A boundary without an operation mark retains the conservative full-hour checks."
+        )
+    return result

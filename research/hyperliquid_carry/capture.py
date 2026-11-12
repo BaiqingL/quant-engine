@@ -140,11 +140,13 @@ def finish_capture(directory, manifest, clock):
     return manifest
 
 
-def capture_decision(output, *, history_start_ms=None, max_funding_pages=2, fetcher=fetch_public, clock=system_clock, market="BTC"):
+def capture_decision(output, *, history_start_ms=None, max_funding_pages=2, fetcher=fetch_public, clock=system_clock, market="BTC", include_spot_candles=False):
     """Collect public history and current decision references into a new directory."""
     profile = instruments.instrument(market)
     if type(max_funding_pages) is not int or not 1 <= max_funding_pages <= 10:
         raise ValueError("invalid_funding_page_bound")
+    if type(include_spot_candles) is not bool:
+        raise ValueError("invalid_spot_candle_option")
     end_ms = clock()["wall_ns"] // source.MILLISECOND_NS
     start_ms = end_ms - 7 * 24 * source.HOUR_MS if history_start_ms is None else history_start_ms
     source.integer(start_ms, "history_start_ms")
@@ -153,6 +155,8 @@ def capture_decision(output, *, history_start_ms=None, max_funding_pages=2, fetc
     candle_start = start_ms // source.HOUR_MS * source.HOUR_MS
     options = {"market": profile.market, "history_start_ms": start_ms, "history_end_ms": end_ms, "candle_start_ms": candle_start,
                "max_funding_pages": max_funding_pages, "maximum_requests": max_funding_pages + 6}
+    if include_spot_candles:
+        options.update(include_spot_candles=True, maximum_requests=max_funding_pages + 7)
     directory, manifest = start_capture(output, "decision", options, clock)
     records = manifest["records"]
     try:
@@ -191,6 +195,9 @@ def capture_decision(output, *, history_start_ms=None, max_funding_pages=2, fetc
         spot = records["spot_metadata"]["parsed"]
         if spot is not None:
             coin = spot["pair"]["name"]
+            if include_spot_candles:
+                payload = {"type": "candleSnapshot", "req": {"coin": coin, "interval": "1h", "startTime": candle_start, "endTime": end_ms}}
+                records["spot_candles"] = parsed_record(directory, "spot_candles", payload, lambda body, receipt: source.parse_spot_candles(body, candle_start, end_ms, receipt["after"]["wall_ns"], coin), fetcher)
             records["spot_book"] = parsed_record(directory, "spot_book", {"type": "l2Book", "coin": coin}, lambda body, receipt: source.parse_book(body, coin, receipt), fetcher)
         records["perpetual_book"] = parsed_record(directory, "perpetual_book", {"type": "l2Book", "coin": market}, lambda body, receipt: source.parse_book(body, market, receipt), fetcher)
         records["perpetual_context_after"] = parsed_record(directory, "perpetual_context_after", {"type": "metaAndAssetCtxs"}, lambda body, receipt: source.parse_perpetual_metadata(body, receipt, market), fetcher)
@@ -244,6 +251,8 @@ def load_capture(manifest_path):
     if manifest["stage"] != plan["stage"]:
         raise ValueError("capture_stage_mismatch")
     options = plan["options"]
+    if type(options.get("include_spot_candles", False)) is not bool:
+        raise ValueError("invalid_spot_candle_option")
     market = instruments.instrument(options.get("market", "BTC")).market
     if manifest.get("market", market) != market:
         raise ValueError("capture_market_mismatch")
@@ -275,6 +284,8 @@ def load_capture(manifest_path):
             source.receipt_clock(receipt)
             if request["url"] != ENDPOINT:
                 raise ValueError("public_endpoint_mismatch")
+            if name in ("spot_candles", "perpetual_candles") and kind != "candleSnapshot":
+                raise ValueError("candle_response_type_mismatch")
             if kind == "spotMetaAndAssetCtxs":
                 parsed = source.parse_spot_metadata(body, market)
             elif kind == "metaAndAssetCtxs":
@@ -282,9 +293,20 @@ def load_capture(manifest_path):
             elif kind == "l2Book":
                 parsed = source.parse_book(body, payload["coin"], receipt)
             elif kind == "candleSnapshot":
-                if payload["req"]["coin"] != market or payload["req"]["interval"] != "1h":
+                request_options = payload["req"]
+                if request_options["interval"] != "1h":
                     raise ValueError("candle_request_instrument_mismatch")
-                parsed = source.parse_candles(body, options["candle_start_ms"], options["history_end_ms"], receipt["after"]["wall_ns"], market)
+                if (source.integer(request_options["startTime"], "candle_start_time") != options["candle_start_ms"]
+                        or source.integer(request_options["endTime"], "candle_end_time") != options["history_end_ms"]):
+                    raise ValueError("candle_request_range_mismatch")
+                if name == "spot_candles":
+                    if not options.get("include_spot_candles", False):
+                        raise ValueError("unregistered_spot_candle_response")
+                    parsed = source.parse_spot_candles(body, options["candle_start_ms"], options["history_end_ms"], receipt["after"]["wall_ns"], request_options["coin"])
+                else:
+                    if request_options["coin"] != market:
+                        raise ValueError("candle_request_instrument_mismatch")
+                    parsed = source.parse_candles(body, options["candle_start_ms"], options["history_end_ms"], receipt["after"]["wall_ns"], market)
             elif kind == "fundingHistory":
                 if payload["coin"] != market:
                     raise ValueError("funding_request_instrument_mismatch")
@@ -305,6 +327,11 @@ def load_capture(manifest_path):
                         pagination_error=prior.get("pagination_error"))
         manifest["funding"] = coverage
         metadata = manifest["records"].get("spot_metadata", {}).get("parsed")
+        spot_candles = manifest["records"].get("spot_candles")
+        if spot_candles and spot_candles["parsed"] is not None:
+            expected_coin = metadata["pair"]["name"] if metadata else None
+            if spot_candles["parsed"].get("coin") != expected_coin:
+                spot_candles.update(parsed=None, error="spot_candle_instrument_mismatch")
         for name, coin in (("spot_book", metadata["pair"]["name"] if metadata else None),
                            ("perpetual_book", market)):
             record = manifest["records"].get(name)
@@ -327,8 +354,10 @@ def main(argv=None):
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--history-start-ms", type=int)
     parser.add_argument("--market", choices=("BTC", "HYPE"), default="BTC")
+    parser.add_argument("--include-spot-candles", action="store_true")
     args = parser.parse_args(argv)
-    manifest = capture_decision(args.output, history_start_ms=args.history_start_ms, market=args.market)
+    manifest = capture_decision(args.output, history_start_ms=args.history_start_ms, market=args.market,
+                                include_spot_candles=args.include_spot_candles)
     print(json.dumps({"manifest": str((args.output / "manifest.json").resolve()), "failure": manifest["failure"],
                       "decision_references_qualified": manifest["decision_references_qualified"]}))
     return int(not manifest["decision_references_qualified"])

@@ -43,3 +43,13 @@ python -m unittest discover -s research/hyperliquid_carry/tests -v
 ```
 
 The tests cover source failure retention, exact funded sizing, signed funding, partial fills, publication failures, restart recovery, source verification and delayed reconciliation.
+
+## HYPE allocation-band comparison
+
+A version-2 forward policy registers four alternative portfolios, each funded with 10,000 USDC. The `band50` portfolios start with 5,000 USDC in each wallet. The same-entry `fixed25` controls start with 2,500 USDC in spot and 7,500 USDC in derivatives. Each strategy uses base and stressed adverse execution assumptions. The policy pins each portfolio's allocation, costs and observation offset to the economic registration.
+
+The band strategy targets short marked notional equal to half of conservative marked portfolio value. It holds within the inclusive one-third to two-thirds band. Signals use the preceding completed spot and perpetual CLOSE, financial state one nanosecond before the hour boundary, and funding evidence available when the decision is made. Calls before the registered minute offset skip the signal. Each consumed slot is recorded once. An absolute target becomes eligible at the following hour's registered offset and remains fixed through partial execution.
+
+Increases buy fee-net spot and add a matched short after a funded internal transfer. Withdrawals and new short exposure use current marked one-times requirements. Derivative cash excluding unrealized PnL can be negative while marked equity satisfies those requirements. Reductions cover the short, sell the corresponding freed spot inventory and sweep spot cash to derivatives. Recorded transfers and fills survive later source or publication failures. Smaller partial fills require a currently qualifying order. Fully sourced subminimum rebalancing intentions retire with their residual inventory and outcome retained. A prospective close overrides pending allocation targets.
+
+Internal transfers assume zero cost. Public depth, fee precision, trade-candle oracle envelopes and historical mark envelopes remain conditional. The allocation band was selected after historical inspection. Historical cases exercised reductions. Increasing exposure has synthetic coverage and is included in the prospective comparison. Each report retains pending targets, transfer counts, residual inventory, funding uncertainty and margin qualifications.
