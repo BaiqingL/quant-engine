@@ -12,7 +12,7 @@ from fractions import Fraction as F
 
 from research.hyperliquid_carry.instruments import instrument
 from research.hyperliquid_carry.ledger import (
-    HOUR_NS, MARKED_MARGIN, ZERO, Ledger, balances, funding_summary,
+    HOUR_NS, MARKED_LEVERAGE, MARKED_MARGIN, ZERO, Ledger, balances, funding_summary,
 )
 from research.hyperliquid_carry.source import exact, integer
 from research.kraken_perpetual_paper.ledger import (
@@ -183,7 +183,7 @@ def risk_summary(ledger, candles, at_ns, evidence_at_ns, mark=None, mark_eta=F(0
             (stamp, phase, balance, lower, operation_id)
             for stamp in points
             for phase, balance, lower, operation_id in (
-                states(stamp)[-1:] if (ledger.margin_mode == MARKED_MARGIN
+                states(stamp)[-1:] if (ledger.margin_mode in (MARKED_MARGIN, MARKED_LEVERAGE)
                                       and stamp == hour and boundary_mark_known)
                 else states(stamp))
             if balance.short_quantity > 0
@@ -221,7 +221,7 @@ def risk_summary(ledger, candles, at_ns, evidence_at_ns, mark=None, mark_eta=F(0
             after = trade_balance(index, True)
             observations = [("before_fill", before, cash_lower(stamp)),
                             ("after_fill", after, cash_lower(stamp))]
-            if ledger.margin_mode == MARKED_MARGIN and stamp % HOUR_NS == 0:
+            if ledger.margin_mode in (MARKED_MARGIN, MARKED_LEVERAGE) and stamp % HOUR_NS == 0:
                 _, prior, lower, _ = states(stamp)[0]
                 observations.insert(0, ("before_funding", prior, lower))
             for phase, balance, lower in observations:
@@ -238,7 +238,7 @@ def risk_summary(ledger, candles, at_ns, evidence_at_ns, mark=None, mark_eta=F(0
         after = balances(ledger, stamp)
         observations = [("before_transfer", before, cash_lower(stamp)),
                         ("after_transfer", after, cash_lower(stamp))]
-        if ledger.margin_mode == MARKED_MARGIN and stamp % HOUR_NS == 0:
+        if ledger.margin_mode in (MARKED_MARGIN, MARKED_LEVERAGE) and stamp % HOUR_NS == 0:
             observations.insert(0, ("before_funding", before, cash_lower(stamp - 1)))
         for phase, balance, lower in observations:
             check = _check(balance, lower, transfer.mark, stamp, phase,
@@ -308,10 +308,14 @@ def risk_summary(ledger, candles, at_ns, evidence_at_ns, mark=None, mark_eta=F(0
     }
     if ledger.transfers:
         result["transfer_mark_samples"] = transfer_samples
-    if ledger.margin_mode == MARKED_MARGIN:
+    if ledger.margin_mode in (MARKED_MARGIN, MARKED_LEVERAGE):
         result["assumptions"]["hour_boundary_operations"] = (
             "A boundary operation with an observed mark uses that point for pre-operation states, "
             "including funding settlement. The subsequent hour HIGH applies to retained inventory. "
             "A boundary without an operation mark retains the conservative full-hour checks."
         )
+    if ledger.margin_mode == MARKED_LEVERAGE:
+        result["assumptions"]["selected_leverage"] = ledger.selected_leverage
+        result["assumptions"]["initial_margin_fraction"] = ledger.initial_margin_fraction
+        result["assumptions"]["transfer_margin_fraction"] = ledger.transfer_margin_fraction
     return result

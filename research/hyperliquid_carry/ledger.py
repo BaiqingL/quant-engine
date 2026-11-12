@@ -25,6 +25,7 @@ PERPETUAL_FEE = F("0.00045")
 HOUR_NS = 3_600_000_000_000
 LEGACY_MARGIN = "legacy_one_times"
 MARKED_MARGIN = "marked_one_times"
+MARKED_LEVERAGE = "marked_leverage"
 
 
 class UnresolvedFunding(ValueError):
@@ -142,19 +143,25 @@ class Ledger:
     market: str = "BTC"
     transfers: tuple[Transfer, ...] = ()
     margin_mode: str = LEGACY_MARGIN
+    selected_leverage: int = 1
 
     def __post_init__(self):
         exact_nonnegative(self.initial_spot_cash, "Initial spot cash")
         exact_nonnegative(self.initial_derivative_cash, "Initial derivative cash")
-        instrument(self.market)
+        profile = instrument(self.market)
         if type(self.trades) is not tuple or any(not isinstance(t, Trade) for t in self.trades):
             raise ValueError("Trades must be an immutable tuple")
         if type(self.funding_events) is not tuple or any(not isinstance(e, FundingEvent) for e in self.funding_events):
             raise ValueError("Funding events must be an immutable tuple")
         if type(self.transfers) is not tuple or any(not isinstance(t, Transfer) for t in self.transfers):
             raise ValueError("Transfers must be an immutable tuple")
-        if self.margin_mode not in (LEGACY_MARGIN, MARKED_MARGIN):
+        if self.margin_mode not in (LEGACY_MARGIN, MARKED_MARGIN, MARKED_LEVERAGE):
             raise ValueError("Unsupported margin mode")
+        if (type(self.selected_leverage) is not int
+                or not 1 <= self.selected_leverage <= 1 / (2 * profile.maintenance_fraction)):
+            raise ValueError("Selected leverage must be a native integer within the instrument maximum")
+        if self.margin_mode != MARKED_LEVERAGE and self.selected_leverage != 1:
+            raise ValueError("One-times margin modes require selected leverage one")
         if any(item.market != self.market for item in self.trades + self.funding_events + self.transfers):
             raise ValueError("Ledger entries must use the ledger market")
         ids = [item.operation_id for item in self.trades + self.transfers]
@@ -165,6 +172,14 @@ class Ledger:
         if transfer_clocks != sorted(set(transfer_clocks)) or set(clocks) & set(transfer_clocks):
             raise ValueError("Transfers require distinct chronological operation clocks")
         balances(self)
+
+    @property
+    def initial_margin_fraction(self):
+        return F(1, self.selected_leverage)
+
+    @property
+    def transfer_margin_fraction(self):
+        return max(self.initial_margin_fraction, F(1, 10))
 
 
 @dataclass(frozen=True)
@@ -198,8 +213,11 @@ def balances(ledger: Ledger, at_ns: int | None = None) -> Balances:
                     raise UnresolvedFunding("Withdrawal funding cash is unresolved")
                 remaining = (derivative_cash + funding["cash_lower"] + short_entry_notional
                              - short_quantity * trade.mark - trade.amount)
-                if remaining < short_quantity * trade.mark:
-                    raise ValueError("Withdrawal exceeds marked one-times transfer limit")
+                if remaining < short_quantity * trade.mark * ledger.transfer_margin_fraction:
+                    message = ("Withdrawal exceeds selected-leverage transfer limit"
+                               if ledger.margin_mode == MARKED_LEVERAGE
+                               else "Withdrawal exceeds marked one-times transfer limit")
+                    raise ValueError(message)
                 spot_cash += trade.amount
                 derivative_cash -= trade.amount
             continue
@@ -341,17 +359,19 @@ def merge_funding(ledger: Ledger, events: tuple[FundingEvent, ...]) -> Ledger:
     return ledger if ordered == ledger.funding_events else replace(ledger, funding_events=ordered)
 
 
-def _short_headrooms(balance, funding_lower, trade, margin_mode=LEGACY_MARGIN):
+def _short_headrooms(balance, funding_lower, trade, margin_mode=LEGACY_MARGIN,
+                     selected_leverage=1):
     if trade.mark is None:
         raise ValueError("A new short requires its contemporaneous mark reference")
     quantity = balance.short_quantity + trade.quantity
     entry_notional = balance.short_entry_notional + trade.notional
     cash = balance.derivative_cash_without_funding + funding_lower - trade.fee_amount
     equity = cash + entry_notional - quantity * trade.mark
-    headrooms = {"marked_notional": equity - quantity * trade.mark}
+    margin_fraction = F(1, selected_leverage) if margin_mode == MARKED_LEVERAGE else F(1)
+    headrooms = {"marked_notional": equity - quantity * trade.mark * margin_fraction}
     if margin_mode == LEGACY_MARGIN:
         return {"executed_notional": equity - entry_notional, **headrooms}
-    if margin_mode != MARKED_MARGIN:
+    if margin_mode not in (MARKED_MARGIN, MARKED_LEVERAGE):
         raise ValueError("Unsupported margin mode")
     return headrooms
 
@@ -375,8 +395,12 @@ def apply_trade(ledger: Ledger, trade: Trade) -> Ledger:
         funding = funding_summary(ledger, trade.timestamp_ns)
         if funding["cash_lower"] is None:
             raise UnresolvedFunding("New short funding cash is unresolved")
-        if min(_short_headrooms(balance, funding["cash_lower"], trade, ledger.margin_mode).values()) < 0:
-            raise ValueError("New short exceeds funded one-times entry limits")
+        if min(_short_headrooms(balance, funding["cash_lower"], trade, ledger.margin_mode,
+                                ledger.selected_leverage).values()) < 0:
+            message = ("New short exceeds funded selected-leverage entry limit"
+                       if ledger.margin_mode == MARKED_LEVERAGE
+                       else "New short exceeds funded one-times entry limits")
+            raise ValueError(message)
     return replace(ledger, trades=ledger.trades + (trade,))
 
 
@@ -409,7 +433,7 @@ def _largest_lots(upper, feasible, lot=LOT):
 
 
 def _hedge_upper_bound(balance, cash, book, mark, adverse, available, market="BTC",
-                       margin_mode=LEGACY_MARGIN):
+                       margin_mode=LEGACY_MARGIN, selected_leverage=1):
     """Bound feasible quantity before exact checks of rounded VWAP prices."""
     exact_positive(mark, "Perpetual mark")
     rate(adverse, "Adverse execution")
@@ -424,11 +448,13 @@ def _hedge_upper_bound(balance, cash, book, mark, adverse, available, market="BT
         if executed_cash <= 0:
             return 0
         upper = min(upper, executed_cash / (mark + PERPETUAL_FEE * worst))
-    elif margin_mode != MARKED_MARGIN:
+    elif margin_mode not in (MARKED_MARGIN, MARKED_LEVERAGE):
         raise ValueError("Unsupported margin mode")
-    marked_denominator = 2 * mark - (1 - PERPETUAL_FEE) * best
+    margin_fraction = F(1, selected_leverage) if margin_mode == MARKED_LEVERAGE else F(1)
+    marked_denominator = (1 + margin_fraction) * mark - (1 - PERPETUAL_FEE) * best
     if marked_denominator > 0:
-        marked_cash = cash + balance.short_entry_notional - 2 * balance.short_quantity * mark
+        marked_cash = (cash + balance.short_entry_notional
+                       - (1 + margin_fraction) * balance.short_quantity * mark)
         upper = min(upper, max(ZERO, marked_cash / marked_denominator))
     return max(0, int(upper // lot))
 
@@ -463,7 +489,7 @@ def plan_entry(ledger, spot_book, perpetual_book, mark, at_ns, adverse=ZERO):
     hedge_upper = _hedge_upper_bound(
         balance, balance.derivative_cash_without_funding + funding["cash_lower"],
         perpetual_book, mark, adverse, possible_inventory, ledger.market,
-        ledger.margin_mode) * perpetual_lot
+        ledger.margin_mode, ledger.selected_leverage) * perpetual_lot
     strict_gross_limit = ((hedge_upper + perpetual_lot - balance.spot_quantity + balance.short_quantity)
                           / ((1 - SPOT_FEE) * spot_lot))
     upper = min(upper, max(0, (strict_gross_limit.numerator - 1) // strict_gross_limit.denominator))
@@ -480,7 +506,7 @@ def plan_entry(ledger, spot_book, perpetual_book, mark, at_ns, adverse=ZERO):
         perpetual = quote_trade(perpetual_book, "perpetual", "sell", hedge, at_ns,
                                 "planned-perpetual", adverse, mark=mark, market=ledger.market)
         return min(_short_headrooms(balance, funding["cash_lower"], perpetual,
-                                    ledger.margin_mode).values()) >= 0
+                                    ledger.margin_mode, ledger.selected_leverage).values()) >= 0
 
     gross = _greatest_feasible(upper, feasible, spot_lot)
     hedge = ((balance.spot_quantity + gross * (1 - SPOT_FEE) - balance.short_quantity)
@@ -520,13 +546,14 @@ def hedge_trade(ledger, book, mark, at_ns, operation_id, adverse=ZERO, max_quant
         raise UnresolvedFunding("Hedge collateral funding is unresolved")
     upper = _hedge_upper_bound(
         balance, balance.derivative_cash_without_funding + funding["cash_lower"],
-        book, mark, adverse, available, ledger.market, ledger.margin_mode)
+        book, mark, adverse, available, ledger.market, ledger.margin_mode,
+        ledger.selected_leverage)
 
     def feasible(quantity):
         trade = quote_trade(book, "perpetual", "sell", quantity, at_ns, operation_id,
                             adverse, mark=mark, market=ledger.market)
         return min(_short_headrooms(balance, funding["cash_lower"], trade,
-                                    ledger.margin_mode).values()) >= 0
+                                    ledger.margin_mode, ledger.selected_leverage).values()) >= 0
 
     quantity = _greatest_feasible(upper, feasible, lot)
     return quote_trade(book, "perpetual", "sell", quantity, at_ns, operation_id,
@@ -605,13 +632,16 @@ def to_dict(ledger):
         value.update(schema="hyperliquid-carry-ledger-v3", market=ledger.market,
                      margin_mode=ledger.margin_mode,
                      transfers=[record(item) for item in ledger.transfers])
+    if ledger.margin_mode == MARKED_LEVERAGE:
+        value.update(schema="hyperliquid-carry-ledger-v4",
+                     selected_leverage=ledger.selected_leverage)
     return value
 
 
 def from_dict(value):
     schema = value.get("schema")
     if schema not in ("hyperliquid-carry-ledger-v1", "hyperliquid-carry-ledger-v2",
-                      "hyperliquid-carry-ledger-v3"):
+                      "hyperliquid-carry-ledger-v3", "hyperliquid-carry-ledger-v4"):
         raise ValueError("Unsupported carry ledger schema")
     market = value.get("market", "BTC")
     if schema == "hyperliquid-carry-ledger-v1" and market != "BTC":
@@ -619,9 +649,15 @@ def from_dict(value):
     explicit_market = schema != "hyperliquid-carry-ledger-v1"
     if explicit_market and "market" not in value:
         raise ValueError("Carry ledger requires an explicit market")
-    extended = schema == "hyperliquid-carry-ledger-v3"
+    leveraged = schema == "hyperliquid-carry-ledger-v4"
+    extended = schema in ("hyperliquid-carry-ledger-v3", "hyperliquid-carry-ledger-v4")
     if not extended and ("margin_mode" in value or "transfers" in value):
         raise ValueError("Transfer and margin fields require carry ledger v3")
+    if leveraged:
+        if value.get("margin_mode") != MARKED_LEVERAGE or "selected_leverage" not in value:
+            raise ValueError("Carry ledger v4 requires explicit selected leverage and marked-leverage mode")
+    elif "selected_leverage" in value or value.get("margin_mode") == MARKED_LEVERAGE:
+        raise ValueError("Selected leverage requires carry ledger v4")
     instrument(market)
 
     def fraction(item):
@@ -658,4 +694,5 @@ def from_dict(value):
             transfers.append(Transfer(**fields))
     return Ledger(fraction(value["initial_spot_cash"]), fraction(value["initial_derivative_cash"]),
                   tuple(trades), tuple(events), market, tuple(transfers),
-                  value["margin_mode"] if extended else LEGACY_MARGIN)
+                  value["margin_mode"] if extended else LEGACY_MARGIN,
+                  value["selected_leverage"] if leveraged else 1)

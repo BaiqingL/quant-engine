@@ -67,6 +67,8 @@ class Study:
         for name in policy["scenarios"]:
             settings = policy.get("portfolios", {}).get(name, policy)
             options = {"margin_mode": settings["margin_mode"]} if band.enabled(policy) else {}
+            if policy.get("schema") == band.SELECTED_LEVERAGE_POLICY:
+                options["selected_leverage"] = settings["selected_leverage"]
             model = {"ledger": accounting.Ledger(F(settings["spot_cash"]), F(settings["derivative_cash"]),
                         market=self.instrument.market, **options), "phase": "unentered", "intent": None}
             if band.enabled(policy):
@@ -758,11 +760,11 @@ def observe(study, *, clock=system_clock, decision_capture=capture.capture_decis
 def load_policy(path):
     reference = source.pin(path)
     policy = source.read_pin(reference)
-    if policy["schema"] not in ("hyperliquid-carry-forward-policy-v1", "hyperliquid-carry-forward-policy-v2"):
+    if policy["schema"] not in ("hyperliquid-carry-forward-policy-v1", "hyperliquid-carry-forward-policy-v2", band.SELECTED_LEVERAGE_POLICY):
         raise ValueError("unsupported_policy")
     profile = instrument(policy.get("market", "BTC"))
     economic = source.read_pin(policy["economic_policy"])
-    if policy["schema"] == "hyperliquid-carry-forward-policy-v2":
+    if policy["schema"] in ("hyperliquid-carry-forward-policy-v2", band.SELECTED_LEVERAGE_POLICY):
         validate_band_policy(policy, economic)
     elif band.enabled(policy):
         raise ValueError("portfolio_settings_require_policy_v2")
@@ -798,6 +800,9 @@ def validate_band_policy(policy, economic):
         raise ValueError("invalid_observation_offset")
     if offset != economic.get("observation_offset_ns"):
         raise ValueError("economic_policy_schedule_mismatch")
+    if policy["schema"] == band.SELECTED_LEVERAGE_POLICY:
+        validate_selected_leverage_policy(policy, economic)
+        return
     rule = {"target": "1/2", "lower": "1/3", "upper": "2/3", "delay_hours": 1}
     if economic.get("allocation_rule") != rule:
         raise ValueError("economic_policy_allocation_rule_mismatch")
@@ -807,6 +812,61 @@ def validate_band_policy(policy, economic):
         expected = (F(5000), F(5000)) if settings["strategy"] == "band50" else (F(2500), F(7500))
         if (F(settings["spot_cash"]), F(settings["derivative_cash"])) != expected:
             raise ValueError("portfolio_allocation_mismatch")
+
+
+def validate_selected_leverage_policy(policy, economic):
+    for key, expected in (("spot_fee", accounting.SPOT_FEE), ("perpetual_fee", accounting.PERPETUAL_FEE)):
+        declared = economic.get("costs", {}).get(key)
+        if declared is not None and source.exact(declared, key) != expected:
+            raise ValueError("economic_policy_fee_mismatch")
+    for key, section in (("oracle_delta", "funding"), ("payment_error_usdc", "funding"), ("mark_eta", "risk")):
+        declared = economic.get(section, {}).get(key)
+        if declared is not None and source.exact(declared, key) != source.exact(policy[key], key):
+            raise ValueError("economic_policy_uncertainty_mismatch")
+    minimum = economic.get("minimum_order_notional_usdc")
+    if minimum is not None and source.exact(minimum, "minimum_order_notional") != source.exact(policy["minimum_order_notional"], "minimum_order_notional"):
+        raise ValueError("economic_policy_minimum_order_mismatch")
+    profile = instrument(policy["market"])
+    for key, expected in (("maintenance_fraction", profile.maintenance_fraction),
+                          ("first_tier_limit_usdc", profile.first_tier_limit)):
+        declared = economic.get("margin", {}).get(key)
+        if declared is not None and source.exact(declared, key) != expected:
+            raise ValueError("economic_policy_margin_schedule_mismatch")
+    definitions = {
+        "band_two_thirds": {"cash": (F("6666.66"), F("3333.34")), "leverage": 2,
+                            "target": F(2, 3), "lower": F(1, 2), "upper": F(3, 4)},
+        "band50": {"cash": (F(5000), F(5000)), "leverage": 1,
+                   "target": F(1, 2), "lower": F(1, 3), "upper": F(2, 3)},
+    }
+    expected_names = {strategy + "_" + scenario for strategy in definitions for scenario in ("base", "stress")}
+    if set(policy["portfolios"]) != expected_names:
+        raise ValueError("selected_leverage_comparison_portfolios_mismatch")
+    expected_rules = {strategy: {key: str(definition[key]) for key in ("target", "lower", "upper")}
+                      for strategy, definition in definitions.items()}
+    for rule in expected_rules.values():
+        rule["delay_hours"] = 1
+    if economic.get("allocation_rules") != expected_rules:
+        raise ValueError("economic_policy_allocation_rules_mismatch")
+    for name, settings in policy["portfolios"].items():
+        strategy, scenario = name.rsplit("_", 1)
+        definition = definitions[strategy]
+        if settings.get("strategy") != strategy or settings.get("margin_mode") != accounting.MARKED_LEVERAGE:
+            raise ValueError("selected_leverage_strategy_or_margin_mismatch")
+        leverage = settings.get("selected_leverage")
+        if type(leverage) is not int or leverage != definition["leverage"]:
+            raise ValueError("selected_leverage_configuration_mismatch")
+        for setting, expected in (("target_fraction", definition["target"]),
+                                  ("lower_fraction", definition["lower"]),
+                                  ("upper_fraction", definition["upper"])):
+            if source.exact(settings[setting], setting) != expected:
+                raise ValueError("selected_leverage_allocation_rule_mismatch")
+        cash = (source.exact(settings["spot_cash"], "spot_cash"),
+                source.exact(settings["derivative_cash"], "derivative_cash"))
+        if cash != definition["cash"]:
+            raise ValueError("selected_leverage_allocation_mismatch")
+        expected_adverse = F(1, 2000) if scenario == "base" else F(1, 400)
+        if source.exact(policy["scenarios"][name], "adverse_execution") != expected_adverse:
+            raise ValueError("selected_leverage_comparison_cost_mismatch")
 
 
 def main():

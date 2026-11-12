@@ -12,10 +12,20 @@ from research.hyperliquid_carry import capture, ledger as accounting, source
 
 
 ZERO = F(0)
+SELECTED_LEVERAGE_POLICY = "hyperliquid-carry-forward-policy-v3"
 
 
 def enabled(policy):
     return "portfolios" in policy
+
+
+def target_intent(balance, target, path, boundary, offset, insolvent):
+    direction = "reduce" if target < balance.short_quantity else "increase"
+    return {"target_short": target, "due_at_ns": boundary + accounting.HOUR_NS + offset,
+            "signal_boundary_ns": boundary, "decision": source.pin(path), "direction": direction,
+            "initial_short": balance.short_quantity,
+            "initial_surplus": balance.spot_quantity - balance.short_quantity,
+            "stage": "cover" if direction == "reduce" else "buy", "insolvent": insolvent}
 
 
 def signal_decisions(study, manifest, path, observed_at_ns):
@@ -28,9 +38,11 @@ def signal_decisions(study, manifest, path, observed_at_ns):
     if evidence > observed_at_ns:
         raise ValueError("signal_evidence_in_future")
     decisions = {}
+    configured = study.policy.get("schema") == SELECTED_LEVERAGE_POLICY
     for name, model in study.models.items():
         settings = study.policy["portfolios"][name]
-        if settings["strategy"] != "band50" or model["last_signal_boundary"] >= boundary:
+        band_strategy = settings["strategy"] == "band50" or configured and settings["strategy"] == "band_two_thirds"
+        if not band_strategy or model["last_signal_boundary"] >= boundary:
             continue
         decision = {"boundary_ns": boundary, "status": "hold", "target": None}
         operations = model["ledger"].trades + model["ledger"].transfers
@@ -41,6 +53,11 @@ def signal_decisions(study, manifest, path, observed_at_ns):
             continue
         if model["insolvent"]:
             decision["status"] = "insolvent_episode"
+            if configured:
+                balance = accounting.balances(model["ledger"], boundary - 1)
+                if balance.short_quantity:
+                    decision.update(status="target", insolvent=True, state_at_ns=boundary - 1,
+                        target=target_intent(balance, ZERO, path, boundary, offset, True))
             decisions[name] = decision
             continue
         try:
@@ -67,20 +84,16 @@ def signal_decisions(study, manifest, path, observed_at_ns):
             decision["insolvent"] = nav <= 0
             ratio = balance.short_quantity * perpetual_close / nav if nav > 0 else None
             decision["allocation"] = ratio
-            if nav <= 0 or ratio < F(1, 3) or ratio > F(2, 3):
+            target_fraction, lower, upper = F(1, 2), F(1, 3), F(2, 3)
+            if configured:
+                target_fraction, lower, upper = (F(settings[key]) for key in
+                    ("target_fraction", "lower_fraction", "upper_fraction"))
+            if nav <= 0 or ratio < lower or ratio > upper:
                 lot = study.instrument.perpetual_lot
-                target = max(ZERO, nav / (2 * perpetual_close)) // lot * lot
+                target = max(ZERO, nav * target_fraction / perpetual_close) // lot * lot
                 if target != balance.short_quantity:
                     decision["status"] = "target"
-                    decision["target"] = {
-                        "target_short": target, "due_at_ns": boundary + accounting.HOUR_NS + offset,
-                        "signal_boundary_ns": boundary, "decision": source.pin(path),
-                        "direction": "reduce" if target < balance.short_quantity else "increase",
-                        "initial_short": balance.short_quantity,
-                        "initial_surplus": balance.spot_quantity - balance.short_quantity,
-                        "stage": "cover" if target < balance.short_quantity else "buy",
-                        "insolvent": nav <= 0,
-                    }
+                    decision["target"] = target_intent(balance, target, path, boundary, offset, nav <= 0)
         except (KeyError, TypeError, ValueError, ZeroDivisionError) as error:
             decision.update(status="source_unavailable", error=str(error))
         decisions[name] = decision
@@ -143,8 +156,8 @@ def plan_increase(ledger, target, spot_book, perpetual_book, mark, at_ns, advers
     accounting.exact_positive(mark, "Contemporaneous mark")
     accounting.rate(adverse, "Adverse execution")
     accounting._validate_new_trade_time(ledger, at_ns)
-    if ledger.margin_mode != accounting.MARKED_MARGIN:
-        raise ValueError("increase_requires_marked_one_times_margin")
+    if ledger.margin_mode not in (accounting.MARKED_MARGIN, accounting.MARKED_LEVERAGE):
+        raise ValueError("increase_requires_marked_margin")
     balance = accounting.balances(ledger)
     funding = accounting.funding_summary(ledger, at_ns)
     if funding["cash_lower"] is None:
@@ -168,8 +181,8 @@ def plan_increase(ledger, target, spot_book, perpetual_book, mark, at_ns, advers
             "plan-short", adverse, mark=mark, market=ledger.market)
         transfer = max(ZERO, (spot.notional if spot else ZERO) - balance.spot_cash)
         after = equity - transfer - short.fee_amount + hedge * (short.price - mark)
-        if (transfer <= max(ZERO, equity - balance.short_quantity * mark)
-                and after >= (balance.short_quantity + hedge) * mark):
+        if (transfer <= max(ZERO, equity - balance.short_quantity * mark * ledger.transfer_margin_fraction)
+                and after >= (balance.short_quantity + hedge) * mark * ledger.initial_margin_fraction):
             return {"gross_spot": gross, "additional_short": hedge, "transfer": transfer,
                     "short_price": short.price,
                     "capacity_limited": count < upper, "depth_limited": upper_quantity < desired}
