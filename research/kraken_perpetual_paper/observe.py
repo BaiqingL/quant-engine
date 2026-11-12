@@ -216,6 +216,24 @@ def mark_envelope(ledger, bar, funding_change, maintenance_fraction, *, full_hou
         max(value.closing_headroom for value in candidates), len(candidates), status)
 
 
+def mark_endpoint_bounds(ledger, bar, funding_change, maintenance_fraction, *, full_hour):
+    """Retain endpoint evidence even when a HIGH disagrees with the entry mark.
+
+    Endpoints can prove a threshold violation. They cannot prove clearance of
+    the interval between observations when the full candle is inconsistent.
+    """
+    variants = bar.get('variants', (bar,))
+    opening = [carry.margin_headroom(
+        ledger, value['open'] if full_hour else ledger.position.entry_perpetual_mark,
+        maintenance_fraction) for value in variants]
+    closing = [carry.margin_headroom(ledger, value['close'], maintenance_fraction) + funding_change
+               for value in variants]
+    return {'opening_headroom_lower': min(opening), 'opening_headroom_upper': max(opening),
+            'closing_headroom_lower': min(closing), 'closing_headroom_upper': max(closing),
+            'minimum_endpoint_headroom_upper': max(min(first, last)
+                                                  for first, last in zip(opening, closing))}
+
+
 def funding_diagnostic(rates, at_ns, policy):
     end = at_ns // DAY * DAY
     start = end - 30 * DAY
@@ -296,7 +314,11 @@ def evaluate(entry_manifest, current, rates, marks, policy, *, sampled_marks=())
                         risk.append({'hour_ns': hour, 'envelopes': envelopes,
                                      'mark_variants': bar.get('variants', (bar,))})
                     except ValueError as error:
-                        risk.append({'hour_ns': hour, 'error': str(error)})
+                        risk.append({'hour_ns': hour, 'error': str(error),
+                                     'mark_variants': bar.get('variants', (bar,)),
+                                     'endpoint_bounds': {value: mark_endpoint_bounds(
+                                         ledger, bar, change, Fraction(value), full_hour=cursor == hour)
+                                         for value in policy['maintenance_fractions']}})
             ledger, cursor = updated, endpoint
         report = {'status': 'open', 'quantity_btc': quantity, 'entry_fills': entry_fills,
                   'initial_round_trip_cost_usd': initial_cost,
@@ -350,6 +372,8 @@ def evaluate(entry_manifest, current, rates, marks, policy, *, sampled_marks=())
                                'maintenance_threshold_reached',
                                'maintenance_threshold_reached_or_crossed') for status in statuses)
                     or any(sample['headroom_usd'][schedule] <= 0 for sample in sample_risk)
+                    or any(row['endpoint_bounds'][schedule]['minimum_endpoint_headroom_upper'] <= 0
+                           for row in risk if 'endpoint_bounds' in row)
                     or sampled is not None and sampled <= 0):
                 qualifications[schedule] = 'margin_threshold_observed_liquidation_outcome_unresolved'
             elif (missing_marks or any('error' in row for row in risk)
@@ -369,6 +393,38 @@ def evaluate(entry_manifest, current, rates, marks, policy, *, sampled_marks=())
     return {'models': models, 'funding_diagnostic': diagnostic}
 
 
+def _sha256_text(value):
+    return (isinstance(value, str) and len(value) == 64
+            and all(character in '0123456789abcdef' for character in value))
+
+
+def _verify_amendment_document(value, policy, policy_hash):
+    if not isinstance(value, dict):
+        raise ValueError('Implementation amendment document must be an object')
+    if (value.get('schema') != 'kraken-carry-implementation-amendment-v1'
+            or value.get('policy_sha256') != policy_hash):
+        raise ValueError('Implementation amendment policy binding mismatch')
+    if (type(value.get('created_wall_ns')) is not int
+            or value['created_wall_ns'] < policy['created_wall_ns']
+            or not isinstance(value.get('reason'), str) or not value['reason'].strip()):
+        raise ValueError('Implementation amendment needs a valid time and reason')
+    if not _sha256_text(value.get('entry_sha256')):
+        raise ValueError('Implementation amendment needs a fixed entry hash')
+    previous = value.get('previous_amendment_sha256')
+    previous_record = value.get('previous_record_sha256')
+    if ((previous is None) != (previous_record is None)
+            or previous is not None and not (_sha256_text(previous) and _sha256_text(previous_record))):
+        raise ValueError('Successor amendment needs both predecessor hashes')
+    replacement = value.get('code_pins')
+    if not isinstance(replacement, dict) or set(replacement) != set(policy['code_pins']):
+        raise ValueError('Implementation amendment must retain every code pin')
+    if any(not _sha256_text(digest) for digest in replacement.values()):
+        raise ValueError('Implementation amendment code pins must be SHA256 hashes')
+    changed = {path for path in replacement if replacement[path] != policy['code_pins'][path]}
+    if changed - {'research/kraken_perpetual_paper/observe.py'}:
+        raise ValueError('Implementation amendment may only correct the observer')
+
+
 def verify_implementation(policy, policy_hash, amendment_path=None, amendment_hash=None):
     """Allow a pinned observer correction while retaining the economic engines."""
     if (amendment_path is None) != (amendment_hash is None):
@@ -380,25 +436,10 @@ def verify_implementation(policy, policy_hash, amendment_path=None, amendment_ha
         if hashlib.sha256(raw).hexdigest() != amendment_hash:
             raise ValueError('Implementation amendment hash mismatch')
         value = json.loads(raw)
-        if (value.get('schema') != 'kraken-carry-implementation-amendment-v1'
-                or value.get('policy_sha256') != policy_hash):
-            raise ValueError('Implementation amendment policy binding mismatch')
-        if (type(value.get('created_wall_ns')) is not int
-                or value['created_wall_ns'] < policy['created_wall_ns']
-                or not isinstance(value.get('reason'), str) or not value['reason'].strip()):
-            raise ValueError('Implementation amendment needs a valid time and reason')
-        entry_hash = value.get('entry_sha256')
-        if (not isinstance(entry_hash, str) or len(entry_hash) != 64
-                or any(character not in '0123456789abcdef' for character in entry_hash)):
-            raise ValueError('Implementation amendment needs a fixed entry hash')
-        replacement = value['code_pins']
-        if set(replacement) != set(code_pins):
-            raise ValueError('Implementation amendment must retain every code pin')
-        changed = {path for path in code_pins if code_pins[path] != replacement[path]}
-        if changed - {'research/kraken_perpetual_paper/observe.py'}:
-            raise ValueError('Implementation amendment may only correct the observer')
-        code_pins = replacement
-        amendment = {'sha256': amendment_hash, 'document': value}
+        _verify_amendment_document(value, policy, policy_hash)
+        code_pins = value['code_pins']
+        amendment = {'sha256': amendment_hash, 'document': value,
+                     'source_json': raw.decode('utf-8')}
     repository = Path(__file__).resolve().parents[2]
     for relative, expected in code_pins.items():
         if Path(relative).is_absolute() or '..' in Path(relative).parts:
@@ -406,6 +447,99 @@ def verify_implementation(policy, policy_hash, amendment_path=None, amendment_ha
         if pin(repository / relative)['sha256'] != expected:
             raise ValueError('Frozen implementation hash mismatch')
     return amendment
+
+
+def _amendment_preflight(directory, policy, policy_hash, entry, before, amendment):
+    """Validate the complete append-only history without publishing any state."""
+    first_path = directory / 'implementation-amendment.json'
+    history = directory / 'implementation-amendments'
+    paths = ([first_path] if first_path.exists() else []) + sorted(history.glob('*.json'))
+    records = {}
+    entry_hash = pin(directory / 'entry.json')['sha256'] if entry is not None else None
+    for path in paths:
+        record = json.loads(path.read_text())
+        if not isinstance(record, dict):
+            raise ValueError('Implementation amendment record must be an object')
+        digest, document = record.get('sha256'), record.get('document')
+        if not _sha256_text(digest) or not isinstance(document, dict) or digest in records:
+            raise ValueError('Invalid or duplicate implementation amendment record')
+        _verify_amendment_document(document, policy, policy_hash)
+        if path != first_path:
+            source_json = record.get('source_json')
+            if (path.name != digest + '.json' or not isinstance(source_json, str)
+                    or hashlib.sha256(source_json.encode('utf-8')).hexdigest() != digest
+                    or json.loads(source_json.encode('utf-8')) != document):
+                raise ValueError('Implementation amendment history content hash mismatch')
+        if (entry is None or document['entry_sha256'] != entry_hash
+                or document['created_wall_ns'] < entry['entry_at_ns']):
+            raise ValueError('Recorded implementation amendment predates or changes fixed entry')
+        if document['created_wall_ns'] > before['wall_ns']:
+            raise ValueError('Implementation amendment is dated after this observation')
+        records[digest] = (path, record)
+    if records and not first_path.exists():
+        raise ValueError('Implementation amendment history is missing its root')
+    children = {}
+    root = None
+    for digest, (path, record) in records.items():
+        document = record['document']
+        previous = document.get('previous_amendment_sha256')
+        if path == first_path:
+            if previous is not None:
+                raise ValueError('First implementation amendment cannot have a predecessor')
+            root = digest
+            continue
+        if previous not in records:
+            raise ValueError('Implementation amendment history skips a predecessor')
+        predecessor_path, predecessor = records[previous]
+        if (document['previous_record_sha256'] != pin(predecessor_path)['sha256']
+                or document['created_wall_ns'] <= predecessor['document']['created_wall_ns']):
+            raise ValueError('Implementation amendment predecessor hash or chronology mismatch')
+        if previous in children:
+            raise ValueError('Implementation amendment history forks')
+        children[previous] = digest
+    visited = set()
+    current = root
+    while current is not None:
+        if current in visited:
+            raise ValueError('Implementation amendment history has a cycle')
+        visited.add(current)
+        successor = children.get(current)
+        if successor is None:
+            break
+        current = successor
+    if len(visited) != len(records):
+        raise ValueError('Implementation amendment history is disconnected')
+    if amendment is None:
+        if records:
+            raise ValueError('Recorded implementation amendment changed or omitted')
+        return None, None
+    document = amendment['document']
+    if (entry is None or document['entry_sha256'] != entry_hash):
+        raise ValueError('Implementation amendment fixed entry binding mismatch')
+    if document['created_wall_ns'] < entry['entry_at_ns']:
+        raise ValueError('Implementation amendment predates the fixed entry')
+    if document['created_wall_ns'] > before['wall_ns']:
+        raise ValueError('Implementation amendment is dated after this observation')
+    digest = amendment['sha256']
+    if digest in records:
+        path, recorded = records[digest]
+        if digest != current or recorded['document'] != document:
+            raise ValueError('Implementation amendment rollback or recorded content change')
+        return path, None
+    previous = document.get('previous_amendment_sha256')
+    if current is None:
+        if previous is not None:
+            raise ValueError('Implementation amendment skips its predecessor')
+        # Preserve the original record format for studies using the first amendment.
+        return first_path, {'sha256': digest, 'document': document}
+    previous_path, previous_record = records[current]
+    if previous != current:
+        raise ValueError('Successor amendment must extend the current tip without a fork or rollback')
+    if document['previous_record_sha256'] != pin(previous_path)['sha256']:
+        raise ValueError('Implementation amendment predecessor record hash mismatch')
+    if document['created_wall_ns'] <= previous_record['document']['created_wall_ns']:
+        raise ValueError('Successor amendment creation time must strictly increase')
+    return history / (digest + '.json'), amendment
 
 
 def run_once(directory, policy_path, expected_hash, *, collector=paired_capture.capture_paired,
@@ -417,36 +551,48 @@ def run_once(directory, policy_path, expected_hash, *, collector=paired_capture.
     policy = json.loads(raw)
     amendment = verify_implementation(policy, expected_hash, implementation_amendment,
                                       implementation_amendment_sha256)
+    entry_path = directory / 'entry.json'
+    if amendment is not None and not entry_path.exists():
+        raise ValueError('Implementation amendment fixed entry binding mismatch')
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     lock = os.open(directory / '.writer.lock', os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
     try:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        local_policy = directory / 'policy.json'
-        if local_policy.exists():
-            if json.loads(local_policy.read_text()) != policy:
-                raise ValueError('Study policy changed')
-        else:
-            publish(local_policy, policy)
         before = clock()
-        if amendment is not None and amendment['document']['created_wall_ns'] > before['wall_ns']:
-            raise ValueError('Implementation amendment is dated after this observation')
-        entry_path = directory / 'entry.json'
-        if amendment is not None and (not entry_path.exists()
-                or pin(entry_path)['sha256'] != amendment['document']['entry_sha256']):
-            raise ValueError('Implementation amendment fixed entry binding mismatch')
-        local_amendment = directory / 'implementation-amendment.json'
-        if local_amendment.exists():
-            if amendment != json.loads(local_amendment.read_text()):
-                raise ValueError('Recorded implementation amendment changed or omitted')
-        elif amendment is not None:
-            publish(local_amendment, amendment)
+        local_policy = directory / 'policy.json'
+        if local_policy.exists() and json.loads(local_policy.read_text()) != policy:
+            raise ValueError('Study policy changed')
         observations, reports = directory / 'observations', directory / 'reports'
-        observations.mkdir(exist_ok=True)
-        reports.mkdir(exist_ok=True)
-        existing_paths = sorted(observations.glob('*/manifest.json'))
-        captures = [(path, read_capture(path)) for path in existing_paths]
+        captures = [(path, read_capture(path))
+                    for path in sorted(observations.glob('*/manifest.json'))]
         if any(manifest['completed']['wall_ns'] > before['wall_ns'] for _, manifest in captures):
             raise ValueError('Local clock precedes a retained completed capture')
+        entry = json.loads(entry_path.read_text()) if entry_path.exists() else None
+        if entry is not None:
+            entry_capture = Path(entry['capture']['path'])
+            if entry['policy_sha256'] != expected_hash or pin(entry_capture) != entry['capture']:
+                raise ValueError('Fixed entry evidence changed')
+            if read_capture(entry_capture)['completed']['wall_ns'] != entry['entry_at_ns']:
+                raise ValueError('Fixed entry timestamp differs from its capture')
+            if entry['entry_at_ns'] > before['wall_ns']:
+                raise ValueError('Local clock precedes the fixed entry')
+        local_amendment, pending_amendment = _amendment_preflight(
+            directory, policy, expected_hash, entry, before, amendment)
+        if not local_policy.exists():
+            publish(local_policy, policy)
+        if pending_amendment is not None:
+            local_amendment.parent.mkdir(exist_ok=True)
+            publish(local_amendment, pending_amendment)
+        if local_amendment is not None and local_amendment.parent != directory:
+            # Persist the study's link to the amendment history directory as
+            # well as publish()'s fsync of the child directory and record.
+            descriptor = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(descriptor)
+            finally:
+                os.close(descriptor)
+        observations.mkdir(exist_ok=True)
+        reports.mkdir(exist_ok=True)
         midnight = before['wall_ns'] // DAY * DAY
         daily_funding_present = any(
             manifest['completed']['wall_ns'] >= midnight

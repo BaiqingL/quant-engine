@@ -91,7 +91,7 @@ class ImplementationAmendmentTests(unittest.TestCase):
         self.policy_hash = observe.pin(self.policy_path)['sha256']
         self.amendment = {
             'schema': 'kraken-carry-implementation-amendment-v1',
-            'policy_sha256': self.policy_hash, 'created_wall_ns': NOW_NS,
+            'policy_sha256': self.policy_hash, 'created_wall_ns': NOW_NS + 2 * source.SECOND,
             'reason': 'Retain revised candle envelopes.',
             'entry_sha256': '0' * 64,
             'code_pins': dict(self.rules['code_pins']),
@@ -163,10 +163,12 @@ class ImplementationAmendmentTests(unittest.TestCase):
             observe.verify_implementation(self.rules, self.policy_hash,
                                           self.amendment_path, self.save_amendment())
         self.amendment['code_pins'] = dict(self.rules['code_pins'])
+        self.run_observation(NOW_NS, amended=False)
         self.amendment['created_wall_ns'] = NOW_NS + source.HOUR
         with self.assertRaisesRegex(ValueError, 'dated after'):
-            self.run_observation(NOW_NS, amended=True)
-        self.assertFalse((self.study / 'observations').exists())
+            self.run_observation(NOW_NS + 3 * source.SECOND, amended=True)
+        self.assertEqual(len(list((self.study / 'reports').glob('*.json'))), 1)
+        self.assertFalse((self.study / 'implementation-amendment.json').exists())
 
     def test_amendment_cannot_replace_fixed_entry(self):
         self.run_observation(NOW_NS, amended=False)

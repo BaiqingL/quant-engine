@@ -119,6 +119,19 @@ The study records the amendment immutably and requires it on subsequent runs.
 Publish the corrected source in a separate frozen runtime and retain original
 reports. Each new report identifies its recorded amendment.
 
+Later observer corrections extend the current amendment with
+`previous_amendment_sha256` and `previous_record_sha256`, binding both its external
+document hash and its recorded local bytes. Successors have strictly increasing
+creation times and are retained under `implementation-amendments/SHA256.json`.
+Amendments cannot predate the fixed entry. The observer validates captures, clocks
+and the complete amendment chain before publishing new policy or amendment state.
+Rollback, forks and omitted successors fail before a new capture.
+
+If a retained candle HIGH disagrees with the partial-hour entry mark, the report
+keeps the inconsistency explicit. Its opening and closing marks still supply
+independent endpoint headroom bounds. A threshold reached across all retained
+endpoint candidates remains visible after subsequent funding or price recovery.
+
 The trailing 30 completed UTC days provide a funding forecast and cost-recovery
 diagnostic. These estimates assume future funding, basis and execution costs
 follow the declared scenario. Historical missing-rate cap intervals retain
