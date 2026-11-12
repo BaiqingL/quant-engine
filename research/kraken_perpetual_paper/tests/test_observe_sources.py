@@ -92,7 +92,7 @@ class ObservationSourceRecoveryTests(unittest.TestCase):
                     self.assertEqual(row['headroom_usd'][schedule],
                                      expected_equity - Fraction(schedule) * perpetual_fill.gross_usd)
 
-    def test_old_conflicting_mark_backoff_allows_later_missing_hours_to_recover(self):
+    def test_retained_mark_revisions_do_not_block_later_missing_hour_recovery(self):
         first = self.run_observation(NOW_NS)
         first_hour = first['entry']['entry_at_ns'] // source.HOUR * source.HOUR
         self.run_observation(NOW_NS + 2 * source.HOUR)
@@ -111,7 +111,7 @@ class ObservationSourceRecoveryTests(unittest.TestCase):
         self.run_observation(NOW_NS + 600 * source.HOUR, capture_options=first_recovery)
         report = self.run_observation(NOW_NS + 600 * source.HOUR + 60 * source.SECOND,
                                       capture_options=next_recovery)
-        self.assertEqual(first_recovery[0]['mark_from_epoch'], first_hour // source.SECOND)
+        self.assertEqual(first_recovery[0]['mark_from_epoch'], first_hour // source.SECOND + 3 * 3600)
         self.assertEqual(next_recovery[0]['mark_from_epoch'],
                          first_recovery[0]['mark_from_epoch'] + 500 * 3600)
         self.assertEqual(first['entry'], report['entry'])

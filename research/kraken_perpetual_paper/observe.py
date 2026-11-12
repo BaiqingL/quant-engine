@@ -7,7 +7,7 @@ separate prospective exit policy is recorded and implemented.
 from __future__ import annotations
 
 import argparse
-from dataclasses import asdict, is_dataclass
+from dataclasses import asdict, dataclass, is_dataclass
 from decimal import Decimal, localcontext
 import fcntl
 from fractions import Fraction
@@ -137,7 +137,7 @@ def sizeable_entry(manifest, policy):
 
 
 def merge_observations(captures):
-    """Revisions remain explicit conflicts and leave the affected rate unknown."""
+    """Keep every completed candle version; conflicting funding stays unknown."""
     rate_values, mark_values = {}, {}
     for _, manifest in captures:
         for kind, record in manifest['sources'].items():
@@ -160,13 +160,60 @@ def merge_observations(captures):
                         values = tuple(Fraction(row[key]) for key in ('open', 'high', 'low', 'close'))
                         mark_values.setdefault(at, set()).add(values)
     rates = {at: next(iter(values)) for at, values in rate_values.items() if len(values) == 1}
-    marks = {at: dict(zip(('open', 'high', 'low', 'close'), next(iter(values))))
-             for at, values in mark_values.items() if len(values) == 1}
+    marks = {}
+    for at, values in mark_values.items():
+        variants = tuple(dict(zip(('open', 'high', 'low', 'close'), value))
+                         for value in sorted(values))
+        marks[at] = variants[0] if len(variants) == 1 else {'variants': variants}
     conflicts = {
         'funding': {at: sorted(values) for at, values in rate_values.items() if len(values) > 1},
         'marks': {at: sorted(values) for at, values in mark_values.items() if len(values) > 1},
     }
     return rates, marks, conflicts
+
+
+@dataclass(frozen=True)
+class RevisedMarginEnvelope:
+    minimum_headroom_lower: Fraction
+    minimum_headroom_upper: Fraction
+    opening_headroom_lower: Fraction
+    opening_headroom_upper: Fraction
+    closing_headroom_lower: Fraction
+    closing_headroom_upper: Fraction
+    variant_count: int
+    status: str
+
+
+def mark_envelope(ledger, bar, funding_change, maintenance_fraction, *, full_hour):
+    """Union candidate bounds, conditional on one retained version being valid.
+
+    A revised maximum HIGH supports a lower bound. It cannot establish a breach
+    unless every retained candidate establishes that breach independently.
+    """
+    variants = bar.get('variants', (bar,))
+    if not variants:
+        raise ValueError('Mark has no retained versions')
+    candidates = [carry.margin_envelope(
+        ledger, value['open'] if full_hour else ledger.position.entry_perpetual_mark,
+        value['high'], value['close'], funding_change, maintenance_fraction,
+        high_attained_while_held=full_hour) for value in variants]
+    if len(candidates) == 1:
+        return candidates[0]
+    lower = min(value.minimum_headroom_lower for value in candidates)
+    upper = max(value.minimum_headroom_upper for value in candidates)
+    if lower > 0:
+        status = 'clear_under_mark_and_funding_assumptions'
+    elif upper < 0:
+        status = 'maintenance_breached_under_mark_and_funding_assumptions'
+    elif upper == 0:
+        status = 'maintenance_threshold_reached_or_crossed'
+    else:
+        status = 'unknown_intrahour_funding_high_timing_or_mark_revision'
+    return RevisedMarginEnvelope(
+        lower, upper, min(value.opening_headroom for value in candidates),
+        max(value.opening_headroom for value in candidates),
+        min(value.closing_headroom for value in candidates),
+        max(value.closing_headroom for value in candidates), len(candidates), status)
 
 
 def funding_diagnostic(rates, at_ns, policy):
@@ -242,13 +289,12 @@ def evaluate(entry_manifest, current, rates, marks, policy, *, sampled_marks=())
                 if bar is None:
                     missing_marks.append(hour)
                 else:
-                    opening = ledger.position.entry_perpetual_mark if cursor != hour else bar['open']
                     try:
-                        envelopes = {value: carry.margin_envelope(
-                            ledger, opening, bar['high'], bar['close'], change, Fraction(value),
-                            high_attained_while_held=cursor == hour)
+                        envelopes = {value: mark_envelope(
+                            ledger, bar, change, Fraction(value), full_hour=cursor == hour)
                             for value in policy['maintenance_fractions']}
-                        risk.append({'hour_ns': hour, 'envelopes': envelopes})
+                        risk.append({'hour_ns': hour, 'envelopes': envelopes,
+                                     'mark_variants': bar.get('variants', (bar,))})
                     except ValueError as error:
                         risk.append({'hour_ns': hour, 'error': str(error)})
             ledger, cursor = updated, endpoint
@@ -301,7 +347,8 @@ def evaluate(entry_manifest, current, rates, marks, policy, *, sampled_marks=())
             statuses = [row['envelopes'][schedule].status for row in risk if 'envelopes' in row]
             sampled = report.get('sampled_margin_headroom_usd', {}).get(schedule)
             if (any(status in ('maintenance_breached_under_mark_and_funding_assumptions',
-                               'maintenance_threshold_reached') for status in statuses)
+                               'maintenance_threshold_reached',
+                               'maintenance_threshold_reached_or_crossed') for status in statuses)
                     or any(sample['headroom_usd'][schedule] <= 0 for sample in sample_risk)
                     or sampled is not None and sampled <= 0):
                 qualifications[schedule] = 'margin_threshold_observed_liquidation_outcome_unresolved'
@@ -322,16 +369,54 @@ def evaluate(entry_manifest, current, rates, marks, policy, *, sampled_marks=())
     return {'models': models, 'funding_diagnostic': diagnostic}
 
 
-def run_once(directory, policy_path, expected_hash, *, collector=paired_capture.capture_paired, clock=system_clock):
+def verify_implementation(policy, policy_hash, amendment_path=None, amendment_hash=None):
+    """Allow a pinned observer correction while retaining the economic engines."""
+    if (amendment_path is None) != (amendment_hash is None):
+        raise ValueError('Implementation amendment requires both path and hash')
+    code_pins = policy['code_pins']
+    amendment = None
+    if amendment_path is not None:
+        raw = Path(amendment_path).read_bytes()
+        if hashlib.sha256(raw).hexdigest() != amendment_hash:
+            raise ValueError('Implementation amendment hash mismatch')
+        value = json.loads(raw)
+        if (value.get('schema') != 'kraken-carry-implementation-amendment-v1'
+                or value.get('policy_sha256') != policy_hash):
+            raise ValueError('Implementation amendment policy binding mismatch')
+        if (type(value.get('created_wall_ns')) is not int
+                or value['created_wall_ns'] < policy['created_wall_ns']
+                or not isinstance(value.get('reason'), str) or not value['reason'].strip()):
+            raise ValueError('Implementation amendment needs a valid time and reason')
+        entry_hash = value.get('entry_sha256')
+        if (not isinstance(entry_hash, str) or len(entry_hash) != 64
+                or any(character not in '0123456789abcdef' for character in entry_hash)):
+            raise ValueError('Implementation amendment needs a fixed entry hash')
+        replacement = value['code_pins']
+        if set(replacement) != set(code_pins):
+            raise ValueError('Implementation amendment must retain every code pin')
+        changed = {path for path in code_pins if code_pins[path] != replacement[path]}
+        if changed - {'research/kraken_perpetual_paper/observe.py'}:
+            raise ValueError('Implementation amendment may only correct the observer')
+        code_pins = replacement
+        amendment = {'sha256': amendment_hash, 'document': value}
+    repository = Path(__file__).resolve().parents[2]
+    for relative, expected in code_pins.items():
+        if Path(relative).is_absolute() or '..' in Path(relative).parts:
+            raise ValueError('Implementation pin escapes repository')
+        if pin(repository / relative)['sha256'] != expected:
+            raise ValueError('Frozen implementation hash mismatch')
+    return amendment
+
+
+def run_once(directory, policy_path, expected_hash, *, collector=paired_capture.capture_paired,
+             clock=system_clock, implementation_amendment=None, implementation_amendment_sha256=None):
     directory, policy_path = Path(directory), Path(policy_path)
     raw = policy_path.read_bytes()
     if hashlib.sha256(raw).hexdigest() != expected_hash:
         raise ValueError('Policy hash mismatch')
     policy = json.loads(raw)
-    repository = Path(__file__).resolve().parents[2]
-    for relative, expected in policy['code_pins'].items():
-        if pin(repository / relative)['sha256'] != expected:
-            raise ValueError('Frozen implementation hash mismatch')
+    amendment = verify_implementation(policy, expected_hash, implementation_amendment,
+                                      implementation_amendment_sha256)
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     lock = os.open(directory / '.writer.lock', os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
     try:
@@ -342,10 +427,22 @@ def run_once(directory, policy_path, expected_hash, *, collector=paired_capture.
                 raise ValueError('Study policy changed')
         else:
             publish(local_policy, policy)
+        before = clock()
+        if amendment is not None and amendment['document']['created_wall_ns'] > before['wall_ns']:
+            raise ValueError('Implementation amendment is dated after this observation')
+        entry_path = directory / 'entry.json'
+        if amendment is not None and (not entry_path.exists()
+                or pin(entry_path)['sha256'] != amendment['document']['entry_sha256']):
+            raise ValueError('Implementation amendment fixed entry binding mismatch')
+        local_amendment = directory / 'implementation-amendment.json'
+        if local_amendment.exists():
+            if amendment != json.loads(local_amendment.read_text()):
+                raise ValueError('Recorded implementation amendment changed or omitted')
+        elif amendment is not None:
+            publish(local_amendment, amendment)
         observations, reports = directory / 'observations', directory / 'reports'
         observations.mkdir(exist_ok=True)
         reports.mkdir(exist_ok=True)
-        before = clock()
         existing_paths = sorted(observations.glob('*/manifest.json'))
         captures = [(path, read_capture(path)) for path in existing_paths]
         if any(manifest['completed']['wall_ns'] > before['wall_ns'] for _, manifest in captures):
@@ -358,7 +455,6 @@ def run_once(directory, policy_path, expected_hash, *, collector=paired_capture.
             and bool(record['parsed']['rows'])
             for _, manifest in captures)
         hour_seconds = before['wall_ns'] // source.HOUR * 3600
-        entry_path = directory / 'entry.json'
         prior_rates, prior_marks, _ = merge_observations(captures)
         missing_funding = False
         mark_from = hour_seconds - 48 * 3600
@@ -398,6 +494,7 @@ def run_once(directory, policy_path, expected_hash, *, collector=paired_capture.
                 publish(entry_path, {'policy_sha256': expected_hash, 'capture': pin(path),
                                      'entry_at_ns': entry['completed']['wall_ns']})
         report = {'schema': 'kraken-carry-prospective-observation-v1', 'policy_sha256': expected_hash,
+                  'implementation_amendment': pin(local_amendment) if amendment is not None else None,
                   'created': clock(), 'current_capture': pin(current_path),
                   'capture_pins': [pin(path) for path, _ in captures],
                   'entry': None, 'entry_eligibility_reasons': eligibility(current, policy),
@@ -434,9 +531,14 @@ def main(argv=None):
     parser.add_argument('--directory', required=True, type=Path)
     parser.add_argument('--policy', required=True, type=Path)
     parser.add_argument('--policy-sha256', required=True)
+    parser.add_argument('--implementation-amendment', type=Path)
+    parser.add_argument('--implementation-amendment-sha256')
     args = parser.parse_args(argv)
     try:
-        path, report = run_once(args.directory, args.policy, args.policy_sha256)
+        path, report = run_once(
+            args.directory, args.policy, args.policy_sha256,
+            implementation_amendment=args.implementation_amendment,
+            implementation_amendment_sha256=args.implementation_amendment_sha256)
     except (OSError, ValueError, KeyError) as error:
         print(json.dumps({'status': 'failed', 'error': type(error).__name__, 'message': str(error)}))
         return 1

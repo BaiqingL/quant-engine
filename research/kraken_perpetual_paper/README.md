@@ -93,9 +93,13 @@ funding capture supplies the canonical history. Current-hour ticker observations
 cover subsequent invocations. Missing held funding triggers a fresh history
 request. A 48-hour completed mark window supports margin checks between
 observations. Older gaps use bounded 500-hour recovery requests, with daily
-retries for unresolved previously requested hours. Revisions produce explicit
-conflicts. A missing required funding hour leaves the financial ledger at its
-known prefix.
+retries for unresolved previously requested hours. Funding revisions produce
+explicit conflicts and leave the affected rate unknown. Completed mark revisions
+retain every published OHLC version. The margin interval spans the lower and
+upper bounds of every version, with separate endpoint ranges. Clearance requires
+every version to clear; a breach requires every version to establish it. These
+bounds assume one retained published version describes the held interval. A
+missing required funding hour leaves the financial ledger at its known prefix.
 
 Reports rebuild from retained captures and the fixed entry. They include current
 cash-liquidation wealth with closing costs, funding cashflows, completed-hour
@@ -104,6 +108,16 @@ threshold leaves the liquidation outcome unresolved. Retained observations keep
 an earlier breach visible after prices recover. The cohort remains open.
 A future exit requires a prospectively recorded policy amendment and execution
 handling. All checkpoints remain available for evaluation.
+
+An existing cohort can receive a pinned observer correction using
+`--implementation-amendment PATH --implementation-amendment-sha256 SHA256`.
+The `kraken-carry-implementation-amendment-v1` document binds the original
+`policy_sha256`, immutable `entry_sha256`, `created_wall_ns`, a `reason`, and the
+complete replacement `code_pins` map. Only `observe.py` may differ. The ledger,
+source collectors, economic assumptions, original policy and entry remain pinned.
+The study records the amendment immutably and requires it on subsequent runs.
+Publish the corrected source in a separate frozen runtime and retain original
+reports. Each new report identifies its recorded amendment.
 
 The trailing 30 completed UTC days provide a funding forecast and cost-recovery
 diagnostic. These estimates assume future funding, basis and execution costs
