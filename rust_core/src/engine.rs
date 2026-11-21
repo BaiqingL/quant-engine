@@ -816,6 +816,16 @@ impl HftExecutionEngine {
                         trade_fee_bps,
                     );
                 pos.hold_seconds = round1(hold_secs);
+                if is_vbounce_pos {
+                    let (liq_tp_pct, _) =
+                        crate::hft_engine::vbounce_liquidity_scaled_tp_sl_pct(liq_in);
+                    let liq_tp_px = entry_px * (1.0 + liq_tp_pct);
+                    pos.target_wave_tp_px_usd = if pos.target_wave_tp_px_usd > entry_px {
+                        pos.target_wave_tp_px_usd.min(liq_tp_px)
+                    } else {
+                        liq_tp_px
+                    };
+                }
                 pos.stop_loss_px_usd = res.new_stop_loss_px;
 
                 if res.action_code != 0 && res.fraction_to_sell > 0.0 {
@@ -903,6 +913,10 @@ impl HftExecutionEngine {
                     3 => "WS_HFT_CROSS_CHAIN_SOL_DUMP_EJECT",
                     _ => "HFT_SCALP_EXIT",
                 };
+                let was_vbounce = state
+                    .hft_positions
+                    .get(&t_addr)
+                    .is_some_and(|p| p.strategy_id == "SOLANA_VBOUNCE_ABSORPTION");
                 if should_remove {
                     state.hft_positions.remove(&t_addr);
                 }
@@ -924,7 +938,7 @@ impl HftExecutionEngine {
                         }
                     }
                 } else if should_remove {
-                    let cd_secs = if exit_reason == "V-bounce take-profit" {
+                    let cd_secs = if was_vbounce {
                         crate::config::VBOUNCE_COOLDOWN_SECONDS
                     } else {
                         TOKEN_COOLDOWN_SECONDS
@@ -4719,6 +4733,94 @@ mod tests {
         let state = engine.state.read().unwrap();
         assert!(state.hft_positions.is_empty());
         assert!(state.balances.realized_pnl_usd > 11.0);
+        assert_eq!(
+            state.trade_log.last().unwrap().reason.as_deref(),
+            Some("V-bounce take-profit")
+        );
+        drop(state);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn vbounce_deep_pool_scales_target_to_285bps_and_locks_profit_ratchet() {
+        let (engine, dir) = execution_test_engine("vbounce-deep-pool-scale");
+        let now = 1_760_000_000.0;
+        engine.update_cross_chain_sensor(0.05, -0.25, 185.0, now);
+        engine
+            .state
+            .write()
+            .unwrap()
+            .ws_stream_telemetry
+            .latest_solana_slot = Some(500_000_000);
+
+        let mut cand = execution_candidate("deep-mint", "deep-pool");
+        cand.price_change_1h_pct = -6.0;
+
+        let mut quote = execution_quote("deep-mint", "deep-pool", 1.0, now);
+        quote.slot = 500_000_000;
+        quote.liquidity_usd = 1_670_000.0; // Mega-deep $1.67M pool (e.g., TROLL)
+        quote.trade_fee_bps = Some(30.0);
+        quote.entry_flow_confirmed = true;
+        quote.h1_chg_pct = -6.0;
+        quote.momentum_10s = Some(ObservedMomentum10s {
+            return_pct: 0.56,
+            reference_observed_at_epoch: now - 10.0,
+            actual_span_seconds: 10.0,
+        });
+        quote.whale_flow = Some(crate::schema::WhaleFlowMetrics {
+            drawdown_5m_pct: -5.8,
+            bounce_60s_pct: 0.60,
+            v_bounce_confirmed: true,
+            ..Default::default()
+        });
+
+        let fresh_check = security_check("deep-mint", true, "PASSED_SOLANA_CONTRACT_SHIELD", now);
+        engine.update_discovery_and_security_checks(
+            vec![cand],
+            HashMap::from([("deep-mint".into(), fresh_check)]),
+        );
+        engine.update_live_tape(HashMap::from([("deep-mint".into(), quote.clone())]));
+
+        assert_eq!(engine.sync_portfolio_on_tick(now).opened, ["deep-mint"]);
+        let entry_px = engine.state.read().unwrap().hft_positions["deep-mint"].entry_px_usd;
+        let tp_px = engine.state.read().unwrap().hft_positions["deep-mint"].target_wave_tp_px_usd;
+        assert!(((tp_px / entry_px - 1.0) - 0.0285).abs() < 1e-6);
+
+        // Rally to +2.45% (above 72% of 2.85% = +2.05%): ratchets stop above entry (+1.90%).
+        let mut rally = quote.clone();
+        rally.updated_at_epoch = now + 20.0;
+        rally.slot = 500_000_050;
+        rally.price_usd = entry_px * 1.0245;
+        rally
+            .momentum_10s
+            .as_mut()
+            .unwrap()
+            .reference_observed_at_epoch = now + 10.0;
+        engine.update_live_tape(HashMap::from([("deep-mint".into(), rally)]));
+        assert!(engine
+            .sync_portfolio_on_tick(now + 20.0)
+            .closed_or_trimmed
+            .is_empty());
+        let ratcheted_sl = engine.state.read().unwrap().hft_positions["deep-mint"].stop_loss_px_usd;
+        assert!(ratcheted_sl >= entry_px * 1.0189);
+
+        // Continue to +2.90% (>= +2.85% scaled TP): closes full profit (> +$5.00 net).
+        let mut tp_hit = quote;
+        tp_hit.updated_at_epoch = now + 40.0;
+        tp_hit.slot = 500_000_100;
+        tp_hit.price_usd = entry_px * 1.0290;
+        tp_hit
+            .momentum_10s
+            .as_mut()
+            .unwrap()
+            .reference_observed_at_epoch = now + 30.0;
+        engine.update_live_tape(HashMap::from([("deep-mint".into(), tp_hit)]));
+        assert_eq!(
+            engine.sync_portfolio_on_tick(now + 40.0).closed_or_trimmed,
+            ["deep-mint"]
+        );
+        let state = engine.state.read().unwrap();
+        assert!(state.balances.realized_pnl_usd > 5.0);
         assert_eq!(
             state.trade_log.last().unwrap().reason.as_deref(),
             Some("V-bounce take-profit")
