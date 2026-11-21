@@ -786,7 +786,7 @@ impl MultiChainPushStreamer {
         let mut items: Vec<DiscoveredTokenCandidate> = if open_only {
             Vec::new()
         } else {
-            all_cands.iter().take(40).cloned().collect()
+            all_cands.iter().take(64).cloned().collect()
         };
         if let Ok(st) = self.engine.state.read() {
             for pos in st.hft_positions.values() {
@@ -990,8 +990,8 @@ impl MultiChainPushStreamer {
         let open_tokens: Vec<String> = open_pools.keys().cloned().collect();
         let open_set: std::collections::HashSet<String> = open_tokens.iter().cloned().collect();
         let mut tokens_to_verify: Vec<String> = open_tokens;
-        let mut uncached_budget = 20usize;
-        for cand in pools.iter().take(48) {
+        let mut uncached_budget = 28usize;
+        for cand in pools.iter().take(64) {
             if tokens_to_verify.contains(&cand.token_address) {
                 continue;
             }

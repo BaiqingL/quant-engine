@@ -1046,12 +1046,13 @@ impl HftExecutionEngine {
                     .floor()
                     / 100.0;
 
-                // Lane A: Capitulation V-Bounce Absorption (deep >=$180k, <=45 bps pools)
+                // Lane A: Capitulation V-Bounce Absorption (deep >=$180k, <=45 bps pools).
+                // On-chain 5m drawdown, 60s rebound, and 10s momentum prove real swap activity
+                // without relying on lagging third-party REST `m5_buys` counters.
                 let vbounce_ready = cand.discovery_source.has_indexed_market_data()
                     && liq >= crate::config::VBOUNCE_MIN_LIQUIDITY_USD
                     && trade_fee_bps <= crate::config::MAX_ENTRY_POOL_FEE_BPS
                     && quote_slot_lag <= MAX_CABAL_SLOTS_DELTA
-                    && obs.m5_buys >= 5.0
                     && obs.h1_chg_pct >= -20.0
                     && sol_impulse > -0.35
                     && sol_obi >= -0.45

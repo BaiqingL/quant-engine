@@ -8,8 +8,8 @@
 use crate::config::AppConfig;
 use crate::engine::DiscoveredTokenCandidate;
 use crate::oracle::{
-    b58encode, BoundedFifoCache, DEFAULT_SOLANA_PUBLICNODE_RPC_URL, RAYDIUM_CPMM_PROGRAM,
-    SPL_TOKEN_PROGRAM, TOKEN_2022_PROGRAM, USDC_MINT, WSOL_MINT,
+    b58encode, BoundedFifoCache, DEFAULT_SOLANA_PUBLICNODE_RPC_URL, RAYDIUM_AMM_V4_PROGRAM,
+    RAYDIUM_CPMM_PROGRAM, SPL_TOKEN_PROGRAM, TOKEN_2022_PROGRAM, USDC_MINT, WSOL_MINT,
 };
 use crate::util::load_dotenv_map;
 use crate::util::{now_epoch_seconds, parse_f64};
@@ -216,8 +216,10 @@ impl AutoDiscoveryEngine {
         let mut by_pool: HashMap<String, RaydiumPoolIdentity> = HashMap::new();
         let mut conflicting = std::collections::HashSet::new();
         for row in pages.iter().flatten() {
-            if row.get("programId").and_then(Value::as_str) != Some(RAYDIUM_CPMM_PROGRAM)
-                || row.get("type").and_then(Value::as_str) != Some("Standard")
+            if !matches!(
+                row.get("programId").and_then(Value::as_str),
+                Some(RAYDIUM_CPMM_PROGRAM | RAYDIUM_AMM_V4_PROGRAM)
+            ) || row.get("type").and_then(Value::as_str) != Some("Standard")
             {
                 continue;
             }
