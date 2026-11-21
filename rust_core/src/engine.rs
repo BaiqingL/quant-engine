@@ -1077,8 +1077,15 @@ impl HftExecutionEngine {
 
                 let (strategy_id, entry_plan, target_tp_px, score_out, entry_reason) =
                     if vbounce_ready {
+                        let (tier_notional_cap, tier_loss_cap) =
+                            if liq >= 900_000.0 && trade_fee_bps <= 30.0 {
+                                (440.0_f64, 21.0_f64)
+                            } else {
+                                (260.0_f64, 16.0_f64)
+                            };
                         let impact_cap = liq * 0.5 * ((1.0048_f64).sqrt() - 1.0);
-                        let mut prop_u = round2(280.0_f64.min(impact_cap)).min(max_affordable);
+                        let mut prop_u =
+                            round2(tier_notional_cap.min(impact_cap)).min(max_affordable);
                         let mut prop_fee = round2(
                             prop_u * (trade_fee_bps / 10_000.0)
                                 + JITO_FRANKFURT_TIP_USD
@@ -1106,7 +1113,7 @@ impl HftExecutionEngine {
                             trade_fee_bps,
                             sol_impulse,
                             prop_u,
-                            20.0,
+                            tier_loss_cap,
                         ) else {
                             continue;
                         };
