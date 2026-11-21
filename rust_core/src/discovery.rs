@@ -766,6 +766,199 @@ impl ContractSecurityShield {
         (score, lp, risks, Some(provenance))
     }
 
+    fn rugcheck_report_url(&self, mint_address: &str) -> String {
+        let base = if self.rugcheck_url_template.contains("/report/summary") {
+            self.rugcheck_url_template
+                .replace("/report/summary", "/report")
+        } else {
+            self.rugcheck_url_template.replace("/summary", "/report")
+        };
+        base.replace("{mint}", mint_address)
+    }
+
+    /// Inspects the exact held/candidate pool's `lp.lpLockedPct` in RugCheck's full
+    /// token report when `/report/summary` reports `< 25%` LP lock without any danger
+    /// risk or elevated score (for example, when dust secondary DLMM pools skew or
+    /// transiently replace the primary AMM pool in the summary aggregation).
+    fn rugcheck_pool_report(
+        &self,
+        mint_address: &str,
+        pool_address: &str,
+    ) -> (i64, f64, Vec<String>, Option<RugCheckProvenance>) {
+        let mut danger_risks = Vec::new();
+        let mut provenance = RugCheckProvenance {
+            source: "rugcheck_pool_report".into(),
+            scope: "pool_market".into(),
+            source_reported_at_epoch: None,
+            request_started_at_epoch: now_epoch_seconds(),
+            response_received_at_epoch: None,
+            http_status: None,
+            body_bytes: 0,
+            body_sha256: None,
+            body_hash_scope: "none".into(),
+            failure_category: None,
+            lp_input_kind: "not_parsed".into(),
+            accepted_lp_locked_pct: None,
+        };
+        let url = self.rugcheck_report_url(mint_address);
+        let (resp, http_failure) = match self
+            .agent
+            .get(&url)
+            .set("Accept", "application/json")
+            .call()
+        {
+            Ok(resp) => (resp, None),
+            Err(ureq::Error::Status(status, resp)) => (resp, Some(format!("HTTP {status}"))),
+            Err(error) => {
+                provenance.failure_category = Some("transport".into());
+                return (
+                    1,
+                    0.0,
+                    vec![format!(
+                        "RugCheck verification unavailable ({})",
+                        Self::safe_http_error(&error)
+                    )],
+                    Some(provenance),
+                );
+            }
+        };
+        provenance.http_status = Some(resp.status());
+        let mut bytes = Vec::new();
+        let read_result = resp
+            .into_reader()
+            .take(MAX_DISCOVERY_PAGE_BYTES + 1)
+            .read_to_end(&mut bytes);
+        provenance.response_received_at_epoch = Some(now_epoch_seconds());
+        provenance.body_bytes = bytes.len();
+        provenance.body_sha256 = Some(format!("{:x}", Sha256::digest(&bytes)));
+        let oversized = bytes.len() as u64 > MAX_DISCOVERY_PAGE_BYTES;
+        provenance.body_hash_scope = if read_result.is_ok() && !oversized {
+            "complete"
+        } else {
+            "prefix"
+        }
+        .into();
+        if let Some(reason) = http_failure {
+            provenance.failure_category = Some("http_status".into());
+            return (
+                1,
+                0.0,
+                vec![format!("RugCheck verification unavailable ({reason})")],
+                Some(provenance),
+            );
+        }
+        if oversized || read_result.is_err() {
+            let reason = if oversized {
+                "body_too_large"
+            } else {
+                "body_read"
+            };
+            provenance.failure_category = Some(reason.into());
+            return (
+                1,
+                0.0,
+                vec![format!("RugCheck verification unavailable ({reason})")],
+                Some(provenance),
+            );
+        }
+        let Ok(rc) = serde_json::from_slice::<Value>(&bytes) else {
+            provenance.failure_category = Some("invalid_json".into());
+            return (
+                1,
+                0.0,
+                vec!["RugCheck verification unavailable (invalid JSON)".to_string()],
+                Some(provenance),
+            );
+        };
+        if rc.get("error").is_some_and(|error| {
+            !error.is_null() && error.as_str().is_none_or(|message| !message.is_empty())
+        }) {
+            danger_risks.push("RugCheck response contains an error".to_string());
+        }
+        if rc.get("mint").and_then(Value::as_str) != Some(mint_address) {
+            danger_risks.push("Invalid RugCheck report mint".to_string());
+        }
+        if rc.get("rugged") == Some(&Value::Bool(true)) {
+            danger_risks.push("Reported danger: Token marked rugged".to_string());
+        }
+        if !rc.get("risks").is_some_and(Value::is_array) {
+            danger_risks.push("Invalid RugCheck response".to_string());
+        }
+        let score_opt = rc.get("score_normalised").and_then(Value::as_i64);
+        if score_opt.is_none_or(|score| !(0..=100).contains(&score)) {
+            danger_risks.push("Invalid RugCheck normalized score".to_string());
+        }
+        let score = score_opt.unwrap_or(1);
+        if let Some(risks) = rc.get("risks").and_then(Value::as_array) {
+            for r in risks {
+                if !r.is_object() {
+                    danger_risks.push("Invalid RugCheck risk entry".to_string());
+                    continue;
+                }
+                let lvl = r
+                    .get("level")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_ascii_lowercase();
+                let name = r
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                if lvl == "danger" || lvl == "critical" {
+                    danger_risks.push(format!(
+                        "Reported danger: {}",
+                        if name.is_empty() {
+                            "unspecified danger"
+                        } else {
+                            &name
+                        }
+                    ));
+                } else if !matches!(lvl.as_str(), "warn" | "warning" | "info") {
+                    danger_risks.push("Invalid RugCheck risk severity".to_string());
+                }
+            }
+        }
+        let Some(markets) = rc.get("markets").and_then(Value::as_array) else {
+            provenance.failure_category = Some("invalid_markets".into());
+            danger_risks.push("Invalid RugCheck markets".to_string());
+            return (score, 0.0, danger_risks, Some(provenance));
+        };
+        if !danger_risks.is_empty() || score > 35 {
+            provenance.failure_category = Some("report_risk_or_invalid_data".into());
+            return (score, 0.0, danger_risks, Some(provenance));
+        }
+        let Some(pool_market) = markets
+            .iter()
+            .find(|m| m.get("pubkey").and_then(Value::as_str) == Some(pool_address))
+        else {
+            provenance.failure_category = Some("pool_market_missing".into());
+            return (
+                score,
+                0.0,
+                vec!["RugCheck verification unavailable (pool market omitted)".to_string()],
+                Some(provenance),
+            );
+        };
+        let lp_container = pool_market.get("lp").unwrap_or(&Value::Null);
+        provenance.lp_input_kind = match lp_container.get("lpLockedPct") {
+            None => "missing",
+            Some(Value::Null) => "null",
+            Some(Value::Number(_)) => "number",
+            Some(Value::String(_)) => "string",
+            Some(_) => "other",
+        }
+        .into();
+        let lp_opt = Self::parse_rugcheck_lp(lp_container);
+        provenance.accepted_lp_locked_pct = lp_opt;
+        let Some(lp_locked) = lp_opt else {
+            provenance.failure_category = Some("invalid_lp".into());
+            danger_risks.push("Invalid RugCheck LP percentage".to_string());
+            return (score, 0.0, danger_risks, Some(provenance));
+        };
+        (score, lp_locked, danger_risks, Some(provenance))
+    }
+
     fn parse_rugcheck_lp(rc: &Value) -> Option<f64> {
         rc.get("lpLockedPct")
             .and_then(|value| {
@@ -909,6 +1102,14 @@ impl ContractSecurityShield {
     }
 
     pub fn verify_solana_token(&self, mint_address: &str) -> TokenSecurityVerdict {
+        self.verify_solana_pool_token(mint_address, None)
+    }
+
+    pub fn verify_solana_pool_token(
+        &self,
+        mint_address: &str,
+        pool_address: Option<&str>,
+    ) -> TokenSecurityVerdict {
         let now = now_epoch_seconds();
         if let Ok(cache) = self.cache.read() {
             if let Some(existing) = cache.get(&mint_address.to_string()) {
@@ -928,11 +1129,19 @@ impl ContractSecurityShield {
             }
         }
 
-        self.reverify_solana_token(mint_address)
+        self.reverify_solana_pool_token(mint_address, pool_address)
     }
 
     /// Bypass cached approval to detect changed authorities or RugCheck risks.
     pub fn reverify_solana_token(&self, mint_address: &str) -> TokenSecurityVerdict {
+        self.reverify_solana_pool_token(mint_address, None)
+    }
+
+    pub fn reverify_solana_pool_token(
+        &self,
+        mint_address: &str,
+        pool_address: Option<&str>,
+    ) -> TokenSecurityVerdict {
         // Run Solana RPC getAccountInfo and RugCheck API concurrently in parallel threads
         let (rpc_res, rc_res) = std::thread::scope(|s| {
             let h_rpc = s.spawn(|| self.rpc_check_mint(mint_address));
@@ -951,7 +1160,19 @@ impl ContractSecurityShield {
         });
 
         let (mint_auth, freeze_auth, rpc_err) = rpc_res;
-        let (rugcheck_score, lp_locked_pct, danger_risks, provenance) = rc_res;
+        let (mut rugcheck_score, mut lp_locked_pct, mut danger_risks, mut provenance) = rc_res;
+        if let Some(pool) = pool_address.filter(|pool| !pool.is_empty()) {
+            if mint_auth.is_none()
+                && freeze_auth.is_none()
+                && rpc_err.is_none()
+                && danger_risks.is_empty()
+                && rugcheck_score <= 35
+                && lp_locked_pct < 25.0
+            {
+                (rugcheck_score, lp_locked_pct, danger_risks, provenance) =
+                    self.rugcheck_pool_report(mint_address, pool);
+            }
+        }
         let mut verdict = Self::build_verdict(
             mint_address,
             mint_auth,
@@ -2072,5 +2293,103 @@ mod tests {
         );
         assert!(!rc_verdict.is_safe);
         assert!(rc_verdict.verdict.contains("RUGCHECK_DANGER"));
+    }
+
+    #[test]
+    fn pool_report_disambiguates_zero_summary_lp_for_held_pools() {
+        use base64::Engine;
+        use std::io::Write;
+        let run_case = |report_body: Value| -> TokenSecurityVerdict {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            let server = std::thread::spawn(move || {
+                for _ in 0..3 {
+                    let (mut socket, _) = listener.accept().unwrap();
+                    socket
+                        .set_read_timeout(Some(Duration::from_secs(5)))
+                        .unwrap();
+                    let mut request = Vec::new();
+                    while !request.ends_with(b"\r\n\r\n") {
+                        let mut byte = [0];
+                        socket.read_exact(&mut byte).unwrap();
+                        request.push(byte[0]);
+                        assert!(request.len() < 8192);
+                    }
+                    let head = String::from_utf8_lossy(&request);
+                    let content_length = head
+                        .lines()
+                        .filter_map(|line| line.split_once(':'))
+                        .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+                        .map(|(_, value)| value.trim().parse::<usize>().unwrap())
+                        .unwrap_or(0);
+                    socket.read_exact(&mut vec![0; content_length]).unwrap();
+                    let first_line = head.lines().next().unwrap_or_default();
+                    let body = if first_line.starts_with("POST ") {
+                        let mut mint = vec![0u8; 82];
+                        mint[44] = 6;
+                        mint[45] = 1;
+                        json!({"result": {"value": {"owner": SPL_TOKEN_PROGRAM,
+                            "data": [base64::engine::general_purpose::STANDARD.encode(mint), "base64"]}}})
+                    } else if first_line.contains("/report/summary") {
+                        json!({"score_normalised": 1, "lpLockedPct": 0.0, "risks": []})
+                    } else {
+                        report_body.clone()
+                    }
+                    .to_string();
+                    write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body).unwrap();
+                }
+            });
+            let mut shield = ContractSecurityShield::new(Some(base.clone()));
+            shield.rugcheck_url_template = format!("{base}/v1/tokens/{{mint}}/report/summary");
+            let verdict = shield.reverify_solana_pool_token("mint-kitty", Some("pool-kitty"));
+            server.join().unwrap();
+            verdict
+        };
+
+        // 1. Dust secondary DLMM has 0% LP, but held CPMM pool has 99.54% LP -> SAFE.
+        let safe = run_case(json!({
+            "mint": "mint-kitty",
+            "rugged": false,
+            "score_normalised": 1,
+            "risks": [],
+            "markets": [
+                {"pubkey": "dust-dlmm", "lp": {"lpLockedPct": 0.0}},
+                {"pubkey": "pool-kitty", "lp": {"lpLockedPct": 99.54}}
+            ]
+        }));
+        assert!(safe.is_safe);
+        assert_eq!(safe.lp_locked_pct, 99.54);
+        assert_eq!(safe.verdict, "PASSED_SOLANA_CONTRACT_SHIELD");
+        assert_eq!(
+            safe.rugcheck_provenance.as_ref().unwrap().source,
+            "rugcheck_pool_report"
+        );
+        assert_eq!(
+            safe.rugcheck_provenance.as_ref().unwrap().scope,
+            "pool_market"
+        );
+
+        // 2. Held pool transiently omitted from upstream markets while unrugged -> transient (no false eject).
+        let omitted = run_case(json!({
+            "mint": "mint-kitty",
+            "rugged": false,
+            "score_normalised": 1,
+            "risks": [],
+            "markets": [{"pubkey": "dust-dlmm", "lp": {"lpLockedPct": 0.0}}]
+        }));
+        assert!(!omitted.is_safe);
+        assert!(omitted.is_transient_failure());
+
+        // 3. Held pool genuinely has 0% LP -> hard failure (latches security exit).
+        let unlocked = run_case(json!({
+            "mint": "mint-kitty",
+            "rugged": false,
+            "score_normalised": 1,
+            "risks": [],
+            "markets": [{"pubkey": "pool-kitty", "lp": {"lpLockedPct": 0.0}}]
+        }));
+        assert!(!unlocked.is_safe);
+        assert!(!unlocked.is_transient_failure());
+        assert_eq!(unlocked.verdict, "UNLOCKED_LP (0.0%)");
     }
 }

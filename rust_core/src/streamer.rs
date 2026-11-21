@@ -972,15 +972,20 @@ impl MultiChainPushStreamer {
         let mut pools = dex_markets.solana_breakout_tokens;
         self.merge_geyser_candidates(&mut pools);
 
-        let open_tokens: Vec<String> = self
+        let open_pools: HashMap<String, String> = self
             .engine
             .state
             .read()
             .expect("state lock poisoned")
             .hft_positions
-            .keys()
-            .cloned()
+            .iter()
+            .map(|(tok, pos)| (tok.clone(), pos.pool_address.clone()))
             .collect();
+        let candidate_pools: HashMap<String, String> = pools
+            .iter()
+            .map(|cand| (cand.token_address.clone(), cand.pool_address.clone()))
+            .collect();
+        let open_tokens: Vec<String> = open_pools.keys().cloned().collect();
         let open_set: std::collections::HashSet<String> = open_tokens.iter().cloned().collect();
         let mut tokens_to_verify: Vec<String> = open_tokens;
         let mut uncached_budget = 20usize;
@@ -1009,11 +1014,17 @@ impl MultiChainPushStreamer {
                     .iter()
                     .map(|tok| {
                         let is_open = open_set.contains(tok);
+                        let target_pool = open_pools
+                            .get(tok)
+                            .or_else(|| candidate_pools.get(tok))
+                            .map(String::as_str);
                         s.spawn(move || {
                             let v = if is_open {
-                                self.security_shield.reverify_solana_token(tok)
+                                self.security_shield
+                                    .reverify_solana_pool_token(tok, target_pool)
                             } else {
-                                self.security_shield.verify_solana_token(tok)
+                                self.security_shield
+                                    .verify_solana_pool_token(tok, target_pool)
                             };
                             // Publish as soon as this check completes. An open
                             // position's hazard must not wait for unrelated RPCs.
@@ -1912,11 +1923,17 @@ mod tests {
                     meta.keys[2].clone(),
                     meta.keys[3].clone(),
                     known.pool_address.clone(),
+                    known.token_address.clone(),
+                    crate::oracle::PUMPSWAP_GLOBAL_CONFIG.to_string(),
+                    crate::oracle::PUMPSWAP_FEE_CONFIG.to_string(),
                 ],
                 vec![
                     frames[0].1["value"].clone(),
                     frames[1].1["value"].clone(),
                     pool_value,
+                    json!({"owner":crate::oracle::SPL_TOKEN_PROGRAM,"data":[base64::engine::general_purpose::STANDARD.encode(crate::oracle::tests::synthetic_mint_raw(6, 1_000_000_000_000_000)),"base64"]}),
+                    json!({"owner":crate::oracle::PUMPSWAP_PROGRAM,"data":[base64::engine::general_purpose::STANDARD.encode(crate::oracle::tests::synthetic_pumpswap_global_config()),"base64"]}),
+                    json!({"owner":crate::oracle::PUMP_FEES_PROGRAM,"data":[base64::engine::general_purpose::STANDARD.encode(crate::oracle::tests::synthetic_pumpswap_fee_config()),"base64"]}),
                 ],
             ));
             let (url, server) = crate::oracle::tests::mock_rpc(requests);

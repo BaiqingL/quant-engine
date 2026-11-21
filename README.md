@@ -34,8 +34,11 @@ state with both vaults in one transaction or RPC response. Execution also requir
 a verified pool fee. Raydium CP-Swap fees come from the pool and its `AmmConfig`
 in the same RPC response as both vaults. The model uses trade plus enabled creator
 fee as a conservative per-leg rate; protocol/fund fees are shares of the trade fee,
-not extra charges. Pump's dynamic fee schedule is not modeled, so Pump execution
-remains disabled even for unboosted pools. Unknown fees never fall back to 30 bps
+not extra charges. Unboosted PumpSwap pools compute verified per-leg fees from
+`Pool`, `GlobalConfig`, `FeeConfig` (`pfeeUxB6jkeY1Hxd7CsFCAjcbHA9rWtchMGdZ6VojVZ`)
+and `base_mint` supply in the same coherent RPC snapshot, applying canonical PDA
+market-cap tiers (`fee_tiers` / `stable_fee_tiers`) or permissionless `flat_fees`.
+Unknown fees never fall back to 30 bps
 for new fills. The 30 bps compatibility default applies only to legacy valuations.
 
 Existing portfolios support cash-only migration to HFT. Retired exposure must
@@ -59,7 +62,10 @@ Security decisions now retain their exact verdict and local verification time.
 Approvals and denials expire after 60 seconds; this limits local cache reuse, not
 the age of an upstream cached report. Entries require a current passing check.
 RugCheck's raw and normalized scores are separate fields; only a valid normalized
-0–100 score is compared with the configured threshold. Error-bearing reports and
+0–100 score is compared with the configured threshold. When a known pool's token
+summary reports `< 25%` LP lock with a low score and zero danger risks (for example,
+when dust secondary DLMM pools skew the token-wide summary), verification checks that
+exact pool's `markets[].lp.lpLockedPct` in the full token report. Error-bearing reports and
 unknown risk severities fail closed. Transport diagnostics omit URLs/credentials.
 Completed hard failures are published and evaluated immediately instead of waiting
 for unrelated candidate checks to finish.

@@ -1,6 +1,7 @@
 //! Validated account decoding. Status 0 is success; -1 is malformed data,
 //! -2 is an unsupported transfer fee, and -3 is another unsupported extension.
 use crate::types::{SolanaPool, SolanaPrice, SolanaToken};
+use sha2::{Digest, Sha256};
 
 pub fn decode_pool(raw: &[u8], kind: i32) -> SolanaPool {
     let mut out = SolanaPool::default();
@@ -231,6 +232,333 @@ pub fn cpmm_trade_fee_bps(pool: &[u8], config: &[u8]) -> Option<f64> {
     };
     let total = trade_fee.checked_add(creator_fee)?;
     (total < 1_000_000).then_some(total as f64 / 100.0)
+}
+
+const PUMP_PROGRAM_ID: [u8; 32] = [
+    1, 86, 224, 246, 147, 102, 90, 207, 68, 219, 21, 104, 191, 23, 91, 170, 81, 137, 203, 151, 245,
+    210, 255, 59, 101, 93, 43, 182, 253, 109, 24, 176,
+];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Fe51([u64; 5]);
+
+impl Fe51 {
+    const MASK51: u64 = (1u64 << 51) - 1;
+    const P: [u64; 5] = [
+        0x7ffffffffffed,
+        0x7ffffffffffff,
+        0x7ffffffffffff,
+        0x7ffffffffffff,
+        0x7ffffffffffff,
+    ];
+    const ZERO: Self = Self([0; 5]);
+    const ONE: Self = Self([1, 0, 0, 0, 0]);
+
+    fn from_u64(v: u64) -> Self {
+        Self([v & Self::MASK51, v >> 51, 0, 0, 0])
+    }
+
+    fn from_canonical_bytes(bytes: &[u8; 32]) -> Option<Self> {
+        if bytes[1..31].iter().all(|&b| b == 0xff) && (bytes[31] & 0x7f) == 0x7f && bytes[0] >= 0xed
+        {
+            return None;
+        }
+        let load = |off: usize| u64::from_le_bytes(bytes[off..off + 8].try_into().unwrap());
+        Some(Self([
+            load(0) & Self::MASK51,
+            (load(6) >> 3) & Self::MASK51,
+            (load(12) >> 6) & Self::MASK51,
+            (load(19) >> 1) & Self::MASK51,
+            (load(24) >> 12) & Self::MASK51,
+        ]))
+    }
+
+    fn canonical(self) -> Self {
+        let mut l = self.0;
+        for _ in 0..2 {
+            for i in 0..4 {
+                let c = l[i] >> 51;
+                l[i] &= Self::MASK51;
+                l[i + 1] += c;
+            }
+            let c = l[4] >> 51;
+            l[4] &= Self::MASK51;
+            l[0] += c * 19;
+        }
+        let ge_p = (l[4] == Self::P[4]
+            && l[3] == Self::P[3]
+            && l[2] == Self::P[2]
+            && l[1] == Self::P[1]
+            && l[0] >= Self::P[0])
+            || l[4] > Self::P[4];
+        if ge_p {
+            let mut borrow = 0u64;
+            for (limb, p_limb) in l.iter_mut().zip(Self::P) {
+                let sub = p_limb + borrow;
+                if *limb >= sub {
+                    *limb -= sub;
+                    borrow = 0;
+                } else {
+                    *limb = (*limb + (1u64 << 51)) - sub;
+                    borrow = 1;
+                }
+            }
+        }
+        Self(l)
+    }
+
+    fn sub(self, rhs: Self) -> Self {
+        let a = self.0;
+        let b = rhs.canonical().0;
+        let mut out = [0u64; 5];
+        for i in 0..5 {
+            out[i] = a[i] + 2 * Self::P[i] - b[i];
+        }
+        Self(out).canonical()
+    }
+
+    fn mul(self, rhs: Self) -> Self {
+        let a = self.0;
+        let b = rhs.0;
+        let m = |i: usize, j: usize| (a[i] as u128) * (b[j] as u128);
+        let b19 = |j: usize| (b[j] as u128) * 19;
+        let t0 = m(0, 0)
+            + (a[1] as u128) * b19(4)
+            + (a[2] as u128) * b19(3)
+            + (a[3] as u128) * b19(2)
+            + (a[4] as u128) * b19(1);
+        let mut t1 = m(0, 1)
+            + m(1, 0)
+            + (a[2] as u128) * b19(4)
+            + (a[3] as u128) * b19(3)
+            + (a[4] as u128) * b19(2);
+        let mut t2 =
+            m(0, 2) + m(1, 1) + m(2, 0) + (a[3] as u128) * b19(4) + (a[4] as u128) * b19(3);
+        let mut t3 = m(0, 3) + m(1, 2) + m(2, 1) + m(3, 0) + (a[4] as u128) * b19(4);
+        let mut t4 = m(0, 4) + m(1, 3) + m(2, 2) + m(3, 1) + m(4, 0);
+
+        let mask = Self::MASK51 as u128;
+        t1 += t0 >> 51;
+        let l0 = (t0 & mask) as u64;
+        t2 += t1 >> 51;
+        let l1 = (t1 & mask) as u64;
+        t3 += t2 >> 51;
+        let l2 = (t2 & mask) as u64;
+        t4 += t3 >> 51;
+        let l3 = (t3 & mask) as u64;
+        let c4 = (t4 >> 51) * 19;
+        let l4 = (t4 & mask) as u64;
+        let l0_c = (l0 as u128) + c4;
+        Self([(l0_c & mask) as u64, l1 + (l0_c >> 51) as u64, l2, l3, l4]).canonical()
+    }
+
+    fn pow_half_p_minus_1(self) -> Self {
+        let mut acc = Self::ONE;
+        for bit in (0..=253).rev() {
+            acc = acc.mul(acc);
+            if bit >= 4 || bit == 2 || bit == 1 {
+                acc = acc.mul(self);
+            }
+        }
+        acc.canonical()
+    }
+}
+
+/// Exact RFC 8032 compressed-Edwards-Y decompression check (`bytes_are_curve_point`).
+pub fn is_on_ed25519_curve(bytes: &[u8; 32]) -> bool {
+    let Some(y) = Fe51::from_canonical_bytes(bytes) else {
+        return false;
+    };
+    let sign = (bytes[31] >> 7) & 1;
+    let y2 = y.mul(y);
+    let num = Fe51::from_u64(121_666).mul(y2.sub(Fe51::ONE));
+    if num == Fe51::ZERO {
+        return sign == 0;
+    }
+    let den = Fe51::from_u64(121_666).sub(Fe51::from_u64(121_665).mul(y2));
+    num.mul(den).pow_half_p_minus_1() == Fe51::ONE
+}
+
+/// Derives Pump's canonical pool creator PDA `["pool-authority", base_mint]`
+/// under `6EF8rrecthR5Dkzon8Nwu78hRvfCKubJ14M5uBEwF6P`.
+pub fn pump_pool_authority_pda(base_mint: &[u8; 32]) -> Option<[u8; 32]> {
+    for bump in (0..=255u8).rev() {
+        let mut hasher = Sha256::new();
+        hasher.update(b"pool-authority");
+        hasher.update(base_mint);
+        hasher.update([bump]);
+        hasher.update(PUMP_PROGRAM_ID);
+        hasher.update(b"ProgramDerivedAddress");
+        let candidate: [u8; 32] = hasher.finalize().into();
+        if !is_on_ed25519_curve(&candidate) {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PumpFeesTuple {
+    lp_bps: u64,
+    protocol_bps: u64,
+    creator_bps: u64,
+}
+
+fn read_pump_fees_tuple(raw: &[u8], offset: &mut usize) -> Option<PumpFeesTuple> {
+    if *offset + 24 > raw.len() {
+        return None;
+    }
+    let out = PumpFeesTuple {
+        lp_bps: u64_at(raw, *offset),
+        protocol_bps: u64_at(raw, *offset + 8),
+        creator_bps: u64_at(raw, *offset + 16),
+    };
+    let sum = out
+        .lp_bps
+        .checked_add(out.protocol_bps)?
+        .checked_add(out.creator_bps)?;
+    if sum > 10_000 {
+        return None;
+    }
+    *offset += 24;
+    Some(out)
+}
+
+fn read_pump_fee_tiers(raw: &[u8], offset: &mut usize) -> Option<Vec<(u128, PumpFeesTuple)>> {
+    if *offset + 4 > raw.len() {
+        return None;
+    }
+    let count = u32::from_le_bytes(raw[*offset..*offset + 4].try_into().ok()?) as usize;
+    *offset += 4;
+    if count > 64 || count.checked_mul(40)? > raw.len() - *offset {
+        return None;
+    }
+    let mut tiers = Vec::with_capacity(count);
+    let mut prev_threshold = None;
+    for _ in 0..count {
+        let threshold = u128::from_le_bytes(raw[*offset..*offset + 16].try_into().ok()?);
+        if prev_threshold.is_some_and(|prev| threshold < prev) {
+            return None;
+        }
+        prev_threshold = Some(threshold);
+        *offset += 16;
+        let fees = read_pump_fees_tuple(raw, offset)?;
+        tiers.push((threshold, fees));
+    }
+    Some(tiers)
+}
+
+fn select_pump_fee_tier(
+    tiers: &[(u128, PumpFeesTuple)],
+    market_cap: u128,
+) -> Option<PumpFeesTuple> {
+    let &(first_threshold, first_fees) = tiers.first()?;
+    if market_cap < first_threshold {
+        return Some(first_fees);
+    }
+    for &(threshold, fees) in tiers.iter().rev() {
+        if market_cap >= threshold {
+            return Some(fees);
+        }
+    }
+    Some(first_fees)
+}
+
+/// Verified per-leg fee rate for PumpSwap (`pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA`)
+/// using coherent `Pool`, `GlobalConfig`, `FeeConfig` (`pfeeUxB6jkeY1Hxd7CsFCAjcbHA9rWtchMGdZ6VojVZ`),
+/// and `base_mint` accounts from the same RPC snapshot.
+/// Source: pump-fun/pump-public-docs 8cda1fa30ea658b20909d8aedf002047119388d2,
+/// docs/{FEE_PROGRAM_README,PUMP_SWAP_CREATOR_FEE_README,PUMP_SWAP_README}.md and idl/{pump_amm,pump_fees}.json.
+#[allow(clippy::too_many_arguments)]
+pub fn pumpswap_trade_fee_bps(
+    pool: &[u8],
+    global_config: &[u8],
+    fee_config: &[u8],
+    base_mint_raw: &[u8],
+    base_mint_owner: i32,
+    vault_reserves: [u64; 2],
+    token_index: i32,
+    quote_is_stable: bool,
+) -> Option<f64> {
+    const GLOBAL_CONFIG_DISCRIMINATOR: [u8; 8] = [149, 8, 156, 202, 160, 252, 176, 217];
+    const FEE_CONFIG_DISCRIMINATOR: [u8; 8] = [143, 52, 146, 187, 219, 123, 76, 155];
+    if decode_pool(pool, 1).status != 0
+        || token_index != 0
+        || global_config.len() < 321
+        || global_config[..8] != GLOBAL_CONFIG_DISCRIMINATOR
+        || (global_config[56] & 0x18) != 0
+        || fee_config.len() < 69
+        || fee_config[..8] != FEE_CONFIG_DISCRIMINATOR
+        || token(base_mint_raw, base_mint_owner, false).status != 0
+    {
+        return None;
+    }
+    for flag_offset in [243, 244, 269, 270] {
+        if pool.get(flag_offset).is_some_and(|&flag| flag > 1) {
+            return None;
+        }
+    }
+    let adjustment = pump_reserve_adjustment(pool)?;
+    vault_reserves[1].checked_sub(adjustment.fees_owed)?;
+    let effective_quote_reserve = i128::from(vault_reserves[1])
+        .checked_add(adjustment.virtual_quote)
+        .and_then(|value| u64::try_from(value).ok())?;
+    let base_reserve = vault_reserves[0];
+    let base_mint_supply = u64_at(base_mint_raw, 36);
+    if base_reserve == 0 || effective_quote_reserve == 0 || base_mint_supply == 0 {
+        return None;
+    }
+
+    let mut offset = 8 + 1 + 32;
+    let flat_fees = read_pump_fees_tuple(fee_config, &mut offset)?;
+    let fee_tiers = read_pump_fee_tiers(fee_config, &mut offset)?;
+    if fee_tiers.is_empty() {
+        return None;
+    }
+    let stable_fee_tiers =
+        if offset < fee_config.len() && fee_config[offset..].iter().any(|&b| b != 0) {
+            let stable = read_pump_fee_tiers(fee_config, &mut offset)?;
+            let _exotic = read_pump_fees_tuple(fee_config, &mut offset)?;
+            if fee_config[offset..].iter().any(|&b| b != 0) {
+                return None;
+            }
+            stable
+        } else {
+            Vec::new()
+        };
+
+    let base_mint_key: [u8; 32] = pool[43..75].try_into().ok()?;
+    let creator_key: [u8; 32] = pool[11..43].try_into().ok()?;
+    let canonical_pump_pool = creator_key == pump_pool_authority_pda(&base_mint_key)?;
+
+    let selected = if canonical_pump_pool {
+        let market_cap = (u128::from(effective_quote_reserve) * u128::from(base_mint_supply))
+            / u128::from(base_reserve);
+        let tiers = if quote_is_stable {
+            if stable_fee_tiers.is_empty() {
+                return None;
+            }
+            &stable_fee_tiers
+        } else {
+            &fee_tiers
+        };
+        select_pump_fee_tier(tiers, market_cap)?
+    } else {
+        flat_fees
+    };
+
+    let coin_creator_set = pool.len() >= 243 && pool[211..243] != [0u8; 32];
+    let is_holder_reward = pool.get(270).copied() == Some(1);
+    let creator_fee_bps = if coin_creator_set || is_holder_reward {
+        selected.creator_bps
+    } else {
+        0
+    };
+    let total_bps = selected
+        .lp_bps
+        .checked_add(selected.protocol_bps)?
+        .checked_add(creator_fee_bps)?;
+    (total_bps < 10_000).then_some(total_bps as f64)
 }
 
 pub fn price(
@@ -488,6 +816,155 @@ mod tests {
         config[0] ^= 1;
         config[12..20].copy_from_slice(&985050u64.to_le_bytes());
         assert_eq!(cpmm_trade_fee_bps(&raw, &config), None);
+    }
+
+    #[test]
+    fn pumpswap_live_fee_config_matches_canonical_tiers_flat_fees_and_guards() {
+        use base64::Engine;
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../tests/fixtures/pumpswap_gato_fee_snapshot.json"
+        ))
+        .unwrap();
+        let decode = |name: &str| {
+            base64::engine::general_purpose::STANDARD
+                .decode(fixture["accounts"][name]["raw_base64"].as_str().unwrap())
+                .unwrap()
+        };
+        let mut pool_raw = decode("pool");
+        let mut global_config = decode("global_config");
+        let mut fee_config = decode("fee_config");
+        let base_mint = decode("base_mint");
+        let v0 = token(&decode("vault0"), 2, true);
+        let v1 = token(&decode("vault1"), 1, true);
+        assert_eq!(v0.status, 0);
+        assert_eq!(v1.status, 0);
+
+        // Live GATO canonical PumpSwap pool (~50k SOL mcap -> 20 lp + 5 proto + 30 creator = 55 bps).
+        let fee_bps = pumpswap_trade_fee_bps(
+            &pool_raw,
+            &global_config,
+            &fee_config,
+            &base_mint,
+            2,
+            [v0.amount, v1.amount],
+            0,
+            false,
+        );
+        assert_eq!(fee_bps, Some(55.0));
+
+        // High market cap (>= 98,240 SOL) drops to 20 + 5 + 5 = 30 bps; low (< 420 SOL) rises to 125 bps.
+        let mut unadjusted_pool = pool_raw.clone();
+        unadjusted_pool[245..261].fill(0);
+        unadjusted_pool[271..287].fill(0);
+        assert_eq!(
+            pumpswap_trade_fee_bps(
+                &unadjusted_pool,
+                &global_config,
+                &fee_config,
+                &base_mint,
+                2,
+                [v0.amount / 10, v1.amount],
+                0,
+                false,
+            ),
+            Some(30.0)
+        );
+        assert_eq!(
+            pumpswap_trade_fee_bps(
+                &unadjusted_pool,
+                &global_config,
+                &fee_config,
+                &base_mint,
+                2,
+                [v0.amount, v1.amount / 500],
+                0,
+                false,
+            ),
+            Some(125.0)
+        );
+
+        // Zero coin_creator without holder rewards omits creator fee (20 + 5 = 25 bps).
+        let saved_creator: [u8; 32] = pool_raw[211..243].try_into().unwrap();
+        pool_raw[211..243].fill(0);
+        assert_eq!(
+            pumpswap_trade_fee_bps(
+                &pool_raw,
+                &global_config,
+                &fee_config,
+                &base_mint,
+                2,
+                [v0.amount, v1.amount],
+                0,
+                false,
+            ),
+            Some(25.0)
+        );
+        pool_raw[270] = 1; // holder-reward pools still pay creator_bps
+        assert_eq!(
+            pumpswap_trade_fee_bps(
+                &pool_raw,
+                &global_config,
+                &fee_config,
+                &base_mint,
+                2,
+                [v0.amount, v1.amount],
+                0,
+                false,
+            ),
+            Some(55.0)
+        );
+        pool_raw[270] = 0;
+        pool_raw[211..243].copy_from_slice(&saved_creator);
+
+        // Non-canonical permissionless pool uses FeeConfig.flat_fees (25 + 5 + 0 = 30 bps).
+        let mut permissionless = pool_raw.clone();
+        permissionless[11..43].fill(7);
+        assert_eq!(
+            pumpswap_trade_fee_bps(
+                &permissionless,
+                &global_config,
+                &fee_config,
+                &base_mint,
+                2,
+                [v0.amount, v1.amount],
+                0,
+                false,
+            ),
+            Some(30.0)
+        );
+
+        // GlobalConfig buy/sell disable bits (0x08 / 0x10) and malformed discriminators fail closed.
+        for flag in [0x08, 0x10] {
+            global_config[56] = flag;
+            assert_eq!(
+                pumpswap_trade_fee_bps(
+                    &pool_raw,
+                    &global_config,
+                    &fee_config,
+                    &base_mint,
+                    2,
+                    [v0.amount, v1.amount],
+                    0,
+                    false,
+                ),
+                None
+            );
+        }
+        global_config[56] = 0;
+        fee_config[0] ^= 1;
+        assert_eq!(
+            pumpswap_trade_fee_bps(
+                &pool_raw,
+                &global_config,
+                &fee_config,
+                &base_mint,
+                2,
+                [v0.amount, v1.amount],
+                0,
+                false,
+            ),
+            None
+        );
     }
 
     #[test]

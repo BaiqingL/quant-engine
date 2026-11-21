@@ -589,7 +589,11 @@ impl HftExecutionEngine {
                 if tape.get(&k).is_some_and(|prev| {
                     prev.pool_address == v.pool_address
                         && (prev.slot > v.slot
-                            || (prev.slot == v.slot && prev.updated_at_epoch > v.updated_at_epoch))
+                            || (prev.slot == v.slot && prev.updated_at_epoch > v.updated_at_epoch)
+                            || (prev.trade_fee_bps.is_some()
+                                && v.trade_fee_bps.is_none()
+                                && v.updated_at_epoch - prev.updated_at_epoch
+                                    <= MAX_TAPE_STALENESS_SECONDS))
                 }) {
                     continue;
                 }
@@ -1847,7 +1851,12 @@ mod tests {
     fn trading_summary_excludes_modeled_accrual_and_preserves_recorded_totals() {
         let (engine, dir) = execution_test_engine("trading-summary-idle");
         let start = 1_760_000_000.0;
-        engine.state.write().unwrap().balances.last_yield_accrual_epoch = Some(start);
+        engine
+            .state
+            .write()
+            .unwrap()
+            .balances
+            .last_yield_accrual_epoch = Some(start);
         let before = engine.get_portfolio_summary();
         engine.sync_portfolio_on_tick(start + 3600.0);
         let after = engine.get_portfolio_summary();
@@ -1878,13 +1887,20 @@ mod tests {
             state.balances.accrued_yield_usd = 5.0;
             state.hft_positions.clear();
             if cost > 0.0 {
-                state.hft_positions.insert("synthetic".into(), HftPosition {
-                    unrealized_pnl_usd: open,
-                    ..Default::default()
-                });
+                state.hft_positions.insert(
+                    "synthetic".into(),
+                    HftPosition {
+                        unrealized_pnl_usd: open,
+                        ..Default::default()
+                    },
+                );
             }
             let before = build_portfolio_summary(&state, vec![]);
-            let hft = before.strategy_pods.iter().find(|pod| pod.pod_id == "HFT_ENGINE").unwrap();
+            let hft = before
+                .strategy_pods
+                .iter()
+                .find(|pod| pod.pod_id == "HFT_ENGINE")
+                .unwrap();
             assert_eq!(before.trading_net_pnl_usd, Some(expected_net));
             assert_eq!(before.trading_net_pnl_usd, Some(hft.net_pnl_usd));
             assert_eq!(before.trading_equity_usd, Some(10_000.0 + expected_net));
@@ -1912,14 +1928,20 @@ mod tests {
         balances.insert("accrued_yield_usd".into(), serde_json::json!(5.0));
         balances.insert("profit_reserve_usd".into(), serde_json::json!(50.0));
         balances.insert("realized_pnl_usd".into(), serde_json::json!(-100.0));
-        let history = vec![EquityPoint { epoch: 1.0, total_equity_usd: 10_154.76, net_pnl_usd: 154.76 }];
+        let history = vec![EquityPoint {
+            epoch: 1.0,
+            total_equity_usd: 10_154.76,
+            net_pnl_usd: 154.76,
+        }];
         let state_bytes = serde_json::to_vec(&legacy).unwrap();
         let history_bytes = serde_json::to_vec(&history).unwrap();
         std::fs::write(dir.join("state.json"), &state_bytes).unwrap();
         std::fs::write(dir.join("equity_history.json"), &history_bytes).unwrap();
         let summary = HftExecutionEngine::read_portfolio_summary_from_disk(
-            &dir.join("state.json"), &dir.join("equity_history.json")
-        ).unwrap();
+            &dir.join("state.json"),
+            &dir.join("equity_history.json"),
+        )
+        .unwrap();
         assert_eq!(summary.balances.hft_cash_usd, 9800.0);
         assert_eq!(summary.balances.sweep_cash_usd, 150.0);
         assert_eq!(summary.balances.accrued_yield_usd, 5.0);
@@ -1928,16 +1950,31 @@ mod tests {
         assert_eq!(summary.total_equity_usd, 10_000.0);
         assert_eq!(summary.net_pnl_usd, 0.0);
         assert_eq!(summary.equity_history, history);
-        assert_eq!(summary.quant_scorecard.max_drawdown_usd, 10_154.76 - 10_000.0);
+        assert_eq!(
+            summary.quant_scorecard.max_drawdown_usd,
+            10_154.76 - 10_000.0
+        );
         assert_eq!(std::fs::read(dir.join("state.json")).unwrap(), state_bytes);
-        assert_eq!(std::fs::read(dir.join("equity_history.json")).unwrap(), history_bytes);
+        assert_eq!(
+            std::fs::read(dir.join("equity_history.json")).unwrap(),
+            history_bytes
+        );
         let mut old_api = serde_json::to_value(&summary).unwrap();
-        old_api.as_object_mut().unwrap().remove("trading_equity_usd");
-        old_api.as_object_mut().unwrap().remove("trading_net_pnl_usd");
+        old_api
+            .as_object_mut()
+            .unwrap()
+            .remove("trading_equity_usd");
+        old_api
+            .as_object_mut()
+            .unwrap()
+            .remove("trading_net_pnl_usd");
         let parsed: PortfolioSummary = serde_json::from_value(old_api).unwrap();
         assert_eq!(parsed.trading_equity_usd, None);
         assert_eq!(parsed.trading_net_pnl_usd, None);
-        assert!(serde_json::to_value(parsed).unwrap().get("trading_net_pnl_usd").is_none());
+        assert!(serde_json::to_value(parsed)
+            .unwrap()
+            .get("trading_net_pnl_usd")
+            .is_none());
         std::fs::remove_dir_all(dir).unwrap();
     }
 

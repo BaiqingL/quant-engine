@@ -59,42 +59,6 @@ fn write_live_status_markdown(engine: &HftExecutionEngine, report_path: &std::pa
     let _ = std::fs::write(report_path, lines.join("\n") + "\n");
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn live_status_report_labels_trading_and_modeled_performance() {
-        let directory = std::env::temp_dir()
-            .join(format!("q5-trading-report-{}", std::process::id()));
-        std::fs::create_dir_all(&directory).unwrap();
-        let engine = HftExecutionEngine::new_with_mirror(
-            directory.join("state.json"),
-            directory.join("mirror.json"),
-        );
-        {
-            let mut state = engine.state.write().unwrap();
-            state.balances.hft_cash_usd = 9850.0;
-            state.balances.profit_reserve_usd = 50.0;
-            state.balances.realized_pnl_usd = -100.0;
-            state.balances.sweep_cash_usd = 150.0;
-            state.balances.accrued_yield_usd = 5.0;
-        }
-        let before = engine.state.read().unwrap().clone();
-        let path = directory.join("reports/latest_discovery_report.md");
-        write_live_status_markdown(&engine, &path);
-        let report = std::fs::read_to_string(&path).unwrap();
-        assert!(report.contains("**Mode** `PAPER`"));
-        assert!(report.contains("**Trading equity** `$9900.00`"));
-        assert!(report.contains("**Trading net PnL** `$-100.00`"));
-        assert!(report.contains("**Modeled carry accrual** `$+5.0000`"));
-        assert!(report.contains("including modeled sweep** `$10050.00`"));
-        assert!(report.contains("Cash Sweep & Reserve** (`MODELED_ONLY`)"));
-        assert_eq!(*engine.state.read().unwrap(), before);
-        std::fs::remove_dir_all(directory).unwrap();
-    }
-}
-
 fn main() {
     let state_path = std::env::var("STATE_PATH")
         .map(PathBuf::from)
@@ -180,5 +144,41 @@ fn main() {
     if let Err(err) = server.bind_and_serve(&bind_addr) {
         eprintln!("[RustHftDaemon] Server exited: {err}");
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn live_status_report_labels_trading_and_modeled_performance() {
+        let directory =
+            std::env::temp_dir().join(format!("q5-trading-report-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let engine = HftExecutionEngine::new_with_mirror(
+            directory.join("state.json"),
+            directory.join("mirror.json"),
+        );
+        {
+            let mut state = engine.state.write().unwrap();
+            state.balances.hft_cash_usd = 9850.0;
+            state.balances.profit_reserve_usd = 50.0;
+            state.balances.realized_pnl_usd = -100.0;
+            state.balances.sweep_cash_usd = 150.0;
+            state.balances.accrued_yield_usd = 5.0;
+        }
+        let before = engine.state.read().unwrap().clone();
+        let path = directory.join("reports/latest_discovery_report.md");
+        write_live_status_markdown(&engine, &path);
+        let report = std::fs::read_to_string(&path).unwrap();
+        assert!(report.contains("**Mode** `PAPER`"));
+        assert!(report.contains("**Trading equity** `$9900.00`"));
+        assert!(report.contains("**Trading net PnL** `$-100.00`"));
+        assert!(report.contains("**Modeled carry accrual** `$+5.0000`"));
+        assert!(report.contains("including modeled sweep** `$10050.00`"));
+        assert!(report.contains("Cash Sweep & Reserve** (`MODELED_ONLY`)"));
+        assert_eq!(*engine.state.read().unwrap(), before);
+        std::fs::remove_dir_all(directory).unwrap();
     }
 }

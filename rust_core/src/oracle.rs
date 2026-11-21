@@ -26,6 +26,9 @@ pub const SPL_TOKEN_PROGRAM: &str = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA
 pub const TOKEN_2022_PROGRAM: &str = "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb";
 
 pub const PUMPSWAP_PROGRAM: &str = "pAMMBay6oceH9fJKBRHGP5D4bD4sWpmSwMn52FMfXEA";
+pub const PUMPSWAP_GLOBAL_CONFIG: &str = "ADyA8hdefvWN2dbGGWFotbzWxrAvLW83WG6QCVXvJKqw";
+pub const PUMP_FEES_PROGRAM: &str = "pfeeUxB6jkeY1Hxd7CsFCAjcbHA9rWtchMGdZ6VojVZ";
+pub const PUMPSWAP_FEE_CONFIG: &str = "5PHirr8joyTMp9JMm6nW7hNDVyEYdkzDqazxPD7RaTjx";
 pub const RAYDIUM_CPMM_PROGRAM: &str = "CPMMoo8L3F4NbTegBCKVNunggL7H1ZpdTHKxQB5qKP1C";
 const ORCA_WHIRLPOOL_PROGRAM: &str = "whirLbMiicVdio4qvUfM5KAg6Ct8VwpYzGff3uctyCc";
 pub const DEFAULT_SOLANA_PUBLICNODE_RPC_URL: &str = "https://solana-rpc.publicnode.com";
@@ -316,7 +319,9 @@ pub struct PoolObservationInput<'a> {
     pub cand: &'a DiscoveredTokenCandidate,
     pub meta: &'a CachedPoolMetadata,
     pub pool_raw: &'a [u8],
+    pub global_config_raw: Option<&'a [u8]>,
     pub fee_config_raw: Option<&'a [u8]>,
+    pub base_mint_raw: Option<(&'a [u8], i32)>,
     pub v0_raw: &'a [u8],
     pub v0_owner: i32,
     pub v1_raw: &'a [u8],
@@ -788,7 +793,9 @@ impl SolanaOnChainOracle {
             cand,
             meta,
             pool_raw,
+            global_config_raw,
             fee_config_raw,
+            base_mint_raw,
             v0_raw,
             v0_owner,
             v1_raw,
@@ -1003,9 +1010,25 @@ impl SolanaOnChainOracle {
 
         let trade_fee_bps = if meta.kind == 2 {
             fee_config_raw.and_then(|raw| crate::solana_oracle::cpmm_trade_fee_bps(pool_raw, raw))
+        } else if meta.kind == 1 {
+            match (global_config_raw, fee_config_raw, base_mint_raw) {
+                (Some(gc), Some(fc), Some((mint_raw, mint_owner))) => {
+                    crate::solana_oracle::pumpswap_trade_fee_bps(
+                        pool_raw,
+                        gc,
+                        fc,
+                        mint_raw,
+                        mint_owner,
+                        [v0.amount, v1.amount],
+                        token_index,
+                        quote_mint == USDC_MINT,
+                    )
+                }
+                _ => None,
+            }
         } else {
-            // Pump's dynamic fee schedule and Whirlpool tick execution are not
-            // represented by this model. Unknown fees cannot authorize a fill.
+            // Whirlpool tick execution is not represented by this model.
+            // Unknown fees cannot authorize a fill.
             None
         };
         Ok(PoolTapeObservation {
@@ -1114,7 +1137,9 @@ impl SolanaOnChainOracle {
             cand,
             meta,
             pool_raw,
+            global_config_raw: None,
             fee_config_raw: None,
+            base_mint_raw: None,
             v0_raw: &v0.raw,
             v0_owner: Self::token_owner_code(&v0.owner),
             v1_raw: &v1.raw,
@@ -1401,7 +1426,16 @@ impl SolanaOnChainOracle {
                 meta.keys[3].clone(),
                 cand.pool_address.clone(),
             ];
-            if meta.kind == 2 {
+            if meta.kind == 1 {
+                let base_idx = if cand.token_address == meta.keys[1] {
+                    1
+                } else {
+                    0
+                };
+                required.push(meta.keys[base_idx].clone());
+                required.push(PUMPSWAP_GLOBAL_CONFIG.to_string());
+                required.push(PUMPSWAP_FEE_CONFIG.to_string());
+            } else if meta.kind == 2 {
                 required.push(b58encode(&meta.pool_raw[8..40]));
             }
             pool_keys.push(required.clone());
@@ -1493,21 +1527,42 @@ impl SolanaOnChainOracle {
                         }
                         raw
                     };
-                    let fee_config_raw = if meta.kind == 2 {
-                        pool_raw
+                    let (global_config_raw, fee_config_raw, base_mint_raw) = if meta.kind == 2 {
+                        let fc = pool_raw
                             .get(8..40)
                             .and_then(|key| decoded.get(&b58encode(key)))
                             .filter(|(owner, _)| owner == RAYDIUM_CPMM_PROGRAM)
-                            .map(|(_, raw)| raw.as_slice())
+                            .map(|(_, raw)| raw.as_slice());
+                        (None, fc, None)
+                    } else if meta.kind == 1 {
+                        let base_idx = if cand.token_address == meta.keys[1] {
+                            1
+                        } else {
+                            0
+                        };
+                        let gc = decoded
+                            .get(&PUMPSWAP_GLOBAL_CONFIG.to_string())
+                            .filter(|(owner, _)| owner == PUMPSWAP_PROGRAM)
+                            .map(|(_, raw)| raw.as_slice());
+                        let fc = decoded
+                            .get(&PUMPSWAP_FEE_CONFIG.to_string())
+                            .filter(|(owner, _)| owner == PUMP_FEES_PROGRAM)
+                            .map(|(_, raw)| raw.as_slice());
+                        let bm = decoded
+                            .get(&meta.keys[base_idx])
+                            .map(|(owner, raw)| (raw.as_slice(), Self::token_owner_code(owner)));
+                        (gc, fc, bm)
                     } else {
-                        None
+                        (None, None, None)
                     };
                     let mut obs = self.record_pool_observation_guarded(
                         PoolObservationInput {
                             cand,
                             meta,
                             pool_raw,
+                            global_config_raw,
                             fee_config_raw,
+                            base_mint_raw,
                             v0_raw,
                             v0_owner: Self::token_owner_code(v0_owner),
                             v1_raw,
@@ -1590,6 +1645,35 @@ pub(crate) mod tests {
         let mut raw = vec![0; 236];
         raw[..8].copy_from_slice(&[218, 244, 33, 104, 203, 203, 43, 111]);
         raw[12..20].copy_from_slice(&3000u64.to_le_bytes());
+        raw
+    }
+
+    pub(crate) fn synthetic_pumpswap_global_config() -> Vec<u8> {
+        let mut raw = vec![0; 321];
+        raw[..8].copy_from_slice(&[149, 8, 156, 202, 160, 252, 176, 217]);
+        raw[40..48].copy_from_slice(&20u64.to_le_bytes());
+        raw[48..56].copy_from_slice(&5u64.to_le_bytes());
+        raw
+    }
+
+    pub(crate) fn synthetic_pumpswap_fee_config() -> Vec<u8> {
+        let mut raw = vec![0; 8 + 1 + 32 + 24 + 4 + 40];
+        raw[..8].copy_from_slice(&[143, 52, 146, 187, 219, 123, 76, 155]);
+        raw[8] = 255;
+        raw[41..49].copy_from_slice(&25u64.to_le_bytes());
+        raw[49..57].copy_from_slice(&5u64.to_le_bytes());
+        raw[65..69].copy_from_slice(&1u32.to_le_bytes());
+        raw[85..93].copy_from_slice(&20u64.to_le_bytes());
+        raw[93..101].copy_from_slice(&5u64.to_le_bytes());
+        raw[101..109].copy_from_slice(&30u64.to_le_bytes());
+        raw
+    }
+
+    pub(crate) fn synthetic_mint_raw(decimals: u8, supply: u64) -> Vec<u8> {
+        let mut raw = vec![0; 82];
+        raw[36..44].copy_from_slice(&supply.to_le_bytes());
+        raw[44] = decimals;
+        raw[45] = 1;
         raw
     }
 
@@ -1708,7 +1792,9 @@ pub(crate) mod tests {
                 cand,
                 meta: &meta,
                 pool_raw: &meta.pool_raw,
+                global_config_raw: None,
                 fee_config_raw: None,
+                base_mint_raw: None,
                 v0_raw: &v0,
                 v0_owner: 1,
                 v1_raw: &v1,
@@ -2265,9 +2351,14 @@ pub(crate) mod tests {
         let mut oracle = SolanaOnChainOracle::new(Some("http://127.0.0.1:9".into()));
         let (base, _) = push_fixture(&oracle);
         let quote = b58decode_32(WSOL_MINT).unwrap();
+        let mint_raw = synthetic_mint_raw(6, 1_000_000_000_000_000);
+        let gc_raw = synthetic_pumpswap_global_config();
+        let fc_raw = synthetic_pumpswap_fee_config();
         let mut items = Vec::new();
-        let mut keys = Vec::new();
-        let mut values = Vec::new();
+        let mut batch1_keys = Vec::new();
+        let mut batch1_vals = Vec::new();
+        let mut batch2_keys = Vec::new();
+        let mut batch2_vals = Vec::new();
         for index in 0..48u8 {
             let token = [index + 1; 32];
             let raw_keys = [token, quote, [index + 60; 32], [index + 120; 32]];
@@ -2280,15 +2371,34 @@ pub(crate) mod tests {
             let mut cand = base.clone();
             cand.token_address = meta.keys[0].clone();
             cand.pool_address = b58encode(&[index + 180; 32]);
-            keys.extend([
+            let (b_keys, b_vals) = if index < 24 {
+                (&mut batch1_keys, &mut batch1_vals)
+            } else {
+                (&mut batch2_keys, &mut batch2_vals)
+            };
+            b_keys.extend([
                 meta.keys[2].clone(),
                 meta.keys[3].clone(),
                 cand.pool_address.clone(),
+                cand.token_address.clone(),
             ]);
             for mint in [token, quote] {
-                values.push(json!({"owner":SPL_TOKEN_PROGRAM,"data":[BASE64_STD.encode(synthetic_vault_raw(mint, 1_000_000_000_000)),"base64"]}));
+                b_vals.push(json!({"owner":SPL_TOKEN_PROGRAM,"data":[BASE64_STD.encode(synthetic_vault_raw(mint, 1_000_000_000_000)),"base64"]}));
             }
-            values.push(json!({"owner":PUMPSWAP_PROGRAM,"data":[BASE64_STD.encode(&meta.pool_raw),"base64"]}));
+            b_vals.push(json!({"owner":PUMPSWAP_PROGRAM,"data":[BASE64_STD.encode(&meta.pool_raw),"base64"]}));
+            b_vals.push(
+                json!({"owner":SPL_TOKEN_PROGRAM,"data":[BASE64_STD.encode(&mint_raw),"base64"]}),
+            );
+            if index == 0 || index == 24 {
+                b_keys.push(PUMPSWAP_GLOBAL_CONFIG.to_string());
+                b_vals.push(
+                    json!({"owner":PUMPSWAP_PROGRAM,"data":[BASE64_STD.encode(&gc_raw),"base64"]}),
+                );
+                b_keys.push(PUMPSWAP_FEE_CONFIG.to_string());
+                b_vals.push(
+                    json!({"owner":PUMP_FEES_PROGRAM,"data":[BASE64_STD.encode(&fc_raw),"base64"]}),
+                );
+            }
             oracle
                 .pool_meta_cache
                 .write()
@@ -2297,17 +2407,17 @@ pub(crate) mod tests {
             items.push(cand);
         }
         items.push(items[0].clone()); // duplicate candidates must not duplicate RPC keys
-        assert_eq!(keys.len(), 144);
-        let (url, server) = mock_rpc(vec![
-            (keys[..99].to_vec(), values[..99].to_vec()),
-            (keys[99..].to_vec(), values[99..].to_vec()),
-        ]);
+        assert_eq!(batch1_keys.len(), 98);
+        assert_eq!(batch2_keys.len(), 98);
+        let (url, server) = mock_rpc(vec![(batch1_keys, batch1_vals), (batch2_keys, batch2_vals)]);
         oracle.rpc_url = url;
         let out = oracle.fetch_live_onchain_tape(&items, 200.0, 2);
         server.join().unwrap();
         assert_eq!(out.len(), 48);
         assert_eq!(oracle.account_raw_cache.read().unwrap().len(), 0);
-        assert!(out.values().all(|obs| obs.source == "SOLANA_RPC_SNAPSHOT"));
+        assert!(out
+            .values()
+            .all(|obs| obs.source == "SOLANA_RPC_SNAPSHOT" && obs.trade_fee_bps == Some(30.0)));
     }
 
     #[test]
@@ -2392,9 +2502,17 @@ pub(crate) mod tests {
         let (pool_key, mut pool_raw) = binary_pool_update_fixture(&oracle, &cand);
         // Cached discovery metadata is deliberately older than the RPC pool state.
         pool_raw[245..261].copy_from_slice(&50_000_000_000i128.to_le_bytes());
-        keys.push(b58encode(&pool_key));
+        keys.extend([
+            b58encode(&pool_key),
+            cand.token_address.clone(),
+            PUMPSWAP_GLOBAL_CONFIG.to_string(),
+            PUMPSWAP_FEE_CONFIG.to_string(),
+        ]);
         values
             .push(json!({"owner":PUMPSWAP_PROGRAM,"data":[BASE64_STD.encode(pool_raw),"base64"]}));
+        values.push(json!({"owner":SPL_TOKEN_PROGRAM,"data":[BASE64_STD.encode(synthetic_mint_raw(6, 1_000_000_000_000_000)),"base64"]}));
+        values.push(json!({"owner":PUMPSWAP_PROGRAM,"data":[BASE64_STD.encode(synthetic_pumpswap_global_config()),"base64"]}));
+        values.push(json!({"owner":PUMP_FEES_PROGRAM,"data":[BASE64_STD.encode(synthetic_pumpswap_fee_config()),"base64"]}));
         let (url, server) = mock_rpc_contexts(vec![(keys, values, 100, Some(100))]);
         oracle.rpc_url = url;
         let out = oracle.fetch_live_onchain_tape(std::slice::from_ref(&cand), 200.0, 2);
@@ -2777,6 +2895,94 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn live_pumpswap_rpc_verifies_dynamic_fee_and_rejects_bad_config_owner() {
+        let fixture: Value = serde_json::from_str(include_str!(
+            "../tests/fixtures/pumpswap_gato_fee_snapshot.json"
+        ))
+        .unwrap();
+        let accounts = &fixture["accounts"];
+        let pool_raw = BASE64_STD
+            .decode(accounts["pool"]["raw_base64"].as_str().unwrap())
+            .unwrap();
+        let decoded = crate::solana_oracle::decode_pool(&pool_raw, 1);
+        let meta = CachedPoolMetadata {
+            kind: 1,
+            keys: decoded.keys.map(|key| b58encode(&key)),
+            decimals: [6, 9],
+            pool_raw,
+        };
+        let cand = DiscoveredTokenCandidate {
+            discovery_source: crate::engine::DiscoverySource::DexScreener,
+            chain: "solana".into(),
+            pool_address: accounts["pool"]["address"].as_str().unwrap().into(),
+            token_address: meta.keys[0].clone(),
+            symbol: "GATO".into(),
+            price_usd: 0.0,
+            liquidity_usd: 0.0,
+            price_change_5m_pct: 0.0,
+            price_change_1h_pct: 0.0,
+            buys_5m: 0,
+            sells_5m: 0,
+        };
+        for (unboosted, valid_fee_owner) in [(false, true), (true, true), (true, false)] {
+            let mut oracle = SolanaOnChainOracle::new(Some("http://127.0.0.1:9".into()));
+            let mut case_meta = meta.clone();
+            let mut pool_bytes = case_meta.pool_raw.clone();
+            if unboosted {
+                let pf = u64::from_le_bytes(pool_bytes[271..279].try_into().unwrap());
+                let cf = u64::from_le_bytes(pool_bytes[279..287].try_into().unwrap());
+                let vq = -(i128::from(pf + cf));
+                pool_bytes[245..261].copy_from_slice(&vq.to_le_bytes());
+                case_meta.pool_raw = pool_bytes.clone();
+            }
+            oracle
+                .pool_meta_cache
+                .write()
+                .unwrap()
+                .insert(cand.pool_address.clone(), case_meta);
+            let names = [
+                "vault0",
+                "vault1",
+                "pool",
+                "base_mint",
+                "global_config",
+                "fee_config",
+            ];
+            let keys = names
+                .iter()
+                .map(|name| accounts[name]["address"].as_str().unwrap().to_string())
+                .collect();
+            let mut values: Vec<Value> = names
+                .iter()
+                .map(|name| {
+                    let b64 = if *name == "pool" {
+                        BASE64_STD.encode(&pool_bytes)
+                    } else {
+                        accounts[name]["raw_base64"].as_str().unwrap().to_string()
+                    };
+                    json!({
+                        "owner": accounts[name]["owner"],
+                        "data": [b64, "base64"]
+                    })
+                })
+                .collect();
+            if !valid_fee_owner {
+                values[5]["owner"] = json!(SPL_TOKEN_PROGRAM);
+            }
+            let (url, server) = mock_rpc(vec![(keys, values)]);
+            oracle.rpc_url = url;
+            let out = oracle.fetch_live_onchain_tape(std::slice::from_ref(&cand), 200.0, 0);
+            server.join().unwrap();
+            let obs = &out[&cand.token_address];
+            assert_eq!(obs.execution_liquidity_supported, unboosted);
+            assert_eq!(
+                obs.trade_fee_bps,
+                if valid_fee_owner { Some(55.0) } else { None }
+            );
+        }
+    }
+
+    #[test]
     fn discovery_fetches_only_uncached_mint() {
         let mut oracle = SolanaOnChainOracle::new(Some("http://127.0.0.1:9".into()));
         let (cand, _) = push_fixture(&oracle);
@@ -2887,11 +3093,17 @@ pub(crate) mod tests {
             meta.keys[2].clone(),
             meta.keys[3].clone(),
             known.pool_address.clone(),
+            known.token_address.clone(),
+            PUMPSWAP_GLOBAL_CONFIG.to_string(),
+            PUMPSWAP_FEE_CONFIG.to_string(),
         ];
         let reserve_values = vec![
             frames[0].1["value"].clone(),
             frames[1].1["value"].clone(),
             json!({"owner":PUMPSWAP_PROGRAM,"data":[BASE64_STD.encode(&meta.pool_raw),"base64"]}),
+            json!({"owner":SPL_TOKEN_PROGRAM,"data":[BASE64_STD.encode(synthetic_mint_raw(6, 1_000_000_000_000_000)),"base64"]}),
+            json!({"owner":PUMPSWAP_PROGRAM,"data":[BASE64_STD.encode(synthetic_pumpswap_global_config()),"base64"]}),
+            json!({"owner":PUMP_FEES_PROGRAM,"data":[BASE64_STD.encode(synthetic_pumpswap_fee_config()),"base64"]}),
         ];
         let (started_tx, started_rx) = mpsc::channel();
         let (release_tx, release_rx) = mpsc::channel();
@@ -3037,11 +3249,17 @@ pub(crate) mod tests {
                         meta.keys[2].clone(),
                         meta.keys[3].clone(),
                         cand.pool_address.clone(),
+                        cand.token_address.clone(),
+                        PUMPSWAP_GLOBAL_CONFIG.to_string(),
+                        PUMPSWAP_FEE_CONFIG.to_string(),
                     ],
                     vec![
                         frames[0].1["value"].clone(),
                         frames[1].1["value"].clone(),
                         pool_value,
+                        json!({"owner":SPL_TOKEN_PROGRAM,"data":[BASE64_STD.encode(synthetic_mint_raw(6, 1_000_000_000_000_000)),"base64"]}),
+                        json!({"owner":PUMPSWAP_PROGRAM,"data":[BASE64_STD.encode(synthetic_pumpswap_global_config()),"base64"]}),
+                        json!({"owner":PUMP_FEES_PROGRAM,"data":[BASE64_STD.encode(synthetic_pumpswap_fee_config()),"base64"]}),
                     ],
                     100,
                     None,
@@ -3142,7 +3360,9 @@ pub(crate) mod tests {
                 cand: &cand,
                 meta,
                 pool_raw: &meta.pool_raw,
+                global_config_raw: None,
                 fee_config_raw: None,
+                base_mint_raw: None,
                 v0_raw: &frames[0].1,
                 v0_owner: 1,
                 v1_raw: quote_raw,
@@ -3651,7 +3871,9 @@ pub(crate) mod tests {
                 cand: &cand,
                 meta: &meta_pump,
                 pool_raw: &pool_pump,
+                global_config_raw: None,
                 fee_config_raw: None,
+                base_mint_raw: None,
                 v0_raw: &v0_t0,
                 v0_owner: 1,
                 v1_raw: &v1_t0,
@@ -3676,7 +3898,9 @@ pub(crate) mod tests {
                 cand: &cand,
                 meta: &meta_pump,
                 pool_raw: &pool_pump,
+                global_config_raw: None,
                 fee_config_raw: None,
+                base_mint_raw: None,
                 v0_raw: &v0_t1,
                 v0_owner: 1,
                 v1_raw: &v1_t1,
@@ -3709,7 +3933,9 @@ pub(crate) mod tests {
                 cand: &cand,
                 meta: &meta_cpmm,
                 pool_raw: &pool_cpmm,
+                global_config_raw: None,
                 fee_config_raw: None,
+                base_mint_raw: None,
                 v0_raw: &v0_t1,
                 v0_owner: 1,
                 v1_raw: &v1_t1,
@@ -3739,7 +3965,9 @@ pub(crate) mod tests {
                 cand: &cand,
                 meta: &meta_whirl,
                 pool_raw: &pool_whirl,
+                global_config_raw: None,
                 fee_config_raw: None,
+                base_mint_raw: None,
                 v0_raw: &v0_t1,
                 v0_owner: 1,
                 v1_raw: &v1_t1,
