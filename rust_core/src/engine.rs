@@ -1080,8 +1080,26 @@ impl HftExecutionEngine {
                         .observed_momentum_10s()
                         .is_some_and(|m| (0.35..=1.60).contains(&m.return_pct));
 
+                let deep_multi_whale_ready = cand.discovery_source.has_indexed_market_data()
+                    && liq >= 600_000.0
+                    && trade_fee_bps <= 30.0
+                    && quote_slot_lag <= crate::config::MAX_WHALE_CHASE_SLOTS_DELTA
+                    && obs.entry_flow_confirmed
+                    && (0.0..=25.0).contains(&obs.h1_chg_pct)
+                    && obs.m5_bs_ratio >= 1.50
+                    && sol_impulse > -0.35
+                    && sol_obi >= -0.10
+                    && obs.whale_flow.is_some_and(|w| {
+                        w.whale_buys_60s >= 3
+                            && w.whale_sells_60s == 0
+                            && w.whale_net_flow_60s_usd >= 3_500.0
+                    })
+                    && obs
+                        .observed_momentum_10s()
+                        .is_some_and(|m| (0.42..=1.25).contains(&m.return_pct));
+
                 let (strategy_id, entry_plan, target_tp_px, score_out, entry_reason) =
-                    if vbounce_ready {
+                    if vbounce_ready || deep_multi_whale_ready {
                         let (tier_notional_cap, tier_loss_cap) =
                             if liq >= 900_000.0 && trade_fee_bps <= 30.0 {
                                 (440.0_f64, 21.0_f64)
@@ -1124,12 +1142,28 @@ impl HftExecutionEngine {
                         };
                         let wf = obs.whale_flow.unwrap();
                         let m10 = obs.observed_momentum_10s().unwrap().return_pct;
-                        let score =
-                            (72.0 + (-wf.drawdown_5m_pct).min(15.0) + m10 * 4.0).clamp(70.0, 99.9);
-                        let reason = Some(format!(
-                            "Capitulation V-bounce (5m dip {:.2}%, 60s rebound +{:.2}%, 10s +{:.2}%, dSlot={})",
-                            wf.drawdown_5m_pct, wf.bounce_60s_pct, m10, quote_slot_lag
-                        ));
+                        let (score, reason) = if vbounce_ready {
+                            (
+                                (72.0 + (-wf.drawdown_5m_pct).min(15.0) + m10 * 4.0)
+                                    .clamp(70.0, 99.9),
+                                Some(format!(
+                                    "Capitulation V-bounce (5m dip {:.2}%, 60s rebound +{:.2}%, 10s +{:.2}%, dSlot={})",
+                                    wf.drawdown_5m_pct, wf.bounce_60s_pct, m10, quote_slot_lag
+                                )),
+                            )
+                        } else {
+                            (
+                                (78.0 + wf.whale_buys_60s as f64 * 3.0 + m10 * 5.0)
+                                    .clamp(75.0, 99.9),
+                                Some(format!(
+                                    "Deep 3-whale accumulation (60s net +${:.0}, {} whale buys, 10s +{:.2}%, dSlot={})",
+                                    wf.whale_net_flow_60s_usd,
+                                    wf.whale_buys_60s,
+                                    m10,
+                                    quote_slot_lag
+                                )),
+                            )
+                        };
                         ("SOLANA_VBOUNCE_ABSORPTION", plan, tp_px, score, reason)
                     } else {
                         // Lane B: Slot-0 Multi-Whale Accumulation & Low-Fee Breakout
