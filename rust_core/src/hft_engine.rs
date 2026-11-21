@@ -1014,9 +1014,7 @@ pub(crate) fn evaluate_v_bounce_scalp_tick(
     let peak_gain = (eff_peak - entry_px) / entry_px;
     if peak_gain >= eff_tp_pct * 0.72 {
         let lock_gain = (eff_tp_pct * 0.45).max(0.019);
-        new_sl = new_sl
-            .max(entry_px * (1.0 + lock_gain))
-            .max(eff_peak * (1.0 - 0.014));
+        new_sl = new_sl.max(entry_px * (1.0 + lock_gain));
     }
     let gain = (cur_px - entry_px) / entry_px;
 

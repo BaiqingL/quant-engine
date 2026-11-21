@@ -14,9 +14,9 @@
 use crate::config::DEX_LP_FEE_BPS;
 use crate::config::{
     DEFAULT_BASE_BULLET_USD, JITOSOL_APY_PCT, JITO_FRANKFURT_TIP_USD, KAMINO_USDC_APY_PCT,
-    LOSS_QUARANTINE_SECONDS, MAX_10S_IMPULSE_PCT, MAX_CABAL_SLOTS_DELTA, MAX_CONCURRENT_SCALPS,
-    MAX_HOLD_SECONDS, MIN_10S_IMPULSE_PCT, MIN_1H_TREND_CHG_PCT, MIN_CASH_RESERVE_USD,
-    MIN_POOL_LIQUIDITY_USD, TOKEN_COOLDOWN_SECONDS, WATERMARK_SKIM_USD, WATERMARK_STEP_USD,
+    LOSS_QUARANTINE_SECONDS, MAX_CABAL_SLOTS_DELTA, MAX_CONCURRENT_SCALPS, MAX_HOLD_SECONDS,
+    MIN_10S_IMPULSE_PCT, MIN_1H_TREND_CHG_PCT, MIN_CASH_RESERVE_USD, MIN_POOL_LIQUIDITY_USD,
+    TOKEN_COOLDOWN_SECONDS, WATERMARK_SKIM_USD, WATERMARK_STEP_USD,
 };
 use crate::config::{MAX_TAPE_STALENESS_SECONDS, SOLANA_BASE_AND_CU_FEE_USD};
 #[cfg(test)]
@@ -1125,25 +1125,27 @@ impl HftExecutionEngine {
                             continue;
                         };
                         let whale_fast_lane = cand.discovery_source.has_indexed_market_data()
+                            && liq <= 550_000.0
                             && quote_slot_lag <= crate::config::MAX_WHALE_CHASE_SLOTS_DELTA
-                            && trade_fee_bps <= crate::config::MAX_ENTRY_POOL_FEE_BPS
+                            && trade_fee_bps <= 35.0
                             && obs.whale_flow.is_some_and(|w| {
                                 w.whale_chase_confirmed
                                     && w.whale_buys_60s >= 2
                                     && w.whale_sells_60s == 0
+                                    && w.whale_net_reserve_pct_60s >= 1.80
                             });
                         if whale_fast_lane {
-                            if obs.m5_buys < 4.0
-                                || obs.m5_bs_ratio < 1.45
-                                || !(0.42..=MAX_10S_IMPULSE_PCT).contains(&impulse_10s_pct)
-                                || !(0.0..=22.0).contains(&obs.h1_chg_pct)
+                            if obs.m5_buys < 6.0
+                                || obs.m5_bs_ratio < 1.60
+                                || !(0.42..=1.20).contains(&impulse_10s_pct)
+                                || !(0.0..=18.0).contains(&obs.h1_chg_pct)
                             {
                                 continue;
                             }
                         } else if liq < MIN_POOL_LIQUIDITY_USD
-                            || trade_fee_bps > 35.0
-                            || obs.m5_buys < 25.0
-                            || obs.m5_bs_ratio < 2.0
+                            || trade_fee_bps > 33.0
+                            || obs.m5_buys < 35.0
+                            || obs.m5_bs_ratio < 2.80
                             || !(MIN_10S_IMPULSE_PCT..=2.80).contains(&impulse_10s_pct)
                             || !(MIN_1H_TREND_CHG_PCT..=18.0).contains(&obs.h1_chg_pct)
                         {
@@ -1189,11 +1191,7 @@ impl HftExecutionEngine {
                         {
                             continue;
                         }
-                        let risk_budget = if whale_fast_lane && liq >= 220_000.0 {
-                            crate::config::MAX_MODELED_TRADE_LOSS_USD * 1.30
-                        } else {
-                            crate::config::MAX_MODELED_TRADE_LOSS_USD
-                        };
+                        let risk_budget = crate::config::MAX_MODELED_TRADE_LOSS_USD;
                         let Ok(plan) = crate::hft_engine::plan_cost_aware_entry_with_budget(
                             crate::hft_engine::CostAwareEntryInput {
                                 spot_px_usd: obs.price_usd,

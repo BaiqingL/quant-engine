@@ -1075,27 +1075,56 @@ impl MultiChainPushStreamer {
             .collect();
         let open_tokens: Vec<String> = open_pools.keys().cloned().collect();
         let open_set: std::collections::HashSet<String> = open_tokens.iter().cloned().collect();
+        let now_sec = now_epoch_seconds();
         let mut tokens_to_verify: Vec<String> = open_tokens;
-        let mut uncached_budget = 28usize;
+        let mut retained_fresh_verdicts = HashMap::new();
+        let mut early_renewal_budget = 14usize;
+        let mut uncached_budget = 20usize;
         for cand in pools.iter().take(64) {
-            if tokens_to_verify.contains(&cand.token_address) {
+            if tokens_to_verify.contains(&cand.token_address)
+                || retained_fresh_verdicts.contains_key(&cand.token_address)
+            {
                 continue;
             }
-            let is_cached = self
+            let cached_state = self
                 .security_shield
                 .cache
                 .read()
-                .map(|c| c.contains_key(&cand.token_address))
-                .unwrap_or(false);
-            if is_cached {
-                tokens_to_verify.push(cand.token_address.clone());
-            } else if uncached_budget > 0 {
-                uncached_budget -= 1;
-                tokens_to_verify.push(cand.token_address.clone());
+                .ok()
+                .and_then(|c| c.get(&cand.token_address).cloned());
+            match cached_state {
+                Some(existing)
+                    if existing.is_safe
+                        && (0.0..crate::discovery::SECURITY_CACHE_TTL_SECONDS * 0.5)
+                            .contains(&(now_sec - existing.checked_at_epoch)) =>
+                {
+                    tokens_to_verify.push(cand.token_address.clone());
+                }
+                Some(existing)
+                    if existing.is_safe
+                        && (crate::discovery::SECURITY_CACHE_TTL_SECONDS * 0.5..50.0)
+                            .contains(&(now_sec - existing.checked_at_epoch)) =>
+                {
+                    if early_renewal_budget > 0 {
+                        early_renewal_budget -= 1;
+                        tokens_to_verify.push(cand.token_address.clone());
+                    } else {
+                        retained_fresh_verdicts.insert(cand.token_address.clone(), existing);
+                    }
+                }
+                Some(_) => {
+                    tokens_to_verify.push(cand.token_address.clone());
+                }
+                None if uncached_budget > 0 => {
+                    uncached_budget -= 1;
+                    tokens_to_verify.push(cand.token_address.clone());
+                }
+                None => {}
             }
         }
 
-        let mut verdicts = HashMap::with_capacity(tokens_to_verify.len());
+        let mut verdicts = retained_fresh_verdicts;
+        verdicts.reserve(tokens_to_verify.len());
         for chunk in tokens_to_verify.chunks(4) {
             std::thread::scope(|s| {
                 let handles: Vec<_> = chunk
