@@ -103,8 +103,10 @@ fn main() {
                                     .whale_flow
                                     .map(|wf| {
                                         format!(
-                                            ",whale=${:+.0}/{}b",
-                                            wf.whale_net_flow_60s_usd, wf.whale_buys_60s
+                                            ",dd5m={:+.1}%,whale=${:+.0}/{}b",
+                                            wf.drawdown_5m_pct,
+                                            wf.whale_net_flow_60s_usd,
+                                            wf.whale_buys_60s
                                         )
                                     })
                                     .unwrap_or_default();

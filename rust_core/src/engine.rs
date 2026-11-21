@@ -14,10 +14,9 @@
 use crate::config::DEX_LP_FEE_BPS;
 use crate::config::{
     DEFAULT_BASE_BULLET_USD, JITOSOL_APY_PCT, JITO_FRANKFURT_TIP_USD, KAMINO_USDC_APY_PCT,
-    LOSS_QUARANTINE_SECONDS, MAX_10S_IMPULSE_PCT, MAX_CONCURRENT_SCALPS, MAX_HOLD_SECONDS,
-    MIN_10S_IMPULSE_PCT, MIN_1H_TREND_CHG_PCT, MIN_1M_BUY_SELL_RATIO, MIN_5M_BUYS_COUNT,
-    MIN_CASH_RESERVE_USD, MIN_POOL_LIQUIDITY_USD, TOKEN_COOLDOWN_SECONDS, WATERMARK_SKIM_USD,
-    WATERMARK_STEP_USD,
+    LOSS_QUARANTINE_SECONDS, MAX_10S_IMPULSE_PCT, MAX_CABAL_SLOTS_DELTA, MAX_CONCURRENT_SCALPS,
+    MAX_HOLD_SECONDS, MIN_10S_IMPULSE_PCT, MIN_1H_TREND_CHG_PCT, MIN_CASH_RESERVE_USD,
+    MIN_POOL_LIQUIDITY_USD, TOKEN_COOLDOWN_SECONDS, WATERMARK_SKIM_USD, WATERMARK_STEP_USD,
 };
 use crate::config::{MAX_TAPE_STALENESS_SECONDS, SOLANA_BASE_AND_CU_FEE_USD};
 #[cfg(test)]
@@ -750,12 +749,18 @@ impl HftExecutionEngine {
                 let peak_px = pos.peak_px_usd.max(entry_px).max(cur_px);
                 let hold_secs = (now_epoch - pos.opened_at_epoch).max(0.0);
 
+                let is_vbounce_pos = pos.strategy_id == "SOLANA_VBOUNCE_ABSORPTION";
+                let sl_floor_pct = if is_vbounce_pos {
+                    crate::config::VBOUNCE_STOP_LOSS_PCT
+                } else {
+                    crate::config::HARD_STOP_LOSS_PCT
+                };
                 let sl_in = if pos.stop_loss_px_usd > 0.0 {
                     pos.stop_loss_px_usd
                 } else {
-                    entry_px * (1.0 + crate::config::HARD_STOP_LOSS_PCT)
+                    entry_px * (1.0 + sl_floor_pct)
                 }
-                .max(entry_px * (1.0 + crate::config::HARD_STOP_LOSS_PCT));
+                .max(entry_px * (1.0 + sl_floor_pct));
                 let liq_in = if cur_liq > 0.0 { cur_liq } else { 150_000.0 };
                 let max_hold_in = if pos.max_hold_seconds > 0.0 {
                     pos.max_hold_seconds
@@ -763,26 +768,35 @@ impl HftExecutionEngine {
                     MAX_HOLD_SECONDS
                 };
 
-                let res = crate::hft_engine::evaluate_hft_scalp_tick_with_whale_and_risk_exit(
-                    crate::hft_engine::HftExitInput {
-                        entry_px,
-                        target_tp_px: pos.target_wave_tp_px_usd,
-                        cur_px,
-                        peak_px,
-                        cur_sl_px: sl_in,
-                        remaining_cost_usd: pos.remaining_cost_usd,
-                        pool_liquidity_usd: liq_in,
-                        trade_fee_bps,
-                        hold_seconds: hold_secs,
-                        max_hold_seconds: max_hold_in,
-                        wave_tp_triggered: if pos.wave_tp_triggered { 1 } else { 0 },
-                        sol_perp_3s_impulse_pct: sol_impulse,
-                        sol_perp_l2_obi: sol_obi,
-                    },
-                    obs.whale_flow,
-                    pos.security_exit_pending,
-                    pos.pending_cross_chain_exit.is_some(),
-                );
+                let exit_input = crate::hft_engine::HftExitInput {
+                    entry_px,
+                    target_tp_px: pos.target_wave_tp_px_usd,
+                    cur_px,
+                    peak_px,
+                    cur_sl_px: sl_in,
+                    remaining_cost_usd: pos.remaining_cost_usd,
+                    pool_liquidity_usd: liq_in,
+                    trade_fee_bps,
+                    hold_seconds: hold_secs,
+                    max_hold_seconds: max_hold_in,
+                    wave_tp_triggered: if pos.wave_tp_triggered { 1 } else { 0 },
+                    sol_perp_3s_impulse_pct: sol_impulse,
+                    sol_perp_l2_obi: sol_obi,
+                };
+                let res = if is_vbounce_pos {
+                    crate::hft_engine::evaluate_v_bounce_scalp_tick(
+                        exit_input,
+                        pos.security_exit_pending,
+                        pos.pending_cross_chain_exit.is_some(),
+                    )
+                } else {
+                    crate::hft_engine::evaluate_hft_scalp_tick_with_whale_and_risk_exit(
+                        exit_input,
+                        obs.whale_flow,
+                        pos.security_exit_pending,
+                        pos.pending_cross_chain_exit.is_some(),
+                    )
+                };
                 if res.action_code == -9 {
                     continue;
                 }
@@ -817,9 +831,7 @@ impl HftExecutionEngine {
                         res.reason,
                         "Hard stop-loss" | "Profit-ratchet stop" | "Price-ratchet stop"
                     ) {
-                        let trigger = res
-                            .new_stop_loss_px
-                            .max(entry_px * (1.0 + crate::config::HARD_STOP_LOSS_PCT));
+                        let trigger = res.new_stop_loss_px.max(entry_px * (1.0 + sl_floor_pct));
                         diagnostics.stop_overshoot_bps =
                             Some(((trigger - cur_px) / entry_px * 10_000.0).max(0.0));
                     }
@@ -912,9 +924,14 @@ impl HftExecutionEngine {
                         }
                     }
                 } else if should_remove {
+                    let cd_secs = if exit_reason == "V-bounce take-profit" {
+                        crate::config::VBOUNCE_COOLDOWN_SECONDS
+                    } else {
+                        TOKEN_COOLDOWN_SECONDS
+                    };
                     state
                         .hft_token_cooldowns
-                        .insert(t_addr.clone(), now_epoch + TOKEN_COOLDOWN_SECONDS);
+                        .insert(t_addr.clone(), now_epoch + cd_secs);
                 }
 
                 pending_events.push(TradeEvent {
@@ -1009,54 +1026,13 @@ impl HftExecutionEngine {
                 if liq < MIN_POOL_LIQUIDITY_USD {
                     continue;
                 }
-                let Some(impulse_10s_pct) = obs.entry_impulse_10s_pct() else {
-                    continue;
-                };
                 if !obs.m5_buys.is_finite() || !obs.h1_chg_pct.is_finite() {
-                    continue;
-                }
-                let whale_fast_lane = cand.discovery_source.has_indexed_market_data()
-                    && quote_slot_lag <= crate::config::MAX_WHALE_CHASE_SLOTS_DELTA
-                    && trade_fee_bps <= 60.0
-                    && obs.whale_flow.is_some_and(|w| w.whale_chase_confirmed);
-                if whale_fast_lane {
-                    if obs.m5_buys < 4.0
-                        || obs.m5_bs_ratio < 1.45
-                        || !(0.42..=MAX_10S_IMPULSE_PCT).contains(&impulse_10s_pct)
-                        || obs.h1_chg_pct < 0.0
-                    {
-                        continue;
-                    }
-                } else if obs.m5_buys < f64::from(MIN_5M_BUYS_COUNT)
-                    || obs.m5_bs_ratio < MIN_1M_BUY_SELL_RATIO
-                    || !(MIN_10S_IMPULSE_PCT..=MAX_10S_IMPULSE_PCT).contains(&impulse_10s_pct)
-                    || obs.h1_chg_pct < MIN_1H_TREND_CHG_PCT
-                {
                     continue;
                 }
                 let is_safe = sec_cache
                     .get(t_addr)
                     .is_some_and(|s| s.permits_entry(now_epoch));
                 if !is_safe {
-                    continue;
-                }
-
-                let decision = crate::hft_engine::evaluate_hft_whale_aware_entry(
-                    crate::hft_engine::HftEntryInput {
-                        spot_px_usd: obs.price_usd,
-                        pool_liquidity_usd: liq,
-                        cabal_slots_delta: quote_slot_lag,
-                        buy_sell_ratio_1m: obs.m5_bs_ratio,
-                        price_impulse_10s_pct: impulse_10s_pct,
-                        sol_perp_3s_impulse_pct: sol_impulse,
-                        sol_perp_l2_obi: sol_obi,
-                        is_pre_cached_safe: 1,
-                        base_hft_bullet_usd: DEFAULT_BASE_BULLET_USD,
-                    },
-                    obs.whale_flow,
-                    trade_fee_bps,
-                );
-                if decision.action_code != 1 || decision.impulse_score < 65.0 {
                     continue;
                 }
 
@@ -1069,50 +1045,175 @@ impl HftExecutionEngine {
                     * 100.0)
                     .floor()
                     / 100.0;
-                let mut bullet_u = round2(decision.bullet_usd).min(max_affordable);
-                let mut entry_fee_u = round2(
-                    bullet_u * (trade_fee_bps / 10_000.0)
-                        + JITO_FRANKFURT_TIP_USD
-                        + SOLANA_BASE_AND_CU_FEE_USD,
-                );
-                if round2(bullet_u + entry_fee_u)
-                    > round2(state.balances.hft_cash_usd - MIN_CASH_RESERVE_USD)
-                {
-                    bullet_u = round2((bullet_u - 0.01).max(0.0));
-                    entry_fee_u = round2(
-                        bullet_u * (trade_fee_bps / 10_000.0)
-                            + JITO_FRANKFURT_TIP_USD
-                            + SOLANA_BASE_AND_CU_FEE_USD,
-                    );
-                }
-                if bullet_u < 25.0
-                    || round2(bullet_u + entry_fee_u)
-                        > round2(state.balances.hft_cash_usd - MIN_CASH_RESERVE_USD)
-                {
-                    continue;
-                }
 
-                let risk_budget = if whale_fast_lane && trade_fee_bps <= 40.0 && liq >= 220_000.0 {
-                    crate::config::MAX_MODELED_TRADE_LOSS_USD * 1.30
-                } else {
-                    crate::config::MAX_MODELED_TRADE_LOSS_USD
-                };
-                let Ok(entry_plan) = crate::hft_engine::plan_cost_aware_entry_with_budget(
-                    crate::hft_engine::CostAwareEntryInput {
-                        spot_px_usd: obs.price_usd,
-                        pool_liquidity_usd: liq,
-                        trade_fee_bps,
-                        sol_perp_3s_impulse_pct: sol_impulse,
-                        proposed_notional_usd: bullet_u,
-                        adaptive_stop_px_usd: decision.hard_scalp_sl_px,
-                        target_px_usd: decision.target_scalp_tp_px,
-                    },
-                    risk_budget,
-                ) else {
-                    continue;
-                };
-                bullet_u = entry_plan.notional_usd;
-                entry_fee_u = entry_plan.entry_fee_usd;
+                // Lane A: Capitulation V-Bounce Absorption (deep >=$180k, <=45 bps pools)
+                let vbounce_ready = cand.discovery_source.has_indexed_market_data()
+                    && liq >= crate::config::VBOUNCE_MIN_LIQUIDITY_USD
+                    && trade_fee_bps <= crate::config::MAX_ENTRY_POOL_FEE_BPS
+                    && quote_slot_lag <= MAX_CABAL_SLOTS_DELTA
+                    && obs.m5_buys >= 5.0
+                    && obs.h1_chg_pct >= -20.0
+                    && sol_impulse > -0.35
+                    && sol_obi >= -0.45
+                    && obs.whale_flow.is_some_and(|w| w.v_bounce_confirmed)
+                    && obs
+                        .observed_momentum_10s()
+                        .is_some_and(|m| (0.35..=3.00).contains(&m.return_pct));
+
+                let (strategy_id, entry_plan, target_tp_px, score_out, entry_reason) =
+                    if vbounce_ready {
+                        let impact_cap = liq * 0.5 * ((1.0048_f64).sqrt() - 1.0);
+                        let mut prop_u = round2(280.0_f64.min(impact_cap)).min(max_affordable);
+                        let mut prop_fee = round2(
+                            prop_u * (trade_fee_bps / 10_000.0)
+                                + JITO_FRANKFURT_TIP_USD
+                                + SOLANA_BASE_AND_CU_FEE_USD,
+                        );
+                        if round2(prop_u + prop_fee)
+                            > round2(state.balances.hft_cash_usd - MIN_CASH_RESERVE_USD)
+                        {
+                            prop_u = round2((prop_u - 0.01).max(0.0));
+                            prop_fee = round2(
+                                prop_u * (trade_fee_bps / 10_000.0)
+                                    + JITO_FRANKFURT_TIP_USD
+                                    + SOLANA_BASE_AND_CU_FEE_USD,
+                            );
+                        }
+                        if prop_u < 25.0
+                            || round2(prop_u + prop_fee)
+                                > round2(state.balances.hft_cash_usd - MIN_CASH_RESERVE_USD)
+                        {
+                            continue;
+                        }
+                        let Ok((plan, tp_px)) = crate::hft_engine::plan_v_bounce_entry(
+                            obs.price_usd,
+                            liq,
+                            trade_fee_bps,
+                            sol_impulse,
+                            prop_u,
+                            20.0,
+                        ) else {
+                            continue;
+                        };
+                        let wf = obs.whale_flow.unwrap();
+                        let m10 = obs.observed_momentum_10s().unwrap().return_pct;
+                        let score =
+                            (72.0 + (-wf.drawdown_5m_pct).min(15.0) + m10 * 4.0).clamp(70.0, 99.9);
+                        let reason = Some(format!(
+                            "Capitulation V-bounce (5m dip {:.2}%, 60s rebound +{:.2}%, 10s +{:.2}%, dSlot={})",
+                            wf.drawdown_5m_pct, wf.bounce_60s_pct, m10, quote_slot_lag
+                        ));
+                        ("SOLANA_VBOUNCE_ABSORPTION", plan, tp_px, score, reason)
+                    } else {
+                        // Lane B: Slot-0 Multi-Whale Accumulation & Low-Fee Breakout
+                        let Some(impulse_10s_pct) = obs.entry_impulse_10s_pct() else {
+                            continue;
+                        };
+                        let whale_fast_lane = cand.discovery_source.has_indexed_market_data()
+                            && quote_slot_lag <= crate::config::MAX_WHALE_CHASE_SLOTS_DELTA
+                            && trade_fee_bps <= crate::config::MAX_ENTRY_POOL_FEE_BPS
+                            && obs.whale_flow.is_some_and(|w| {
+                                w.whale_chase_confirmed
+                                    && w.whale_buys_60s >= 2
+                                    && w.whale_sells_60s == 0
+                            });
+                        if whale_fast_lane {
+                            if obs.m5_buys < 4.0
+                                || obs.m5_bs_ratio < 1.45
+                                || !(0.42..=MAX_10S_IMPULSE_PCT).contains(&impulse_10s_pct)
+                                || !(0.0..=22.0).contains(&obs.h1_chg_pct)
+                            {
+                                continue;
+                            }
+                        } else if liq < MIN_POOL_LIQUIDITY_USD
+                            || trade_fee_bps > 35.0
+                            || obs.m5_buys < 25.0
+                            || obs.m5_bs_ratio < 2.0
+                            || !(MIN_10S_IMPULSE_PCT..=2.80).contains(&impulse_10s_pct)
+                            || !(MIN_1H_TREND_CHG_PCT..=18.0).contains(&obs.h1_chg_pct)
+                        {
+                            continue;
+                        }
+                        let decision = crate::hft_engine::evaluate_hft_whale_aware_entry(
+                            crate::hft_engine::HftEntryInput {
+                                spot_px_usd: obs.price_usd,
+                                pool_liquidity_usd: liq,
+                                cabal_slots_delta: quote_slot_lag,
+                                buy_sell_ratio_1m: obs.m5_bs_ratio,
+                                price_impulse_10s_pct: impulse_10s_pct,
+                                sol_perp_3s_impulse_pct: sol_impulse,
+                                sol_perp_l2_obi: sol_obi,
+                                is_pre_cached_safe: 1,
+                                base_hft_bullet_usd: DEFAULT_BASE_BULLET_USD,
+                            },
+                            obs.whale_flow,
+                            trade_fee_bps,
+                        );
+                        if decision.action_code != 1 || decision.impulse_score < 65.0 {
+                            continue;
+                        }
+                        let mut prop_u = round2(decision.bullet_usd).min(max_affordable);
+                        let mut prop_fee = round2(
+                            prop_u * (trade_fee_bps / 10_000.0)
+                                + JITO_FRANKFURT_TIP_USD
+                                + SOLANA_BASE_AND_CU_FEE_USD,
+                        );
+                        if round2(prop_u + prop_fee)
+                            > round2(state.balances.hft_cash_usd - MIN_CASH_RESERVE_USD)
+                        {
+                            prop_u = round2((prop_u - 0.01).max(0.0));
+                            prop_fee = round2(
+                                prop_u * (trade_fee_bps / 10_000.0)
+                                    + JITO_FRANKFURT_TIP_USD
+                                    + SOLANA_BASE_AND_CU_FEE_USD,
+                            );
+                        }
+                        if prop_u < 25.0
+                            || round2(prop_u + prop_fee)
+                                > round2(state.balances.hft_cash_usd - MIN_CASH_RESERVE_USD)
+                        {
+                            continue;
+                        }
+                        let risk_budget = if whale_fast_lane && liq >= 220_000.0 {
+                            crate::config::MAX_MODELED_TRADE_LOSS_USD * 1.30
+                        } else {
+                            crate::config::MAX_MODELED_TRADE_LOSS_USD
+                        };
+                        let Ok(plan) = crate::hft_engine::plan_cost_aware_entry_with_budget(
+                            crate::hft_engine::CostAwareEntryInput {
+                                spot_px_usd: obs.price_usd,
+                                pool_liquidity_usd: liq,
+                                trade_fee_bps,
+                                sol_perp_3s_impulse_pct: sol_impulse,
+                                proposed_notional_usd: prop_u,
+                                adaptive_stop_px_usd: decision.hard_scalp_sl_px,
+                                target_px_usd: decision.target_scalp_tp_px,
+                            },
+                            risk_budget,
+                        ) else {
+                            continue;
+                        };
+                        let reason = obs.whale_flow.and_then(|wf| {
+                            wf.whale_chase_confirmed.then(|| {
+                                format!(
+                                    "Whale chase (60s net +${:.0}, {} whale buys, +{:.2}% res, dSlot={})",
+                                    wf.whale_net_flow_60s_usd,
+                                    wf.whale_buys_60s,
+                                    wf.whale_net_reserve_pct_60s,
+                                    quote_slot_lag
+                                )
+                            })
+                        });
+                        (
+                            "SOLANA_JITO_SUBSLOT_HFT_ENGINE",
+                            plan,
+                            decision.target_scalp_tp_px,
+                            decision.impulse_score,
+                            reason,
+                        )
+                    };
+                let bullet_u = entry_plan.notional_usd;
+                let entry_fee_u = entry_plan.entry_fee_usd;
                 let eff_entry_px = entry_plan.effective_entry_px_usd;
                 let (current_value_usd, unrealized_pnl_usd) =
                     estimate_net_liquidation_value_usd_with_fee(
@@ -1122,14 +1223,19 @@ impl HftExecutionEngine {
                         liq,
                         trade_fee_bps,
                     );
+                let init_cd = if strategy_id == "SOLANA_VBOUNCE_ABSORPTION" {
+                    crate::config::VBOUNCE_COOLDOWN_SECONDS
+                } else {
+                    TOKEN_COOLDOWN_SECONDS
+                };
                 state
                     .hft_token_cooldowns
-                    .insert(t_addr.clone(), now_epoch + TOKEN_COOLDOWN_SECONDS);
+                    .insert(t_addr.clone(), now_epoch + init_cd);
 
                 let pos = HftPosition {
                     execution_mode: "PAPER".to_string(),
                     execution_endpoint: JITO_BUNDLE_URL.to_string(),
-                    strategy_id: "SOLANA_JITO_SUBSLOT_HFT_ENGINE".to_string(),
+                    strategy_id: strategy_id.to_string(),
                     chain: "solana".to_string(),
                     symbol: cand.symbol.clone(),
                     token_address: t_addr.clone(),
@@ -1147,9 +1253,9 @@ impl HftExecutionEngine {
                     peak_gain_pct: 0.0,
                     liquidity_usd: liq,
                     trade_fee_bps: Some(trade_fee_bps),
-                    target_wave_tp_px_usd: decision.target_scalp_tp_px,
+                    target_wave_tp_px_usd: target_tp_px,
                     stop_loss_px_usd: entry_plan.effective_stop_px_usd,
-                    impulse_score: round1(decision.impulse_score),
+                    impulse_score: round1(score_out),
                     max_hold_seconds: MAX_HOLD_SECONDS,
                     hold_seconds: 0.0,
                     wave_tp_triggered: false,
@@ -1171,17 +1277,6 @@ impl HftExecutionEngine {
                     round2(state.balances.realized_pnl_usd - entry_fee_u);
                 opened.push(t_addr.clone());
 
-                let entry_reason = obs.whale_flow.and_then(|wf| {
-                    wf.whale_chase_confirmed.then(|| {
-                        format!(
-                            "Whale chase (60s net +${:.0}, {} whale buys, +{:.2}% res, dSlot={})",
-                            wf.whale_net_flow_60s_usd,
-                            wf.whale_buys_60s,
-                            wf.whale_net_reserve_pct_60s,
-                            quote_slot_lag
-                        )
-                    })
-                });
                 pending_events.push(TradeEvent {
                     timestamp: String::new(),
                     mode: state.mode.clone(),
@@ -1193,7 +1288,7 @@ impl HftExecutionEngine {
                     pool_address: Some(cand.pool_address.clone()),
                     bullet_usd: Some(bullet_u),
                     entry_px_usd: Some(eff_entry_px),
-                    impulse_score: Some(round1(decision.impulse_score)),
+                    impulse_score: Some(round1(score_out)),
                     fee_paid_usd: Some(entry_fee_u),
                     reason: entry_reason,
                     diagnostics: Some(TradeDiagnostics {
@@ -4502,6 +4597,7 @@ mod tests {
             whale_sells_60s: 0,
             volume_weighted_bs_ratio: 3.8,
             whale_chase_confirmed: true,
+            ..Default::default()
         });
 
         let fresh_check = security_check("whale-mint", true, "PASSED_SOLANA_CONTRACT_SHIELD", now);
@@ -4535,6 +4631,96 @@ mod tests {
                 .whale_flow
                 .unwrap()
                 .whale_chase_confirmed
+        );
+        drop(state);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn vbounce_capitulation_absorption_enters_holds_through_4pct_dip_and_closes_full_profit() {
+        let (engine, dir) = execution_test_engine("vbounce-absorption");
+        let now = 1_760_000_000.0;
+        engine.update_cross_chain_sensor(0.05, -0.25, 185.0, now);
+        engine
+            .state
+            .write()
+            .unwrap()
+            .ws_stream_telemetry
+            .latest_solana_slot = Some(500_000_000);
+
+        let mut cand = execution_candidate("vb-mint", "vb-pool");
+        cand.buys_5m = 12;
+        cand.price_change_1h_pct = -6.5;
+
+        let mut quote = execution_quote("vb-mint", "vb-pool", 1.0, now);
+        quote.slot = 500_000_000;
+        quote.liquidity_usd = 350_000.0;
+        quote.trade_fee_bps = Some(30.0);
+        quote.entry_flow_confirmed = false; // 60s peak is still above spot during V-turn
+        quote.m5_buys = 12.0;
+        quote.h1_chg_pct = -6.5;
+        quote.momentum_10s = Some(ObservedMomentum10s {
+            return_pct: 0.75,
+            reference_observed_at_epoch: now - 10.0,
+            actual_span_seconds: 10.0,
+        });
+        quote.whale_flow = Some(crate::schema::WhaleFlowMetrics {
+            drawdown_5m_pct: -7.2,
+            bounce_60s_pct: 0.95,
+            v_bounce_confirmed: true,
+            ..Default::default()
+        });
+
+        let fresh_check = security_check("vb-mint", true, "PASSED_SOLANA_CONTRACT_SHIELD", now);
+        engine.update_discovery_and_security_checks(
+            vec![cand],
+            HashMap::from([("vb-mint".into(), fresh_check)]),
+        );
+        engine.update_live_tape(HashMap::from([("vb-mint".into(), quote.clone())]));
+
+        // 1. Opens SOLANA_VBOUNCE_ABSORPTION position.
+        assert_eq!(engine.sync_portfolio_on_tick(now).opened, ["vb-mint"]);
+        assert_eq!(
+            engine.state.read().unwrap().hft_positions["vb-mint"].strategy_id,
+            "SOLANA_VBOUNCE_ABSORPTION"
+        );
+
+        // 2. Holds through -4.2% oscillation (does NOT clip at -3.8% breakout stop!).
+        let mut dip = quote.clone();
+        dip.updated_at_epoch = now + 5.0;
+        dip.slot = 500_000_010;
+        dip.price_usd = 0.962;
+        dip.momentum_10s
+            .as_mut()
+            .unwrap()
+            .reference_observed_at_epoch = now - 5.0;
+        engine.update_live_tape(HashMap::from([("vb-mint".into(), dip)]));
+        assert!(engine
+            .sync_portfolio_on_tick(now + 5.0)
+            .closed_or_trimmed
+            .is_empty());
+
+        // 3. Closes 100% into strength at +5.9% rebound, booking net realized profit > +$11.
+        let mut rebound = quote;
+        rebound.updated_at_epoch = now + 30.0;
+        rebound.slot = 500_000_070;
+        rebound.price_usd = 1.062;
+        rebound
+            .momentum_10s
+            .as_mut()
+            .unwrap()
+            .reference_observed_at_epoch = now + 20.0;
+        engine.update_live_tape(HashMap::from([("vb-mint".into(), rebound)]));
+        assert_eq!(
+            engine.sync_portfolio_on_tick(now + 30.0).closed_or_trimmed,
+            ["vb-mint"]
+        );
+        let state = engine.state.read().unwrap();
+        assert!(state.hft_positions.is_empty());
+        assert!(state.balances.realized_pnl_usd > 11.0);
+        assert_eq!(
+            state.trade_log.last().unwrap().reason.as_deref(),
+            Some("V-bounce take-profit")
         );
         drop(state);
         let _ = std::fs::remove_dir_all(dir);

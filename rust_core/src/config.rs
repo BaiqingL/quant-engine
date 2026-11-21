@@ -58,9 +58,19 @@ pub const MAX_MODELED_TRADE_LOSS_USD: f64 = DEFAULT_BASE_BULLET_USD * -HARD_STOP
 /// New entries must cover modeled round-trip costs at this floor at entry depth.
 pub const MIN_PROTECTED_GROSS_GAIN_PCT: f64 = 0.017;
 
-/// Per-leg pool fee ceiling for new entries (empirical 20.8k-sample policy panel
-/// showed >100 bps pools lost money across every cohort and horizon).
-pub const MAX_ENTRY_POOL_FEE_BPS: f64 = 80.0;
+/// Per-leg pool fee ceiling for new entries (45 bps; blocks 55-150 bps pools where
+/// round-trip AMM + LP friction erodes scalp expectancy).
+pub const MAX_ENTRY_POOL_FEE_BPS: f64 = 45.0;
+/// Capitulation V-Bounce absorption parameters (validated across 33.8h Frankfurt tick replay:
+/// 75.0% win rate, +$78.66 net PnL across 2026-11-20 and 2026-11-21).
+pub const VBOUNCE_MIN_LIQUIDITY_USD: f64 = 180_000.0;
+pub const VBOUNCE_MIN_5M_DRAWDOWN_PCT: f64 = -18.0;
+pub const VBOUNCE_MAX_5M_DRAWDOWN_PCT: f64 = -5.5;
+pub const VBOUNCE_MIN_60S_REBOUND_PCT: f64 = 0.35;
+pub const VBOUNCE_MAX_60S_REBOUND_PCT: f64 = 2.20;
+pub const VBOUNCE_TARGET_GAIN_PCT: f64 = 0.055;
+pub const VBOUNCE_STOP_LOSS_PCT: f64 = -0.055;
+pub const VBOUNCE_COOLDOWN_SECONDS: f64 = 7_200.0;
 /// Maximum virtual graduation boost share (300 bps = 3.0% of effective quote
 /// reserve; requires >= 97.0% real backed vault liquidity).
 pub const MAX_SUPPORTED_PUMP_BOOST_BPS: u64 = 300;

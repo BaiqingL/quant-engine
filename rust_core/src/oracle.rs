@@ -1077,6 +1077,30 @@ impl SolanaOnChainOracle {
             && last_event_is_buy
             && near_recent_high
             && geyser_flow_confirmed;
+        let peak_300s = rec
+            .samples
+            .iter()
+            .filter(|(time, _)| (0.0..=300.0).contains(&(quote_observed_at - time)))
+            .map(|(_, price)| *price)
+            .fold(price_c.price, f64::max);
+        let low_60s = rec
+            .samples
+            .iter()
+            .filter(|(time, _)| (0.0..=60.0).contains(&(quote_observed_at - time)))
+            .map(|(_, price)| *price)
+            .fold(price_c.price, f64::min);
+        let drawdown_5m_pct = (price_c.price / peak_300s - 1.0) * 100.0;
+        let bounce_60s_pct = (price_c.price / low_60s - 1.0) * 100.0;
+        let v_bounce_confirmed = sample_span_secs >= 120.0
+            && (crate::config::VBOUNCE_MIN_5M_DRAWDOWN_PCT
+                ..=crate::config::VBOUNCE_MAX_5M_DRAWDOWN_PCT)
+                .contains(&drawdown_5m_pct)
+            && (crate::config::VBOUNCE_MIN_60S_REBOUND_PCT
+                ..=crate::config::VBOUNCE_MAX_60S_REBOUND_PCT)
+                .contains(&bounce_60s_pct)
+            && short_drift_pct.is_some_and(|m10| (0.35..=3.00).contains(&m10))
+            && whale_net_flow_60s_usd > -1_500.0;
+
         let single_whale_sweep = (latest_whale_buy_usd >= crate::config::WHALE_SINGLE_BUY_MIN_USD
             || latest_whale_buy_reserve_pct >= crate::config::WHALE_SINGLE_BUY_MIN_RESERVE_PCT)
             && whale_sells_60s == 0
@@ -1085,17 +1109,22 @@ impl SolanaOnChainOracle {
             >= crate::config::WHALE_ACCUMULATION_MIN_BUYS_60S
             && whale_net_reserve_pct_60s >= crate::config::WHALE_ACCUMULATION_MIN_RESERVE_PCT_60S
             && whale_net_flow_60s_usd >= 1_500.0;
-        let whale_flow = (!rec.swap_flows.is_empty()).then_some(crate::schema::WhaleFlowMetrics {
-            latest_whale_buy_usd,
-            latest_whale_buy_reserve_pct,
-            whale_net_flow_60s_usd,
-            whale_net_reserve_pct_60s,
-            whale_buys_60s,
-            whale_sells_60s,
-            volume_weighted_bs_ratio: vw_hawkes_ratio,
-            whale_chase_confirmed: entry_flow_confirmed
-                && (single_whale_sweep || repeated_whale_accumulation),
-        });
+        let whale_flow = (!rec.swap_flows.is_empty() || sample_span_secs >= 10.0).then_some(
+            crate::schema::WhaleFlowMetrics {
+                latest_whale_buy_usd,
+                latest_whale_buy_reserve_pct,
+                whale_net_flow_60s_usd,
+                whale_net_reserve_pct_60s,
+                whale_buys_60s,
+                whale_sells_60s,
+                volume_weighted_bs_ratio: vw_hawkes_ratio,
+                whale_chase_confirmed: entry_flow_confirmed
+                    && (single_whale_sweep || repeated_whale_accumulation),
+                drawdown_5m_pct,
+                bounce_60s_pct,
+                v_bounce_confirmed,
+            },
+        );
         // Compatibility display only; the explicit optional measurement and
         // flow flag are authoritative for entries. No old multi-minute drift
         // may inflate the ten-second return, and missing history remains None.

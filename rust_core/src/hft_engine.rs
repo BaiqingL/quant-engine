@@ -9,8 +9,9 @@ use crate::config::{
     MAX_10S_IMPULSE_PCT, MAX_CABAL_SLOTS_DELTA, MAX_ENTRY_POOL_FEE_BPS, MAX_HOLD_SECONDS,
     MAX_MODELED_TRADE_LOSS_USD, MAX_WHALE_CHASE_SLOTS_DELTA, MIN_10S_IMPULSE_PCT,
     MIN_1M_BUY_SELL_RATIO, MIN_POOL_LIQUIDITY_USD, MIN_PROTECTED_GROSS_GAIN_PCT,
-    RATCHET_LOCK_GAIN_PCT, RATCHET_TRIGGER_GAIN_PCT, RUNNER_TRAIL_PCT, WAVE_TP_GAIN_PCT,
-    WAVE_TP_SELL_FRACTION, WHALE_DISTRIBUTION_VETO_NET_USD_60S,
+    RATCHET_LOCK_GAIN_PCT, RATCHET_TRIGGER_GAIN_PCT, RUNNER_TRAIL_PCT, VBOUNCE_STOP_LOSS_PCT,
+    VBOUNCE_TARGET_GAIN_PCT, WAVE_TP_GAIN_PCT, WAVE_TP_SELL_FRACTION,
+    WHALE_DISTRIBUTION_VETO_NET_USD_60S,
 };
 use crate::config::{
     HFT_DRAIN_PENALTY_SLIPPAGE_BPS, HFT_RUNNER_EXIT_SLIPPAGE_BPS, HFT_STRESS_EXIT_SLIPPAGE_BPS,
@@ -299,6 +300,122 @@ pub fn plan_cost_aware_entry_with_budget(
         return Err(NonpositiveNetTarget);
     }
     Ok(plan)
+}
+
+/// Cost-aware planner for Capitulation V-Bounce Absorption (`SOLANA_VBOUNCE_ABSORPTION`),
+/// using symmetric +5.5% full-close target and -5.5% stop without clamping to -3.8%.
+pub fn plan_v_bounce_entry(
+    spot_px_usd: f64,
+    pool_liquidity_usd: f64,
+    trade_fee_bps: f64,
+    sol_perp_3s_impulse_pct: f64,
+    proposed_notional_usd: f64,
+    max_loss_usd: f64,
+) -> Result<(CostAwareEntryPlan, f64), EntryPlanRejection> {
+    use EntryPlanRejection::*;
+    if [
+        spot_px_usd,
+        pool_liquidity_usd,
+        trade_fee_bps,
+        sol_perp_3s_impulse_pct,
+        proposed_notional_usd,
+        max_loss_usd,
+    ]
+    .iter()
+    .any(|v| !v.is_finite())
+        || spot_px_usd <= 0.0
+        || pool_liquidity_usd <= 0.0
+        || max_loss_usd <= 0.0
+        || !(0.0..10_000.0).contains(&trade_fee_bps)
+        || proposed_notional_usd < 25.0
+        || proposed_notional_usd * 100.0 > (1_u64 << 53) as f64 - 1.0
+    {
+        return Err(InvalidEntryInputs);
+    }
+    let eval_at = |notional_usd: f64| -> Option<(CostAwareEntryPlan, f64)> {
+        let entry_fee_usd = round2(
+            notional_usd * trade_fee_bps / 10_000.0
+                + JITO_FRANKFURT_TIP_USD
+                + SOLANA_BASE_AND_CU_FEE_USD,
+        );
+        let eff_entry = spot_px_usd
+            * (1.0
+                + cpmm_average_buy_price_premium(notional_usd, pool_liquidity_usd)
+                + HFT_COPY_WAVE_SLIPPAGE_BPS / 10_000.0);
+        let eff_stop = eff_entry * (1.0 + VBOUNCE_STOP_LOSS_PCT);
+        let target_px = eff_entry * (1.0 + VBOUNCE_TARGET_GAIN_PCT);
+        let (_, sl_exit_pnl) = estimate_net_liquidation_value_usd_with_fee_and_slippage(
+            notional_usd,
+            eff_entry,
+            eff_stop,
+            pool_liquidity_usd,
+            trade_fee_bps,
+            stress_exit_slippage_bps(sol_perp_3s_impulse_pct, false),
+        );
+        let (_, tp_exit_pnl) = estimate_net_liquidation_value_usd_with_fee_and_slippage(
+            notional_usd,
+            eff_entry,
+            target_px,
+            pool_liquidity_usd,
+            trade_fee_bps,
+            HFT_COPY_WAVE_SLIPPAGE_BPS,
+        );
+        let (_, floor_exit_pnl) = estimate_net_liquidation_value_usd_with_fee_and_slippage(
+            notional_usd,
+            eff_entry,
+            eff_entry * (1.0 + MIN_PROTECTED_GROSS_GAIN_PCT),
+            pool_liquidity_usd,
+            trade_fee_bps,
+            HFT_RUNNER_EXIT_SLIPPAGE_BPS,
+        );
+        let plan = CostAwareEntryPlan {
+            notional_usd,
+            entry_fee_usd,
+            effective_entry_px_usd: eff_entry,
+            effective_stop_px_usd: eff_stop,
+            modeled_stop_loss_usd: (-round2(sl_exit_pnl - entry_fee_usd)).max(0.0),
+            modeled_profit_floor_pnl_usd: round2(floor_exit_pnl - entry_fee_usd),
+            modeled_target_pnl_usd: round2(tp_exit_pnl - entry_fee_usd),
+        };
+        [
+            plan.entry_fee_usd,
+            plan.effective_entry_px_usd,
+            plan.effective_stop_px_usd,
+            plan.modeled_stop_loss_usd,
+            plan.modeled_profit_floor_pnl_usd,
+            plan.modeled_target_pnl_usd,
+            target_px,
+        ]
+        .iter()
+        .all(|x| x.is_finite())
+        .then_some((plan, target_px))
+    };
+
+    let max_cents = (proposed_notional_usd * 100.0).floor() as u64;
+    let min_cents = 2_500;
+    let loss_budget = round2(max_loss_usd);
+    let (min_plan, _) = eval_at(min_cents as f64 / 100.0).ok_or(InvalidEntryInputs)?;
+    if min_plan.modeled_stop_loss_usd > loss_budget {
+        return Err(RiskBudgetBelowMinimum);
+    }
+    let (mut low, mut high) = (min_cents, max_cents);
+    while low < high {
+        let mid = low + (high - low).div_ceil(2);
+        let (p, _) = eval_at(mid as f64 / 100.0).ok_or(InvalidEntryInputs)?;
+        if p.modeled_stop_loss_usd <= loss_budget {
+            low = mid;
+        } else {
+            high = mid - 1;
+        }
+    }
+    let (plan, target_px) = eval_at(low as f64 / 100.0).ok_or(InvalidEntryInputs)?;
+    if plan.modeled_stop_loss_usd > loss_budget {
+        return Err(RiskBudgetBelowMinimum);
+    }
+    if plan.modeled_target_pnl_usd <= 0.0 {
+        return Err(NonpositiveNetTarget);
+    }
+    Ok((plan, target_px))
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -804,6 +921,135 @@ pub(crate) fn evaluate_hft_scalp_tick_with_whale_and_risk_exit(
             }
             4 => "Hard stop-loss",
             _ => "",
+        },
+    }
+}
+
+/// Exit evaluator for Capitulation V-Bounce Absorption (`SOLANA_VBOUNCE_ABSORPTION`):
+/// sells 100% into strength at `+5.5%` target without premature ratchet give-backs,
+/// and enforces `-5.5%` stop-loss, `$65k` liquidity floor, security, and SOL crash vetoes.
+pub(crate) fn evaluate_v_bounce_scalp_tick(
+    input: HftExitInput,
+    security_failed: bool,
+    cross_chain_exit_pending: bool,
+) -> HftTickExit {
+    let HftExitInput {
+        entry_px,
+        target_tp_px,
+        cur_px,
+        peak_px,
+        cur_sl_px,
+        remaining_cost_usd,
+        pool_liquidity_usd,
+        trade_fee_bps,
+        hold_seconds,
+        max_hold_seconds,
+        sol_perp_3s_impulse_pct,
+        sol_perp_l2_obi,
+        ..
+    } = input;
+    if [
+        entry_px,
+        target_tp_px,
+        cur_px,
+        peak_px,
+        cur_sl_px,
+        remaining_cost_usd,
+        pool_liquidity_usd,
+        trade_fee_bps,
+        hold_seconds,
+        max_hold_seconds,
+        sol_perp_3s_impulse_pct,
+        sol_perp_l2_obi,
+    ]
+    .iter()
+    .any(|v| !v.is_finite())
+        || [
+            entry_px,
+            cur_px,
+            peak_px,
+            remaining_cost_usd,
+            pool_liquidity_usd,
+            max_hold_seconds,
+        ]
+        .iter()
+        .any(|v| *v <= 0.0)
+        || hold_seconds < 0.0
+        || !(0.0..10_000.0).contains(&trade_fee_bps)
+        || target_tp_px < 0.0
+        || cur_sl_px < 0.0
+        || sol_perp_l2_obi.abs() > 1.0
+    {
+        return HftTickExit {
+            action_code: -9,
+            ..Default::default()
+        };
+    }
+
+    let eff_sl = if cur_sl_px > 0.0 {
+        cur_sl_px
+    } else {
+        entry_px * (1.0 + VBOUNCE_STOP_LOSS_PCT)
+    };
+    let eff_tp = if target_tp_px > entry_px {
+        target_tp_px
+    } else {
+        entry_px * (1.0 + VBOUNCE_TARGET_GAIN_PCT)
+    };
+    let gain = (cur_px - entry_px) / entry_px;
+
+    let action_code = if security_failed {
+        4
+    } else if cross_chain_exit_pending
+        || (sol_perp_3s_impulse_pct <= -0.80 && sol_perp_l2_obi <= -0.55)
+    {
+        3
+    } else if cur_px >= eff_tp && pool_liquidity_usd >= 65_000.0 {
+        1
+    } else if pool_liquidity_usd < 65_000.0 || cur_px <= eff_sl || gain <= VBOUNCE_STOP_LOSS_PCT {
+        4
+    } else {
+        0
+    };
+
+    if action_code == 0 {
+        return HftTickExit {
+            action_code: 0,
+            new_stop_loss_px: eff_sl,
+            ..Default::default()
+        };
+    }
+
+    let exit_slippage_bps = if action_code == 1 {
+        HFT_COPY_WAVE_SLIPPAGE_BPS
+    } else {
+        stress_exit_slippage_bps(
+            sol_perp_3s_impulse_pct,
+            security_failed || pool_liquidity_usd < 65_000.0,
+        )
+    };
+    let (_, net_rpnl, fee_usd) = modeled_liquidation(
+        remaining_cost_usd,
+        entry_px,
+        cur_px,
+        pool_liquidity_usd,
+        trade_fee_bps,
+        exit_slippage_bps,
+    );
+
+    HftTickExit {
+        action_code,
+        fraction_to_sell: 1.0,
+        cost_sold_usd: remaining_cost_usd,
+        new_stop_loss_px: eff_sl,
+        net_realized_pnl_usd: net_rpnl,
+        fee_and_jito_usd: fee_usd,
+        reason: match action_code {
+            1 => "V-bounce take-profit",
+            3 => "Cross-chain SOL crash",
+            4 if security_failed => "Security verification failed",
+            4 if pool_liquidity_usd < 65_000.0 => "Pool liquidity below exit threshold",
+            _ => "Hard stop-loss",
         },
     }
 }
@@ -1701,6 +1947,7 @@ mod tests {
             whale_sells_60s: 0,
             volume_weighted_bs_ratio: 3.4,
             whale_chase_confirmed: true,
+            ..Default::default()
         };
         let chase = evaluate_hft_whale_aware_entry(base_input, Some(whale_buy), 30.0);
         assert_eq!(chase.action_code, 1);

@@ -398,6 +398,9 @@ pub struct WhaleFlowMetrics {
     pub whale_sells_60s: u32,
     pub volume_weighted_bs_ratio: f64,
     pub whale_chase_confirmed: bool,
+    pub drawdown_5m_pct: f64,
+    pub bounce_60s_pct: f64,
+    pub v_bounce_confirmed: bool,
 }
 
 /// Inputs actually used to book a paper fill. Optional on historical events.
