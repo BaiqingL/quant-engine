@@ -274,6 +274,7 @@ pub struct MultiChainPushStreamer {
     pending_accounts: Mutex<HashMap<u64, String>>,
     account_subscriptions: Mutex<HashMap<u64, String>>,
     geyser_hot_pools: Mutex<HashMap<String, (String, u32)>>,
+    geyser_ineligible_pools: Mutex<crate::oracle::BoundedFifoCache<String, Instant>>,
     last_open_refresh: Mutex<Option<Instant>>,
     pub stop_flag: Arc<AtomicBool>,
 }
@@ -347,6 +348,7 @@ impl MultiChainPushStreamer {
             pending_accounts: Mutex::new(HashMap::new()),
             account_subscriptions: Mutex::new(HashMap::new()),
             geyser_hot_pools: Mutex::new(HashMap::new()),
+            geyser_ineligible_pools: Mutex::new(crate::oracle::BoundedFifoCache::new(2048)),
             last_open_refresh: Mutex::new(None),
             stop_flag: Arc::new(AtomicBool::new(false)),
         }
@@ -786,7 +788,25 @@ impl MultiChainPushStreamer {
         let mut items: Vec<DiscoveredTokenCandidate> = if open_only {
             Vec::new()
         } else {
-            all_cands.iter().take(64).cloned().collect()
+            let ineligible_tokens: std::collections::HashSet<String> = self
+                .engine
+                .live_tape
+                .read()
+                .map(|tape| {
+                    tape.values()
+                        .filter(|obs| {
+                            !obs.execution_liquidity_supported
+                                || obs
+                                    .trade_fee_bps
+                                    .is_some_and(|f| f > crate::config::MAX_ENTRY_POOL_FEE_BPS)
+                        })
+                        .map(|obs| obs.token_address.clone())
+                        .collect()
+                })
+                .unwrap_or_default();
+            let mut prioritized = all_cands.clone();
+            prioritized.sort_by_key(|c| u8::from(ineligible_tokens.contains(&c.token_address)));
+            prioritized.into_iter().take(64).collect()
         };
         if let Ok(st) = self.engine.state.read() {
             for pos in st.hft_positions.values() {
@@ -930,9 +950,10 @@ impl MultiChainPushStreamer {
                     .collect()
             })
             .unwrap_or_default();
+        let mut geyser_list: Vec<(String, String, u32)> = Vec::new();
         if let Ok(mut hot) = self.geyser_hot_pools.lock() {
             hot.retain(|_, (tok, _)| !shallow_tokens.contains(tok));
-            let mut geyser_list: Vec<(String, String, u32)> = hot
+            geyser_list = hot
                 .iter()
                 .filter(|(_, (_, hits))| *hits >= 2)
                 .map(|(pool, (tok, hits))| (pool.clone(), tok.clone(), *hits))
@@ -941,29 +962,76 @@ impl MultiChainPushStreamer {
                 *hits = (*hits * 3) / 4;
                 *hits >= 1
             });
-            geyser_list.sort_by_key(|a| std::cmp::Reverse(a.2));
-            for (pool_addr, tok_addr, _) in geyser_list.into_iter().take(16) {
-                if !pools.iter().any(|p| p.token_address == tok_addr) {
-                    let short_sym: String = tok_addr.chars().take(6).collect();
-                    pools.push(DiscoveredTokenCandidate {
-                        discovery_source:
-                            crate::engine::DiscoverySource::YellowstoneAccountActivity,
-                        chain: "solana".to_string(),
-                        pool_address: pool_addr,
-                        token_address: tok_addr,
-                        symbol: short_sym,
-                        // Account writes identify an observation candidate. They
-                        // do not measure USD depth, five-minute buys/sells or an
-                        // hourly trend. Unknown values stay nonqualifying until
-                        // real indexed data arrives; the oracle supplies marks.
-                        price_usd: 0.0,
-                        liquidity_usd: 0.0,
-                        price_change_5m_pct: 0.0,
-                        price_change_1h_pct: 0.0,
-                        buys_5m: 0,
-                        sells_5m: 0,
-                    });
+        }
+        geyser_list.sort_by_key(|a| std::cmp::Reverse(a.2));
+
+        // Batch-enrich active Geyser pool addresses via DexScreener (outside the hot lock!)
+        // so full-chain PumpSwap & Raydium pools qualify with verified indexed market data.
+        if self.discovery.base_url == crate::discovery::GECKOTERMINAL_BASE {
+            let now = Instant::now();
+            let to_enrich: Vec<String> =
+                if let Ok(ineligible) = self.geyser_ineligible_pools.lock() {
+                    geyser_list
+                        .iter()
+                        .filter(|(pool_addr, tok_addr, _)| {
+                            !pools.iter().any(|p| {
+                                p.pool_address == *pool_addr || p.token_address == *tok_addr
+                            }) && ineligible.get(pool_addr).is_none_or(|checked_at| {
+                                now.duration_since(*checked_at) >= Duration::from_secs(600)
+                            })
+                        })
+                        .take(60)
+                        .map(|(pool_addr, _, _)| pool_addr.clone())
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+            if !to_enrich.is_empty() {
+                let enriched = self.discovery.enrich_solana_pool_addresses(&to_enrich);
+                let qualified_pools: std::collections::HashSet<String> =
+                    enriched.iter().map(|c| c.pool_address.clone()).collect();
+                if let Ok(mut ineligible) = self.geyser_ineligible_pools.lock() {
+                    for queried in &to_enrich {
+                        if !qualified_pools.contains(queried) {
+                            ineligible.insert(queried.clone(), now);
+                        }
+                    }
                 }
+                for cand in enriched {
+                    if let Some(existing) = pools
+                        .iter_mut()
+                        .find(|p| p.token_address == cand.token_address)
+                    {
+                        if cand.liquidity_usd > existing.liquidity_usd {
+                            *existing = cand;
+                        }
+                    } else {
+                        pools.push(cand);
+                    }
+                }
+            }
+        }
+
+        for (pool_addr, tok_addr, _) in geyser_list.into_iter().take(8) {
+            if !pools.iter().any(|p| p.token_address == tok_addr) {
+                let short_sym: String = tok_addr.chars().take(6).collect();
+                pools.push(DiscoveredTokenCandidate {
+                    discovery_source: crate::engine::DiscoverySource::YellowstoneAccountActivity,
+                    chain: "solana".to_string(),
+                    pool_address: pool_addr,
+                    token_address: tok_addr,
+                    symbol: short_sym,
+                    // Account writes identify an observation candidate. They
+                    // do not measure USD depth, five-minute buys/sells or an
+                    // hourly trend. Unknown values stay nonqualifying until
+                    // real indexed data arrives; the oracle supplies marks.
+                    price_usd: 0.0,
+                    liquidity_usd: 0.0,
+                    price_change_5m_pct: 0.0,
+                    price_change_1h_pct: 0.0,
+                    buys_5m: 0,
+                    sells_5m: 0,
+                });
             }
         }
     }
@@ -973,6 +1041,24 @@ impl MultiChainPushStreamer {
         let dex_markets = self.discovery.discover_dex_tokens_and_wallets();
         let mut pools = dex_markets.solana_breakout_tokens;
         self.merge_geyser_candidates(&mut pools);
+
+        let ineligible_tokens: std::collections::HashSet<String> = self
+            .engine
+            .live_tape
+            .read()
+            .map(|tape| {
+                tape.values()
+                    .filter(|obs| {
+                        !obs.execution_liquidity_supported
+                            || obs
+                                .trade_fee_bps
+                                .is_some_and(|f| f > crate::config::MAX_ENTRY_POOL_FEE_BPS)
+                    })
+                    .map(|obs| obs.token_address.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        pools.sort_by_key(|c| u8::from(ineligible_tokens.contains(&c.token_address)));
 
         let open_pools: HashMap<String, String> = self
             .engine

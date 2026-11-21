@@ -91,14 +91,29 @@ fn main() {
                     let cands = engine_hb.candidates.read().unwrap();
                     let tape = engine_hb.live_tape.read().unwrap();
                     let mut best_str = "none".to_string();
-                    let mut best_impulse = f64::NEG_INFINITY;
+                    let mut best_key = (0u8, 0u8, f64::NEG_INFINITY);
                     for c in cands.iter() {
                         if let Some(obs) = tape.get(&c.token_address) {
                             let Some(momentum) = obs.observed_momentum_10s() else {
                                 continue;
                             };
-                            if obs.liquidity_usd >= 120_000.0 && momentum.return_pct > best_impulse {
-                                best_impulse = momentum.return_pct;
+                            if obs.liquidity_usd < 120_000.0 {
+                                continue;
+                            }
+                            let fee_ok = obs.execution_liquidity_supported
+                                && obs.trade_fee_bps.is_some_and(|f| {
+                                    f <= web3_quant_core::config::MAX_ENTRY_POOL_FEE_BPS
+                                });
+                            let vbounce_near = fee_ok
+                                && obs.liquidity_usd
+                                    >= web3_quant_core::config::VBOUNCE_MIN_LIQUIDITY_USD
+                                && obs
+                                    .whale_flow
+                                    .is_some_and(|wf| wf.drawdown_5m_pct <= -4.0);
+                            let cand_key =
+                                (u8::from(fee_ok), u8::from(vbounce_near), momentum.return_pct);
+                            if cand_key > best_key {
+                                best_key = cand_key;
                                 let whale_tag = obs
                                     .whale_flow
                                     .map(|wf| {

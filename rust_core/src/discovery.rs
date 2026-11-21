@@ -18,12 +18,16 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::io::Read;
-use std::sync::RwLock;
-use std::time::Duration;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, RwLock};
+use std::time::{Duration, Instant};
 
-const GECKOTERMINAL_BASE: &str = "https://api.geckoterminal.com/api/v2";
+pub const GECKOTERMINAL_BASE: &str = "https://api.geckoterminal.com/api/v2";
 const RAYDIUM_POOL_LIST: &str = "https://api-v3.raydium.io/pools/info/list";
+const USDT_MINT: &str = "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB";
 const MAX_RAYDIUM_ENRICHMENT_POOLS: usize = 30;
+const MAX_PRODUCTION_RAYDIUM_ENRICHMENT_POOLS: usize = 60;
+const GECKO_PAGE_CACHE_TTL: Duration = Duration::from_secs(240);
 const MAX_DISCOVERY_PAGE_BYTES: u64 = 2 * 1024 * 1024;
 const RUGCHECK_SUMMARY_URL_TEMPLATE: &str =
     "https://api.rugcheck.xyz/v1/tokens/{mint}/report/summary";
@@ -99,6 +103,8 @@ pub struct AutoDiscoveryEngine {
     pub config: AppConfig,
     pub agent: ureq::Agent,
     pub base_url: String,
+    gecko_page_cache: Mutex<HashMap<String, (Instant, Vec<Value>)>>,
+    gecko_cursor: AtomicUsize,
 }
 
 #[derive(Clone, Debug)]
@@ -119,6 +125,8 @@ impl AutoDiscoveryEngine {
             config: config.unwrap_or_default(),
             agent,
             base_url: GECKOTERMINAL_BASE.to_string(),
+            gecko_page_cache: Mutex::new(HashMap::new()),
+            gecko_cursor: AtomicUsize::new(0),
         }
     }
 
@@ -210,9 +218,16 @@ impl AutoDiscoveryEngine {
         (32..=44).contains(&value.len()) && value.bytes().all(|byte| BASE58.contains(&byte))
     }
 
-    /// Seed only the modeled CPMM program and an independently supported quote
-    /// currency. Standard pools also include legacy AMMs, which remain excluded.
+    #[cfg(test)]
     fn raydium_pool_identities(&self, pages: &[Vec<Value>]) -> Vec<RaydiumPoolIdentity> {
+        self.raydium_pool_identities_bounded(pages, MAX_RAYDIUM_ENRICHMENT_POOLS)
+    }
+
+    fn raydium_pool_identities_bounded(
+        &self,
+        pages: &[Vec<Value>],
+        limit: usize,
+    ) -> Vec<RaydiumPoolIdentity> {
         let mut by_pool: HashMap<String, RaydiumPoolIdentity> = HashMap::new();
         let mut conflicting = std::collections::HashSet::new();
         for row in pages.iter().flatten() {
@@ -241,6 +256,9 @@ impl AutoDiscoveryEngine {
                 (false, true) => (a, b),
                 _ => continue,
             };
+            if token == USDT_MINT {
+                continue;
+            }
             let liquidity_usd = parse_f64(row.get("tvl"));
             let volume_24h_usd = parse_f64(row.pointer("/day/volume"));
             if !liquidity_usd.is_finite()
@@ -275,7 +293,7 @@ impl AutoDiscoveryEngine {
                 .then_with(|| b.liquidity_usd.total_cmp(&a.liquidity_usd))
                 .then_with(|| a.pool_address.cmp(&b.pool_address))
         });
-        identities.truncate(MAX_RAYDIUM_ENRICHMENT_POOLS);
+        identities.truncate(limit);
         identities
     }
 
@@ -345,6 +363,9 @@ impl AutoDiscoveryEngine {
                 let Some(token_address) = rel.strip_prefix("solana_") else {
                     continue;
                 };
+                if matches!(token_address, WSOL_MINT | USDC_MINT | USDT_MINT) {
+                    continue;
+                }
                 let address = attr
                     .get("address")
                     .and_then(Value::as_str)
@@ -429,11 +450,32 @@ impl AutoDiscoveryEngine {
         {
             return None;
         }
+        if pair
+            .get("labels")
+            .and_then(Value::as_array)
+            .is_some_and(|labels| {
+                labels
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .any(|label| matches!(label, "CLMM" | "DLMM"))
+            })
+        {
+            return None;
+        }
+        let token_address = pair.pointer("/baseToken/address")?.as_str()?.to_string();
+        if matches!(token_address.as_str(), WSOL_MINT | USDC_MINT | USDT_MINT) {
+            return None;
+        }
+        if let Some(quote_addr) = pair.pointer("/quoteToken/address").and_then(Value::as_str) {
+            if quote_addr != WSOL_MINT && quote_addr != USDC_MINT {
+                return None;
+            }
+        }
         Some(DiscoveredTokenCandidate {
             discovery_source: crate::engine::DiscoverySource::DexScreener,
             chain: "solana".to_string(),
             pool_address: pair.get("pairAddress")?.as_str()?.trim().to_string(),
-            token_address: pair.pointer("/baseToken/address")?.as_str()?.to_string(),
+            token_address,
             symbol: pair
                 .pointer("/baseToken/symbol")
                 .and_then(Value::as_str)
@@ -454,14 +496,121 @@ impl AutoDiscoveryEngine {
         })
     }
 
-    pub fn discover_dex_tokens_and_wallets(&self) -> DexMarketsDiscovery {
-        let urls = self.build_discovery_urls();
+    /// Batch-enriches up to 60 Geyser-observed Solana pool addresses via DexScreener
+    /// (`30` addresses per `/latest/dex/pairs/solana/...` request), returning verified
+    /// WSOL/USDC PumpSwap & Raydium candidates within `$min_liq..=$2.5M`.
+    pub fn enrich_solana_pool_addresses(
+        &self,
+        pool_addresses: &[String],
+    ) -> Vec<DiscoveredTokenCandidate> {
+        if self.base_url != GECKOTERMINAL_BASE || pool_addresses.is_empty() {
+            return Vec::new();
+        }
+        let mut unique = Vec::with_capacity(60);
+        for addr in pool_addresses {
+            let trimmed = addr.trim();
+            if Self::valid_pool_address(trimmed)
+                && !unique.iter().any(|existing| existing == trimmed)
+            {
+                unique.push(trimmed.to_owned());
+                if unique.len() >= 60 {
+                    break;
+                }
+            }
+        }
+        if unique.is_empty() {
+            return Vec::new();
+        }
+        let urls: Vec<String> = unique
+            .chunks(MAX_RAYDIUM_ENRICHMENT_POOLS)
+            .map(|chunk| {
+                format!(
+                    "https://api.dexscreener.com/latest/dex/pairs/solana/{}",
+                    chunk.join(",")
+                )
+            })
+            .collect();
         let mut pages = vec![Vec::new(); urls.len()];
+        std::thread::scope(|s| {
+            let handles: Vec<_> = urls
+                .iter()
+                .map(|url| s.spawn(move || self.fetch_page(url)))
+                .collect();
+            for (dst, handle) in pages.iter_mut().zip(handles) {
+                if let Ok(page) = handle.join() {
+                    *dst = page;
+                }
+            }
+        });
+        self.parse_pool_pages(&pages)
+    }
 
-        // Poll discovery sources concurrently in bounded batches of at most four workers.
-        for chunk_start in (0..urls.len()).step_by(4) {
-            let end = (chunk_start + 4).min(urls.len());
-            let slice_urls = &urls[chunk_start..end];
+    pub fn discover_dex_tokens_and_wallets(&self) -> DexMarketsDiscovery {
+        if self.base_url != GECKOTERMINAL_BASE {
+            let urls = self.build_discovery_urls();
+            let mut pages = vec![Vec::new(); urls.len()];
+            for chunk_start in (0..urls.len()).step_by(4) {
+                let end = (chunk_start + 4).min(urls.len());
+                let slice_urls = &urls[chunk_start..end];
+                let slice_pages = &mut pages[chunk_start..end];
+                std::thread::scope(|s| {
+                    let mut handles = Vec::with_capacity(slice_urls.len());
+                    for url in slice_urls {
+                        handles.push(s.spawn(move || self.fetch_page(url)));
+                    }
+                    for (dst, h) in slice_pages.iter_mut().zip(handles) {
+                        if let Ok(page) = h.join() {
+                            *dst = page;
+                        }
+                    }
+                });
+            }
+            return DexMarketsDiscovery {
+                solana_breakout_tokens: self.parse_pool_pages(&pages),
+            };
+        }
+
+        // Production mode: rotate 1 GeckoTerminal trending URL per 15s cycle (4 req/min,
+        // avoiding HTTP 429 burst blocks) while serving warm cached GT pages up to 240s,
+        // alongside broadened DexScreener search queries and Raydium Standard pages 1-3.
+        let gecko_urls = self.build_solana_pool_urls();
+        let scheduled_gecko_url = if gecko_urls.is_empty() {
+            None
+        } else {
+            let idx = self.gecko_cursor.fetch_add(1, Ordering::Relaxed) % gecko_urls.len();
+            Some(gecko_urls[idx].clone())
+        };
+
+        let mut fetch_urls = Vec::with_capacity(12);
+        for query in [
+            "pumpswap",
+            "raydium",
+            "So11111111111111111111111111111111111111112",
+            "pump",
+            "bonk",
+            "ai",
+            "meme",
+        ] {
+            fetch_urls.push(format!(
+                "https://api.dexscreener.com/latest/dex/search?q={query}"
+            ));
+        }
+        if let Some(ref gt_url) = scheduled_gecko_url {
+            fetch_urls.push(gt_url.clone());
+        }
+        fetch_urls.push(format!(
+            "{RAYDIUM_POOL_LIST}?poolType=standard&poolSortField=liquidity&sortType=desc&pageSize=100&page=1"
+        ));
+        for page in [1, 2, 3] {
+            fetch_urls.push(format!(
+                "{RAYDIUM_POOL_LIST}?poolType=standard&poolSortField=volume24h&sortType=desc&pageSize=100&page={page}"
+            ));
+        }
+
+        let mut pages = vec![Vec::new(); fetch_urls.len()];
+        for chunk_start in (0..fetch_urls.len()).step_by(4) {
+            let end = (chunk_start + 4).min(fetch_urls.len());
+            let slice_urls = &fetch_urls[chunk_start..end];
             let slice_pages = &mut pages[chunk_start..end];
             std::thread::scope(|s| {
                 let mut handles = Vec::with_capacity(slice_urls.len());
@@ -476,14 +625,48 @@ impl AutoDiscoveryEngine {
             });
         }
 
-        let identities = self.raydium_pool_identities(&pages);
-        if let Some(url) = self.raydium_enrichment_url(&identities) {
-            // The official list has 24h statistics, not the m5/h1 inputs used
-            // here. Obtain those from the existing pair provider and require
-            // exact pool/mint orientation. Missing windows retain the existing
-            // parser's conservative zero; never manufacture positive momentum.
-            let pairs = self.fetch_page(&url);
-            pages.push(Self::verified_raydium_pairs(&identities, pairs));
+        if let Some(ref gt_url) = scheduled_gecko_url {
+            let gt_idx = fetch_urls.iter().position(|u| u == gt_url);
+            if let Ok(mut cache) = self.gecko_page_cache.lock() {
+                let now = Instant::now();
+                cache.retain(|_, (ts, _)| now.duration_since(*ts) <= GECKO_PAGE_CACHE_TTL);
+                if let Some(idx) = gt_idx {
+                    if !pages[idx].is_empty() {
+                        cache.insert(gt_url.clone(), (now, pages[idx].clone()));
+                    }
+                }
+                for (cached_url, (_, cached_rows)) in cache.iter() {
+                    if Some(cached_url) != scheduled_gecko_url.as_ref() {
+                        pages.push(cached_rows.clone());
+                    }
+                }
+            }
+        }
+
+        let identities =
+            self.raydium_pool_identities_bounded(&pages, MAX_PRODUCTION_RAYDIUM_ENRICHMENT_POOLS);
+        if !identities.is_empty() {
+            let chunks: Vec<&[RaydiumPoolIdentity]> =
+                identities.chunks(MAX_RAYDIUM_ENRICHMENT_POOLS).collect();
+            let urls: Vec<String> = chunks
+                .iter()
+                .filter_map(|chunk| self.raydium_enrichment_url(chunk))
+                .collect();
+            let mut enriched_pages = vec![Vec::new(); urls.len()];
+            std::thread::scope(|s| {
+                let handles: Vec<_> = urls
+                    .iter()
+                    .map(|url| s.spawn(move || self.fetch_page(url)))
+                    .collect();
+                for (dst, handle) in enriched_pages.iter_mut().zip(handles) {
+                    if let Ok(pairs) = handle.join() {
+                        *dst = pairs;
+                    }
+                }
+            });
+            for (chunk, pairs) in chunks.into_iter().zip(enriched_pages) {
+                pages.push(Self::verified_raydium_pairs(chunk, pairs));
+            }
         }
 
         DexMarketsDiscovery {
@@ -2393,5 +2576,49 @@ mod tests {
         assert!(!unlocked.is_safe);
         assert!(!unlocked.is_transient_failure());
         assert_eq!(unlocked.verdict, "UNLOCKED_LP (0.0%)");
+    }
+
+    #[test]
+    fn dexscreener_pair_filters_clmm_non_sol_usdc_quotes_and_stable_mints() {
+        let engine = AutoDiscoveryEngine::new(None);
+        let valid_wsol = json!({
+            "chainId": "solana", "dexId": "pumpswap", "pairAddress": "pool-wsol",
+            "baseToken": {"address": "MintAlpha1111111111111111111111111111111111", "symbol": "ALPHA"},
+            "quoteToken": {"address": WSOL_MINT, "symbol": "SOL"},
+            "priceUsd": "0.10", "liquidity": {"usd": 240_000.0},
+            "priceChange": {"m5": 1.2, "h1": 4.5},
+            "txns": {"m5": {"buys": 18, "sells": 9}}
+        });
+        let mut non_sol_quote = valid_wsol.clone();
+        non_sol_quote["pairAddress"] = json!("pool-pump-quote");
+        non_sol_quote["liquidity"]["usd"] = json!(320_000.0);
+        non_sol_quote["quoteToken"]["address"] =
+            json!("pumpCmXqMfrsAkQ5r49WcJnRayYRqmXz6ae8H7H9Dfn");
+
+        let mut clmm_pool = valid_wsol.clone();
+        clmm_pool["dexId"] = json!("raydium");
+        clmm_pool["pairAddress"] = json!("pool-clmm");
+        clmm_pool["labels"] = json!(["CLMM"]);
+        clmm_pool["liquidity"]["usd"] = json!(500_000.0);
+
+        let mut usdt_base = valid_wsol.clone();
+        usdt_base["pairAddress"] = json!("pool-usdt");
+        usdt_base["baseToken"]["address"] = json!(USDT_MINT);
+
+        let parsed =
+            engine.parse_pool_pages(&[vec![valid_wsol, non_sol_quote, clmm_pool, usdt_base]]);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].pool_address, "pool-wsol");
+
+        let rows: Vec<_> = (10..80)
+            .map(|i| {
+                let mut row = raydium_metadata_fixture(i, 100);
+                row["day"]["volume"] = json!(i as f64);
+                row
+            })
+            .collect();
+        let bounded60 = engine
+            .raydium_pool_identities_bounded(&[rows], MAX_PRODUCTION_RAYDIUM_ENRICHMENT_POOLS);
+        assert_eq!(bounded60.len(), 60);
     }
 }
