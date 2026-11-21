@@ -14,7 +14,7 @@ import json
 from pathlib import Path
 import uuid
 
-from research.hyperliquid_carry import band, capture, ledger as accounting, source
+from research.hyperliquid_carry import band, capture, implementation, ledger as accounting, source
 from research.hyperliquid_carry.instruments import instrument
 from research.kraken_paper.lifecycle import system_clock
 from research.kraken_perpetual_paper.carry import Book
@@ -60,8 +60,11 @@ def decode_funding(record):
 class Study:
     """Replay a policy-bound immutable event chain while holding its writer lock."""
 
-    def __init__(self, directory, policy, policy_pin):
+    def __init__(self, directory, policy, policy_pin, implementation_amendment=None):
         self.directory, self.policy, self.policy_pin = directory, policy, policy_pin
+        self.implementation_amendment = implementation_amendment
+        self.implementation = (implementation.validate(implementation_amendment, policy_pin, active=True)
+                               if implementation_amendment is not None else None)
         self.instrument = instrument(policy.get("market", "BTC"))
         self.models = {}
         for name in policy["scenarios"]:
@@ -81,6 +84,8 @@ class Study:
         self.mark_observations = []
         self.events = []
         self.close_amendment = None
+        provenance = []
+        last_event_wall_ns = 0
         for path in sorted((directory / "events").glob("*.json")):
             event = json.loads(path.read_text())
             expected = f"{len(self.events):08d}.json"
@@ -91,11 +96,39 @@ class Study:
                 raise ValueError("event_chain_mismatch")
             if previous:
                 source.read_pin(previous)
-            self.apply(event)
+            wall_ns = source.integer(event["created"]["wall_ns"], "event_wall_ns")
+            if wall_ns < last_event_wall_ns:
+                raise ValueError("event_clock_regressed")
+            last_event_wall_ns = wall_ns
+            provenance.append((wall_ns, event.get("implementation_amendment")))
+            self.apply(event, replaying=True)
             self.events.append(source.pin(path))
+        last_report_wall_ns = 0
+        for path in sorted((directory / "reports").glob("*.json")):
+            report = json.loads(path.read_text())
+            if "created_wall_ns" not in report and "implementation_amendment" not in report:
+                continue
+            wall_ns = source.integer(report["created_wall_ns"], "report_wall_ns")
+            if wall_ns < last_report_wall_ns:
+                raise ValueError("report_clock_regressed")
+            last_report_wall_ns = wall_ns
+            provenance.append((wall_ns, report.get("implementation_amendment")))
+        self.latest_implementation_pin, self.latest_implementation, self.last_write_wall_ns = implementation.history(
+            provenance, policy_pin)
 
-    def apply(self, event):
+    def require_write(self, at_ns):
+        implementation.require_write(self.implementation_amendment, self.implementation,
+            self.latest_implementation_pin, self.latest_implementation, self.last_write_wall_ns, at_ns)
+
+    def record_write(self, at_ns):
+        self.last_write_wall_ns = at_ns
+        if self.implementation_amendment is not None:
+            self.latest_implementation_pin = self.implementation_amendment
+            self.latest_implementation = self.implementation
+
+    def apply(self, event, *, replaying=False):
         kind, payload = event["kind"], event["payload"]
+        legacy_qualification = replaying and event.get("implementation_amendment") is None
         if kind == "history":
             source.read_pin(payload["capture"])
             manifest = capture.load_capture(payload["capture"]["path"])
@@ -143,7 +176,8 @@ class Study:
                     trade = decode_trade(item["trade"])
                     if trade.timestamp_ns > event["created"]["wall_ns"]:
                         raise ValueError("fill_clock_after_event_creation")
-                    verify_fill_reference(item, trade, model, self.policy, name)
+                    verify_fill_reference(item, trade, model, self.policy, name,
+                                          legacy_qualification=legacy_qualification)
                     if item.get("band_action"):
                         band.validate_fill(model, trade)
                     updated = accounting.apply_trade(updated, trade)
@@ -200,7 +234,7 @@ class Study:
                     context = source.parse_perpetual_metadata(body, receipt, self.instrument.market)
                     fresh({"parsed": context}, item["transfer_clock"], self.policy)
                     if transfer.direction == "derivative_to_spot":
-                        qualify_perpetual(context, self.instrument.market)
+                        qualify_perpetual(context, self.instrument.market, legacy=legacy_qualification)
                     if transfer.mark != context["mark"]:
                         raise ValueError("transfer_mark_mismatch")
                 elif transfer.direction != "spot_to_derivative" or item["context_reference"] is not None:
@@ -221,9 +255,13 @@ class Study:
             raise ValueError("unknown_event_kind")
 
     def append(self, kind, payload, clock=system_clock):
+        created = clock()
+        self.require_write(created["wall_ns"])
         event = {"schema": "hyperliquid-carry-event-v1", "policy_sha256": self.policy_pin["sha256"],
-                 "previous": self.events[-1] if self.events else None, "created": clock(),
+                 "previous": self.events[-1] if self.events else None, "created": created,
                  "kind": kind, "payload": encode(payload)}
+        if self.implementation_amendment is not None:
+            event["implementation_amendment"] = self.implementation_amendment
         original = ({name: dict(model) for name, model in self.models.items()},
                     dict(self.candles), list(self.mark_observations), self.close_amendment)
         try:
@@ -239,6 +277,7 @@ class Study:
             # so the next locked replay determines the durable state.
             raise PersistenceFailure("event_publication_failed") from error
         self.events.append(reference)
+        self.record_write(created["wall_ns"])
         return reference
 
 
@@ -290,7 +329,7 @@ def verified_response(reference, expected_type):
     return body, receipt, request["body"]
 
 
-def verify_fill_reference(item, trade, model, policy, scenario):
+def verify_fill_reference(item, trade, model, policy, scenario, *, legacy_qualification=False):
     market = policy.get("market", "BTC")
     if trade.market != market:
         raise ValueError("fill_market_mismatch")
@@ -310,7 +349,7 @@ def verify_fill_reference(item, trade, model, policy, scenario):
         context = source.parse_perpetual_metadata(body, receipt, market)
         fresh({"parsed": context}, item["fill_clock"], policy)
         if trade.side == "sell":
-            qualify_perpetual(context, market)
+            qualify_perpetual(context, market, legacy=legacy_qualification)
         if context["mark"] != trade.mark:
             raise ValueError("fill_mark_mismatch")
     expected = accounting.quote_trade(book({"parsed": parsed}), trade.leg, trade.side,
@@ -338,7 +377,8 @@ def qualify_instruments(manifest, market="BTC"):
     qualify_perpetual(perpetual, market)
 
 
-def qualify_perpetual(perpetual, market="BTC"):
+def qualify_perpetual(perpetual, market="BTC", *, legacy=False):
+    """Qualify new risk, preserving the recorded rule for pre-amendment replay."""
     profile = instrument(market)
     if perpetual["instrument"]["name"] != market:
         raise ValueError("perpetual_identity_mismatch")
@@ -346,6 +386,13 @@ def qualify_perpetual(perpetual, market="BTC"):
         raise ValueError("changed_lot_precision")
     if perpetual["instrument"].get("isDelisted", False):
         raise ValueError("perpetual_delisted")
+    if legacy:
+        isolated_only = profile.first_tier_limit is None and perpetual["instrument"].get("onlyIsolated", False)
+    else:
+        isolated_only = (perpetual["instrument"].get("onlyIsolated", False)
+                         or perpetual["instrument"].get("marginMode") in ("strictIsolated", "noCross"))
+    if isolated_only:
+        raise ValueError("perpetual_isolated_only")
     tiers = perpetual["margin_table"]["marginTiers"]
     if (F(tiers[0]["lowerBound"]) != 0
             or tiers[0]["maxLeverage"] != 1 / (2 * profile.maintenance_fraction)):
@@ -354,8 +401,6 @@ def qualify_perpetual(perpetual, market="BTC"):
         if (len(tiers) != 1
                 or perpetual["instrument"]["marginTableId"] != 1 / (2 * profile.maintenance_fraction)):
             raise ValueError("changed_maintenance_schedule")
-        if perpetual["instrument"].get("onlyIsolated", False):
-            raise ValueError("perpetual_isolated_only")
     elif len(tiers) < 2 or F(tiers[1]["lowerBound"]) != profile.first_tier_limit:
         raise ValueError("changed_maintenance_schedule")
 
@@ -488,6 +533,7 @@ def retain_execution_marks(study, manifest, clock):
 
 
 def execute(study, decision_path, output, *, clock=system_clock, execution_capture=capture.capture_execution):
+    study.require_write(clock()["wall_ns"])
     errors = []
     profile = study.instrument
     spot_lot, perpetual_lot = profile.spot_lot, profile.perpetual_lot
@@ -505,6 +551,9 @@ def execute(study, decision_path, output, *, clock=system_clock, execution_captu
             model["phase"] == "unentered" and model["intent"] is not None for model in study.models.values())
         reference = None
         if needs_reference:
+            if not exit_mode:
+                context = fresh(manifest["records"]["context_before"], now, study.policy)
+                qualify_perpetual(context, profile.market)
             fresh(record, now, study.policy)
             reference = book(record)
         payload = {}
@@ -632,7 +681,8 @@ def valuation(study, manifest, at_ns, evidence_at_ns):
             context = records.get("perpetual_context_after", {}).get("parsed")
             result = accounting.liquidation_value(model["ledger"], spot_book,
                 perpetual_book, context["mark"] if context else None,
-                at_ns, F(study.policy["scenarios"][name]), evidence_at_ns=evidence_at_ns)
+                at_ns, F(study.policy["scenarios"][name]), evidence_at_ns=evidence_at_ns,
+                minimum_order_notional=F(study.policy["minimum_order_notional"]))
             result["funding"]["payment_count"] = len(result["funding"].pop("payments"))
             results[name] = result
         except (KeyError, TypeError, ValueError) as error:
@@ -666,10 +716,13 @@ def observe(study, *, clock=system_clock, decision_capture=capture.capture_decis
             execution_capture=capture.capture_execution):
     from research.hyperliquid_carry.risk import risk_summary
 
-    run_id = str(clock()["wall_ns"]) + "-" + uuid.uuid4().hex[:8]
+    started = clock()["wall_ns"]
+    study.require_write(started)
+    run_id = str(started) + "-" + uuid.uuid4().hex[:8]
     errors, executions = [], []
 
     def decision(suffix):
+        study.require_write(clock()["wall_ns"])
         output = study.directory / "captures" / (run_id + suffix)
         options = {"include_spot_candles": True} if band.enabled(study.policy) else {}
         manifest = decision_capture(output, history_start_ms=history_start(study, clock()["wall_ns"]),
@@ -702,6 +755,7 @@ def observe(study, *, clock=system_clock, decision_capture=capture.capture_decis
     if execution_decision is not None:
         try:
             for attempt in range(study.policy["max_execution_attempts"]):
+                study.require_write(clock()["wall_ns"])
                 exit_mode = closing(study, clock()["wall_ns"])
                 eligible = any(model["phase"] != "closed" if exit_mode else
                     model["phase"] == "hedging" or model["phase"] == "unentered" and model["intent"] is not None
@@ -757,12 +811,16 @@ def observe(study, *, clock=system_clock, decision_capture=capture.capture_decis
               "current": current, "historical_quote_reconciliations": reconciled,
               "pending_quote_pins": pending, "risk": risks,
               "qualifications": study.policy["qualifications"]}
+    if study.implementation_amendment is not None:
+        report["implementation_amendment"] = study.implementation_amendment
     if band.enabled(study.policy):
         report["allocation_targets"] = {name: {"pending": model["rebalance"],
             "last_signal_boundary": model["last_signal_boundary"], "insolvent": model["insolvent"],
             "last_outcome": model["last_rebalance_outcome"],
             "transfer_count": len(model["ledger"].transfers)} for name, model in study.models.items()}
+    study.require_write(now)
     reference = publish(study.directory / "reports" / (run_id + ".json"), report)
+    study.record_write(now)
     return reference, report
 
 
@@ -926,6 +984,7 @@ def main():
     parser.add_argument("--study", type=Path, required=True)
     parser.add_argument("--request-close", help="Record a prospective close instruction with this rationale")
     parser.add_argument("--effective-at-ns", type=int)
+    parser.add_argument("--implementation-amendment", type=Path)
     args = parser.parse_args()
     directory = args.study.resolve()
     for name in ("events", "captures", "reports"):
@@ -933,7 +992,8 @@ def main():
     with (directory / "writer.lock").open("a") as handle:
         fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
         policy, reference = load_policy(directory / "policy.json")
-        study = Study(directory, policy, reference)
+        amendment_pin = source.pin(args.implementation_amendment) if args.implementation_amendment else None
+        study = Study(directory, policy, reference, amendment_pin)
         if args.request_close:
             if args.effective_at_ns is None:
                 parser.error("--effective-at-ns is required with --request-close")

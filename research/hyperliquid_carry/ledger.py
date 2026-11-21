@@ -569,9 +569,18 @@ def _validate_new_trade_time(ledger, at_ns):
 
 
 def liquidation_value(ledger, spot_book, perpetual_book, mark, at_ns, adverse=ZERO,
-                      maintenance_fraction=None, evidence_at_ns: int | None = None):
-    """Conditional full closing quotes with funding and retained dust separate."""
+                      maintenance_fraction=None, evidence_at_ns: int | None = None,
+                      minimum_order_notional: F | None = None):
+    """Conditional closing quotes with funding, dust and order minima separate.
+
+    An explicit minimum qualifies each required closing intent. Formula cash
+    remains hypothetical when a required intent falls below that minimum.
+    Omitting the minimum preserves the low-level quote's original field set.
+    Observer valuations and prior quote reconciliations pass the policy minimum.
+    """
     timestamp_ns(at_ns)
+    if minimum_order_notional is not None:
+        exact_positive(minimum_order_notional, "Minimum closing order notional")
     profile = instrument(ledger.market)
     maintenance_fraction = (profile.maintenance_fraction
                             if maintenance_fraction is None else maintenance_fraction)
@@ -598,7 +607,7 @@ def liquidation_value(ledger, spot_book, perpetual_book, mark, at_ns, adverse=ZE
     marked_notional = balance.short_quantity * mark if balance.short_quantity else ZERO
     equity_without_funding = balance.derivative_cash_without_funding + balance.short_entry_notional - marked_notional
     maintenance = marked_notional * maintenance_fraction
-    return {"funding": funding, "balances": balance, "spot_exit": spot, "perpetual_cover": cover,
+    result = {"funding": funding, "balances": balance, "spot_exit": spot, "perpetual_cover": cover,
             "cash_without_funding": fixed_cash, "dust_quantity": dust, "dust_value": dust_value,
             "cash_lower": fixed_cash + funding["cash_lower"] if funding["cash_lower"] is not None else None,
             "cash_upper": fixed_cash + funding["cash_upper"] if funding["cash_upper"] is not None else None,
@@ -609,6 +618,24 @@ def liquidation_value(ledger, spot_book, perpetual_book, mark, at_ns, adverse=ZE
             "maintenance_headroom_lower": equity_without_funding + funding["cash_lower"] - maintenance if funding["cash_lower"] is not None else None,
             "maintenance_headroom_upper": equity_without_funding + funding["cash_upper"] - maintenance if funding["cash_upper"] is not None else None,
             "unhedged_spot_quantity": balance.spot_quantity - balance.short_quantity}
+    if minimum_order_notional is not None:
+        closing_trades = {"spot": spot, "perpetual": cover}
+        unsupported = [leg for leg, trade in closing_trades.items()
+                       if trade is not None and trade.notional < minimum_order_notional]
+        result["closing_order_qualification"] = {
+            "minimum_order_notional": minimum_order_notional,
+            "required_closing_notionals": {
+                leg: trade.notional if trade is not None else ZERO
+                for leg, trade in closing_trades.items()},
+            "unsupported_closing_legs": unsupported,
+            "native_closing_supported_under_declared_minimum": not unsupported,
+            "classification": ("hypothetical_unsupported_close" if unsupported
+                               else "conditional_modeled_close"),
+            "retained_inventory_if_close_unexecuted": {
+                "spot_quantity": balance.spot_quantity,
+                "short_quantity": balance.short_quantity} if unsupported else None,
+        }
+    return result
 
 
 def to_dict(ledger):

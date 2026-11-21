@@ -12,6 +12,8 @@ Use the frozen implementation directory as `PYTHONPATH` and the registered Pytho
 python -m research.hyperliquid_carry.observe --study /absolute/study/directory
 ```
 
+Prospective code updates pass `--implementation-amendment /absolute/path/to/amendment.json` (`hyperliquid-carry-implementation-amendment-v1`), binding the unchanged economic-policy pin, effective timestamp, canonical source directory, commit SHA and complete `research/**/*.py` file hashes without rewriting prior events or reports.
+
 The directory must contain an immutable `policy.json` with schema `hyperliquid-carry-forward-policy-v1`, an economic-policy pin, implementation code pins, the two wallet allocations, adverse-cost scenarios, source bounds and qualification text. Set `market` to `HYPE` for the HYPE cohort. Policies and journals created before market selection default to BTC. The deployed study registration provides the complete policy. Every invocation verifies those pins and the declared economic-policy market, wallet allocations and cost scenarios, takes an exclusive writer lock, replays immutable events, captures public data and writes an immutable report.
 
 A prospective close instruction records a rationale and a future UTC nanosecond timestamp. The next eligible observation uses fresh perpetual-cover references followed by spot-sale references.
@@ -31,7 +33,7 @@ python -m research.hyperliquid_carry.observe \
 - Reports distinguish original quote time from later funding-evidence time. Unresolved historical quotes remain queued for reconciliation. Closing fills remain recordable while funding is pending.
 - The baseline uses fixed inventory, hourly observations and a separately recorded prospective close instruction. Holding remains continuous until that instruction takes effect.
 - Current contexts have receipt clocks and unknown native source ages. The default operational freshness allowance is five seconds. Each run permits two execution attempts, followed by later scheduled retries.
-- New-order modeled notional uses a conservative 10 USDC qualification. Valid larger intents may have smaller partial fills. Subminimum full perpetual covers retain an explicit unresolved reduce-only exception. Spot dust and residual exposure remain visible.
+- New-order modeled notional uses a conservative 10 USDC qualification. Valid larger intents may have smaller partial fills. Subminimum full perpetual covers retain an explicit unresolved reduce-only exception. Spot dust and residual exposure remain visible. Valuations also attach `closing_order_qualification` against `minimum_order_notional`, labeling required closing legs below that minimum as `hypothetical_unsupported_close` and rejecting `onlyIsolated` / `strictIsolated` / `noCross` perpetual modes for new risk.
 - Historical candle mark envelopes and retained observed mark samples qualify maintenance-margin survival under the stated current schedule and containment assumptions. Earlier adverse samples remain in the report after a recovery.
 - UBTC custody, USDT-denominated perpetual economics settling in USDC, fee rounding and displayed-book execution remain model qualifications.
 - HYPE uses a USDC-denominated perpetual oracle. Its registered first-tier maintenance fraction is 5% below 20M USDC marked notional. The exploratory HYPE cohort allocates 2,500 USDC to spot and 7,500 USDC to derivative collateral, with returns measured against all 10,000 USDC. Historical selection and conditional execution remain explicit qualifications.
