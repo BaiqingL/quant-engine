@@ -1143,6 +1143,7 @@ impl HftExecutionEngine {
                                 continue;
                             }
                         } else if liq < MIN_POOL_LIQUIDITY_USD
+                            || (obs.whale_flow.is_some() && liq > 600_000.0)
                             || trade_fee_bps > 33.0
                             || obs.m5_buys < 35.0
                             || obs.m5_bs_ratio < 2.80
@@ -1191,6 +1192,15 @@ impl HftExecutionEngine {
                         {
                             continue;
                         }
+                        let eff_wave_tp_px = if obs.whale_flow.is_some() {
+                            let scaled_tp = (0.044 * (350_000.0 / liq.max(350_000.0)).sqrt())
+                                .clamp(0.033, 0.045);
+                            decision
+                                .target_scalp_tp_px
+                                .min(obs.price_usd * (1.0 + scaled_tp))
+                        } else {
+                            decision.target_scalp_tp_px
+                        };
                         let risk_budget = crate::config::MAX_MODELED_TRADE_LOSS_USD;
                         let Ok(plan) = crate::hft_engine::plan_cost_aware_entry_with_budget(
                             crate::hft_engine::CostAwareEntryInput {
@@ -1200,7 +1210,7 @@ impl HftExecutionEngine {
                                 sol_perp_3s_impulse_pct: sol_impulse,
                                 proposed_notional_usd: prop_u,
                                 adaptive_stop_px_usd: decision.hard_scalp_sl_px,
-                                target_px_usd: decision.target_scalp_tp_px,
+                                target_px_usd: eff_wave_tp_px,
                             },
                             risk_budget,
                         ) else {
@@ -1220,7 +1230,7 @@ impl HftExecutionEngine {
                         (
                             "SOLANA_JITO_SUBSLOT_HFT_ENGINE",
                             plan,
-                            decision.target_scalp_tp_px,
+                            eff_wave_tp_px,
                             decision.impulse_score,
                             reason,
                         )

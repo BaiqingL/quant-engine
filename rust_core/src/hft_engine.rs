@@ -802,9 +802,6 @@ pub(crate) fn evaluate_hft_scalp_tick_with_whale_and_risk_exit(
     } else {
         safe_entry * (1.0 + HARD_STOP_LOSS_PCT)
     };
-    if new_peak >= safe_entry * (1.0 + RATCHET_TRIGGER_GAIN_PCT) {
-        new_sl = new_sl.max(safe_entry * (1.0 + RATCHET_LOCK_GAIN_PCT));
-    }
     // After the configured age threshold, profitable positions get a +1.7%
     // gross-price stop. Costs and gaps mean this is not a guaranteed net floor.
     if hold_seconds >= max_hold_seconds && gain >= RATCHET_LOCK_GAIN_PCT {
@@ -813,7 +810,6 @@ pub(crate) fn evaluate_hft_scalp_tick_with_whale_and_risk_exit(
 
     // Local convex ratchet / runner policy, motivated by transaction-cost control
     // (Davis-Norman; Shreve-Soner; Cartea-Jaimungal-Penalva, Ch. 8).
-    // These thresholds are strategy parameters, not calibrated paper results.
     let dyn_runner_trail_pct = if new_peak >= safe_entry * 1.140 {
         0.022
     } else {
@@ -823,6 +819,10 @@ pub(crate) fn evaluate_hft_scalp_tick_with_whale_and_risk_exit(
         new_sl = new_sl.max(safe_entry * (1.0 + (peak_gain - 0.016).max(0.049)));
     } else if new_peak >= safe_entry * 1.048 {
         new_sl = new_sl.max(safe_entry * (1.0 + (peak_gain - 0.018).max(0.030)));
+    } else if new_peak >= safe_entry * (1.0 + RATCHET_TRIGGER_GAIN_PCT) {
+        let interp =
+            RATCHET_LOCK_GAIN_PCT + (peak_gain - RATCHET_TRIGGER_GAIN_PCT) * (0.010 / 0.013);
+        new_sl = new_sl.max(safe_entry * (1.0 + interp.max(RATCHET_LOCK_GAIN_PCT)));
     }
     if wave_tp_triggered != 0 {
         new_sl = new_sl.max((safe_entry * 1.035).max(new_peak * (1.0 - dyn_runner_trail_pct)));
