@@ -1100,8 +1100,9 @@ impl SolanaOnChainOracle {
             && (crate::config::VBOUNCE_MIN_60S_REBOUND_PCT
                 ..=crate::config::VBOUNCE_MAX_60S_REBOUND_PCT)
                 .contains(&bounce_60s_pct)
-            && short_drift_pct.is_some_and(|m10| (0.35..=3.00).contains(&m10))
-            && whale_net_flow_60s_usd > -1_500.0;
+            && short_drift_pct.is_some_and(|m10| (0.35..=1.60).contains(&m10))
+            && whale_sells_60s == 0
+            && whale_net_flow_60s_usd >= 0.0;
 
         let single_whale_sweep = (latest_whale_buy_usd >= crate::config::WHALE_SINGLE_BUY_MIN_USD
             || latest_whale_buy_reserve_pct >= crate::config::WHALE_SINGLE_BUY_MIN_RESERVE_PCT)

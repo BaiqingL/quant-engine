@@ -1070,10 +1070,15 @@ impl HftExecutionEngine {
                     && obs.h1_chg_pct >= -20.0
                     && sol_impulse > -0.35
                     && sol_obi >= -0.45
-                    && obs.whale_flow.is_some_and(|w| w.v_bounce_confirmed)
+                    && obs.whale_flow.is_some_and(|w| {
+                        w.v_bounce_confirmed
+                            && w.whale_sells_60s == 0
+                            && w.whale_net_flow_60s_usd >= 0.0
+                            && w.bounce_60s_pct <= crate::config::VBOUNCE_MAX_60S_REBOUND_PCT
+                    })
                     && obs
                         .observed_momentum_10s()
-                        .is_some_and(|m| (0.35..=3.00).contains(&m.return_pct));
+                        .is_some_and(|m| (0.35..=1.60).contains(&m.return_pct));
 
                 let (strategy_id, entry_plan, target_tp_px, score_out, entry_reason) =
                     if vbounce_ready {
