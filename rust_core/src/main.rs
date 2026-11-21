@@ -99,8 +99,17 @@ fn main() {
                             };
                             if obs.liquidity_usd >= 120_000.0 && momentum.return_pct > best_impulse {
                                 best_impulse = momentum.return_pct;
+                                let whale_tag = obs
+                                    .whale_flow
+                                    .map(|wf| {
+                                        format!(
+                                            ",whale=${:+.0}/{}b",
+                                            wf.whale_net_flow_60s_usd, wf.whale_buys_60s
+                                        )
+                                    })
+                                    .unwrap_or_default();
                                 best_str = format!(
-                                    "{}(10s={:+.2}%/{:.2}s,flow={},h1={:+.2}%,bs={:.2}x,b5={:.0},liq=${:.0}k,age={:.1}s,dSlot={},source={},slot={})",
+                                    "{}(10s={:+.2}%/{:.2}s,flow={},h1={:+.2}%,bs={:.2}x,b5={:.0},liq=${:.0}k,fee={}bps{},age={:.1}s,dSlot={},source={},slot={})",
                                     c.symbol,
                                     momentum.return_pct,
                                     momentum.actual_span_seconds,
@@ -109,6 +118,8 @@ fn main() {
                                     obs.m5_bs_ratio,
                                     obs.m5_buys,
                                     obs.liquidity_usd / 1000.0,
+                                    obs.trade_fee_bps.map(|f| format!("{f:.0}")).unwrap_or_else(|| "-".into()),
+                                    whale_tag,
                                     now - obs.updated_at_epoch,
                                     obs.cabal_slots_delta,
                                     obs.source,

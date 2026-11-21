@@ -1804,6 +1804,7 @@ mod tests {
                 actual_span_seconds: 10.0,
             }),
             entry_flow_confirmed: true,
+            whale_flow: None,
             token_address: "mint".into(),
             pool_address: "pool".into(),
             price_usd: 1.0,

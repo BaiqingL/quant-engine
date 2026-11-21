@@ -178,11 +178,29 @@ pub struct CachedPoolMetadata {
     pub pool_raw: Vec<u8>,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct PoolSwapFlow {
+    pub time: f64,
+    pub side: i32,
+    pub notional_usd: f64,
+    pub reserve_pct: f64,
+    pub slot: u64,
+}
+
+#[derive(Clone, Debug)]
+pub struct CachedFeeInputs {
+    pub verified_at_epoch: f64,
+    pub global_config_raw: Option<Vec<u8>>,
+    pub fee_config_raw: Vec<u8>,
+    pub base_mint_raw: Option<(Vec<u8>, i32)>,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct RollingPoolRecord {
     /// USD prices timestamped by the older reserve/FX observation, not receipt.
     pub samples: Vec<(f64, f64)>,
     pub events: Vec<(f64, i32)>,
+    pub swap_flows: Vec<PoolSwapFlow>,
     pub quote_ui: f64,
     pub token_ui: f64,
     pub time: f64,
@@ -304,6 +322,7 @@ pub struct SolanaOnChainOracle {
     pub rpc_url: String,
     pub agent: ureq::Agent,
     pub pool_meta_cache: RwLock<BoundedFifoCache<String, CachedPoolMetadata>>,
+    pub fee_inputs_cache: RwLock<BoundedFifoCache<String, CachedFeeInputs>>,
     pub mint_decimals_cache: RwLock<BoundedFifoCache<String, i32>>,
     pub account_raw_cache: RwLock<BoundedFifoCache<String, CachedRawAccount>>,
     pub rolling_tape: Mutex<HashMap<(String, String), RollingPoolRecord>>,
@@ -384,6 +403,7 @@ impl SolanaOnChainOracle {
             rpc_url: resolved_rpc,
             agent,
             pool_meta_cache: RwLock::new(BoundedFifoCache::new(512)),
+            fee_inputs_cache: RwLock::new(BoundedFifoCache::new(512)),
             rolling_tape: Mutex::new(HashMap::new()),
             last_errors: RwLock::new(BoundedFifoCache::new(512)),
             last_rtt_ms: AtomicU64::new(431),
@@ -917,6 +937,7 @@ impl SolanaOnChainOracle {
         let rec = rolling.entry(key).or_insert_with(|| RollingPoolRecord {
             samples: Vec::new(),
             events: Vec::new(),
+            swap_flows: Vec::new(),
             quote_ui: price_c.quote_amount,
             token_ui: price_c.token_amount,
             time: now,
@@ -925,11 +946,24 @@ impl SolanaOnChainOracle {
         if slot < rec.slot || now < rec.time {
             return Err("stale snapshot".into());
         }
+        let pre_quote_usd = (rec.quote_ui * quote_usd).max(1.0);
         let dq = price_c.quote_amount - rec.quote_ui;
         let dt = price_c.token_amount - rec.token_ui;
         rec.events.retain(|e| (0.0..=300.0).contains(&(now - e.0)));
+        rec.swap_flows
+            .retain(|f| (0.0..=300.0).contains(&(now - f.time)));
         if dq * dt < 0.0 && (dq * quote_usd).abs() >= 5.0 {
-            rec.events.push((now, if dq > 0.0 { 1 } else { -1 }));
+            let side = if dq > 0.0 { 1 } else { -1 };
+            let swap_usd = (dq * quote_usd).abs();
+            let reserve_pct = (swap_usd / pre_quote_usd) * 100.0;
+            rec.events.push((now, side));
+            rec.swap_flows.push(PoolSwapFlow {
+                time: now,
+                side,
+                notional_usd: swap_usd,
+                reserve_pct,
+                slot,
+            });
         }
         let price_time_valid = rec.remember_price(quote_observed_at, price_c.price);
         rec.quote_ui = price_c.quote_amount;
@@ -948,7 +982,7 @@ impl SolanaOnChainOracle {
         } else {
             1.0
         };
-        // Exponential event-flow proxy, not a fitted multivariate Hawkes model.
+        // Exponential event-flow proxy, plus volume-weighted whale flow metrics.
         let (mut hawkes_buy, mut hawkes_sell) = (0.0, 0.0);
         for &(time, side) in &rec.events {
             let w = (-(now - time) / 60.0).exp();
@@ -958,14 +992,59 @@ impl SolanaOnChainOracle {
                 hawkes_sell += w;
             }
         }
+        let (mut vw_buy, mut vw_sell) = (0.0, 0.0);
+        let mut latest_whale_buy_usd = 0.0f64;
+        let mut latest_whale_buy_reserve_pct = 0.0f64;
+        let mut whale_net_flow_60s_usd = 0.0f64;
+        let mut whale_net_reserve_pct_60s = 0.0f64;
+        let mut whale_buys_60s = 0u32;
+        let mut whale_sells_60s = 0u32;
+        for flow in &rec.swap_flows {
+            let age = now - flow.time;
+            if !(0.0..=300.0).contains(&age) {
+                continue;
+            }
+            let size_w = (flow.notional_usd / 250.0).sqrt().clamp(0.35, 6.0);
+            let decay_w = size_w * (-age / 45.0).exp();
+            if flow.side > 0 {
+                vw_buy += decay_w;
+            } else {
+                vw_sell += decay_w;
+            }
+            if age <= 60.0 && (flow.notional_usd >= 1_000.0 || flow.reserve_pct >= 0.50) {
+                if flow.side > 0 {
+                    whale_buys_60s = whale_buys_60s.saturating_add(1);
+                    whale_net_flow_60s_usd += flow.notional_usd;
+                    whale_net_reserve_pct_60s += flow.reserve_pct;
+                } else {
+                    whale_sells_60s = whale_sells_60s.saturating_add(1);
+                    whale_net_flow_60s_usd -= flow.notional_usd;
+                    whale_net_reserve_pct_60s -= flow.reserve_pct;
+                }
+            }
+            if age <= 12.0
+                && flow.side > 0
+                && (flow.notional_usd >= crate::config::WHALE_SINGLE_BUY_MIN_USD
+                    || flow.reserve_pct >= crate::config::WHALE_SINGLE_BUY_MIN_RESERVE_PCT)
+                && flow.notional_usd >= latest_whale_buy_usd
+            {
+                latest_whale_buy_usd = flow.notional_usd;
+                latest_whale_buy_reserve_pct = flow.reserve_pct;
+            }
+        }
         let is_unindexed = !cand.discovery_source.has_indexed_market_data();
         let hawkes_ratio = (hawkes_buy + 1.0) / (hawkes_sell + 1.0);
+        let vw_hawkes_ratio = if rec.swap_flows.is_empty() {
+            hawkes_ratio
+        } else {
+            (vw_buy + 1.0) / (vw_sell + 1.0)
+        };
         let w_chain = if is_unindexed {
             1.0
         } else {
             (rec.events.len() as f64 * 0.15).min(0.60)
         };
-        let bs5 = dex_bs5 * (1.0 - w_chain) + hawkes_ratio * w_chain;
+        let bs5 = dex_bs5 * (1.0 - w_chain) + vw_hawkes_ratio * w_chain;
         let short_drift_pct = momentum_10s.map(|measured| measured.return_pct);
         let peak_60s = rec
             .samples
@@ -988,11 +1067,35 @@ impl SolanaOnChainOracle {
         let last_event_is_buy = rec.events.last().is_none_or(|&(_, side)| side > 0);
         let near_recent_high =
             short_drift_pct.is_some_and(|change| change >= 0.0) && peak_60s_dd_pct >= -0.35;
+        let volume_flow_positive = if rec.swap_flows.is_empty() {
+            hawkes_buy > hawkes_sell
+        } else {
+            hawkes_buy > hawkes_sell && vw_buy > vw_sell
+        };
         let entry_flow_confirmed = !micro_reversal
-            && hawkes_buy > hawkes_sell
+            && volume_flow_positive
             && last_event_is_buy
             && near_recent_high
             && geyser_flow_confirmed;
+        let single_whale_sweep = (latest_whale_buy_usd >= crate::config::WHALE_SINGLE_BUY_MIN_USD
+            || latest_whale_buy_reserve_pct >= crate::config::WHALE_SINGLE_BUY_MIN_RESERVE_PCT)
+            && whale_sells_60s == 0
+            && whale_net_flow_60s_usd >= 1_000.0;
+        let repeated_whale_accumulation = whale_buys_60s
+            >= crate::config::WHALE_ACCUMULATION_MIN_BUYS_60S
+            && whale_net_reserve_pct_60s >= crate::config::WHALE_ACCUMULATION_MIN_RESERVE_PCT_60S
+            && whale_net_flow_60s_usd >= 1_500.0;
+        let whale_flow = (!rec.swap_flows.is_empty()).then_some(crate::schema::WhaleFlowMetrics {
+            latest_whale_buy_usd,
+            latest_whale_buy_reserve_pct,
+            whale_net_flow_60s_usd,
+            whale_net_reserve_pct_60s,
+            whale_buys_60s,
+            whale_sells_60s,
+            volume_weighted_bs_ratio: vw_hawkes_ratio,
+            whale_chase_confirmed: entry_flow_confirmed
+                && (single_whale_sweep || repeated_whale_accumulation),
+        });
         // Compatibility display only; the explicit optional measurement and
         // flow flag are authoritative for entries. No old multi-minute drift
         // may inflate the ten-second return, and missing history remains None.
@@ -1031,6 +1134,11 @@ impl SolanaOnChainOracle {
             // Unknown fees cannot authorize a fill.
             None
         };
+        let quote_vault_amount = if token_index == 0 {
+            v1.amount
+        } else {
+            v0.amount
+        };
         Ok(PoolTapeObservation {
             trade_fee_bps,
             updated_at_epoch: quote_observed_at,
@@ -1041,6 +1149,7 @@ impl SolanaOnChainOracle {
             m5_chg_pct: m5_chg,
             momentum_10s,
             entry_flow_confirmed,
+            whale_flow,
             h1_chg_pct: cand.price_change_1h_pct,
             m5_buys: b5,
             m5_sells: s5,
@@ -1051,8 +1160,10 @@ impl SolanaOnChainOracle {
             source: "PROCESSED_POOL_OBSERVATION".to_string(),
             execution_liquidity_supported: meta.kind != 3
                 && (meta.kind != 1
-                    || crate::solana_oracle::pump_reserve_adjustment(pool_raw)
-                        .is_some_and(|adjustment| adjustment.boost == 0)),
+                    || crate::solana_oracle::pump_execution_liquidity_supported(
+                        pool_raw,
+                        quote_vault_amount,
+                    )),
         })
     }
 
@@ -1133,13 +1244,29 @@ impl SolanaOnChainOracle {
         } else {
             return Err("missing cached pool".into());
         };
+        let cached_fee = self
+            .fee_inputs_cache
+            .read()
+            .ok()
+            .and_then(|cache| cache.get(&cand.pool_address).cloned())
+            .filter(|entry| {
+                received_at_epoch.is_finite()
+                    && entry.verified_at_epoch.is_finite()
+                    && (0.0..=20.0).contains(&(received_at_epoch - entry.verified_at_epoch))
+            });
         let mut obs = self.record_pool_observation(PoolObservationInput {
             cand,
             meta,
             pool_raw,
-            global_config_raw: None,
-            fee_config_raw: None,
-            base_mint_raw: None,
+            global_config_raw: cached_fee
+                .as_ref()
+                .and_then(|f| f.global_config_raw.as_deref()),
+            fee_config_raw: cached_fee.as_ref().map(|f| f.fee_config_raw.as_slice()),
+            base_mint_raw: cached_fee.as_ref().and_then(|f| {
+                f.base_mint_raw
+                    .as_ref()
+                    .map(|(raw, own)| (raw.as_slice(), *own))
+            }),
             v0_raw: &v0.raw,
             v0_owner: Self::token_owner_code(&v0.owner),
             v1_raw: &v1.raw,
@@ -1576,6 +1703,24 @@ impl SolanaOnChainOracle {
                         },
                         Some(&requirement),
                     )?;
+                    if obs.trade_fee_bps.is_some() {
+                        if let Some(fc) = fee_config_raw {
+                            if let Ok(mut fee_cache) = self.fee_inputs_cache.write() {
+                                fee_cache.insert(
+                                    cand.pool_address.clone(),
+                                    CachedFeeInputs {
+                                        verified_at_epoch: received_at_epoch,
+                                        global_config_raw: global_config_raw.map(|b| b.to_vec()),
+                                        fee_config_raw: fc.to_vec(),
+                                        base_mint_raw: base_mint_raw
+                                            .map(|(b, own)| (b.to_vec(), own)),
+                                    },
+                                );
+                            }
+                        }
+                    } else if let Ok(mut fee_cache) = self.fee_inputs_cache.write() {
+                        fee_cache.remove(&cand.pool_address);
+                    }
                     obs.source = "SOLANA_RPC_SNAPSHOT".to_string();
                     Ok(obs)
                 })();
@@ -2597,6 +2742,7 @@ pub(crate) mod tests {
                         RollingPoolRecord {
                             samples: Vec::new(),
                             events: Vec::new(),
+                            swap_flows: Vec::new(),
                             quote_ui: 1000.0,
                             token_ui: 1_000_000.0,
                             time: now - 1.0,
@@ -2924,15 +3070,13 @@ pub(crate) mod tests {
             buys_5m: 0,
             sells_5m: 0,
         };
-        for (unboosted, valid_fee_owner) in [(false, true), (true, true), (true, false)] {
+        for (overboosted, valid_fee_owner) in [(false, true), (true, true), (false, false)] {
             let mut oracle = SolanaOnChainOracle::new(Some("http://127.0.0.1:9".into()));
             let mut case_meta = meta.clone();
             let mut pool_bytes = case_meta.pool_raw.clone();
-            if unboosted {
-                let pf = u64::from_le_bytes(pool_bytes[271..279].try_into().unwrap());
-                let cf = u64::from_le_bytes(pool_bytes[279..287].try_into().unwrap());
-                let vq = -(i128::from(pf + cf));
-                pool_bytes[245..261].copy_from_slice(&vq.to_le_bytes());
+            if overboosted {
+                // Exceed the 3% graduation boost allowance (>97% real backing required).
+                pool_bytes[245..261].copy_from_slice(&500_000_000_000i128.to_le_bytes());
                 case_meta.pool_raw = pool_bytes.clone();
             }
             oracle
@@ -2974,11 +3118,74 @@ pub(crate) mod tests {
             let out = oracle.fetch_live_onchain_tape(std::slice::from_ref(&cand), 200.0, 0);
             server.join().unwrap();
             let obs = &out[&cand.token_address];
-            assert_eq!(obs.execution_liquidity_supported, unboosted);
-            assert_eq!(
-                obs.trade_fee_bps,
-                if valid_fee_owner { Some(55.0) } else { None }
-            );
+            assert_eq!(obs.execution_liquidity_supported, !overboosted);
+            let expected_fee = if !valid_fee_owner {
+                None
+            } else if overboosted {
+                Some(48.0)
+            } else {
+                Some(55.0)
+            };
+            assert_eq!(obs.trade_fee_bps, expected_fee);
+
+            if !overboosted && valid_fee_owner {
+                // Subsequent Slot-0 Yellowstone Geyser swap reuses verified fee inputs immediately!
+                let v0_raw = BASE64_STD
+                    .decode(accounts["vault0"]["raw_base64"].as_str().unwrap())
+                    .unwrap();
+                let mut v1_raw = BASE64_STD
+                    .decode(accounts["vault1"]["raw_base64"].as_str().unwrap())
+                    .unwrap();
+                let q_prev = u64::from_le_bytes(v1_raw[64..72].try_into().unwrap());
+                // Simulate a +20 SOL ($4,000) whale buy in slot + 1
+                v1_raw[64..72].copy_from_slice(&(q_prev + 20_000_000_000).to_le_bytes());
+                let mut v0_after = v0_raw.clone();
+                let b_prev = u64::from_le_bytes(v0_after[64..72].try_into().unwrap());
+                v0_after[64..72].copy_from_slice(&(b_prev * 98 / 100).to_le_bytes());
+                let now_push = now_epoch_seconds();
+                let slot_push = fixture["slot"].as_u64().unwrap() + 1;
+                for (addr, own, bytes, wv) in [
+                    (
+                        accounts["pool"]["address"].as_str().unwrap(),
+                        PUMPSWAP_PROGRAM,
+                        pool_bytes.as_slice(),
+                        1u64,
+                    ),
+                    (
+                        accounts["vault0"]["address"].as_str().unwrap(),
+                        accounts["vault0"]["owner"].as_str().unwrap(),
+                        v0_after.as_slice(),
+                        2u64,
+                    ),
+                    (
+                        accounts["vault1"]["address"].as_str().unwrap(),
+                        accounts["vault1"]["owner"].as_str().unwrap(),
+                        v1_raw.as_slice(),
+                        3u64,
+                    ),
+                ] {
+                    let pushed = oracle.ingest_versioned_account_update(
+                        addr,
+                        own,
+                        bytes,
+                        slot_push,
+                        wv,
+                        Some(&[9; 64]),
+                        std::slice::from_ref(&cand),
+                        200.0,
+                        0,
+                        now_push,
+                    );
+                    if wv == 3 {
+                        let geyser_obs = &pushed[&cand.token_address];
+                        assert_eq!(geyser_obs.source, "YELLOWSTONE_TRANSACTION");
+                        assert!(geyser_obs.trade_fee_bps.is_some());
+                        let wf = geyser_obs.whale_flow.expect("whale flow metrics");
+                        assert!(wf.latest_whale_buy_usd >= 3_900.0);
+                        assert_eq!(wf.whale_buys_60s, 1);
+                    }
+                }
+            }
         }
     }
 
@@ -3462,7 +3669,8 @@ pub(crate) mod tests {
         let (cand, frames) = push_fixture(&oracle);
         for (virtual_quote, fees, supported) in [
             (50_000_000_000i128, 0u64, false),
-            (-10_000_000_000, 30_000_000_000, false),
+            (-10_000_000_000, 50_000_000_000, false),
+            (17_580_000_000, 0, true),
             (-30_000_000_000, 30_000_000_000, true),
         ] {
             {

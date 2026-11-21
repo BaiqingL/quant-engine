@@ -6,15 +6,17 @@
 
 use crate::config::{
     DEX_LP_FEE_BPS, HARD_STOP_LOSS_PCT, HFT_COPY_WAVE_SLIPPAGE_BPS, JITO_FRANKFURT_TIP_USD,
-    MAX_10S_IMPULSE_PCT, MAX_CABAL_SLOTS_DELTA, MAX_HOLD_SECONDS, MAX_MODELED_TRADE_LOSS_USD,
-    MIN_10S_IMPULSE_PCT, MIN_1M_BUY_SELL_RATIO, MIN_POOL_LIQUIDITY_USD,
-    MIN_PROTECTED_GROSS_GAIN_PCT, RATCHET_LOCK_GAIN_PCT, RATCHET_TRIGGER_GAIN_PCT,
-    RUNNER_TRAIL_PCT, WAVE_TP_GAIN_PCT, WAVE_TP_SELL_FRACTION,
+    MAX_10S_IMPULSE_PCT, MAX_CABAL_SLOTS_DELTA, MAX_ENTRY_POOL_FEE_BPS, MAX_HOLD_SECONDS,
+    MAX_MODELED_TRADE_LOSS_USD, MAX_WHALE_CHASE_SLOTS_DELTA, MIN_10S_IMPULSE_PCT,
+    MIN_1M_BUY_SELL_RATIO, MIN_POOL_LIQUIDITY_USD, MIN_PROTECTED_GROSS_GAIN_PCT,
+    RATCHET_LOCK_GAIN_PCT, RATCHET_TRIGGER_GAIN_PCT, RUNNER_TRAIL_PCT, WAVE_TP_GAIN_PCT,
+    WAVE_TP_SELL_FRACTION, WHALE_DISTRIBUTION_VETO_NET_USD_60S,
 };
 use crate::config::{
     HFT_DRAIN_PENALTY_SLIPPAGE_BPS, HFT_RUNNER_EXIT_SLIPPAGE_BPS, HFT_STRESS_EXIT_SLIPPAGE_BPS,
     SOLANA_BASE_AND_CU_FEE_USD,
 };
+use crate::schema::WhaleFlowMetrics;
 use crate::util::{round1, round2};
 use serde::{Deserialize, Serialize};
 
@@ -230,15 +232,33 @@ fn entry_plan_at(input: CostAwareEntryInput, notional_usd: f64) -> Option<CostAw
 pub fn plan_cost_aware_entry(
     input: CostAwareEntryInput,
 ) -> Result<CostAwareEntryPlan, EntryPlanRejection> {
+    plan_cost_aware_entry_with_budget(input, MAX_MODELED_TRADE_LOSS_USD)
+}
+
+pub fn plan_cost_aware_entry_with_budget(
+    input: CostAwareEntryInput,
+    max_loss_usd: f64,
+) -> Result<CostAwareEntryPlan, EntryPlanRejection> {
     use EntryPlanRejection::*;
-    if [input.spot_px_usd, input.pool_liquidity_usd, input.trade_fee_bps,
+    if [
+        input.spot_px_usd,
+        input.pool_liquidity_usd,
+        input.trade_fee_bps,
         input.sol_perp_3s_impulse_pct,
-        input.proposed_notional_usd, input.adaptive_stop_px_usd, input.target_px_usd]
-        .iter().any(|value| !value.is_finite())
-        || input.spot_px_usd <= 0.0 || input.pool_liquidity_usd <= 0.0
+        input.proposed_notional_usd,
+        input.adaptive_stop_px_usd,
+        input.target_px_usd,
+        max_loss_usd,
+    ]
+    .iter()
+    .any(|value| !value.is_finite())
+        || input.spot_px_usd <= 0.0
+        || input.pool_liquidity_usd <= 0.0
+        || max_loss_usd <= 0.0
         || !(0.0..10_000.0).contains(&input.trade_fee_bps)
         || input.proposed_notional_usd < 0.0
-        || input.adaptive_stop_px_usd <= 0.0 || input.adaptive_stop_px_usd >= input.spot_px_usd
+        || input.adaptive_stop_px_usd <= 0.0
+        || input.adaptive_stop_px_usd >= input.spot_px_usd
         || input.target_px_usd <= input.spot_px_usd
         // Keep all cent-index arithmetic exactly representable by f64.
         || input.proposed_notional_usd * 100.0 > (1_u64 << 53) as f64 - 1.0
@@ -247,7 +267,7 @@ pub fn plan_cost_aware_entry(
     }
     let max_cents = (input.proposed_notional_usd * 100.0).floor() as u64;
     let min_cents = 2_500;
-    let loss_budget_usd = round2(MAX_MODELED_TRADE_LOSS_USD);
+    let loss_budget_usd = round2(max_loss_usd);
     if max_cents < min_cents {
         return Err(RiskBudgetBelowMinimum);
     }
@@ -425,6 +445,116 @@ pub fn evaluate_hft_slot0_entry(input: HftEntryInput) -> HftSignalDecision {
     }
 }
 
+/// Whale-aware and fee-gated Slot-0 entry evaluator:
+///   1. Enforces `trade_fee_bps <= MAX_ENTRY_POOL_FEE_BPS` (80 bps).
+///   2. Vetoes entries when 60s whale net flow indicates active distribution (`<= -$500`).
+///   3. Opens a low-latency (`dSlot <= 3`) Whale Chase lane on confirmed single whale sweeps
+///      or >=2-buy whale accumulation (`0.42%..=6.50%` 10s impulse, `>= 1.45x` VW flow),
+///      scaling conviction within the same AMM marginal-impact bound.
+pub fn evaluate_hft_whale_aware_entry(
+    input: HftEntryInput,
+    whale: Option<WhaleFlowMetrics>,
+    trade_fee_bps: f64,
+) -> HftSignalDecision {
+    let zero = HftSignalDecision::default();
+    if !trade_fee_bps.is_finite() || !(0.0..=MAX_ENTRY_POOL_FEE_BPS).contains(&trade_fee_bps) {
+        return zero;
+    }
+    if whale.is_some_and(|w| w.whale_net_flow_60s_usd <= WHALE_DISTRIBUTION_VETO_NET_USD_60S) {
+        return zero;
+    }
+
+    let whale_chase = whale.is_some_and(|w| w.whale_chase_confirmed)
+        && input.cabal_slots_delta >= 0
+        && input.cabal_slots_delta <= MAX_WHALE_CHASE_SLOTS_DELTA;
+
+    if !whale_chase {
+        return evaluate_hft_slot0_entry(input);
+    }
+
+    if ![
+        input.spot_px_usd,
+        input.pool_liquidity_usd,
+        input.buy_sell_ratio_1m,
+        input.price_impulse_10s_pct,
+        input.sol_perp_3s_impulse_pct,
+        input.sol_perp_l2_obi,
+        input.base_hft_bullet_usd,
+    ]
+    .iter()
+    .all(|v| v.is_finite())
+        || input.base_hft_bullet_usd <= 0.0
+        || input.is_pre_cached_safe == 0
+        || input.spot_px_usd <= 0.0
+        || input.pool_liquidity_usd < MIN_POOL_LIQUIDITY_USD
+        || input.sol_perp_l2_obi.abs() > 1.0
+    {
+        return zero;
+    }
+
+    if input.sol_perp_3s_impulse_pct <= -0.60 || input.sol_perp_l2_obi < -0.45 {
+        return HftSignalDecision {
+            action_code: 2,
+            ..zero
+        };
+    }
+    if input.sol_perp_3s_impulse_pct <= -0.35 || input.sol_perp_l2_obi < -0.10 {
+        return zero;
+    }
+    if input.buy_sell_ratio_1m < 1.45
+        || !(0.42..=MAX_10S_IMPULSE_PCT).contains(&input.price_impulse_10s_pct)
+    {
+        return zero;
+    }
+
+    let wf = whale.unwrap();
+    let slot0_boost = if input.cabal_slots_delta <= 1 {
+        1.28
+    } else {
+        1.18
+    };
+    let cross_chain_boost =
+        if input.sol_perp_3s_impulse_pct >= 0.35 && input.sol_perp_l2_obi >= 0.25 {
+            1.15
+        } else {
+            1.00
+        };
+    let depth_scale = (input.pool_liquidity_usd / 180_000.0)
+        .sqrt()
+        .clamp(0.80, 1.60);
+    let whale_scale = (wf.whale_net_reserve_pct_60s / 1.0).sqrt().clamp(1.0, 1.30);
+    let impact_budget = (input.price_impulse_10s_pct.max(1.2) / 100.0 * 0.28).clamp(0.0044, 0.0056);
+    let impact_cap = input.pool_liquidity_usd * 0.5 * ((1.0 + impact_budget).sqrt() - 1.0);
+    let desired =
+        input.base_hft_bullet_usd * slot0_boost * cross_chain_boost * depth_scale * whale_scale;
+    let bullet = round2(desired.min(impact_cap)).min((impact_cap * 100.0).floor() / 100.0);
+    if bullet <= 0.0 {
+        return zero;
+    }
+
+    let eff_bs = input.buy_sell_ratio_1m.max(wf.volume_weighted_bs_ratio);
+    let score = ((eff_bs * 25.0)
+        + (input.price_impulse_10s_pct * 6.0)
+        + (input.sol_perp_l2_obi * 20.0)
+        + 12.0)
+        .clamp(68.0, 99.9);
+
+    let liq_factor = (180_000.0 / input.pool_liquidity_usd.clamp(110_000.0, 600_000.0)).sqrt();
+    let impulse_factor = (eff_bs / 1.9).clamp(0.95, 1.30);
+    let dyn_wave_tp_pct =
+        (WAVE_TP_GAIN_PCT * 1.10 * liq_factor * impulse_factor).clamp(0.065, 0.135);
+    let dyn_sl_pct = (-HARD_STOP_LOSS_PCT * liq_factor).clamp(0.026, 0.042);
+
+    HftSignalDecision {
+        action_code: 1,
+        bullet_usd: bullet,
+        target_scalp_tp_px: input.spot_px_usd * (1.0 + dyn_wave_tp_pct),
+        hard_scalp_sl_px: input.spot_px_usd * (1.0 - dyn_sl_pct),
+        max_hold_seconds: MAX_HOLD_SECONDS,
+        impulse_score: round1(score),
+    }
+}
+
 /// Named inputs for `evaluate_hft_scalp_tick`.
 #[derive(Clone, Copy, Debug)]
 pub struct HftExitInput {
@@ -459,6 +589,20 @@ pub(crate) fn evaluate_hft_scalp_tick_with_security(
 /// Keep its trigger separate from current sensor inputs used to model slippage.
 pub(crate) fn evaluate_hft_scalp_tick_with_risk_exit(
     input: HftExitInput,
+    security_failed: bool,
+    cross_chain_exit_pending: bool,
+) -> HftTickExit {
+    evaluate_hft_scalp_tick_with_whale_and_risk_exit(
+        input,
+        None,
+        security_failed,
+        cross_chain_exit_pending,
+    )
+}
+
+pub(crate) fn evaluate_hft_scalp_tick_with_whale_and_risk_exit(
+    input: HftExitInput,
+    whale: Option<WhaleFlowMetrics>,
     security_failed: bool,
     cross_chain_exit_pending: bool,
 ) -> HftTickExit {
@@ -562,6 +706,15 @@ pub(crate) fn evaluate_hft_scalp_tick_with_risk_exit(
     };
     let mut action_code = 0;
     let mut frac = 0.0;
+    let whale_distribution_dump = wave_tp_triggered == 0
+        && hold_seconds >= 12.0
+        && gain < RATCHET_TRIGGER_GAIN_PCT
+        && gain <= -0.008
+        && whale.is_some_and(|w| {
+            w.whale_sells_60s >= 2
+                && w.whale_net_reserve_pct_60s <= -1.50
+                && w.whale_net_flow_60s_usd <= -2_500.0
+        });
 
     // A security failure or the local SOL crash condition requests a paper exit.
     // The caller must supply a fresh pool quote; no on-chain fill is submitted.
@@ -586,8 +739,12 @@ pub(crate) fn evaluate_hft_scalp_tick_with_risk_exit(
         // 3. Trail the runner by 3.5%, tightening to 2.2% at a +14% peak.
         action_code = 2;
         frac = 1.0;
-    } else if pool_liquidity_usd < 65_000.0 || cur_px <= new_sl || gain <= HARD_STOP_LOSS_PCT {
-        // 4. Emergency liquidity drain below $65k or Hard/Ratcheted Stop-Loss (no time-limit scratch)
+    } else if pool_liquidity_usd < 65_000.0
+        || cur_px <= new_sl
+        || gain <= HARD_STOP_LOSS_PCT
+        || whale_distribution_dump
+    {
+        // 4. Emergency liquidity drain below $65k, whale distribution dump, or Hard/Ratcheted Stop-Loss
         action_code = 4;
         frac = 1.0;
     }
@@ -642,6 +799,9 @@ pub(crate) fn evaluate_hft_scalp_tick_with_risk_exit(
             4 if security_failed => "Security verification failed",
             4 if pool_liquidity_usd < 65_000.0 => "Pool liquidity below exit threshold",
             4 if new_sl > safe_entry && cur_px <= new_sl => "Price-ratchet stop",
+            4 if whale_distribution_dump && cur_px > new_sl && gain > HARD_STOP_LOSS_PCT => {
+                "Whale distribution exit"
+            }
             4 => "Hard stop-loss",
             _ => "",
         },
@@ -1513,5 +1673,93 @@ mod tests {
                 assert!(d.fee_and_jito_usd > 0.0);
             }
         }
+    }
+
+    #[test]
+    fn whale_aware_entry_chase_distribution_veto_fee_cap_and_early_exit() {
+        let base_input = HftEntryInput {
+            spot_px_usd: 0.005,
+            pool_liquidity_usd: 360_000.0,
+            cabal_slots_delta: 0,
+            buy_sell_ratio_1m: 1.55,
+            price_impulse_10s_pct: 0.50,
+            sol_perp_3s_impulse_pct: 0.12,
+            sol_perp_l2_obi: 0.28,
+            is_pre_cached_safe: 1,
+            base_hft_bullet_usd: 260.0,
+        };
+        // Below standard momentum gates (1.55 < 1.85 bs, 0.50% < 0.60% impulse), baseline waits.
+        assert_eq!(evaluate_hft_slot0_entry(base_input).action_code, 0);
+
+        // Confirmed Slot-0 whale sweep enters immediately on <=80 bps pool.
+        let whale_buy = WhaleFlowMetrics {
+            latest_whale_buy_usd: 3_600.0,
+            latest_whale_buy_reserve_pct: 2.0,
+            whale_net_flow_60s_usd: 4_800.0,
+            whale_net_reserve_pct_60s: 2.6,
+            whale_buys_60s: 2,
+            whale_sells_60s: 0,
+            volume_weighted_bs_ratio: 3.4,
+            whale_chase_confirmed: true,
+        };
+        let chase = evaluate_hft_whale_aware_entry(base_input, Some(whale_buy), 30.0);
+        assert_eq!(chase.action_code, 1);
+        assert!(chase.impulse_score >= 70.0);
+        assert!(chase.bullet_usd > 260.0);
+
+        // High-fee pools (> 80 bps) are rejected even with whale flow.
+        assert_eq!(
+            evaluate_hft_whale_aware_entry(base_input, Some(whale_buy), 100.0).action_code,
+            0
+        );
+
+        // Whale distribution (-$1,800 net) vetoes even a qualifying retail momentum signal.
+        let retail_breakout = HftEntryInput {
+            buy_sell_ratio_1m: 2.60,
+            price_impulse_10s_pct: 1.40,
+            ..base_input
+        };
+        assert_eq!(evaluate_hft_slot0_entry(retail_breakout).action_code, 1);
+        let whale_dump = WhaleFlowMetrics {
+            whale_net_flow_60s_usd: -1_800.0,
+            whale_net_reserve_pct_60s: -1.0,
+            whale_sells_60s: 2,
+            volume_weighted_bs_ratio: 0.4,
+            ..Default::default()
+        };
+        assert_eq!(
+            evaluate_hft_whale_aware_entry(retail_breakout, Some(whale_dump), 25.0).action_code,
+            0
+        );
+
+        // Multi-sell whale distribution exits an open position before the -3.8% hard stop.
+        let heavy_dump = WhaleFlowMetrics {
+            whale_net_flow_60s_usd: -4_200.0,
+            whale_net_reserve_pct_60s: -2.2,
+            whale_sells_60s: 2,
+            ..Default::default()
+        };
+        let exit = evaluate_hft_scalp_tick_with_whale_and_risk_exit(
+            HftExitInput {
+                entry_px: 1.0,
+                target_tp_px: 1.085,
+                cur_px: 0.985,
+                peak_px: 1.005,
+                cur_sl_px: 0.962,
+                remaining_cost_usd: 250.0,
+                pool_liquidity_usd: 300_000.0,
+                trade_fee_bps: 30.0,
+                hold_seconds: 25.0,
+                max_hold_seconds: 900.0,
+                wave_tp_triggered: 0,
+                sol_perp_3s_impulse_pct: 0.0,
+                sol_perp_l2_obi: 0.0,
+            },
+            Some(heavy_dump),
+            false,
+            false,
+        );
+        assert_eq!(exit.action_code, 4);
+        assert_eq!(exit.reason, "Whale distribution exit");
     }
 }

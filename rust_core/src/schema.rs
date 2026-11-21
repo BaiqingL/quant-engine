@@ -386,6 +386,20 @@ impl HftPosition {
     }
 }
 
+/// Observed on-chain whale swap & accumulation flow over trailing 12s/60s windows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WhaleFlowMetrics {
+    pub latest_whale_buy_usd: f64,
+    pub latest_whale_buy_reserve_pct: f64,
+    pub whale_net_flow_60s_usd: f64,
+    pub whale_net_reserve_pct_60s: f64,
+    pub whale_buys_60s: u32,
+    pub whale_sells_60s: u32,
+    pub volume_weighted_bs_ratio: f64,
+    pub whale_chase_confirmed: bool,
+}
+
 /// Inputs actually used to book a paper fill. Optional on historical events.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Default)]
 #[serde(default)]
@@ -403,6 +417,8 @@ pub struct TradeDiagnostics {
     pub momentum_10s: Option<crate::engine::ObservedMomentum10s>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub entry_flow_confirmed: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub whale_flow: Option<WhaleFlowMetrics>,
     /// Pre-entry cost/risk estimates at the observed depth and fee rate. These
     /// are not a guarantee of the eventual stop fill or realized profit.
     #[serde(skip_serializing_if = "Option::is_none")]

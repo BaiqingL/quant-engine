@@ -138,6 +138,8 @@ pub struct PoolTapeObservation {
     /// Separate reserve-flow/reversal confirmation; unknown legacy data is false.
     #[serde(default)]
     pub entry_flow_confirmed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub whale_flow: Option<crate::schema::WhaleFlowMetrics>,
     pub h1_chg_pct: f64,
     pub m5_buys: f64,
     pub m5_sells: f64,
@@ -200,6 +202,7 @@ impl PoolTapeObservation {
             trade_fee_bps: self.trade_fee_bps,
             momentum_10s: self.observed_momentum_10s(),
             entry_flow_confirmed: Some(self.entry_flow_confirmed),
+            whale_flow: self.whale_flow,
             ..Default::default()
         }
     }
@@ -760,7 +763,7 @@ impl HftExecutionEngine {
                     MAX_HOLD_SECONDS
                 };
 
-                let res = crate::hft_engine::evaluate_hft_scalp_tick_with_risk_exit(
+                let res = crate::hft_engine::evaluate_hft_scalp_tick_with_whale_and_risk_exit(
                     crate::hft_engine::HftExitInput {
                         entry_px,
                         target_tp_px: pos.target_wave_tp_px_usd,
@@ -776,6 +779,7 @@ impl HftExecutionEngine {
                         sol_perp_3s_impulse_pct: sol_impulse,
                         sol_perp_l2_obi: sol_obi,
                     },
+                    obs.whale_flow,
                     pos.security_exit_pending,
                     pos.pending_cross_chain_exit.is_some(),
                 );
@@ -1008,12 +1012,25 @@ impl HftExecutionEngine {
                 let Some(impulse_10s_pct) = obs.entry_impulse_10s_pct() else {
                     continue;
                 };
-                if obs.m5_buys < f64::from(MIN_5M_BUYS_COUNT)
+                if !obs.m5_buys.is_finite() || !obs.h1_chg_pct.is_finite() {
+                    continue;
+                }
+                let whale_fast_lane = cand.discovery_source.has_indexed_market_data()
+                    && quote_slot_lag <= crate::config::MAX_WHALE_CHASE_SLOTS_DELTA
+                    && trade_fee_bps <= 60.0
+                    && obs.whale_flow.is_some_and(|w| w.whale_chase_confirmed);
+                if whale_fast_lane {
+                    if obs.m5_buys < 4.0
+                        || obs.m5_bs_ratio < 1.45
+                        || !(0.42..=MAX_10S_IMPULSE_PCT).contains(&impulse_10s_pct)
+                        || obs.h1_chg_pct < 0.0
+                    {
+                        continue;
+                    }
+                } else if obs.m5_buys < f64::from(MIN_5M_BUYS_COUNT)
                     || obs.m5_bs_ratio < MIN_1M_BUY_SELL_RATIO
                     || !(MIN_10S_IMPULSE_PCT..=MAX_10S_IMPULSE_PCT).contains(&impulse_10s_pct)
                     || obs.h1_chg_pct < MIN_1H_TREND_CHG_PCT
-                    || !obs.m5_buys.is_finite()
-                    || !obs.h1_chg_pct.is_finite()
                 {
                     continue;
                 }
@@ -1024,8 +1041,8 @@ impl HftExecutionEngine {
                     continue;
                 }
 
-                let decision =
-                    crate::hft_engine::evaluate_hft_slot0_entry(crate::hft_engine::HftEntryInput {
+                let decision = crate::hft_engine::evaluate_hft_whale_aware_entry(
+                    crate::hft_engine::HftEntryInput {
                         spot_px_usd: obs.price_usd,
                         pool_liquidity_usd: liq,
                         cabal_slots_delta: quote_slot_lag,
@@ -1035,7 +1052,10 @@ impl HftExecutionEngine {
                         sol_perp_l2_obi: sol_obi,
                         is_pre_cached_safe: 1,
                         base_hft_bullet_usd: DEFAULT_BASE_BULLET_USD,
-                    });
+                    },
+                    obs.whale_flow,
+                    trade_fee_bps,
+                );
                 if decision.action_code != 1 || decision.impulse_score < 65.0 {
                     continue;
                 }
@@ -1072,7 +1092,12 @@ impl HftExecutionEngine {
                     continue;
                 }
 
-                let Ok(entry_plan) = crate::hft_engine::plan_cost_aware_entry(
+                let risk_budget = if whale_fast_lane && trade_fee_bps <= 40.0 && liq >= 220_000.0 {
+                    crate::config::MAX_MODELED_TRADE_LOSS_USD * 1.30
+                } else {
+                    crate::config::MAX_MODELED_TRADE_LOSS_USD
+                };
+                let Ok(entry_plan) = crate::hft_engine::plan_cost_aware_entry_with_budget(
                     crate::hft_engine::CostAwareEntryInput {
                         spot_px_usd: obs.price_usd,
                         pool_liquidity_usd: liq,
@@ -1082,6 +1107,7 @@ impl HftExecutionEngine {
                         adaptive_stop_px_usd: decision.hard_scalp_sl_px,
                         target_px_usd: decision.target_scalp_tp_px,
                     },
+                    risk_budget,
                 ) else {
                     continue;
                 };
@@ -1145,6 +1171,17 @@ impl HftExecutionEngine {
                     round2(state.balances.realized_pnl_usd - entry_fee_u);
                 opened.push(t_addr.clone());
 
+                let entry_reason = obs.whale_flow.and_then(|wf| {
+                    wf.whale_chase_confirmed.then(|| {
+                        format!(
+                            "Whale chase (60s net +${:.0}, {} whale buys, +{:.2}% res, dSlot={})",
+                            wf.whale_net_flow_60s_usd,
+                            wf.whale_buys_60s,
+                            wf.whale_net_reserve_pct_60s,
+                            quote_slot_lag
+                        )
+                    })
+                });
                 pending_events.push(TradeEvent {
                     timestamp: String::new(),
                     mode: state.mode.clone(),
@@ -1158,6 +1195,7 @@ impl HftExecutionEngine {
                     entry_px_usd: Some(eff_entry_px),
                     impulse_score: Some(round1(decision.impulse_score)),
                     fee_paid_usd: Some(entry_fee_u),
+                    reason: entry_reason,
                     diagnostics: Some(TradeDiagnostics {
                         stop_before_px_usd: entry_plan.effective_stop_px_usd,
                         stop_after_px_usd: entry_plan.effective_stop_px_usd,
@@ -2192,6 +2230,7 @@ mod tests {
                 actual_span_seconds: 10.0,
             }),
             entry_flow_confirmed: true,
+            whale_flow: None,
             token_address: token.into(),
             pool_address: pool.into(),
             price_usd: price,
@@ -4229,6 +4268,7 @@ mod tests {
                     actual_span_seconds: 10.0,
                 }),
                 entry_flow_confirmed: true,
+                whale_flow: None,
                 token_address: cand.token_address.clone(),
                 pool_address: cand.pool_address.clone(),
                 price_usd: 1.0,
@@ -4334,6 +4374,7 @@ mod tests {
                     actual_span_seconds: 10.0,
                 }),
                 entry_flow_confirmed: true,
+                whale_flow: None,
                 token_address: cand.token_address.clone(),
                 pool_address: cand.pool_address.clone(),
                 price_usd: 1.10,
@@ -4423,5 +4464,79 @@ mod tests {
         drop(state);
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn slot0_yellowstone_whale_chase_enters_ahead_of_slow_indexers_and_vetoes_high_fees() {
+        let (engine, dir) = execution_test_engine("slot0-whale-chase");
+        let now = 1_760_000_000.0;
+        engine.update_cross_chain_sensor(0.20, 0.30, 185.0, now);
+        engine
+            .state
+            .write()
+            .unwrap()
+            .ws_stream_telemetry
+            .latest_solana_slot = Some(500_000_000);
+
+        let mut cand = execution_candidate("whale-mint", "whale-pool");
+        cand.buys_5m = 6; // Ahead of 5m REST indexer lag (< 15 buys)
+        cand.price_change_1h_pct = 0.8; // Early breakout (< 2.0%)
+
+        let mut quote = execution_quote("whale-mint", "whale-pool", 1.0, now);
+        quote.slot = 500_000_000; // dSlot = 0
+        quote.source = "YELLOWSTONE_TRANSACTION".into();
+        quote.m5_buys = 6.0;
+        quote.m5_bs_ratio = 1.60;
+        quote.h1_chg_pct = 0.8;
+        quote.momentum_10s = Some(ObservedMomentum10s {
+            return_pct: 0.52,
+            reference_observed_at_epoch: now - 10.0,
+            actual_span_seconds: 10.0,
+        });
+        quote.whale_flow = Some(crate::schema::WhaleFlowMetrics {
+            latest_whale_buy_usd: 4_200.0,
+            latest_whale_buy_reserve_pct: 1.68,
+            whale_net_flow_60s_usd: 5_400.0,
+            whale_net_reserve_pct_60s: 2.16,
+            whale_buys_60s: 2,
+            whale_sells_60s: 0,
+            volume_weighted_bs_ratio: 3.8,
+            whale_chase_confirmed: true,
+        });
+
+        let fresh_check = security_check("whale-mint", true, "PASSED_SOLANA_CONTRACT_SHIELD", now);
+        engine.update_discovery_and_security_checks(
+            vec![cand.clone()],
+            HashMap::from([("whale-mint".into(), fresh_check.clone())]),
+        );
+
+        // 1. High-fee pool (100 bps > 80 bps cap) is blocked even on Slot-0 whale sweep.
+        let mut costly = quote.clone();
+        costly.trade_fee_bps = Some(100.0);
+        engine.update_live_tape(HashMap::from([("whale-mint".into(), costly)]));
+        assert!(engine.sync_portfolio_on_tick(now).opened.is_empty());
+
+        // 2. Low-fee pool (30 bps) fires Slot-0 whale chase immediately and records reason & whale_flow.
+        quote.trade_fee_bps = Some(30.0);
+        engine.update_live_tape(HashMap::from([("whale-mint".into(), quote)]));
+        let outcome = engine.sync_portfolio_on_tick(now + 0.1);
+        assert_eq!(outcome.opened, ["whale-mint"]);
+        let state = engine.state.read().unwrap();
+        let ev = state.trade_log.last().unwrap();
+        assert!(ev
+            .reason
+            .as_deref()
+            .unwrap()
+            .starts_with("Whale chase (60s net +$5400"));
+        assert!(
+            ev.diagnostics
+                .as_ref()
+                .unwrap()
+                .whale_flow
+                .unwrap()
+                .whale_chase_confirmed
+        );
+        drop(state);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

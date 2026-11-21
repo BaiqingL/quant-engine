@@ -58,6 +58,20 @@ pub const MAX_MODELED_TRADE_LOSS_USD: f64 = DEFAULT_BASE_BULLET_USD * -HARD_STOP
 /// New entries must cover modeled round-trip costs at this floor at entry depth.
 pub const MIN_PROTECTED_GROSS_GAIN_PCT: f64 = 0.017;
 
+/// Per-leg pool fee ceiling for new entries (empirical 20.8k-sample policy panel
+/// showed >100 bps pools lost money across every cohort and horizon).
+pub const MAX_ENTRY_POOL_FEE_BPS: f64 = 80.0;
+/// Maximum virtual graduation boost share (300 bps = 3.0% of effective quote
+/// reserve; requires >= 97.0% real backed vault liquidity).
+pub const MAX_SUPPORTED_PUMP_BOOST_BPS: u64 = 300;
+/// Sub-slot whale-flow & accumulation thresholds (informed by 35.7k-sample whale study).
+pub const WHALE_SINGLE_BUY_MIN_USD: f64 = 1_500.0;
+pub const WHALE_SINGLE_BUY_MIN_RESERVE_PCT: f64 = 0.80;
+pub const WHALE_ACCUMULATION_MIN_BUYS_60S: u32 = 2;
+pub const WHALE_ACCUMULATION_MIN_RESERVE_PCT_60S: f64 = 1.00;
+pub const WHALE_DISTRIBUTION_VETO_NET_USD_60S: f64 = -500.0;
+pub const MAX_WHALE_CHASE_SLOTS_DELTA: i32 = 3;
+
 /// HFT Engine ($10,000 / 100%): Solana Sub-Slot (<400ms) Jito Frankfurt HFT Scalp Engine.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(default)]

@@ -201,6 +201,37 @@ pub fn pump_reserve_adjustment(raw: &[u8]) -> Option<PumpReserveAdjustment> {
     })
 }
 
+/// Checks whether a PumpSwap pool's withdrawable quote vault backs at least
+/// `100% - MAX_SUPPORTED_PUMP_BOOST_BPS` (97.0%) of effective curve quote reserves.
+/// Standard synthetic-migration PumpSwap graduations carry ~17.58 SOL (< 2% on
+/// >= $120k pools), while heavily boosted or drained pools remain excluded.
+pub fn pump_execution_liquidity_supported(pool_raw: &[u8], quote_vault_amount: u64) -> bool {
+    let Some(adjustment) = pump_reserve_adjustment(pool_raw) else {
+        return false;
+    };
+    if adjustment.boost < 0 {
+        return false;
+    }
+    let Some(spendable_quote) = quote_vault_amount.checked_sub(adjustment.fees_owed) else {
+        return false;
+    };
+    let Some(effective_quote) = i128::from(quote_vault_amount)
+        .checked_add(adjustment.virtual_quote)
+        .and_then(|value| u64::try_from(value).ok())
+    else {
+        return false;
+    };
+    if spendable_quote == 0 || effective_quote == 0 {
+        return false;
+    }
+    let Ok(boost_u128) = u128::try_from(adjustment.boost) else {
+        return false;
+    };
+    boost_u128.saturating_mul(10_000)
+        <= u128::from(effective_quote)
+            .saturating_mul(u128::from(crate::config::MAX_SUPPORTED_PUMP_BOOST_BPS))
+}
+
 /// Conservative per-leg fee rate for Raydium CP-Swap's paper fill model.
 /// Protocol/fund rates split the trade fee; they are not additional trader costs.
 /// When the creator fee is on output, summing rates slightly overstates the

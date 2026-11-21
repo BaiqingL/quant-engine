@@ -27,18 +27,21 @@ pool addresses and usable execution liquidity. Existing decoders support Pump,
 Raydium CPMM, and Orca Whirlpool observations; Whirlpool has no execution depth
 model and is excluded from entries. Other pool layouts need dedicated support.
 Pump prices include signed virtual quote reserves and exclude accrued protocol/
-creator fees from spendable depth. Boosted Pump pools are observed but excluded
-from execution: the current symmetric-reserve fill model does not model their
-withdrawable-liquidity constraint. All Pump quotes include current mutable pool
+creator fees from spendable depth. Standard graduated Pump pools whose spendable
+quote vault backs at least 97.0% of effective curve quote reserves (`<= 300 bps`
+graduation boost) are supported; pools with larger virtual boosts remain excluded.
+All Pump quotes include current mutable pool
 state with both vaults in one transaction or RPC response. Execution also requires
-a verified pool fee. Raydium CP-Swap fees come from the pool and its `AmmConfig`
+a verified pool fee (`<= 80 bps` per leg for new entries). Raydium CP-Swap fees come from the pool and its `AmmConfig`
 in the same RPC response as both vaults. The model uses trade plus enabled creator
 fee as a conservative per-leg rate; protocol/fund fees are shares of the trade fee,
-not extra charges. Unboosted PumpSwap pools compute verified per-leg fees from
+not extra charges. PumpSwap pools compute verified per-leg fees from
 `Pool`, `GlobalConfig`, `FeeConfig` (`pfeeUxB6jkeY1Hxd7CsFCAjcbHA9rWtchMGdZ6VojVZ`)
-and `base_mint` supply in the same coherent RPC snapshot, applying canonical PDA
-market-cap tiers (`fee_tiers` / `stable_fee_tiers`) or permissionless `flat_fees`.
-Unknown fees never fall back to 30 bps
+and `base_mint` supply in the coherent RPC snapshot, and reuse recently verified
+fee inputs (`<= 20s`) on Slot-0 `YELLOWSTONE_TRANSACTION` updates so sub-slot
+whale sweeps and multi-buy whale accumulation (`WhaleFlowMetrics`) can trigger
+entries without waiting for the next HTTP RPC poll, while active whale distribution
+vetoes entries and triggers early exits. Unknown fees never fall back to 30 bps
 for new fills. The 30 bps compatibility default applies only to legacy valuations.
 
 Existing portfolios support cash-only migration to HFT. Retired exposure must

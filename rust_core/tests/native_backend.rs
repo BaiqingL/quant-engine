@@ -39,6 +39,7 @@ fn native_entry_exit_telemetry_and_atomic_mirror() {
             actual_span_seconds: 10.0,
         }),
         entry_flow_confirmed: true,
+        whale_flow: None,
         token_address: "mint".into(),
         pool_address: "pool".into(),
         price_usd: 1.0,
