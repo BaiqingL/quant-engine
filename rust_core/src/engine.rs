@@ -1049,6 +1049,14 @@ impl HftExecutionEngine {
                 if !is_safe {
                     continue;
                 }
+                let lp_locked_ok = liq >= 600_000.0
+                    || sec_cache
+                        .get(t_addr)
+                        .and_then(|s| s.check.as_ref())
+                        .is_none_or(|c| c.lp_locked_pct >= 68.0);
+                if !lp_locked_ok {
+                    continue;
+                }
 
                 let max_affordable = (((state.balances.hft_cash_usd
                     - MIN_CASH_RESERVE_USD
@@ -1101,8 +1109,8 @@ impl HftExecutionEngine {
                 let (strategy_id, entry_plan, target_tp_px, score_out, entry_reason) =
                     if vbounce_ready || deep_multi_whale_ready {
                         let (tier_notional_cap, tier_loss_cap) =
-                            if liq >= 900_000.0 && trade_fee_bps <= 30.0 {
-                                (440.0_f64, 21.0_f64)
+                            if liq >= 800_000.0 && trade_fee_bps <= 30.0 {
+                                (620.0_f64, 31.0_f64)
                             } else {
                                 (260.0_f64, 16.0_f64)
                             };
