@@ -6,7 +6,7 @@ Wants=network-online.target
 [Service]
 Type=simple
 WorkingDirectory=/opt/defi-copy-trader
-ExecStart=/usr/bin/python3 -m research.whale_flow.collector --root /opt/defi-copy-trader --data-dir /opt/defi-copy-trader/data/whale-research --policy-panel --max-bytes 42949672960
+ExecStart=/usr/bin/python3 -m research.whale_flow.collector --root /opt/defi-copy-trader --data-dir /opt/defi-copy-trader/data/whale-research --policy-panel --retention-days 2 --max-bytes 12884901888
 Restart=on-failure
 RestartSec=30
 TimeoutStopSec=20
@@ -16,7 +16,7 @@ PrivateTmp=true
 ProtectSystem=strict
 ProtectHome=true
 ReadWritePaths=/opt/defi-copy-trader/data/whale-research
-MemoryMax=2G
+MemoryMax=1G
 CPUQuota=25%
 TasksMax=16
 
