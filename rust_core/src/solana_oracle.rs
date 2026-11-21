@@ -21,6 +21,14 @@ pub fn decode_pool(raw: &[u8], kind: i32) -> SolanaPool {
             [63, 149, 209, 12, 225, 128, 99, 9],
             [101, 181, 133, 213],
         ),
+        // Raydium AMM V4 (`AmmInfo`, exact 752B, `AmmStatus::SwapOnly == 6` post-OpenBook):
+        // [coin_mint (400), pc_mint (432), token_coin (336), token_pc (368)].
+        4 => {
+            if raw.len() != 752 {
+                return out;
+            }
+            (752, [6, 0, 0, 0, 0, 0, 0, 0], [400, 432, 336, 368])
+        }
         _ => return out,
     };
     if raw.len() < length || raw[..8] != disc {
@@ -263,6 +271,23 @@ pub fn cpmm_trade_fee_bps(pool: &[u8], config: &[u8]) -> Option<f64> {
     };
     let total = trade_fee.checked_add(creator_fee)?;
     (total < 1_000_000).then_some(total as f64 / 100.0)
+}
+
+/// Verified per-leg swap fee rate for Raydium AMM V4 (`AmmStatus::SwapOnly == 6`, 752B `AmmInfo`),
+/// read directly from `trade_fee_numerator/denominator` and `swap_fee_numerator/denominator`.
+pub fn raydium_v4_trade_fee_bps(pool: &[u8]) -> Option<f64> {
+    if decode_pool(pool, 4).status != 0 {
+        return None;
+    }
+    let tf_num = u64_at(pool, 144);
+    let tf_den = u64_at(pool, 152);
+    let sf_num = u64_at(pool, 176);
+    let sf_den = u64_at(pool, 184);
+    if tf_den == 0 || sf_den == 0 || tf_num >= tf_den || sf_num >= sf_den {
+        return None;
+    }
+    let bps = ((tf_num as f64 / tf_den as f64).max(sf_num as f64 / sf_den as f64)) * 10_000.0;
+    (bps.is_finite() && (0.0..10_000.0).contains(&bps)).then_some(bps)
 }
 
 const PUMP_PROGRAM_ID: [u8; 32] = [
@@ -623,6 +648,13 @@ pub fn price(
                 }
             }
         }
+    } else if kind == 4 {
+        for (j, reserve) in reserves.iter_mut().enumerate() {
+            match reserve.checked_sub(u64_at(raw, 192 + j * 8)) {
+                Some(n) => *reserve = n,
+                None => return out,
+            }
+        }
     }
     let mut spendable_reserves = reserves;
     if kind == 1 {
@@ -687,11 +719,12 @@ mod tests {
                 [247, 237, 227, 245, 215, 195, 222, 70],
                 [168, 200, 72, 104],
             ),
-            _ => (
+            3 => (
                 653,
                 [63, 149, 209, 12, 225, 128, 99, 9],
                 [101, 181, 133, 213],
             ),
+            _ => (752, [6, 0, 0, 0, 0, 0, 0, 0], [400, 432, 336, 368]),
         };
         let mut r = vec![0; len];
         r[..8].copy_from_slice(&disc);
@@ -702,7 +735,7 @@ mod tests {
     }
     #[test]
     fn layouts_and_truncations() {
-        for kind in 1..=3 {
+        for kind in 1..=4 {
             let mut r = pool(kind);
             assert_eq!(decode_pool(&r, kind).status, 0);
             for n in 0..if kind == 1 { 211 } else { r.len() } {
@@ -711,6 +744,18 @@ mod tests {
             r[0] ^= 1;
             assert_ne!(decode_pool(&r, kind).status, 0);
         }
+        let mut v4 = pool(4);
+        v4[144..152].copy_from_slice(&25u64.to_le_bytes());
+        v4[152..160].copy_from_slice(&10_000u64.to_le_bytes());
+        v4[176..184].copy_from_slice(&25u64.to_le_bytes());
+        v4[184..192].copy_from_slice(&10_000u64.to_le_bytes());
+        v4[192..200].copy_from_slice(&10u64.to_le_bytes());
+        v4[200..208].copy_from_slice(&20u64.to_le_bytes());
+        assert_eq!(raydium_v4_trade_fee_bps(&v4), Some(25.0));
+        let p = price(&v4, 4, [110, 220], [0, 0], 1, 1.0, 100.0);
+        assert_eq!(p.status, 0);
+        assert_eq!(p.price, 0.5);
+        assert_eq!(p.liquidity, 200.0);
     }
     #[test]
     fn pump_signed_virtual_reserves_and_fee_sweeps_preserve_price() {

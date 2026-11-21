@@ -30,6 +30,7 @@ pub const PUMPSWAP_GLOBAL_CONFIG: &str = "ADyA8hdefvWN2dbGGWFotbzWxrAvLW83WG6QCV
 pub const PUMP_FEES_PROGRAM: &str = "pfeeUxB6jkeY1Hxd7CsFCAjcbHA9rWtchMGdZ6VojVZ";
 pub const PUMPSWAP_FEE_CONFIG: &str = "5PHirr8joyTMp9JMm6nW7hNDVyEYdkzDqazxPD7RaTjx";
 pub const RAYDIUM_CPMM_PROGRAM: &str = "CPMMoo8L3F4NbTegBCKVNunggL7H1ZpdTHKxQB5qKP1C";
+pub const RAYDIUM_AMM_V4_PROGRAM: &str = "675kPX9MHTjS2zt1qfr1NYHuzeLXfQM9H24wFSUt1Mp8";
 const ORCA_WHIRLPOOL_PROGRAM: &str = "whirLbMiicVdio4qvUfM5KAg6Ct8VwpYzGff3uctyCc";
 pub const DEFAULT_SOLANA_PUBLICNODE_RPC_URL: &str = "https://solana-rpc.publicnode.com";
 
@@ -421,6 +422,7 @@ impl SolanaOnChainOracle {
             PUMPSWAP_PROGRAM => Some(1),
             RAYDIUM_CPMM_PROGRAM => Some(2),
             ORCA_WHIRLPOOL_PROGRAM => Some(3),
+            RAYDIUM_AMM_V4_PROGRAM => Some(4),
             _ => None,
         }
     }
@@ -1142,6 +1144,8 @@ impl SolanaOnChainOracle {
 
         let trade_fee_bps = if meta.kind == 2 {
             fee_config_raw.and_then(|raw| crate::solana_oracle::cpmm_trade_fee_bps(pool_raw, raw))
+        } else if meta.kind == 4 {
+            crate::solana_oracle::raydium_v4_trade_fee_bps(pool_raw)
         } else if meta.kind == 1 {
             match (global_config_raw, fee_config_raw, base_mint_raw) {
                 (Some(gc), Some(fc), Some((mint_raw, mint_owner))) => {

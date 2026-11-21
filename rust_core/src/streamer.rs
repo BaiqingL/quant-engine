@@ -626,6 +626,8 @@ impl MultiChainPushStreamer {
                     1
                 } else if owner == crate::oracle::RAYDIUM_CPMM_PROGRAM {
                     2
+                } else if owner == crate::oracle::RAYDIUM_AMM_V4_PROGRAM {
+                    4
                 } else {
                     0
                 };
