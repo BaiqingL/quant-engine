@@ -200,6 +200,8 @@ pub struct CachedFeeInputs {
 pub struct RollingPoolRecord {
     /// USD prices timestamped by the older reserve/FX observation, not receipt.
     pub samples: Vec<(f64, f64)>,
+    /// 5s-downsampled 15-minute (`900.0s`) price series for multi-horizon compression & capitulation.
+    pub samples_15m: Vec<(f64, f64)>,
     pub events: Vec<(f64, i32)>,
     pub swap_flows: Vec<PoolSwapFlow>,
     pub quote_ui: f64,
@@ -233,6 +235,23 @@ impl RollingPoolRecord {
             point.1 = price;
         } else {
             self.samples.push((observed_at, price));
+        }
+        self.samples_15m
+            .retain(|point| (0.0..=900.0).contains(&(observed_at - point.0)));
+        if let Some(last_15m) = self.samples_15m.last_mut() {
+            if observed_at - last_15m.0 < 5.0 {
+                // Keep min/max extrema accurate within the current 5s bucket by updating latest,
+                // or pushing when a 5s step has elapsed.
+                if observed_at == last_15m.0 {
+                    last_15m.1 = price;
+                } else if (price / last_15m.1 - 1.0).abs() >= 0.0025 {
+                    self.samples_15m.push((observed_at, price));
+                }
+            } else {
+                self.samples_15m.push((observed_at, price));
+            }
+        } else {
+            self.samples_15m.push((observed_at, price));
         }
         true
     }
@@ -938,6 +957,7 @@ impl SolanaOnChainOracle {
         rolling.retain(|_, rec| now - rec.time <= 300.0);
         let rec = rolling.entry(key).or_insert_with(|| RollingPoolRecord {
             samples: Vec::new(),
+            samples_15m: Vec::new(),
             events: Vec::new(),
             swap_flows: Vec::new(),
             quote_ui: price_c.quote_amount,
@@ -1001,6 +1021,9 @@ impl SolanaOnChainOracle {
         let mut whale_net_reserve_pct_60s = 0.0f64;
         let mut whale_buys_60s = 0u32;
         let mut whale_sells_60s = 0u32;
+        let mut whale_net_flow_180s_usd = 0.0f64;
+        let mut whale_buys_180s = 0u32;
+        let mut whale_sells_180s = 0u32;
         for flow in &rec.swap_flows {
             let age = now - flow.time;
             if !(0.0..=300.0).contains(&age) {
@@ -1013,7 +1036,17 @@ impl SolanaOnChainOracle {
             } else {
                 vw_sell += decay_w;
             }
-            if age <= 60.0 && (flow.notional_usd >= 1_000.0 || flow.reserve_pct >= 0.50) {
+            let is_whale_swap = flow.notional_usd >= 1_000.0 || flow.reserve_pct >= 0.50;
+            if age <= 180.0 && is_whale_swap {
+                if flow.side > 0 {
+                    whale_buys_180s = whale_buys_180s.saturating_add(1);
+                    whale_net_flow_180s_usd += flow.notional_usd;
+                } else {
+                    whale_sells_180s = whale_sells_180s.saturating_add(1);
+                    whale_net_flow_180s_usd -= flow.notional_usd;
+                }
+            }
+            if age <= 60.0 && is_whale_swap {
                 if flow.side > 0 {
                     whale_buys_60s = whale_buys_60s.saturating_add(1);
                     whale_net_flow_60s_usd += flow.notional_usd;
@@ -1091,7 +1124,27 @@ impl SolanaOnChainOracle {
             .filter(|(time, _)| (0.0..=60.0).contains(&(quote_observed_at - time)))
             .map(|(_, price)| *price)
             .fold(price_c.price, f64::min);
+        let peak_900s = rec
+            .samples_15m
+            .iter()
+            .filter(|(time, _)| (0.0..=900.0).contains(&(quote_observed_at - time)))
+            .map(|(_, price)| *price)
+            .fold(peak_300s, f64::max);
+        let low_900s = rec
+            .samples_15m
+            .iter()
+            .filter(|(time, _)| (0.0..=900.0).contains(&(quote_observed_at - time)))
+            .map(|(_, price)| *price)
+            .fold(low_60s, f64::min)
+            .max(1e-18);
+        let sample_span_15m_seconds = rec
+            .samples_15m
+            .first()
+            .map(|(t, _)| (quote_observed_at - *t).max(sample_span_secs))
+            .unwrap_or(sample_span_secs);
         let drawdown_5m_pct = (price_c.price / peak_300s - 1.0) * 100.0;
+        let drawdown_15m_pct = (price_c.price / peak_900s - 1.0) * 100.0;
+        let range_15m_pct = (peak_900s / low_900s - 1.0) * 100.0;
         let bounce_60s_pct = (price_c.price / low_60s - 1.0) * 100.0;
         let v_bounce_confirmed = sample_span_secs >= 120.0
             && (crate::config::VBOUNCE_MIN_5M_DRAWDOWN_PCT
@@ -1120,10 +1173,16 @@ impl SolanaOnChainOracle {
                 whale_net_reserve_pct_60s,
                 whale_buys_60s,
                 whale_sells_60s,
+                whale_net_flow_180s_usd,
+                whale_buys_180s,
+                whale_sells_180s,
                 volume_weighted_bs_ratio: vw_hawkes_ratio,
                 whale_chase_confirmed: entry_flow_confirmed
                     && (single_whale_sweep || repeated_whale_accumulation),
                 drawdown_5m_pct,
+                drawdown_15m_pct,
+                range_15m_pct,
+                sample_span_15m_seconds,
                 bounce_60s_pct,
                 v_bounce_confirmed,
             },
@@ -2775,6 +2834,7 @@ pub(crate) mod tests {
                         (cand.pool_address.clone(), cand.token_address.clone()),
                         RollingPoolRecord {
                             samples: Vec::new(),
+                            samples_15m: Vec::new(),
                             events: Vec::new(),
                             swap_flows: Vec::new(),
                             quote_ui: 1000.0,
