@@ -1150,23 +1150,26 @@ impl HftExecutionEngine {
                         .is_some_and(|m| (0.30..=1.25).contains(&m.return_pct));
 
                 // Pillar 5: 15-Minute Tight Volatility-Compression Whale Range Breakout (`range15m <= 2.2%`)
+                // Requires >=2 whale buys, >=15 5m buys, and positive SOL L2 OBI so single-tx SOL FX arb swaps
+                // on quiet WSOL pools cannot masquerade as organic token breakouts.
                 let compression_15m_breakout_ready =
                     cand.discovery_source.has_indexed_market_data()
                         && liq >= crate::config::VBOUNCE_MIN_LIQUIDITY_USD
                         && trade_fee_bps <= 30.0
                         && quote_slot_lag <= crate::config::MAX_WHALE_CHASE_SLOTS_DELTA
                         && obs.entry_flow_confirmed
+                        && obs.m5_buys >= 15.0
                         && obs.h1_chg_pct >= -10.0
-                        && sol_impulse > -0.35
-                        && sol_obi >= -0.45
+                        && sol_impulse > -0.10
+                        && sol_obi >= 0.05
                         && obs.whale_flow.is_some_and(|w| {
                             w.sample_span_15m_seconds >= 600.0
                                 && (0.05..=2.20).contains(&w.range_15m_pct)
                                 && w.drawdown_15m_pct >= -0.20
-                                && w.whale_buys_60s >= 1
+                                && w.whale_buys_60s >= 2
                                 && w.whale_sells_60s == 0
-                                && w.whale_net_flow_60s_usd >= 1_800.0
-                                && w.volume_weighted_bs_ratio >= 2.00
+                                && w.whale_net_flow_60s_usd >= 3_000.0
+                                && w.volume_weighted_bs_ratio >= 2.20
                         })
                         && obs
                             .observed_momentum_10s()
@@ -5028,9 +5031,9 @@ mod tests {
             sample_span_15m_seconds: 720.0,
             range_15m_pct: 1.45,
             drawdown_15m_pct: -0.05,
-            whale_buys_60s: 1,
+            whale_buys_60s: 2,
             whale_sells_60s: 0,
-            whale_net_flow_60s_usd: 2_800.0,
+            whale_net_flow_60s_usd: 3_800.0,
             volume_weighted_bs_ratio: 3.10,
             ..Default::default()
         });
