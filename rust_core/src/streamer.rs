@@ -357,9 +357,9 @@ impl MultiChainPushStreamer {
     }
 
     fn set_tcp_nodelay(ws: &mut WebSocket<MaybeTlsStream<TcpStream>>) {
-        let tcp = match ws.get_mut() {
+        let tcp: &TcpStream = match ws.get_mut() {
             MaybeTlsStream::Plain(tcp) => tcp,
-            MaybeTlsStream::NativeTls(tls) => tls.get_mut(),
+            MaybeTlsStream::NativeTls(tls) => tls.get_ref(),
             _ => return,
         };
         let _ = tcp.set_nodelay(true);

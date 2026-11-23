@@ -1357,6 +1357,11 @@ impl HftExecutionEngine {
                             }
                         } else if liq < MIN_POOL_LIQUIDITY_USD
                             || (obs.whale_flow.is_some() && liq > 600_000.0)
+                            || obs.whale_flow.is_some_and(|w| {
+                                w.bounce_60s_pct > 2.80
+                                    || w.whale_sells_60s > 0
+                                    || w.whale_sells_180s > w.whale_buys_180s
+                            })
                             || trade_fee_bps > 33.0
                             || obs.m5_buys < 35.0
                             || obs.m5_bs_ratio < 2.80
