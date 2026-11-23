@@ -1075,11 +1075,13 @@ impl HftExecutionEngine {
                         .map_or(m.return_pct, |mq| m.return_pct.min(mq))
                 });
 
-                // Lane A: Capitulation V-Bounce Absorption (deep >=$180k, <=45 bps pools).
+                // Lane A: Capitulation V-Bounce Absorption ($180k..=$2.10M, <=45 bps pools).
                 // Enforces dual USD + pool-native quote-reserve rebound, 15m -20% structural floor,
-                // mid-cascade dead-cat veto, and 3-minute multi-clip TWAP whale liquidation veto.
+                // mid-cascade dead-cat veto, 3-minute multi-clip TWAP whale liquidation veto, and
+                // calm-regime gating (`range_15m <= 12%`, `ws180 <= 1`) on sub-$550k midcaps where
+                // single-slot whale dumps otherwise gap 350-480 bps past the binding stop.
                 let vbounce_ready = cand.discovery_source.has_indexed_market_data()
-                    && liq >= crate::config::VBOUNCE_MIN_LIQUIDITY_USD
+                    && (crate::config::VBOUNCE_MIN_LIQUIDITY_USD..=2_100_000.0).contains(&liq)
                     && trade_fee_bps <= crate::config::MAX_ENTRY_POOL_FEE_BPS
                     && quote_slot_lag <= MAX_CABAL_SLOTS_DELTA
                     && (-20.0..=28.0).contains(&obs.h1_chg_pct)
@@ -1089,6 +1091,8 @@ impl HftExecutionEngine {
                         let eff_b60 = w
                             .bounce_60s_quote_pct
                             .map_or(w.bounce_60s_pct, |bq| w.bounce_60s_pct.min(bq));
+                        let midcap_depth_safe = liq >= 550_000.0
+                            || (w.range_15m_pct <= 12.0 && w.whale_sells_180s <= 1);
                         let mid_cascade_dump = w.range_15m_pct > 22.0
                             && w.whale_net_flow_180s_usd <= -3_000.0
                             && !obs.entry_flow_confirmed
@@ -1097,6 +1101,7 @@ impl HftExecutionEngine {
                             && w.whale_sells_180s > w.whale_buys_180s
                             && w.whale_net_flow_180s_usd <= -2_000.0;
                         w.v_bounce_confirmed
+                            && midcap_depth_safe
                             && !mid_cascade_dump
                             && !active_180s_whale_liquidation
                             && w.drawdown_15m_pct >= -20.0
@@ -1109,7 +1114,7 @@ impl HftExecutionEngine {
                     && eff_m10_opt.is_some_and(|m| (0.35..=1.60).contains(&m));
 
                 let deep_multi_whale_ready = cand.discovery_source.has_indexed_market_data()
-                    && liq >= 600_000.0
+                    && (600_000.0..=2_100_000.0).contains(&liq)
                     && trade_fee_bps <= 30.0
                     && quote_slot_lag <= crate::config::MAX_WHALE_CHASE_SLOTS_DELTA
                     && obs.entry_flow_confirmed
@@ -1124,10 +1129,12 @@ impl HftExecutionEngine {
                     })
                     && eff_m10_opt.is_some_and(|m| (0.42..=1.25).contains(&m));
 
-                // Pillar 2: 15-Minute Capitulation Base Breakout (`dd15m <= -6%..-8%`, base confirmed)
+                // Pillar 2: Deep-Pool 15-Minute Capitulation Base Breakout (`$600k..=$2.10M`, `dd15m <= -6%..-8%`)
+                // Restricted to >=$600k depth so volatile sub-$500k midcap whipsaws (`range_15m > 20%`)
+                // cannot suffer 400+ bps single-swap stop overshoot.
                 let dd15_thresh = if liq >= 800_000.0 { -6.0 } else { -8.0 };
                 let dd15m_base_ready = cand.discovery_source.has_indexed_market_data()
-                    && liq >= crate::config::VBOUNCE_MIN_LIQUIDITY_USD
+                    && (600_000.0..=2_100_000.0).contains(&liq)
                     && trade_fee_bps <= 33.0
                     && quote_slot_lag <= MAX_CABAL_SLOTS_DELTA
                     && obs.entry_flow_confirmed
@@ -1153,7 +1160,7 @@ impl HftExecutionEngine {
 
                 // Pillar 4: 3-Minute TWAP Multi-Whale Accumulation (`>=3` buys over 180s, `0` sells, `>=$5k`)
                 let twap_3m_whale_ready = cand.discovery_source.has_indexed_market_data()
-                    && liq >= 500_000.0
+                    && (500_000.0..=2_100_000.0).contains(&liq)
                     && trade_fee_bps <= 30.0
                     && quote_slot_lag <= crate::config::MAX_WHALE_CHASE_SLOTS_DELTA
                     && obs.entry_flow_confirmed
@@ -1169,14 +1176,14 @@ impl HftExecutionEngine {
                     })
                     && eff_m10_opt.is_some_and(|m| (0.30..=1.25).contains(&m));
 
-                // Pillar 5: SOL-Synchronized Quote-Reserve 15m Volatility-Compression Breakout.
+                // Pillar 5: SOL-Synchronized Quote-Reserve 15m Volatility-Compression Breakout (`$500k..=$2.10M`).
                 // Requires BOTH USD price AND native pool quote-reserve ratio (`SOL/token` on WSOL pools)
                 // to coil tightly over 15m (`<=1.38%` quote range, `<=1.52%` USD range) and break above
                 // their 15m highs simultaneously with active upward Hyperliquid SOL impulse (`>=+0.01%`)
                 // and strong L2 bid support (`OBI >= +0.30`), eliminating SOL-FX translation fakeouts.
                 let compression_15m_breakout_ready =
                     cand.discovery_source.has_indexed_market_data()
-                        && liq >= 300_000.0
+                        && (500_000.0..=2_100_000.0).contains(&liq)
                         && trade_fee_bps <= 30.0
                         && quote_slot_lag <= crate::config::MAX_WHALE_CHASE_SLOTS_DELTA
                         && obs.entry_flow_confirmed
