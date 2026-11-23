@@ -1077,12 +1077,12 @@ impl HftExecutionEngine {
 
                 // Lane A: Capitulation V-Bounce Absorption (deep >=$180k, <=45 bps pools).
                 // Enforces dual USD + pool-native quote-reserve rebound, 15m -20% structural floor,
-                // and mid-cascade dead-cat veto (`range_15m > 22%` with active 3m whale dumping).
+                // mid-cascade dead-cat veto, and 3-minute multi-clip TWAP whale liquidation veto.
                 let vbounce_ready = cand.discovery_source.has_indexed_market_data()
                     && liq >= crate::config::VBOUNCE_MIN_LIQUIDITY_USD
                     && trade_fee_bps <= crate::config::MAX_ENTRY_POOL_FEE_BPS
                     && quote_slot_lag <= MAX_CABAL_SLOTS_DELTA
-                    && obs.h1_chg_pct >= -20.0
+                    && (-20.0..=28.0).contains(&obs.h1_chg_pct)
                     && sol_impulse > -0.35
                     && sol_obi >= -0.45
                     && obs.whale_flow.is_some_and(|w| {
@@ -1093,8 +1093,12 @@ impl HftExecutionEngine {
                             && w.whale_net_flow_180s_usd <= -3_000.0
                             && !obs.entry_flow_confirmed
                             && sol_obi < 0.60;
+                        let active_180s_whale_liquidation = w.whale_sells_180s >= 2
+                            && w.whale_sells_180s > w.whale_buys_180s
+                            && w.whale_net_flow_180s_usd <= -2_000.0;
                         w.v_bounce_confirmed
                             && !mid_cascade_dump
+                            && !active_180s_whale_liquidation
                             && w.drawdown_15m_pct >= -20.0
                             && w.whale_sells_60s == 0
                             && w.whale_net_flow_60s_usd >= 0.0
@@ -1127,14 +1131,18 @@ impl HftExecutionEngine {
                     && trade_fee_bps <= 33.0
                     && quote_slot_lag <= MAX_CABAL_SLOTS_DELTA
                     && obs.entry_flow_confirmed
-                    && obs.h1_chg_pct >= -20.0
+                    && (-20.0..=28.0).contains(&obs.h1_chg_pct)
                     && sol_impulse > -0.35
                     && sol_obi >= -0.45
                     && obs.whale_flow.is_some_and(|w| {
                         let eff_b60 = w
                             .bounce_60s_quote_pct
                             .map_or(w.bounce_60s_pct, |bq| w.bounce_60s_pct.min(bq));
+                        let active_180s_whale_liquidation = w.whale_sells_180s >= 2
+                            && w.whale_sells_180s > w.whale_buys_180s
+                            && w.whale_net_flow_180s_usd <= -2_000.0;
                         w.sample_span_15m_seconds >= 300.0
+                            && !active_180s_whale_liquidation
                             && (-20.0..=dd15_thresh).contains(&w.drawdown_15m_pct)
                             && w.whale_sells_60s == 0
                             && w.whale_net_flow_60s_usd >= 0.0
@@ -1188,6 +1196,7 @@ impl HftExecutionEngine {
                                 && w.whale_net_reserve_pct_60s >= 0.14)
                                 || (obs.m5_bs_ratio >= 4.00
                                     && w.volume_weighted_bs_ratio >= 5.00
+                                    && sol_obi >= 0.45
                                     && w.whale_net_flow_60s_usd >= 0.0);
                             w.sample_span_15m_seconds >= 600.0
                                 && (0.15..=1.52).contains(&w.range_15m_pct)
@@ -5245,8 +5254,37 @@ mod tests {
             ..Default::default()
         });
 
+        // 3. Multi-clip 180s TWAP whale liquidation (3 whale sells vs 0 buys, -$4.5k net, like dreams)
+        // must not authorize a Capitulation V-bounce during the inter-clip pause.
+        let cand_twap_dump = execution_candidate("dump-mint", "dump-pool");
+        let mut q_dump = execution_quote("dump-mint", "dump-pool", 1.0, now);
+        q_dump.slot = 500_000_000;
+        q_dump.liquidity_usd = 335_000.0;
+        q_dump.trade_fee_bps = Some(25.0);
+        q_dump.entry_flow_confirmed = true;
+        q_dump.h1_chg_pct = -7.0;
+        q_dump.momentum_10s = Some(ObservedMomentum10s {
+            return_pct: 0.45,
+            reference_observed_at_epoch: now - 10.0,
+            actual_span_seconds: 10.0,
+        });
+        q_dump.whale_flow = Some(crate::schema::WhaleFlowMetrics {
+            drawdown_5m_pct: -6.5,
+            drawdown_15m_pct: -6.8,
+            bounce_60s_pct: 0.46,
+            bounce_60s_quote_pct: Some(0.47),
+            momentum_10s_quote_pct: Some(0.47),
+            whale_buys_60s: 0,
+            whale_sells_60s: 0,
+            whale_buys_180s: 0,
+            whale_sells_180s: 3,
+            whale_net_flow_180s_usd: -4_503.0,
+            v_bounce_confirmed: true,
+            ..Default::default()
+        });
+
         engine.update_discovery_and_security_checks(
-            vec![cand_fx, cand_exhaust],
+            vec![cand_fx, cand_exhaust, cand_twap_dump],
             HashMap::from([
                 (
                     "fx-mint".into(),
@@ -5256,11 +5294,16 @@ mod tests {
                     "exhaust-mint".into(),
                     security_check("exhaust-mint", true, "PASSED_SOLANA_CONTRACT_SHIELD", now),
                 ),
+                (
+                    "dump-mint".into(),
+                    security_check("dump-mint", true, "PASSED_SOLANA_CONTRACT_SHIELD", now),
+                ),
             ]),
         );
         engine.update_live_tape(HashMap::from([
             ("fx-mint".into(), q_fx),
             ("exhaust-mint".into(), q_exhaust),
+            ("dump-mint".into(), q_dump),
         ]));
 
         assert!(engine.sync_portfolio_on_tick(now).opened.is_empty());
