@@ -406,6 +406,10 @@ pub struct WhaleFlowMetrics {
     pub range_15m_pct: f64,
     pub sample_span_15m_seconds: f64,
     pub bounce_60s_pct: f64,
+    pub momentum_10s_quote_pct: Option<f64>,
+    pub bounce_60s_quote_pct: Option<f64>,
+    pub drawdown_15m_quote_pct: Option<f64>,
+    pub range_15m_quote_pct: Option<f64>,
     pub v_bounce_confirmed: bool,
 }
 

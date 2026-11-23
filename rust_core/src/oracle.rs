@@ -202,6 +202,11 @@ pub struct RollingPoolRecord {
     pub samples: Vec<(f64, f64)>,
     /// 5s-downsampled 15-minute (`900.0s`) price series for multi-horizon compression & capitulation.
     pub samples_15m: Vec<(f64, f64)>,
+    /// Pool-native quote-per-token reserve price (`price_usd / quote_usd`, e.g. SOL/token on WSOL pools),
+    /// free of SOL/USD FX jitter and timestamped by pool/vault observation time.
+    pub quote_samples: Vec<(f64, f64)>,
+    /// 5s-downsampled 15-minute (`900.0s`) pool-native quote-per-token reserve price series.
+    pub quote_samples_15m: Vec<(f64, f64)>,
     pub events: Vec<(f64, i32)>,
     pub swap_flows: Vec<PoolSwapFlow>,
     pub quote_ui: f64,
@@ -272,6 +277,65 @@ impl RollingPoolRecord {
             actual_span_seconds: observed_at - reference_at,
         };
         measured.validated_return_pct(observed_at).map(|_| measured)
+    }
+
+    fn remember_quote_price(&mut self, observed_at: f64, quote_price: f64) -> bool {
+        if !observed_at.is_finite()
+            || observed_at <= 0.0
+            || !quote_price.is_finite()
+            || quote_price <= 0.0
+            || self
+                .quote_samples
+                .last()
+                .is_some_and(|point| observed_at < point.0)
+        {
+            return false;
+        }
+        self.quote_samples
+            .retain(|point| (0.0..=300.0).contains(&(observed_at - point.0)));
+        if let Some(point) = self
+            .quote_samples
+            .last_mut()
+            .filter(|point| point.0 == observed_at)
+        {
+            point.1 = quote_price;
+        } else {
+            self.quote_samples.push((observed_at, quote_price));
+        }
+        self.quote_samples_15m
+            .retain(|point| (0.0..=900.0).contains(&(observed_at - point.0)));
+        if let Some(last_15m) = self.quote_samples_15m.last_mut() {
+            if observed_at - last_15m.0 < 5.0 {
+                if observed_at == last_15m.0 {
+                    last_15m.1 = quote_price;
+                } else if (quote_price / last_15m.1 - 1.0).abs() >= 0.0025 {
+                    self.quote_samples_15m.push((observed_at, quote_price));
+                }
+            } else {
+                self.quote_samples_15m.push((observed_at, quote_price));
+            }
+        } else {
+            self.quote_samples_15m.push((observed_at, quote_price));
+        }
+        true
+    }
+
+    fn quote_momentum_10s(&self, observed_at: f64, quote_price: f64) -> Option<f64> {
+        let target = observed_at - ObservedMomentum10s::LOOKBACK_SECONDS;
+        let &(reference_at, reference_price) = self
+            .quote_samples
+            .iter()
+            .rev()
+            .find(|(stamp, _)| *stamp <= target)?;
+        if !reference_price.is_finite() || reference_price <= 0.0 {
+            return None;
+        }
+        let measured = ObservedMomentum10s {
+            return_pct: (quote_price / reference_price - 1.0) * 100.0,
+            reference_observed_at_epoch: reference_at,
+            actual_span_seconds: observed_at - reference_at,
+        };
+        measured.validated_return_pct(observed_at)
     }
 }
 
@@ -954,10 +1018,12 @@ impl SolanaOnChainOracle {
                 return Err("RPC snapshot overtaken by account updates".into());
             }
         }
-        rolling.retain(|_, rec| now - rec.time <= 300.0);
+        rolling.retain(|_, rec| now - rec.time <= 960.0);
         let rec = rolling.entry(key).or_insert_with(|| RollingPoolRecord {
             samples: Vec::new(),
             samples_15m: Vec::new(),
+            quote_samples: Vec::new(),
+            quote_samples_15m: Vec::new(),
             events: Vec::new(),
             swap_flows: Vec::new(),
             quote_ui: price_c.quote_amount,
@@ -987,7 +1053,9 @@ impl SolanaOnChainOracle {
                 slot,
             });
         }
+        let native_quote_price = price_c.price / quote_usd;
         let price_time_valid = rec.remember_price(quote_observed_at, price_c.price);
+        let quote_price_valid = rec.remember_quote_price(now, native_quote_price);
         rec.quote_ui = price_c.quote_amount;
         rec.token_ui = price_c.token_amount;
         rec.time = now;
@@ -996,6 +1064,9 @@ impl SolanaOnChainOracle {
 
         let momentum_10s = price_time_valid
             .then(|| rec.momentum_10s(quote_observed_at, price_c.price))
+            .flatten();
+        let momentum_10s_quote_pct = quote_price_valid
+            .then(|| rec.quote_momentum_10s(now, native_quote_price))
             .flatten();
         let b5 = cand.buys_5m as f64;
         let s5 = cand.sells_5m as f64;
@@ -1146,6 +1217,50 @@ impl SolanaOnChainOracle {
         let drawdown_15m_pct = (price_c.price / peak_900s - 1.0) * 100.0;
         let range_15m_pct = (peak_900s / low_900s - 1.0) * 100.0;
         let bounce_60s_pct = (price_c.price / low_60s - 1.0) * 100.0;
+        let quote_span_secs = rec
+            .quote_samples
+            .first()
+            .map(|(t, _)| (now - *t).max(0.0))
+            .unwrap_or(0.0);
+        let (bounce_60s_quote_pct, drawdown_15m_quote_pct, range_15m_quote_pct) = if quote_span_secs
+            >= 10.0
+            && native_quote_price.is_finite()
+            && native_quote_price > 0.0
+        {
+            let q_low_60s = rec
+                .quote_samples
+                .iter()
+                .filter(|(time, _)| (0.0..=60.0).contains(&(now - time)))
+                .map(|(_, p)| *p)
+                .fold(native_quote_price, f64::min)
+                .max(1e-18);
+            let q_peak_300s = rec
+                .quote_samples
+                .iter()
+                .filter(|(time, _)| (0.0..=300.0).contains(&(now - time)))
+                .map(|(_, p)| *p)
+                .fold(native_quote_price, f64::max);
+            let q_peak_900s = rec
+                .quote_samples_15m
+                .iter()
+                .filter(|(time, _)| (0.0..=900.0).contains(&(now - time)))
+                .map(|(_, p)| *p)
+                .fold(q_peak_300s, f64::max);
+            let q_low_900s = rec
+                .quote_samples_15m
+                .iter()
+                .filter(|(time, _)| (0.0..=900.0).contains(&(now - time)))
+                .map(|(_, p)| *p)
+                .fold(q_low_60s, f64::min)
+                .max(1e-18);
+            (
+                Some((native_quote_price / q_low_60s - 1.0) * 100.0),
+                Some((native_quote_price / q_peak_900s - 1.0) * 100.0),
+                Some((q_peak_900s / q_low_900s - 1.0) * 100.0),
+            )
+        } else {
+            (None, None, None)
+        };
         let v_bounce_confirmed = sample_span_secs >= 120.0
             && (crate::config::VBOUNCE_MIN_5M_DRAWDOWN_PCT
                 ..=crate::config::VBOUNCE_MAX_5M_DRAWDOWN_PCT)
@@ -1184,6 +1299,10 @@ impl SolanaOnChainOracle {
                 range_15m_pct,
                 sample_span_15m_seconds,
                 bounce_60s_pct,
+                momentum_10s_quote_pct,
+                bounce_60s_quote_pct,
+                drawdown_15m_quote_pct,
+                range_15m_quote_pct,
                 v_bounce_confirmed,
             },
         );
@@ -2835,6 +2954,8 @@ pub(crate) mod tests {
                         RollingPoolRecord {
                             samples: Vec::new(),
                             samples_15m: Vec::new(),
+                            quote_samples: Vec::new(),
+                            quote_samples_15m: Vec::new(),
                             events: Vec::new(),
                             swap_flows: Vec::new(),
                             quote_ui: 1000.0,
