@@ -274,6 +274,7 @@ pub struct MultiChainPushStreamer {
     pending_accounts: Mutex<HashMap<u64, String>>,
     account_subscriptions: Mutex<HashMap<u64, String>>,
     geyser_hot_pools: Mutex<HashMap<String, (String, u32)>>,
+    geyser_qualified_pools: Mutex<HashMap<String, (String, Instant)>>,
     geyser_ineligible_pools: Mutex<crate::oracle::BoundedFifoCache<String, Instant>>,
     last_open_refresh: Mutex<Option<Instant>>,
     pub stop_flag: Arc<AtomicBool>,
@@ -348,6 +349,7 @@ impl MultiChainPushStreamer {
             pending_accounts: Mutex::new(HashMap::new()),
             account_subscriptions: Mutex::new(HashMap::new()),
             geyser_hot_pools: Mutex::new(HashMap::new()),
+            geyser_qualified_pools: Mutex::new(HashMap::new()),
             geyser_ineligible_pools: Mutex::new(crate::oracle::BoundedFifoCache::new(2048)),
             last_open_refresh: Mutex::new(None),
             stop_flag: Arc::new(AtomicBool::new(false)),
@@ -966,14 +968,30 @@ impl MultiChainPushStreamer {
         geyser_list.sort_by_key(|a| std::cmp::Reverse(a.2));
 
         // Batch-enrich active Geyser pool addresses via DexScreener (outside the hot lock!)
-        // so full-chain PumpSwap & Raydium pools qualify with verified indexed market data.
+        // so full-chain PumpSwap & Raydium pools qualify with verified indexed market data,
+        // retaining previously qualified pool seeds across quiet 15m volatility coils.
         if self.discovery.base_url == crate::discovery::GECKOTERMINAL_BASE {
             let now = Instant::now();
+            let mut candidate_seeds: Vec<(String, String)> = Vec::new();
+            if let Ok(mut qual) = self.geyser_qualified_pools.lock() {
+                qual.retain(|_, (tok, ts)| {
+                    !shallow_tokens.contains(tok)
+                        && now.duration_since(*ts) <= Duration::from_secs(1800)
+                });
+                for (pool_addr, (tok_addr, _)) in qual.iter() {
+                    candidate_seeds.push((pool_addr.clone(), tok_addr.clone()));
+                }
+            }
+            for (pool_addr, tok_addr, _) in &geyser_list {
+                if !candidate_seeds.iter().any(|(p, _)| p == pool_addr) {
+                    candidate_seeds.push((pool_addr.clone(), tok_addr.clone()));
+                }
+            }
             let to_enrich: Vec<String> =
                 if let Ok(ineligible) = self.geyser_ineligible_pools.lock() {
-                    geyser_list
+                    candidate_seeds
                         .iter()
-                        .filter(|(pool_addr, tok_addr, _)| {
+                        .filter(|(pool_addr, tok_addr)| {
                             !pools.iter().any(|p| {
                                 p.pool_address == *pool_addr || p.token_address == *tok_addr
                             }) && ineligible.get(pool_addr).is_none_or(|checked_at| {
@@ -981,32 +999,51 @@ impl MultiChainPushStreamer {
                             })
                         })
                         .take(60)
-                        .map(|(pool_addr, _, _)| pool_addr.clone())
+                        .map(|(pool_addr, _)| pool_addr.clone())
                         .collect()
                 } else {
                     Vec::new()
                 };
             if !to_enrich.is_empty() {
-                let enriched = self.discovery.enrich_solana_pool_addresses(&to_enrich);
-                let qualified_pools: std::collections::HashSet<String> =
-                    enriched.iter().map(|c| c.pool_address.clone()).collect();
-                if let Ok(mut ineligible) = self.geyser_ineligible_pools.lock() {
-                    for queried in &to_enrich {
-                        if !qualified_pools.contains(queried) {
-                            ineligible.insert(queried.clone(), now);
+                if let Some(enriched) = self
+                    .discovery
+                    .enrich_solana_pool_addresses_checked(&to_enrich)
+                {
+                    let qualified_pools: std::collections::HashSet<String> =
+                        enriched.iter().map(|c| c.pool_address.clone()).collect();
+                    if let Ok(mut qual) = self.geyser_qualified_pools.lock() {
+                        for cand in &enriched {
+                            if qual.len() < 60 || qual.contains_key(&cand.pool_address) {
+                                qual.insert(
+                                    cand.pool_address.clone(),
+                                    (cand.token_address.clone(), now),
+                                );
+                            }
+                        }
+                        for queried in &to_enrich {
+                            if !qualified_pools.contains(queried) {
+                                qual.remove(queried);
+                            }
                         }
                     }
-                }
-                for cand in enriched {
-                    if let Some(existing) = pools
-                        .iter_mut()
-                        .find(|p| p.token_address == cand.token_address)
-                    {
-                        if cand.liquidity_usd > existing.liquidity_usd {
-                            *existing = cand;
+                    if let Ok(mut ineligible) = self.geyser_ineligible_pools.lock() {
+                        for queried in &to_enrich {
+                            if !qualified_pools.contains(queried) {
+                                ineligible.insert(queried.clone(), now);
+                            }
                         }
-                    } else {
-                        pools.push(cand);
+                    }
+                    for cand in enriched {
+                        if let Some(existing) = pools
+                            .iter_mut()
+                            .find(|p| p.token_address == cand.token_address)
+                        {
+                            if cand.liquidity_usd > existing.liquidity_usd {
+                                *existing = cand;
+                            }
+                        } else {
+                            pools.push(cand);
+                        }
                     }
                 }
             }
@@ -1078,8 +1115,8 @@ impl MultiChainPushStreamer {
         let now_sec = now_epoch_seconds();
         let mut tokens_to_verify: Vec<String> = open_tokens;
         let mut retained_fresh_verdicts = HashMap::new();
-        let mut early_renewal_budget = 14usize;
-        let mut uncached_budget = 20usize;
+        let mut early_renewal_budget = 10usize;
+        let mut uncached_budget = 16usize;
         for cand in pools.iter().take(64) {
             if tokens_to_verify.contains(&cand.token_address)
                 || retained_fresh_verdicts.contains_key(&cand.token_address)
@@ -1125,7 +1162,7 @@ impl MultiChainPushStreamer {
 
         let mut verdicts = retained_fresh_verdicts;
         verdicts.reserve(tokens_to_verify.len());
-        for chunk in tokens_to_verify.chunks(4) {
+        for chunk in tokens_to_verify.chunks(3) {
             std::thread::scope(|s| {
                 let handles: Vec<_> = chunk
                     .iter()

@@ -104,6 +104,7 @@ pub struct AutoDiscoveryEngine {
     pub agent: ureq::Agent,
     pub base_url: String,
     gecko_page_cache: Mutex<HashMap<String, (Instant, Vec<Value>)>>,
+    raydium_seed_cache: Mutex<HashMap<String, (Instant, RaydiumPoolIdentity)>>,
     gecko_cursor: AtomicUsize,
 }
 
@@ -126,6 +127,7 @@ impl AutoDiscoveryEngine {
             agent,
             base_url: GECKOTERMINAL_BASE.to_string(),
             gecko_page_cache: Mutex::new(HashMap::new()),
+            raydium_seed_cache: Mutex::new(HashMap::new()),
             gecko_cursor: AtomicUsize::new(0),
         }
     }
@@ -172,14 +174,29 @@ impl AutoDiscoveryEngine {
     }
 
     fn fetch_page(&self, url: &str) -> Vec<Value> {
-        let Ok(resp) = self
+        self.fetch_page_checked(url).unwrap_or_default()
+    }
+
+    fn fetch_page_checked(&self, url: &str) -> Option<Vec<Value>> {
+        let first = self
             .agent
             .get(url)
             .set("Accept", "application/json")
             .set("User-Agent", "DeFiCopyTrader/2.0")
-            .call()
-        else {
-            return Vec::new();
+            .call();
+        let resp = match first {
+            Ok(resp) => resp,
+            Err(ureq::Error::Transport(_)) if self.base_url == GECKOTERMINAL_BASE => {
+                // Cloudflare closes idle HTTP/1.1 keep-alive sockets around ~15s;
+                // retry once on a fresh TCP/TLS connection.
+                self.agent
+                    .get(url)
+                    .set("Accept", "application/json")
+                    .set("User-Agent", "DeFiCopyTrader/2.0")
+                    .call()
+                    .ok()?
+            }
+            Err(_) => return None,
         };
         let mut bytes = Vec::new();
         if resp
@@ -189,28 +206,31 @@ impl AutoDiscoveryEngine {
             .is_err()
             || bytes.len() as u64 > MAX_DISCOVERY_PAGE_BYTES
         {
-            return Vec::new();
+            return None;
         }
         let Ok(body) = serde_json::from_slice::<Value>(&bytes) else {
-            return Vec::new();
+            return None;
         };
         // Raydium's paginated response wraps rows in {success:true,data:{data:[]}}.
         // Its metadata is only a pool-identity seed; fees are verified on chain.
         if body.get("success").is_some() {
             if body.get("success").and_then(Value::as_bool) != Some(true) {
-                return Vec::new();
+                return None;
             }
-            return body
-                .pointer("/data/data")
-                .and_then(Value::as_array)
-                .map(|rows| rows.iter().take(100).cloned().collect())
-                .unwrap_or_default();
+            return Some(
+                body.pointer("/data/data")
+                    .and_then(Value::as_array)
+                    .map(|rows| rows.iter().take(100).cloned().collect())
+                    .unwrap_or_default(),
+            );
         }
-        body.get("data")
-            .or_else(|| body.get("pairs"))
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default()
+        Some(
+            body.get("data")
+                .or_else(|| body.get("pairs"))
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default(),
+        )
     }
 
     fn valid_pool_address(value: &str) -> bool {
@@ -503,8 +523,16 @@ impl AutoDiscoveryEngine {
         &self,
         pool_addresses: &[String],
     ) -> Vec<DiscoveredTokenCandidate> {
+        self.enrich_solana_pool_addresses_checked(pool_addresses)
+            .unwrap_or_default()
+    }
+
+    pub fn enrich_solana_pool_addresses_checked(
+        &self,
+        pool_addresses: &[String],
+    ) -> Option<Vec<DiscoveredTokenCandidate>> {
         if self.base_url != GECKOTERMINAL_BASE || pool_addresses.is_empty() {
-            return Vec::new();
+            return None;
         }
         let mut unique = Vec::with_capacity(60);
         for addr in pool_addresses {
@@ -519,7 +547,7 @@ impl AutoDiscoveryEngine {
             }
         }
         if unique.is_empty() {
-            return Vec::new();
+            return Some(Vec::new());
         }
         let urls: Vec<String> = unique
             .chunks(MAX_RAYDIUM_ENRICHMENT_POOLS)
@@ -530,11 +558,11 @@ impl AutoDiscoveryEngine {
                 )
             })
             .collect();
-        let mut pages = vec![Vec::new(); urls.len()];
+        let mut pages = vec![None; urls.len()];
         std::thread::scope(|s| {
             let handles: Vec<_> = urls
                 .iter()
-                .map(|url| s.spawn(move || self.fetch_page(url)))
+                .map(|url| s.spawn(move || self.fetch_page_checked(url)))
                 .collect();
             for (dst, handle) in pages.iter_mut().zip(handles) {
                 if let Ok(page) = handle.join() {
@@ -542,7 +570,16 @@ impl AutoDiscoveryEngine {
                 }
             }
         });
-        self.parse_pool_pages(&pages)
+        if pages.iter().any(Option::is_none) {
+            // Do not allow a failed DexScreener chunk to mark unreturned pools as ineligible.
+            let ok_pages: Vec<Vec<Value>> = pages.into_iter().flatten().collect();
+            if ok_pages.is_empty() {
+                return None;
+            }
+            return None;
+        }
+        let ok_pages: Vec<Vec<Value>> = pages.into_iter().flatten().collect();
+        Some(self.parse_pool_pages(&ok_pages))
     }
 
     pub fn discover_dex_tokens_and_wallets(&self) -> DexMarketsDiscovery {
@@ -643,8 +680,27 @@ impl AutoDiscoveryEngine {
             }
         }
 
-        let identities =
+        let fresh_identities =
             self.raydium_pool_identities_bounded(&pages, MAX_PRODUCTION_RAYDIUM_ENRICHMENT_POOLS);
+        let identities = if let Ok(mut seed_cache) = self.raydium_seed_cache.lock() {
+            let now = Instant::now();
+            seed_cache.retain(|_, (ts, _)| now.duration_since(*ts) <= Duration::from_secs(600));
+            for id in fresh_identities {
+                seed_cache.insert(id.pool_address.clone(), (now, id));
+            }
+            let mut merged: Vec<RaydiumPoolIdentity> =
+                seed_cache.values().map(|(_, id)| id.clone()).collect();
+            merged.sort_by(|a, b| {
+                b.volume_24h_usd
+                    .total_cmp(&a.volume_24h_usd)
+                    .then_with(|| b.liquidity_usd.total_cmp(&a.liquidity_usd))
+                    .then_with(|| a.pool_address.cmp(&b.pool_address))
+            });
+            merged.truncate(MAX_PRODUCTION_RAYDIUM_ENRICHMENT_POOLS);
+            merged
+        } else {
+            fresh_identities
+        };
         if !identities.is_empty() {
             let chunks: Vec<&[RaydiumPoolIdentity]> =
                 identities.chunks(MAX_RAYDIUM_ENRICHMENT_POOLS).collect();
@@ -862,12 +918,25 @@ impl ContractSecurityShield {
             accepted_lp_locked_pct: None,
         };
         let url = self.rugcheck_url_template.replace("{mint}", mint_address);
-        let (resp, http_failure) = match self
+        let first_attempt = self
             .agent
             .get(&url)
             .set("Accept", "application/json")
-            .call()
-        {
+            .call();
+        let final_attempt = match first_attempt {
+            Err(ureq::Error::Transport(_))
+                if self.rugcheck_url_template == RUGCHECK_SUMMARY_URL_TEMPLATE =>
+            {
+                std::thread::sleep(Duration::from_millis(35));
+                provenance.request_started_at_epoch = now_epoch_seconds();
+                self.agent
+                    .get(&url)
+                    .set("Accept", "application/json")
+                    .call()
+            }
+            other => other,
+        };
+        let (resp, http_failure) = match final_attempt {
             Ok(resp) => (resp, None),
             Err(ureq::Error::Status(status, resp)) => (resp, Some(format!("HTTP {status}"))),
             Err(error) => {
@@ -986,12 +1055,25 @@ impl ContractSecurityShield {
             accepted_lp_locked_pct: None,
         };
         let url = self.rugcheck_report_url(mint_address);
-        let (resp, http_failure) = match self
+        let first_attempt = self
             .agent
             .get(&url)
             .set("Accept", "application/json")
-            .call()
-        {
+            .call();
+        let final_attempt = match first_attempt {
+            Err(ureq::Error::Transport(_))
+                if self.rugcheck_url_template == RUGCHECK_SUMMARY_URL_TEMPLATE =>
+            {
+                std::thread::sleep(Duration::from_millis(35));
+                provenance.request_started_at_epoch = now_epoch_seconds();
+                self.agent
+                    .get(&url)
+                    .set("Accept", "application/json")
+                    .call()
+            }
+            other => other,
+        };
+        let (resp, http_failure) = match final_attempt {
             Ok(resp) => (resp, None),
             Err(ureq::Error::Status(status, resp)) => (resp, Some(format!("HTTP {status}"))),
             Err(error) => {
