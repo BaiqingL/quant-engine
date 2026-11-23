@@ -363,6 +363,8 @@ impl MultiChainPushStreamer {
             _ => return,
         };
         let _ = tcp.set_nodelay(true);
+        let _ = tcp.set_read_timeout(Some(Duration::from_secs(6)));
+        let _ = tcp.set_write_timeout(Some(Duration::from_secs(6)));
         #[cfg(target_os = "linux")]
         {
             use std::os::fd::AsRawFd;
@@ -1307,7 +1309,17 @@ impl MultiChainPushStreamer {
                     "subscription": { "type": "l2Book", "coin": "SOL", "fast": true }
                 });
                 let _ = ws.send(Message::Text(sub.to_string()));
+                let mut last_hl_ping = Instant::now();
                 while !self.stop_flag.load(Ordering::Relaxed) {
+                    if last_hl_ping.elapsed() >= Duration::from_secs(25) {
+                        last_hl_ping = Instant::now();
+                        if ws
+                            .send(Message::Text(r#"{"method":"ping"}"#.to_string()))
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
                     match ws.read() {
                         Ok(Message::Text(txt)) => {
                             self.handle_hyperliquid_l2_msg(&txt, now_epoch_seconds());
