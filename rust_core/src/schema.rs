@@ -534,6 +534,12 @@ pub struct CrossChainSensor {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sol_mid_px_usd: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub sol_15m_chg_pct: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sol_1h_chg_pct: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sol_drawdown_6h_pct: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub veto_active: Option<bool>,
 }
 

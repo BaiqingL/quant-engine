@@ -270,6 +270,7 @@ pub struct MultiChainPushStreamer {
     pub latest_solana_slot: AtomicU64,
     pub last_cabal_slot: AtomicU64,
     pub sol_px_history: Mutex<Vec<(f64, f64)>>,
+    pub sol_macro_history: Mutex<Vec<(f64, f64, f64)>>,
     pub started_at: Instant,
     pending_accounts: Mutex<HashMap<u64, String>>,
     account_subscriptions: Mutex<HashMap<u64, String>>,
@@ -345,6 +346,7 @@ impl MultiChainPushStreamer {
             latest_solana_slot: AtomicU64::new(0),
             last_cabal_slot: AtomicU64::new(0),
             sol_px_history: Mutex::new(Vec::new()),
+            sol_macro_history: Mutex::new(Vec::new()),
             started_at: Instant::now(),
             pending_accounts: Mutex::new(HashMap::new()),
             account_subscriptions: Mutex::new(HashMap::new()),
@@ -493,12 +495,65 @@ impl MultiChainPushStreamer {
             }
         }
 
-        self.engine.update_cross_chain_sensor_observation(
+        let (mut sol_15m_chg_pct, mut sol_1h_chg_pct, mut sol_drawdown_6h_pct) = (None, None, None);
+        if let Ok(mut macro_hist) = self.sol_macro_history.lock() {
+            macro_hist.retain(|x| (0.0..=21_600.0).contains(&(observed_epoch - x.0)));
+            if let Some(last) = macro_hist.last_mut() {
+                if observed_epoch >= last.0 && observed_epoch - last.0 < 10.0 {
+                    last.1 = sensor.mid;
+                    last.2 = last.2.max(sensor.mid);
+                } else if observed_epoch > last.0 {
+                    macro_hist.push((observed_epoch, sensor.mid, sensor.mid));
+                }
+            } else {
+                macro_hist.push((observed_epoch, sensor.mid, sensor.mid));
+            }
+            let span = macro_hist
+                .first()
+                .map(|first| (observed_epoch - first.0).max(0.0))
+                .unwrap_or(0.0);
+            if span >= 600.0 {
+                if let Some(&(_, ref_px, _)) = macro_hist
+                    .iter()
+                    .rev()
+                    .find(|(t, _, _)| observed_epoch - *t >= 870.0)
+                    .or_else(|| macro_hist.first())
+                {
+                    if ref_px > 0.0 {
+                        sol_15m_chg_pct = Some((sensor.mid / ref_px - 1.0) * 100.0);
+                    }
+                }
+            }
+            if span >= 1_800.0 {
+                if let Some(&(_, ref_1h, _)) = macro_hist
+                    .iter()
+                    .rev()
+                    .find(|(t, _, _)| observed_epoch - *t >= 3_540.0)
+                    .or_else(|| macro_hist.first())
+                {
+                    if ref_1h > 0.0 {
+                        sol_1h_chg_pct = Some((sensor.mid / ref_1h - 1.0) * 100.0);
+                    }
+                }
+                let peak_6h = macro_hist
+                    .iter()
+                    .map(|(_, _, hi)| *hi)
+                    .fold(sensor.mid, f64::max);
+                if peak_6h > 0.0 {
+                    sol_drawdown_6h_pct = Some((sensor.mid / peak_6h - 1.0) * 100.0);
+                }
+            }
+        }
+
+        self.engine.update_cross_chain_sensor_with_macro(
             impulse_3s,
             sensor.obi_5,
             sensor.mid,
             observed_epoch,
             impulse_window_seconds,
+            sol_15m_chg_pct,
+            sol_1h_chg_pct,
+            sol_drawdown_6h_pct,
         );
         self.refresh_ws_telemetry(now_epoch);
         self.engine.sync_portfolio_on_tick(now_epoch);
@@ -1075,8 +1130,80 @@ impl MultiChainPushStreamer {
         }
     }
 
+    fn maybe_bootstrap_sol_macro_history(&self) {
+        if self.hl_ws_url != DEFAULT_HL_WS_URL {
+            return;
+        }
+        let now_sec = now_epoch_seconds();
+        let needs_bootstrap = self
+            .sol_macro_history
+            .lock()
+            .map(|hist| {
+                hist.first()
+                    .map(|first| now_sec - first.0 < 10_800.0)
+                    .unwrap_or(true)
+            })
+            .unwrap_or(false);
+        if !needs_bootstrap {
+            return;
+        }
+        let end_ms = (now_sec * 1000.0) as u64;
+        let start_ms = end_ms.saturating_sub(21_600_000);
+        let payload = json!({
+            "type": "candleSnapshot",
+            "req": {
+                "coin": "SOL",
+                "interval": "1m",
+                "startTime": start_ms,
+                "endTime": end_ms
+            }
+        });
+        let Ok(resp) = self
+            .discovery
+            .agent
+            .post("https://api.hyperliquid.xyz/info")
+            .set("Content-Type", "application/json")
+            .send_string(&payload.to_string())
+        else {
+            return;
+        };
+        let Ok(Value::Array(candles)) = resp.into_json::<Value>() else {
+            return;
+        };
+        let mut points: Vec<(f64, f64, f64)> = Vec::with_capacity(candles.len());
+        for c in &candles {
+            let Some(t_ms) = c.get("T").or_else(|| c.get("t")).and_then(Value::as_u64) else {
+                continue;
+            };
+            let t_sec = (t_ms as f64 / 1000.0).min(now_sec);
+            let close_px = parse_f64(c.get("c"));
+            let high_px = parse_f64(c.get("h")).max(close_px);
+            if t_sec.is_finite()
+                && t_sec > 0.0
+                && close_px.is_finite()
+                && close_px > 0.0
+                && high_px.is_finite()
+            {
+                points.push((t_sec, close_px, high_px));
+            }
+        }
+        if points.len() < 30 {
+            return;
+        }
+        if let Ok(mut macro_hist) = self.sol_macro_history.lock() {
+            for pt in &macro_hist.clone() {
+                points.push(*pt);
+            }
+            points.sort_by(|a, b| a.0.total_cmp(&b.0));
+            points.dedup_by(|a, b| (a.0 - b.0).abs() < 1.0);
+            points.retain(|x| (0.0..=21_600.0).contains(&(now_sec - x.0)));
+            *macro_hist = points;
+        }
+    }
+
     /// Background discovery/security work stays off the WebSocket reader.
     fn run_discovery_and_security_once(&self) {
+        self.maybe_bootstrap_sol_macro_history();
         let dex_markets = self.discovery.discover_dex_tokens_and_wallets();
         let mut pools = dex_markets.solana_breakout_tokens;
         self.merge_geyser_candidates(&mut pools);

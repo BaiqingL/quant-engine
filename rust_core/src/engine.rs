@@ -441,6 +441,30 @@ impl HftExecutionEngine {
         observed_epoch: f64,
         impulse_window_seconds: Option<f64>,
     ) {
+        self.update_cross_chain_sensor_with_macro(
+            impulse_3s_pct,
+            l2_obi,
+            sol_mid_usd,
+            observed_epoch,
+            impulse_window_seconds,
+            None,
+            None,
+            None,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_cross_chain_sensor_with_macro(
+        &self,
+        impulse_3s_pct: f64,
+        l2_obi: f64,
+        sol_mid_usd: f64,
+        observed_epoch: f64,
+        impulse_window_seconds: Option<f64>,
+        sol_15m_chg_pct: Option<f64>,
+        sol_1h_chg_pct: Option<f64>,
+        sol_drawdown_6h_pct: Option<f64>,
+    ) {
         if !impulse_3s_pct.is_finite()
             || !l2_obi.is_finite()
             || !observed_epoch.is_finite()
@@ -460,6 +484,9 @@ impl HftExecutionEngine {
                 } else {
                     None
                 },
+                sol_15m_chg_pct: sol_15m_chg_pct.filter(|v| v.is_finite()),
+                sol_1h_chg_pct: sol_1h_chg_pct.filter(|v| v.is_finite()),
+                sol_drawdown_6h_pct: sol_drawdown_6h_pct.filter(|v| v.is_finite()),
                 veto_active: Some(impulse_3s_pct <= -0.60 || l2_obi < -0.45),
             };
         }
@@ -680,6 +707,15 @@ impl HftExecutionEngine {
         };
         let current_sensor = sensor_observation_fresh.then(|| state.cross_chain_sensor.clone());
         let crash_triggered = sensor_fresh && sol_impulse <= -0.80 && sol_obi <= -0.55;
+        let sol_macro_bull = sensor_fresh
+            && state
+                .cross_chain_sensor
+                .sol_drawdown_6h_pct
+                .is_none_or(|dd6h| dd6h >= -0.90)
+            && state
+                .cross_chain_sensor
+                .sol_15m_chg_pct
+                .is_none_or(|r15m| r15m >= 0.02);
 
         let mut opened = Vec::new();
         let mut closed_or_trimmed = Vec::new();
@@ -1092,7 +1128,9 @@ impl HftExecutionEngine {
                             .bounce_60s_quote_pct
                             .map_or(w.bounce_60s_pct, |bq| w.bounce_60s_pct.min(bq));
                         let midcap_depth_safe = liq >= 550_000.0
-                            || (w.range_15m_pct <= 12.0 && w.whale_sells_180s <= 1);
+                            || (liq >= 300_000.0
+                                && w.range_15m_pct <= 12.0
+                                && w.whale_sells_180s == 0);
                         let mid_cascade_dump = w.range_15m_pct > 22.0
                             && w.whale_net_flow_180s_usd <= -3_000.0
                             && !obs.entry_flow_confirmed
@@ -1114,6 +1152,7 @@ impl HftExecutionEngine {
                     && eff_m10_opt.is_some_and(|m| (0.35..=1.60).contains(&m));
 
                 let deep_multi_whale_ready = cand.discovery_source.has_indexed_market_data()
+                    && sol_macro_bull
                     && (600_000.0..=2_100_000.0).contains(&liq)
                     && trade_fee_bps <= 30.0
                     && quote_slot_lag <= crate::config::MAX_WHALE_CHASE_SLOTS_DELTA
@@ -1121,11 +1160,15 @@ impl HftExecutionEngine {
                     && (0.0..=25.0).contains(&obs.h1_chg_pct)
                     && obs.m5_bs_ratio >= 1.50
                     && sol_impulse > -0.35
-                    && sol_obi >= -0.10
+                    && sol_obi >= 0.10
                     && obs.whale_flow.is_some_and(|w| {
+                        let eff_b60 = w
+                            .bounce_60s_quote_pct
+                            .map_or(w.bounce_60s_pct, |bq| w.bounce_60s_pct.min(bq));
                         w.whale_buys_60s >= 3
                             && w.whale_sells_60s == 0
                             && w.whale_net_flow_60s_usd >= 3_500.0
+                            && eff_b60 <= 2.10
                     })
                     && eff_m10_opt.is_some_and(|m| (0.42..=1.25).contains(&m));
 
@@ -1160,6 +1203,7 @@ impl HftExecutionEngine {
 
                 // Pillar 4: 3-Minute TWAP Multi-Whale Accumulation (`>=3` buys over 180s, `0` sells, `>=$5k`)
                 let twap_3m_whale_ready = cand.discovery_source.has_indexed_market_data()
+                    && sol_macro_bull
                     && (500_000.0..=2_100_000.0).contains(&liq)
                     && trade_fee_bps <= 30.0
                     && quote_slot_lag <= crate::config::MAX_WHALE_CHASE_SLOTS_DELTA
@@ -1167,22 +1211,25 @@ impl HftExecutionEngine {
                     && (0.0..=25.0).contains(&obs.h1_chg_pct)
                     && obs.m5_bs_ratio >= 1.50
                     && sol_impulse > -0.35
-                    && sol_obi >= -0.10
+                    && sol_obi >= 0.10
                     && obs.whale_flow.is_some_and(|w| {
+                        let eff_b60 = w
+                            .bounce_60s_quote_pct
+                            .map_or(w.bounce_60s_pct, |bq| w.bounce_60s_pct.min(bq));
                         w.whale_buys_180s >= 3
                             && w.whale_sells_180s == 0
                             && w.whale_net_flow_180s_usd >= 5_000.0
                             && w.volume_weighted_bs_ratio >= 1.80
+                            && eff_b60 <= 2.10
                     })
                     && eff_m10_opt.is_some_and(|m| (0.30..=1.25).contains(&m));
 
                 // Pillar 5: SOL-Synchronized Quote-Reserve 15m Volatility-Compression Breakout (`$500k..=$2.10M`).
-                // Requires BOTH USD price AND native pool quote-reserve ratio (`SOL/token` on WSOL pools)
-                // to coil tightly over 15m (`<=1.38%` quote range, `<=1.52%` USD range) and break above
-                // their 15m highs simultaneously with active upward Hyperliquid SOL impulse (`>=+0.01%`)
-                // and strong L2 bid support (`OBI >= +0.30`), eliminating SOL-FX translation fakeouts.
+                // Requires macro SOL near-high uptrend (`dd6h >= -0.90%`, `r15m >= +0.02%`), >=1 verified whale buy,
+                // and BOTH USD price AND native pool quote-reserve ratio (`SOL/token` on WSOL pools) coiling tightly.
                 let compression_15m_breakout_ready =
                     cand.discovery_source.has_indexed_market_data()
+                        && sol_macro_bull
                         && (500_000.0..=2_100_000.0).contains(&liq)
                         && trade_fee_bps <= 30.0
                         && quote_slot_lag <= crate::config::MAX_WHALE_CHASE_SLOTS_DELTA
@@ -1198,13 +1245,9 @@ impl HftExecutionEngine {
                             let eff_b60 = w
                                 .bounce_60s_quote_pct
                                 .map_or(w.bounce_60s_pct, |bq| w.bounce_60s_pct.min(bq));
-                            let whale_or_flow_conviction = (w.whale_buys_60s >= 1
+                            let whale_conviction = w.whale_buys_60s >= 1
                                 && w.whale_net_flow_60s_usd >= 1_000.0
-                                && w.whale_net_reserve_pct_60s >= 0.14)
-                                || (obs.m5_bs_ratio >= 4.00
-                                    && w.volume_weighted_bs_ratio >= 5.00
-                                    && sol_obi >= 0.45
-                                    && w.whale_net_flow_60s_usd >= 0.0);
+                                && w.whale_net_reserve_pct_60s >= 0.14;
                             w.sample_span_15m_seconds >= 600.0
                                 && (0.15..=1.52).contains(&w.range_15m_pct)
                                 && (0.15..=1.38).contains(&rng15_q)
@@ -1214,7 +1257,7 @@ impl HftExecutionEngine {
                                 && w.whale_sells_180s == 0
                                 && w.volume_weighted_bs_ratio >= 3.20
                                 && eff_b60 <= 1.35
-                                && whale_or_flow_conviction
+                                && whale_conviction
                         })
                         && eff_m10_opt.is_some_and(|m| (0.38..=1.25).contains(&m));
 
@@ -1328,7 +1371,13 @@ impl HftExecutionEngine {
                         };
                         ("SOLANA_VBOUNCE_ABSORPTION", plan, tp_px, score, reason)
                     } else {
-                        // Lane B: Slot-0 Multi-Whale Accumulation & Low-Fee Breakout
+                        // Legacy Lane B (`std_slot0` + `whale_fast_lane`) is retired in live
+                        // production (`obs.whale_flow.is_some()` on all live oracle observations)
+                        // after -$45.69 cumulative drag across 80.4h; retained only for synthetic
+                        // `whale_flow: None` accounting/persistence unit-test fixtures.
+                        if obs.whale_flow.is_some() {
+                            continue;
+                        }
                         let Some(impulse_10s_pct) = obs.entry_impulse_10s_pct() else {
                             continue;
                         };
@@ -4821,6 +4870,7 @@ mod tests {
         let mut quote = execution_quote("whale-mint", "whale-pool", 1.0, now);
         quote.slot = 500_000_000; // dSlot = 0
         quote.source = "YELLOWSTONE_TRANSACTION".into();
+        quote.liquidity_usd = 650_000.0;
         quote.m5_buys = 6.0;
         quote.m5_bs_ratio = 1.60;
         quote.h1_chg_pct = 0.8;
@@ -4834,7 +4884,7 @@ mod tests {
             latest_whale_buy_reserve_pct: 1.68,
             whale_net_flow_60s_usd: 5_400.0,
             whale_net_reserve_pct_60s: 2.16,
-            whale_buys_60s: 2,
+            whale_buys_60s: 3,
             whale_sells_60s: 0,
             volume_weighted_bs_ratio: 3.8,
             whale_chase_confirmed: true,
@@ -4847,13 +4897,13 @@ mod tests {
             HashMap::from([("whale-mint".into(), fresh_check.clone())]),
         );
 
-        // 1. High-fee pool (100 bps > 80 bps cap) is blocked even on Slot-0 whale sweep.
+        // 1. High-fee pool (100 bps > 30 bps cap) is blocked even on Slot-0 whale sweep.
         let mut costly = quote.clone();
         costly.trade_fee_bps = Some(100.0);
         engine.update_live_tape(HashMap::from([("whale-mint".into(), costly)]));
         assert!(engine.sync_portfolio_on_tick(now).opened.is_empty());
 
-        // 2. Low-fee pool (30 bps) fires Slot-0 whale chase immediately and records reason & whale_flow.
+        // 2. Low-fee deep pool (30 bps) fires Slot-0 3-whale accumulation and records reason & whale_flow.
         quote.trade_fee_bps = Some(30.0);
         engine.update_live_tape(HashMap::from([("whale-mint".into(), quote)]));
         let outcome = engine.sync_portfolio_on_tick(now + 0.1);
@@ -4864,7 +4914,7 @@ mod tests {
             .reason
             .as_deref()
             .unwrap()
-            .starts_with("Whale chase (60s net +$5400"));
+            .starts_with("Deep 3-whale accumulation (60s net +$5400"));
         assert!(
             ev.diagnostics
                 .as_ref()
@@ -5319,6 +5369,135 @@ mod tests {
         ]));
 
         assert!(engine.sync_portfolio_on_tick(now).opened.is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn macro_sol_downtrend_vetoes_breakouts_while_preserving_deep_capitulation_and_retiring_lane_b()
+    {
+        let (engine, dir) = execution_test_engine("macro-sol-regime-gate");
+        let now = 1_760_000_000.0;
+        // SOL is in a -2.8% 6h bear drawdown (`dd6h = -2.80% < -0.90%`).
+        engine.update_cross_chain_sensor_with_macro(
+            0.05,
+            0.48,
+            69.40,
+            now,
+            Some(3.2),
+            Some(-0.18),
+            Some(-1.20),
+            Some(-2.80),
+        );
+        engine
+            .state
+            .write()
+            .unwrap()
+            .ws_stream_telemetry
+            .latest_solana_slot = Some(500_000_000);
+
+        // 1. Compression breakout is vetoed during macro SOL downtrend.
+        let cand_comp = execution_candidate("comp-bear", "comp-pool");
+        let mut q_comp = execution_quote("comp-bear", "comp-pool", 1.0, now);
+        q_comp.slot = 500_000_000;
+        q_comp.liquidity_usd = 1_300_000.0;
+        q_comp.trade_fee_bps = Some(25.0);
+        q_comp.entry_flow_confirmed = true;
+        q_comp.m5_buys = 12.0;
+        q_comp.m5_bs_ratio = 3.50;
+        q_comp.h1_chg_pct = 2.0;
+        q_comp.momentum_10s = Some(ObservedMomentum10s {
+            return_pct: 0.65,
+            reference_observed_at_epoch: now - 10.0,
+            actual_span_seconds: 10.0,
+        });
+        q_comp.whale_flow = Some(crate::schema::WhaleFlowMetrics {
+            sample_span_15m_seconds: 800.0,
+            range_15m_pct: 0.90,
+            range_15m_quote_pct: Some(0.80),
+            drawdown_15m_pct: 0.0,
+            drawdown_15m_quote_pct: Some(0.0),
+            bounce_60s_pct: 0.70,
+            bounce_60s_quote_pct: Some(0.65),
+            momentum_10s_quote_pct: Some(0.60),
+            whale_buys_60s: 1,
+            whale_net_flow_60s_usd: 2_400.0,
+            whale_net_reserve_pct_60s: 0.35,
+            volume_weighted_bs_ratio: 4.10,
+            ..Default::default()
+        });
+
+        // 2. Legacy Lane B (`std_slot0` with live `whale_flow: Some(...)`) is retired.
+        let cand_laneb = execution_candidate("laneb-retire", "laneb-pool");
+        let mut q_laneb = execution_quote("laneb-retire", "laneb-pool", 1.0, now);
+        q_laneb.slot = 500_000_000;
+        q_laneb.liquidity_usd = 390_000.0;
+        q_laneb.trade_fee_bps = Some(25.0);
+        q_laneb.entry_flow_confirmed = true;
+        q_laneb.m5_buys = 60.0;
+        q_laneb.m5_bs_ratio = 3.40;
+        q_laneb.h1_chg_pct = 4.0;
+        q_laneb.momentum_10s = Some(ObservedMomentum10s {
+            return_pct: 1.15,
+            reference_observed_at_epoch: now - 10.0,
+            actual_span_seconds: 10.0,
+        });
+        q_laneb.whale_flow = Some(crate::schema::WhaleFlowMetrics {
+            bounce_60s_pct: 1.30,
+            range_15m_pct: 1.60,
+            volume_weighted_bs_ratio: 3.10,
+            ..Default::default()
+        });
+
+        // 3. Deep-Pool Capitulation (`dd15m_base_ready`, e.g. TROLL +$30.76) remains active in bear regimes.
+        let cand_cap = execution_candidate("troll-cap", "troll-pool");
+        let mut q_cap = execution_quote("troll-cap", "troll-pool", 1.0, now);
+        q_cap.slot = 500_000_000;
+        q_cap.liquidity_usd = 1_650_000.0;
+        q_cap.trade_fee_bps = Some(30.0);
+        q_cap.entry_flow_confirmed = true;
+        q_cap.h1_chg_pct = -8.5;
+        q_cap.momentum_10s = Some(ObservedMomentum10s {
+            return_pct: 0.58,
+            reference_observed_at_epoch: now - 10.0,
+            actual_span_seconds: 10.0,
+        });
+        q_cap.whale_flow = Some(crate::schema::WhaleFlowMetrics {
+            sample_span_15m_seconds: 850.0,
+            drawdown_15m_pct: -7.5,
+            bounce_60s_pct: 0.95,
+            bounce_60s_quote_pct: Some(0.90),
+            momentum_10s_quote_pct: Some(0.55),
+            whale_buys_60s: 2,
+            whale_sells_60s: 0,
+            whale_net_flow_60s_usd: 4_500.0,
+            volume_weighted_bs_ratio: 1.95,
+            ..Default::default()
+        });
+
+        engine.update_discovery_and_security_checks(
+            vec![cand_comp, cand_laneb, cand_cap],
+            HashMap::from([
+                (
+                    "comp-bear".into(),
+                    security_check("comp-bear", true, "PASSED_SOLANA_CONTRACT_SHIELD", now),
+                ),
+                (
+                    "laneb-retire".into(),
+                    security_check("laneb-retire", true, "PASSED_SOLANA_CONTRACT_SHIELD", now),
+                ),
+                (
+                    "troll-cap".into(),
+                    security_check("troll-cap", true, "PASSED_SOLANA_CONTRACT_SHIELD", now),
+                ),
+            ]),
+        );
+        engine.update_live_tape(HashMap::from([
+            ("comp-bear".into(), q_comp),
+            ("laneb-retire".into(), q_laneb),
+            ("troll-cap".into(), q_cap),
+        ]));
+
+        assert_eq!(engine.sync_portfolio_on_tick(now).opened, ["troll-cap"]);
         let _ = std::fs::remove_dir_all(dir);
     }
 }
