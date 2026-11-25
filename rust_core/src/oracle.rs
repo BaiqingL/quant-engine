@@ -1095,10 +1095,19 @@ impl SolanaOnChainOracle {
         let mut whale_net_flow_180s_usd = 0.0f64;
         let mut whale_buys_180s = 0u32;
         let mut whale_sells_180s = 0u32;
+        let mut gross_buy_60s_usd = 0.0f64;
+        let mut gross_sell_60s_usd = 0.0f64;
         for flow in &rec.swap_flows {
             let age = now - flow.time;
             if !(0.0..=300.0).contains(&age) {
                 continue;
+            }
+            if age <= 60.0 {
+                if flow.side > 0 {
+                    gross_buy_60s_usd += flow.notional_usd;
+                } else {
+                    gross_sell_60s_usd += flow.notional_usd;
+                }
             }
             let size_w = (flow.notional_usd / 250.0).sqrt().clamp(0.35, 6.0);
             let decay_w = size_w * (-age / 45.0).exp();
@@ -1222,10 +1231,13 @@ impl SolanaOnChainOracle {
             .first()
             .map(|(t, _)| (now - *t).max(0.0))
             .unwrap_or(0.0);
-        let (bounce_60s_quote_pct, drawdown_15m_quote_pct, range_15m_quote_pct) = if quote_span_secs
-            >= 10.0
-            && native_quote_price.is_finite()
-            && native_quote_price > 0.0
+        let (
+            bounce_60s_quote_pct,
+            drawdown_15m_quote_pct,
+            range_15m_quote_pct,
+            return_5m_quote_pct,
+            bipower_continuity_5m,
+        ) = if quote_span_secs >= 10.0 && native_quote_price.is_finite() && native_quote_price > 0.0
         {
             let q_low_60s = rec
                 .quote_samples
@@ -1253,14 +1265,65 @@ impl SolanaOnChainOracle {
                 .map(|(_, p)| *p)
                 .fold(q_low_60s, f64::min)
                 .max(1e-18);
+            let q_span_15m = rec
+                .quote_samples_15m
+                .first()
+                .map(|(t, _)| (now - *t).max(quote_span_secs))
+                .unwrap_or(quote_span_secs);
+            let r5m_q = if q_span_15m >= 240.0 {
+                rec.quote_samples_15m
+                    .iter()
+                    .rev()
+                    .find(|(t, _)| now - *t >= 285.0)
+                    .or_else(|| rec.quote_samples_15m.first())
+                    .filter(|(_, p)| *p > 0.0)
+                    .map(|(_, p)| (native_quote_price / *p - 1.0) * 100.0)
+            } else {
+                None
+            };
+            // Andersen, Bollerslev & Diebold (2007) / Lee & Wang (2024) 5m Bipower Continuity BV / RV
+            let mut prev_pt: Option<f64> = None;
+            let mut prev_abs_u: Option<f64> = None;
+            let mut rv_5m = 0.0f64;
+            let mut bv_raw_5m = 0.0f64;
+            let mut u_cnt = 0usize;
+            for &(t, p) in &rec.quote_samples_15m {
+                if (0.0..=300.0).contains(&(now - t)) && p > 0.0 {
+                    if let Some(p0) = prev_pt {
+                        let u = (p / p0).ln();
+                        let abs_u = u.abs();
+                        rv_5m += u * u;
+                        if let Some(prev_a) = prev_abs_u {
+                            bv_raw_5m += prev_a * abs_u;
+                        }
+                        prev_abs_u = Some(abs_u);
+                        u_cnt += 1;
+                    }
+                    prev_pt = Some(p);
+                }
+            }
+            let cont_5m = if u_cnt >= 11 && rv_5m > 1e-10 {
+                let bv_5m =
+                    std::f64::consts::FRAC_PI_2 * (u_cnt as f64 / (u_cnt - 1) as f64) * bv_raw_5m;
+                Some((bv_5m / (rv_5m + 1e-12)).clamp(0.0, 1.0))
+            } else if q_span_15m >= 240.0 {
+                Some(0.5)
+            } else {
+                None
+            };
             (
                 Some((native_quote_price / q_low_60s - 1.0) * 100.0),
                 Some((native_quote_price / q_peak_900s - 1.0) * 100.0),
                 Some((q_peak_900s / q_low_900s - 1.0) * 100.0),
+                r5m_q,
+                cont_5m,
             )
         } else {
-            (None, None, None)
+            (None, None, None, None, None)
         };
+        let gross_60s_usd = gross_buy_60s_usd + gross_sell_60s_usd;
+        let signed_reserve_efficiency_60s = (gross_60s_usd > 0.0)
+            .then(|| ((gross_buy_60s_usd - gross_sell_60s_usd) / gross_60s_usd).clamp(-1.0, 1.0));
         let v_bounce_confirmed = sample_span_secs >= 120.0
             && (crate::config::VBOUNCE_MIN_5M_DRAWDOWN_PCT
                 ..=crate::config::VBOUNCE_MAX_5M_DRAWDOWN_PCT)
@@ -1303,6 +1366,9 @@ impl SolanaOnChainOracle {
                 bounce_60s_quote_pct,
                 drawdown_15m_quote_pct,
                 range_15m_quote_pct,
+                return_5m_quote_pct,
+                bipower_continuity_5m,
+                signed_reserve_efficiency_60s,
                 v_bounce_confirmed,
             },
         );

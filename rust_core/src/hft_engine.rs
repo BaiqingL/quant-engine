@@ -939,8 +939,9 @@ pub(crate) fn evaluate_hft_scalp_tick_with_whale_and_risk_exit(
 /// Exit evaluator for Capitulation V-Bounce Absorption (`SOLANA_VBOUNCE_ABSORPTION`):
 /// sells 100% into strength at `+5.5%` target without premature ratchet give-backs,
 /// and enforces `-5.5%` stop-loss, `$65k` liquidity floor, security, and SOL crash vetoes.
-pub(crate) fn evaluate_v_bounce_scalp_tick(
+pub(crate) fn evaluate_v_bounce_scalp_tick_with_whale(
     input: HftExitInput,
+    whale: Option<WhaleFlowMetrics>,
     security_failed: bool,
     cross_chain_exit_pending: bool,
 ) -> HftTickExit {
@@ -1017,6 +1018,13 @@ pub(crate) fn evaluate_v_bounce_scalp_tick(
         new_sl = new_sl.max(entry_px * (1.0 + lock_gain));
     }
     let gain = (cur_px - entry_px) / entry_px;
+    let heavy_whale_liquidation = hold_seconds >= 60.0
+        && gain <= -0.022
+        && whale.is_some_and(|w| {
+            w.whale_sells_180s >= 3
+                && w.whale_buys_180s == 0
+                && w.whale_net_flow_180s_usd <= -8_000.0
+        });
 
     let action_code = if security_failed {
         4
@@ -1026,7 +1034,11 @@ pub(crate) fn evaluate_v_bounce_scalp_tick(
         3
     } else if cur_px >= eff_tp && pool_liquidity_usd >= 65_000.0 && cur_px > new_sl {
         1
-    } else if pool_liquidity_usd < 65_000.0 || cur_px <= new_sl || gain <= VBOUNCE_STOP_LOSS_PCT {
+    } else if pool_liquidity_usd < 65_000.0
+        || cur_px <= new_sl
+        || gain <= VBOUNCE_STOP_LOSS_PCT
+        || heavy_whale_liquidation
+    {
         4
     } else {
         0
@@ -1044,7 +1056,7 @@ pub(crate) fn evaluate_v_bounce_scalp_tick(
         action_code == 4 && !security_failed && pool_liquidity_usd >= 65_000.0 && new_sl > entry_px;
     let exit_slippage_bps = if action_code == 1 {
         HFT_COPY_WAVE_SLIPPAGE_BPS
-    } else if is_profit_ratchet {
+    } else if is_profit_ratchet || (heavy_whale_liquidation && cur_px > new_sl) {
         HFT_RUNNER_EXIT_SLIPPAGE_BPS
     } else {
         stress_exit_slippage_bps(
@@ -1074,6 +1086,9 @@ pub(crate) fn evaluate_v_bounce_scalp_tick(
             4 if security_failed => "Security verification failed",
             4 if pool_liquidity_usd < 65_000.0 => "Pool liquidity below exit threshold",
             4 if is_profit_ratchet => "Price-ratchet stop",
+            4 if heavy_whale_liquidation && cur_px > new_sl && gain > VBOUNCE_STOP_LOSS_PCT => {
+                "Whale distribution exit"
+            }
             _ => "Hard stop-loss",
         },
     }

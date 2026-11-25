@@ -820,8 +820,9 @@ impl HftExecutionEngine {
                     sol_perp_l2_obi: sol_obi,
                 };
                 let res = if is_vbounce_pos {
-                    crate::hft_engine::evaluate_v_bounce_scalp_tick(
+                    crate::hft_engine::evaluate_v_bounce_scalp_tick_with_whale(
                         exit_input,
+                        obs.whale_flow,
                         pos.security_exit_pending,
                         pos.pending_cross_chain_exit.is_some(),
                     )
@@ -1024,7 +1025,46 @@ impl HftExecutionEngine {
                     || pos.pending_cross_chain_exit.is_some()
             })
         {
-            for cand in candidates.iter() {
+            // Cross-Sectional 5m Quote-Reserve Median & Normalized IQR (Liu, Tsyvinski & Wu 2022)
+            let mut xs_r5m_vals: Vec<f64> = tape
+                .values()
+                .filter(|o| o.is_executable(now_epoch) && o.liquidity_usd >= 300_000.0)
+                .filter_map(|o| o.whale_flow.and_then(|w| w.return_5m_quote_pct))
+                .filter(|v| v.is_finite())
+                .collect();
+            xs_r5m_vals.sort_by(|a, b| a.total_cmp(b));
+            let xs_pool_count = xs_r5m_vals.len();
+            let (xs_med_r5m, xs_iqr_sd_r5m) = if xs_pool_count >= 6 {
+                let med = xs_r5m_vals[xs_pool_count / 2];
+                let q1 = xs_r5m_vals[xs_pool_count / 4];
+                let q3 = xs_r5m_vals[(3 * xs_pool_count) / 4];
+                (med, ((q3 - q1) / 1.348_979_5).max(0.20))
+            } else {
+                (0.0, 1.0)
+            };
+
+            // Prioritize deep >=$600k pools ahead of shallow microcaps so top-tier alpha
+            // never gets crowded out by high-buys_5m discovery noise.
+            let mut ordered_candidates: Vec<&DiscoveredTokenCandidate> =
+                candidates.iter().collect();
+            ordered_candidates.sort_by(|a, b| {
+                let liq_a = tape
+                    .get(&a.token_address)
+                    .map(|o| o.liquidity_usd)
+                    .unwrap_or(a.liquidity_usd);
+                let liq_b = tape
+                    .get(&b.token_address)
+                    .map(|o| o.liquidity_usd)
+                    .unwrap_or(b.liquidity_usd);
+                let deep_a = u8::from(liq_a >= 600_000.0);
+                let deep_b = u8::from(liq_b >= 600_000.0);
+                deep_b
+                    .cmp(&deep_a)
+                    .then_with(|| liq_b.total_cmp(&liq_a))
+                    .then_with(|| a.token_address.cmp(&b.token_address))
+            });
+
+            for cand in ordered_candidates {
                 if state.hft_positions.len() >= MAX_CONCURRENT_SCALPS {
                     break;
                 }
@@ -1138,15 +1178,22 @@ impl HftExecutionEngine {
                         let active_180s_whale_liquidation = w.whale_sells_180s >= 2
                             && w.whale_sells_180s > w.whale_buys_180s
                             && w.whale_net_flow_180s_usd <= -2_000.0;
+                        // Nagel (2012) / Lehar & Parlour (2025): once 3m+ history is warmed,
+                        // capitulation reversal requires real whale dip-absorption rather than retail dust.
+                        let whale_dip_absorbed = w.sample_span_15m_seconds < 180.0
+                            || (w.whale_buys_60s >= 1 && w.whale_net_flow_60s_usd >= 1_000.0)
+                            || (w.whale_buys_180s >= 2
+                                && w.whale_buys_180s > w.whale_sells_180s
+                                && w.whale_net_flow_180s_usd >= 1_500.0);
                         w.v_bounce_confirmed
+                            && whale_dip_absorbed
                             && midcap_depth_safe
                             && !mid_cascade_dump
                             && !active_180s_whale_liquidation
                             && w.drawdown_15m_pct >= -20.0
                             && w.whale_sells_60s == 0
                             && w.whale_net_flow_60s_usd >= 0.0
-                            && (crate::config::VBOUNCE_MIN_60S_REBOUND_PCT
-                                ..=crate::config::VBOUNCE_MAX_60S_REBOUND_PCT)
+                            && (crate::config::VBOUNCE_MIN_60S_REBOUND_PCT..=1.85)
                                 .contains(&eff_b60)
                     })
                     && eff_m10_opt.is_some_and(|m| (0.35..=1.60).contains(&m));
@@ -1191,15 +1238,21 @@ impl HftExecutionEngine {
                         let active_180s_whale_liquidation = w.whale_sells_180s >= 2
                             && w.whale_sells_180s > w.whale_buys_180s
                             && w.whale_net_flow_180s_usd <= -2_000.0;
+                        let whale_dip_absorbed = (w.whale_buys_60s >= 1
+                            && w.whale_net_flow_60s_usd >= 1_000.0)
+                            || (w.whale_buys_180s >= 2
+                                && w.whale_buys_180s > w.whale_sells_180s
+                                && w.whale_net_flow_180s_usd >= 1_500.0);
                         w.sample_span_15m_seconds >= 300.0
+                            && whale_dip_absorbed
                             && !active_180s_whale_liquidation
                             && (-20.0..=dd15_thresh).contains(&w.drawdown_15m_pct)
                             && w.whale_sells_60s == 0
                             && w.whale_net_flow_60s_usd >= 0.0
                             && w.volume_weighted_bs_ratio >= 1.50
-                            && (0.35..=1.45).contains(&eff_b60)
+                            && (0.35..=1.85).contains(&eff_b60)
                     })
-                    && eff_m10_opt.is_some_and(|m| (0.35..=1.45).contains(&m));
+                    && eff_m10_opt.is_some_and(|m| (0.35..=1.60).contains(&m));
 
                 // Pillar 4: 3-Minute TWAP Multi-Whale Accumulation (`>=3` buys over 180s, `0` sells, `>=$5k`)
                 let twap_3m_whale_ready = cand.discovery_source.has_indexed_market_data()
@@ -1261,12 +1314,61 @@ impl HftExecutionEngine {
                         })
                         && eff_m10_opt.is_some_and(|m| (0.38..=1.25).contains(&m));
 
+                // Pillar 6: Cross-Sectional Relative Strength + Continuous Bipower Diffusion Whale Leader
+                // (Liu, Tsyvinski & Wu 2022; Andersen, Bollerslev & Diebold 2007; Lee & Wang 2024 JFQA).
+                // Captures idiosyncratic `$500k..=$2.10M` multi-whale decoupling leaders (`Z_5m >= +2.00`,
+                // smooth continuous diffusion `BV/RV >= 0.50`, anti-wash `SRE_60s >= 0.22`) even when SOL
+                // is consolidating flat (`sol_15m >= -0.15%`, `OBI >= 0.0`).
+                let sol_non_dumping = state
+                    .cross_chain_sensor
+                    .sol_15m_chg_pct
+                    .is_none_or(|r15m| r15m >= -0.15)
+                    && sol_impulse >= -0.08
+                    && sol_obi >= 0.0;
+                let xs_diffusive_leader_ready = cand.discovery_source.has_indexed_market_data()
+                    && sol_non_dumping
+                    && xs_pool_count >= 6
+                    && (500_000.0..=2_100_000.0).contains(&liq)
+                    && trade_fee_bps <= 30.0
+                    && quote_slot_lag <= crate::config::MAX_WHALE_CHASE_SLOTS_DELTA
+                    && obs.entry_flow_confirmed
+                    && (-1.0..=18.0).contains(&obs.h1_chg_pct)
+                    && obs.whale_flow.is_some_and(|w| {
+                        let Some(r5m_q) = w.return_5m_quote_pct else {
+                            return false;
+                        };
+                        let z_5m = (r5m_q - xs_med_r5m) / xs_iqr_sd_r5m;
+                        let cont_ok = w.bipower_continuity_5m.is_some_and(|c| c >= 0.50);
+                        let sre_ok = w
+                            .signed_reserve_efficiency_60s
+                            .is_none_or(|sre| sre >= 0.22);
+                        let eff_b60 = w
+                            .bounce_60s_quote_pct
+                            .map_or(w.bounce_60s_pct, |bq| w.bounce_60s_pct.min(bq));
+                        let whale_decoupling = (w.whale_buys_180s >= 2
+                            && w.whale_net_flow_180s_usd >= 3_000.0)
+                            || (w.whale_buys_60s >= 1
+                                && w.whale_net_flow_60s_usd >= 2_200.0
+                                && w.whale_net_reserve_pct_60s >= 0.25);
+                        z_5m >= 2.00
+                            && (1.00..=4.00).contains(&r5m_q)
+                            && cont_ok
+                            && sre_ok
+                            && whale_decoupling
+                            && w.whale_sells_60s == 0
+                            && w.whale_sells_180s == 0
+                            && w.volume_weighted_bs_ratio >= 2.20
+                            && eff_b60 <= 1.95
+                    })
+                    && eff_m10_opt.is_some_and(|m| (0.25..=1.75).contains(&m));
+
                 let (strategy_id, entry_plan, target_tp_px, score_out, entry_reason) =
                     if vbounce_ready
                         || dd15m_base_ready
                         || deep_multi_whale_ready
                         || twap_3m_whale_ready
                         || compression_15m_breakout_ready
+                        || xs_diffusive_leader_ready
                     {
                         let (tier_notional_cap, tier_loss_cap) =
                             if liq >= 1_200_000.0 && trade_fee_bps <= 30.0 {
@@ -1359,13 +1461,24 @@ impl HftExecutionEngine {
                                     quote_slot_lag
                                 )),
                             )
-                        } else {
+                        } else if compression_15m_breakout_ready {
                             (
                                 (80.0 + (2.20 - wf.range_15m_pct).max(0.0) * 5.0 + m10 * 5.0)
                                     .clamp(76.0, 99.9),
                                 Some(format!(
                                     "15m compression whale breakout (15m rng {:.2}%, 60s whale +${:.0}, vwBS {:.2}x, dSlot={})",
                                     wf.range_15m_pct, wf.whale_net_flow_60s_usd, wf.volume_weighted_bs_ratio, quote_slot_lag
+                                )),
+                            )
+                        } else {
+                            let r5q = wf.return_5m_quote_pct.unwrap_or(0.0);
+                            let z5 = (r5q - xs_med_r5m) / xs_iqr_sd_r5m;
+                            let cont = wf.bipower_continuity_5m.unwrap_or(0.5);
+                            (
+                                (82.0 + z5 * 3.0 + cont * 6.0).clamp(78.0, 99.9),
+                                Some(format!(
+                                    "XS diffusive whale leader (z5m +{:.2}, r5mQ +{:.2}%, BV/RV {:.2}, 180s whale +${:.0}, dSlot={})",
+                                    z5, r5q, cont, wf.whale_net_flow_180s_usd.max(wf.whale_net_flow_60s_usd), quote_slot_lag
                                 )),
                             )
                         };
@@ -5191,6 +5304,8 @@ mod tests {
             drawdown_5m_pct: -3.1,
             drawdown_15m_pct: -7.2,
             bounce_60s_pct: 0.72,
+            whale_buys_60s: 1,
+            whale_net_flow_60s_usd: 2_200.0,
             volume_weighted_bs_ratio: 1.95,
             ..Default::default()
         });
@@ -5498,6 +5613,167 @@ mod tests {
         ]));
 
         assert_eq!(engine.sync_portfolio_on_tick(now).opened, ["troll-cap"]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn literature_v7_xs_diffusive_leader_enters_and_unabsorbed_capitulation_is_vetoed() {
+        let (engine, dir) = execution_test_engine("lit-v7-xs-leader");
+        let now = 1_760_000_000.0;
+        // SOL is in a -2.0% 6h bear consolidative base (`dd6h = -2.0%`, `r15m = -0.05%`, `obi = +0.12`).
+        engine.update_cross_chain_sensor_with_macro(
+            0.01,
+            0.12,
+            68.20,
+            now,
+            Some(3.2),
+            Some(-0.05),
+            Some(0.10),
+            Some(-2.00),
+        );
+        engine
+            .state
+            .write()
+            .unwrap()
+            .ws_stream_telemetry
+            .latest_solana_slot = Some(500_000_000);
+
+        let mut cands = Vec::new();
+        let mut checks = HashMap::new();
+        let mut tape = HashMap::new();
+
+        // Populate 6 flat cross-sectional background pools (`r5m_quote = -0.1%..+0.2%`)
+        for idx in 0..6 {
+            let mint = format!("bg-mint-{idx}");
+            let pool = format!("bg-pool-{idx}");
+            cands.push(execution_candidate(&mint, &pool));
+            checks.insert(
+                mint.clone(),
+                security_check(&mint, true, "PASSED_SOLANA_CONTRACT_SHIELD", now),
+            );
+            let mut q = execution_quote(&mint, &pool, 1.0, now);
+            q.slot = 500_000_000;
+            q.liquidity_usd = 700_000.0;
+            q.trade_fee_bps = Some(25.0);
+            q.entry_flow_confirmed = false;
+            q.momentum_10s = Some(ObservedMomentum10s {
+                return_pct: 0.01,
+                reference_observed_at_epoch: now - 10.0,
+                actual_span_seconds: 10.0,
+            });
+            q.whale_flow = Some(crate::schema::WhaleFlowMetrics {
+                return_5m_quote_pct: Some(-0.10 + idx as f64 * 0.06),
+                ..Default::default()
+            });
+            tape.insert(mint, q);
+        }
+
+        // 1. Unabsorbed 15m capitulation (`MOODENG`-style: 0 whale buys, -$1,317 180s net) -> MUST BE VETOED!
+        cands.push(execution_candidate("unabs-cap", "unabs-pool"));
+        checks.insert(
+            "unabs-cap".into(),
+            security_check("unabs-cap", true, "PASSED_SOLANA_CONTRACT_SHIELD", now),
+        );
+        let mut q_unabs = execution_quote("unabs-cap", "unabs-pool", 1.0, now);
+        q_unabs.slot = 500_000_000;
+        q_unabs.liquidity_usd = 1_850_000.0;
+        q_unabs.trade_fee_bps = Some(25.0);
+        q_unabs.entry_flow_confirmed = true;
+        q_unabs.h1_chg_pct = -6.0;
+        q_unabs.momentum_10s = Some(ObservedMomentum10s {
+            return_pct: 0.42,
+            reference_observed_at_epoch: now - 10.0,
+            actual_span_seconds: 10.0,
+        });
+        q_unabs.whale_flow = Some(crate::schema::WhaleFlowMetrics {
+            sample_span_15m_seconds: 890.0,
+            drawdown_15m_pct: -8.3,
+            bounce_60s_pct: 0.44,
+            bounce_60s_quote_pct: Some(0.43),
+            return_5m_quote_pct: Some(-2.2),
+            whale_buys_60s: 0,
+            whale_buys_180s: 0,
+            whale_sells_180s: 1,
+            whale_net_flow_180s_usd: -1_317.0,
+            volume_weighted_bs_ratio: 2.15,
+            ..Default::default()
+        });
+        tape.insert("unabs-cap".into(), q_unabs);
+
+        // 2. Single-slot scam jump leader (`BV/RV = 0.14 < 0.50`) -> MUST BE VETOED!
+        cands.push(execution_candidate("jump-fake", "jump-pool"));
+        checks.insert(
+            "jump-fake".into(),
+            security_check("jump-fake", true, "PASSED_SOLANA_CONTRACT_SHIELD", now),
+        );
+        let mut q_jump = execution_quote("jump-fake", "jump-pool", 1.0, now);
+        q_jump.slot = 500_000_000;
+        q_jump.liquidity_usd = 1_200_000.0;
+        q_jump.trade_fee_bps = Some(25.0);
+        q_jump.entry_flow_confirmed = true;
+        q_jump.h1_chg_pct = 3.0;
+        q_jump.momentum_10s = Some(ObservedMomentum10s {
+            return_pct: 0.90,
+            reference_observed_at_epoch: now - 10.0,
+            actual_span_seconds: 10.0,
+        });
+        q_jump.whale_flow = Some(crate::schema::WhaleFlowMetrics {
+            return_5m_quote_pct: Some(2.10),
+            bipower_continuity_5m: Some(0.14),
+            signed_reserve_efficiency_60s: Some(0.65),
+            whale_buys_180s: 2,
+            whale_net_flow_180s_usd: 4_500.0,
+            volume_weighted_bs_ratio: 3.5,
+            bounce_60s_pct: 1.10,
+            ..Default::default()
+        });
+        tape.insert("jump-fake".into(), q_jump);
+
+        // 3. Genuine Cross-Sectional Diffusive Whale Leader (`BV/RV = 0.74`, `SRE = 0.68`, `z5m > 2.0`) -> ENTERS!
+        cands.push(execution_candidate("xs-leader", "xs-pool"));
+        checks.insert(
+            "xs-leader".into(),
+            security_check("xs-leader", true, "PASSED_SOLANA_CONTRACT_SHIELD", now),
+        );
+        let mut q_xs = execution_quote("xs-leader", "xs-pool", 1.0, now);
+        q_xs.slot = 500_000_000;
+        q_xs.liquidity_usd = 1_400_000.0;
+        q_xs.trade_fee_bps = Some(25.0);
+        q_xs.entry_flow_confirmed = true;
+        q_xs.h1_chg_pct = 4.2;
+        q_xs.momentum_10s = Some(ObservedMomentum10s {
+            return_pct: 0.62,
+            reference_observed_at_epoch: now - 10.0,
+            actual_span_seconds: 10.0,
+        });
+        q_xs.whale_flow = Some(crate::schema::WhaleFlowMetrics {
+            return_5m_quote_pct: Some(2.25),
+            bipower_continuity_5m: Some(0.74),
+            signed_reserve_efficiency_60s: Some(0.68),
+            whale_buys_180s: 3,
+            whale_net_flow_180s_usd: 6_550.0,
+            volume_weighted_bs_ratio: 3.10,
+            bounce_60s_pct: 0.85,
+            bounce_60s_quote_pct: Some(0.80),
+            momentum_10s_quote_pct: Some(0.58),
+            ..Default::default()
+        });
+        tape.insert("xs-leader".into(), q_xs);
+
+        engine.update_discovery_and_security_checks(cands, checks);
+        engine.update_live_tape(tape);
+
+        assert_eq!(engine.sync_portfolio_on_tick(now).opened, ["xs-leader"]);
+        let state = engine.state.read().unwrap();
+        assert!(state
+            .trade_log
+            .last()
+            .unwrap()
+            .reason
+            .as_deref()
+            .unwrap()
+            .starts_with("XS diffusive whale leader"));
+        drop(state);
         let _ = std::fs::remove_dir_all(dir);
     }
 }
