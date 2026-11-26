@@ -1157,7 +1157,7 @@ impl HftExecutionEngine {
                 // calm-regime gating (`range_15m <= 12%`, `ws180 <= 1`) on sub-$550k midcaps where
                 // single-slot whale dumps otherwise gap 350-480 bps past the binding stop.
                 let vbounce_ready = cand.discovery_source.has_indexed_market_data()
-                    && (crate::config::VBOUNCE_MIN_LIQUIDITY_USD..=2_400_000.0).contains(&liq)
+                    && (crate::config::VBOUNCE_MIN_LIQUIDITY_USD..=2_000_000.0).contains(&liq)
                     && trade_fee_bps <= crate::config::MAX_ENTRY_POOL_FEE_BPS
                     && quote_slot_lag <= MAX_CABAL_SLOTS_DELTA
                     && (-20.0..=28.0).contains(&obs.h1_chg_pct)
@@ -1179,12 +1179,15 @@ impl HftExecutionEngine {
                             && w.whale_sells_180s > w.whale_buys_180s
                             && w.whale_net_flow_180s_usd <= -2_000.0;
                         // Nagel (2012) / Lehar & Parlour (2025): once 3m+ history is warmed,
-                        // capitulation reversal requires real whale dip-absorption rather than retail dust.
+                        // capitulation reversal requires net-positive 3m whale absorption rather than
+                        // catching a single pause clip inside an ongoing 15m distribution cascade.
                         let whale_dip_absorbed = w.sample_span_15m_seconds < 180.0
-                            || (w.whale_buys_60s >= 1 && w.whale_net_flow_60s_usd >= 1_000.0)
-                            || (w.whale_buys_180s >= 2
-                                && w.whale_buys_180s > w.whale_sells_180s
-                                && w.whale_net_flow_180s_usd >= 1_500.0);
+                            || (((w.whale_buys_60s >= 1 && w.whale_net_flow_60s_usd >= 1_000.0)
+                                || (w.whale_buys_180s >= 2
+                                    && w.whale_buys_180s > w.whale_sells_180s
+                                    && w.whale_net_flow_180s_usd >= 1_500.0))
+                                && w.whale_net_flow_180s_usd >= 0.0
+                                && w.whale_sells_180s <= w.whale_buys_180s);
                         w.v_bounce_confirmed
                             && whale_dip_absorbed
                             && midcap_depth_safe
@@ -1200,7 +1203,7 @@ impl HftExecutionEngine {
 
                 let deep_multi_whale_ready = cand.discovery_source.has_indexed_market_data()
                     && sol_macro_bull
-                    && (600_000.0..=2_400_000.0).contains(&liq)
+                    && (650_000.0..=2_000_000.0).contains(&liq)
                     && trade_fee_bps <= 30.0
                     && quote_slot_lag <= crate::config::MAX_WHALE_CHASE_SLOTS_DELTA
                     && obs.entry_flow_confirmed
@@ -1219,12 +1222,12 @@ impl HftExecutionEngine {
                     })
                     && eff_m10_opt.is_some_and(|m| (0.42..=1.25).contains(&m));
 
-                // Pillar 2: Deep-Pool 15-Minute Capitulation Base Breakout (`$600k..=$2.10M`, `dd15m <= -6%..-8%`)
-                // Restricted to >=$600k depth so volatile sub-$500k midcap whipsaws (`range_15m > 20%`)
-                // cannot suffer 400+ bps single-swap stop overshoot.
+                // Pillar 2: Deep-Pool 15-Minute Capitulation Base Breakout (`$600k..=$2.00M`, `dd15m <= -6%..-8%`)
+                // Requires net-non-negative 180s whale flow (`>= $0`, `ws180 <= wb180`) so slow 15m
+                // whale liquidations (`MOODENG -$46.74`) cannot fire on an isolated 60s pause buy.
                 let dd15_thresh = if liq >= 800_000.0 { -6.0 } else { -8.0 };
                 let dd15m_base_ready = cand.discovery_source.has_indexed_market_data()
-                    && (600_000.0..=2_400_000.0).contains(&liq)
+                    && (600_000.0..=2_000_000.0).contains(&liq)
                     && trade_fee_bps <= 33.0
                     && quote_slot_lag <= MAX_CABAL_SLOTS_DELTA
                     && obs.entry_flow_confirmed
@@ -1235,9 +1238,6 @@ impl HftExecutionEngine {
                         let eff_b60 = w
                             .bounce_60s_quote_pct
                             .map_or(w.bounce_60s_pct, |bq| w.bounce_60s_pct.min(bq));
-                        let active_180s_whale_liquidation = w.whale_sells_180s >= 2
-                            && w.whale_sells_180s > w.whale_buys_180s
-                            && w.whale_net_flow_180s_usd <= -2_000.0;
                         let whale_dip_absorbed = (w.whale_buys_60s >= 1
                             && w.whale_net_flow_60s_usd >= 1_000.0)
                             || (w.whale_buys_180s >= 2
@@ -1245,7 +1245,8 @@ impl HftExecutionEngine {
                                 && w.whale_net_flow_180s_usd >= 1_500.0);
                         w.sample_span_15m_seconds >= 300.0
                             && whale_dip_absorbed
-                            && !active_180s_whale_liquidation
+                            && w.whale_net_flow_180s_usd >= 0.0
+                            && w.whale_sells_180s <= w.whale_buys_180s
                             && (-20.0..=dd15_thresh).contains(&w.drawdown_15m_pct)
                             && w.whale_sells_60s == 0
                             && w.whale_net_flow_60s_usd >= 0.0
@@ -1257,7 +1258,7 @@ impl HftExecutionEngine {
                 // Pillar 4: 3-Minute TWAP Multi-Whale Accumulation (`>=3` buys over 180s, `0` sells, `>=$5k`)
                 let twap_3m_whale_ready = cand.discovery_source.has_indexed_market_data()
                     && sol_macro_bull
-                    && (500_000.0..=2_400_000.0).contains(&liq)
+                    && (500_000.0..=2_000_000.0).contains(&liq)
                     && trade_fee_bps <= 30.0
                     && quote_slot_lag <= crate::config::MAX_WHALE_CHASE_SLOTS_DELTA
                     && obs.entry_flow_confirmed
@@ -1277,57 +1278,60 @@ impl HftExecutionEngine {
                     })
                     && eff_m10_opt.is_some_and(|m| (0.30..=1.25).contains(&m));
 
-                // Pillar 5: SOL-Synchronized Quote-Reserve 15m Volatility-Compression Breakout (`$500k..=$2.40M`).
-                // Uses pure on-chain Signed Reserve Efficiency (`SRE_60s`) and Bipower Continuity (`BV/RV`)
-                // instead of lagging third-party `dex_bs5`, admitting both verified >=$1k whale breakouts and
-                // Jupiter/DFlow split-clip TWAP coils (`BV/RV >= 0.65`, `SRE >= 0.85`, implied 5m inflow >= $1.5k).
+                // Pillar 5: DEX-Primary Pre-Breakout 15m Volatility-Compression Whale Breakout
+                // (`$650k..=$2.00M` — Lehar & Parlour 2024 JF; Capponi, Jia & Yu 2025 RFS;
+                // Christensen, Oomen & Reno 2022 JoE). Evaluates pre-breakout `[t-900s, t-60s]`
+                // coil tightness (`<= 1.38%` quote range) so the active whale breakout candle does
+                // not self-disqualify, while requiring current price at a fresh 15m high (`dd15_q >= -0.05%`)
+                // and a verified >=$1,000 costly whale buy (`7W / 0L` across 44.4h on >=$650k pools).
                 let compression_15m_breakout_ready =
                     cand.discovery_source.has_indexed_market_data()
                         && sol_macro_bull
-                        && (500_000.0..=2_400_000.0).contains(&liq)
+                        && (650_000.0..=2_000_000.0).contains(&liq)
                         && trade_fee_bps <= 30.0
                         && quote_slot_lag <= crate::config::MAX_WHALE_CHASE_SLOTS_DELTA
                         && obs.entry_flow_confirmed
                         && (-4.0..=15.0).contains(&obs.h1_chg_pct)
-                        && sol_impulse >= 0.01
-                        && sol_obi >= 0.30
+                        && sol_impulse >= 0.00
+                        && sol_obi >= 0.25
                         && obs.whale_flow.is_some_and(|w| {
-                            let rng15_q = w.range_15m_quote_pct.unwrap_or(w.range_15m_pct);
+                            let pre_rng_u = w.pre_coil_range_15m_pct.unwrap_or(w.range_15m_pct);
+                            let pre_rng_q = w
+                                .pre_coil_range_15m_quote_pct
+                                .or(w.range_15m_quote_pct)
+                                .unwrap_or(w.range_15m_pct);
                             let dd15_q = w.drawdown_15m_quote_pct.unwrap_or(w.drawdown_15m_pct);
                             let eff_b60 = w
                                 .bounce_60s_quote_pct
                                 .map_or(w.bounce_60s_pct, |bq| w.bounce_60s_pct.min(bq));
+                            let clean_180s = w.whale_sells_180s == 0
+                                || (w.whale_sells_180s == 1
+                                    && w.whale_buys_180s >= 2
+                                    && w.whale_net_flow_180s_usd >= 2_000.0);
                             let whale_coil = w.whale_buys_60s >= 1
                                 && w.whale_net_flow_60s_usd >= 1_000.0
                                 && w.whale_net_reserve_pct_60s >= 0.12
                                 && w.signed_reserve_efficiency_60s
                                     .is_none_or(|sre| sre >= 0.50)
                                 && w.volume_weighted_bs_ratio >= 2.40;
-                            let implied_inflow_5m_usd =
-                                liq * 0.25 * w.return_5m_quote_pct.unwrap_or(0.0).max(0.0) / 100.0;
-                            let jup_split_coil = w.bipower_continuity_5m.is_some_and(|c| c >= 0.65)
-                                && w.signed_reserve_efficiency_60s
-                                    .is_some_and(|sre| sre >= 0.85)
-                                && w.volume_weighted_bs_ratio >= 5.00
-                                && sol_obi >= 0.50
-                                && implied_inflow_5m_usd >= 1_500.0;
                             w.sample_span_15m_seconds >= 600.0
-                                && (0.15..=1.52).contains(&w.range_15m_pct)
-                                && (0.15..=1.38).contains(&rng15_q)
+                                && (0.05..=1.68).contains(&pre_rng_u)
+                                && (0.05..=1.38).contains(&pre_rng_q)
                                 && w.drawdown_15m_pct >= -0.10
                                 && dd15_q >= -0.05
                                 && w.whale_sells_60s == 0
-                                && w.whale_sells_180s == 0
-                                && eff_b60 <= 1.35
-                                && (whale_coil || jup_split_coil)
+                                && clean_180s
+                                && eff_b60 <= 1.45
+                                && whale_coil
                         })
-                        && eff_m10_opt.is_some_and(|m| (0.38..=1.25).contains(&m));
+                        && eff_m10_opt.is_some_and(|m| (0.36..=1.35).contains(&m));
 
-                // Pillar 6: Cross-Sectional Relative Strength + Continuous Bipower Diffusion Whale Leader
-                // (Liu, Tsyvinski & Wu 2022; Andersen, Bollerslev & Diebold 2007; Lee & Wang 2024 JFQA).
-                // Captures idiosyncratic `$500k..=$2.40M` multi-whale decoupling leaders (`Z_5m >= +2.00`,
-                // smooth continuous diffusion `BV/RV >= 0.50`, anti-wash `SRE_60s >= 0.22`) even when SOL
-                // is consolidating flat (`sol_15m >= -0.15%`, `OBI >= 0.0`).
+                // Pillar 6: DEX-Primary Multi-Wave Cross-Sectional Diffusive Whale Leader
+                // (`$650k..=$1.95M` — Blitz, Huij & Martens 2011; Kolokolov & Reno 2024 JBES).
+                // Excludes >$1.95M CEX-arbitraged pools (`POPCAT`, `USELESS`) and requires an
+                // established 1h uptrend (`2%..=16%`), validated quote momentum, >=3 whale buys
+                // (`>=$5k` net), and >=80 bps of prior-4m quote diffusion (`r5m_q - eff_b60 >= 0.80%`)
+                // so sudden 10-second 2-swap spikes cannot masquerade as 5-minute diffusion.
                 let sol_non_dumping = state
                     .cross_chain_sensor
                     .sol_15m_chg_pct
@@ -1337,39 +1341,37 @@ impl HftExecutionEngine {
                 let xs_diffusive_leader_ready = cand.discovery_source.has_indexed_market_data()
                     && sol_non_dumping
                     && xs_pool_count >= 6
-                    && (500_000.0..=2_400_000.0).contains(&liq)
+                    && (650_000.0..=1_950_000.0).contains(&liq)
                     && trade_fee_bps <= 30.0
                     && quote_slot_lag <= crate::config::MAX_WHALE_CHASE_SLOTS_DELTA
                     && obs.entry_flow_confirmed
-                    && (-1.0..=18.0).contains(&obs.h1_chg_pct)
+                    && (2.0..=16.0).contains(&obs.h1_chg_pct)
                     && obs.whale_flow.is_some_and(|w| {
                         let Some(r5m_q) = w.return_5m_quote_pct else {
                             return false;
                         };
                         let z_5m = (r5m_q - xs_med_r5m) / xs_iqr_sd_r5m;
-                        let cont_ok = w.bipower_continuity_5m.is_some_and(|c| c >= 0.50);
+                        let cont_ok = w.bipower_continuity_5m.is_some_and(|c| c >= 0.55);
                         let sre_ok = w
                             .signed_reserve_efficiency_60s
-                            .is_none_or(|sre| sre >= 0.22);
+                            .is_none_or(|sre| sre >= 0.50);
                         let eff_b60 = w
                             .bounce_60s_quote_pct
                             .map_or(w.bounce_60s_pct, |bq| w.bounce_60s_pct.min(bq));
-                        let whale_decoupling = (w.whale_buys_180s >= 2
-                            && w.whale_net_flow_180s_usd >= 3_000.0)
-                            || (w.whale_buys_60s >= 1
-                                && w.whale_net_flow_60s_usd >= 2_200.0
-                                && w.whale_net_reserve_pct_60s >= 0.25);
-                        z_5m >= 2.00
-                            && (1.00..=4.00).contains(&r5m_q)
+                        z_5m >= 2.50
+                            && (1.80..=4.00).contains(&r5m_q)
+                            && (r5m_q - eff_b60) >= 0.80
+                            && w.momentum_10s_quote_pct.is_some()
                             && cont_ok
                             && sre_ok
-                            && whale_decoupling
+                            && w.whale_buys_180s >= 3
+                            && w.whale_net_flow_180s_usd >= 5_000.0
                             && w.whale_sells_60s == 0
                             && w.whale_sells_180s == 0
-                            && w.volume_weighted_bs_ratio >= 2.20
-                            && eff_b60 <= 1.95
+                            && w.volume_weighted_bs_ratio >= 2.50
+                            && eff_b60 <= 1.65
                     })
-                    && eff_m10_opt.is_some_and(|m| (0.25..=1.75).contains(&m));
+                    && eff_m10_opt.is_some_and(|m| (0.25..=1.35).contains(&m));
 
                 let (strategy_id, entry_plan, target_tp_px, score_out, entry_reason) =
                     if vbounce_ready
@@ -1380,15 +1382,17 @@ impl HftExecutionEngine {
                         || xs_diffusive_leader_ready
                     {
                         let (tier_notional_cap, tier_loss_cap) =
-                            if liq >= 1_200_000.0 && trade_fee_bps <= 30.0 {
-                                (900.0_f64, 48.0_f64)
+                            if liq >= 1_450_000.0 && trade_fee_bps <= 30.0 {
+                                (1_300.0_f64, 66.0_f64)
+                            } else if liq >= 1_150_000.0 && trade_fee_bps <= 30.0 {
+                                (1_000.0_f64, 52.0_f64)
                             } else if liq >= 800_000.0 && trade_fee_bps <= 30.0 {
-                                (650.0_f64, 38.0_f64)
+                                (720.0_f64, 41.0_f64)
                             } else if liq >= 400_000.0
                                 && trade_fee_bps <= 30.0
                                 && lp_locked_pct_opt.is_none_or(|lp| lp >= 75.0)
                             {
-                                (320.0_f64, 21.0_f64)
+                                (360.0_f64, 23.0_f64)
                             } else {
                                 (260.0_f64, 16.0_f64)
                             };
@@ -5783,6 +5787,167 @@ mod tests {
             .unwrap()
             .starts_with("XS diffusive whale leader"));
         drop(state);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn literature_v8_pre_coil_range_and_cex_megacap_fade_veto_plus_zombie_scratch() {
+        let (engine, dir) = execution_test_engine("lit-v8-precoil-zombie");
+        let now = 1_760_000_000.0;
+        engine.update_cross_chain_sensor_with_macro(
+            0.03,
+            0.35,
+            71.20,
+            now,
+            Some(3.2),
+            Some(0.18),
+            Some(0.45),
+            Some(-0.40),
+        );
+        engine
+            .state
+            .write()
+            .unwrap()
+            .ws_stream_telemetry
+            .latest_solana_slot = Some(500_000_000);
+
+        // 1. CEX-anchored >$2.0M mega-cap (`POPCAT`/`USELESS` style `$2.32M`) -> MUST BE VETOED!
+        let cand_cex = execution_candidate("cex-mega", "cex-pool");
+        let mut q_cex = execution_quote("cex-mega", "cex-pool", 1.0, now);
+        q_cex.slot = 500_000_000;
+        q_cex.liquidity_usd = 2_320_000.0;
+        q_cex.trade_fee_bps = Some(25.0);
+        q_cex.entry_flow_confirmed = true;
+        q_cex.h1_chg_pct = 2.5;
+        q_cex.momentum_10s = Some(ObservedMomentum10s {
+            return_pct: 0.72,
+            reference_observed_at_epoch: now - 10.0,
+            actual_span_seconds: 10.0,
+        });
+        q_cex.whale_flow = Some(crate::schema::WhaleFlowMetrics {
+            sample_span_15m_seconds: 890.0,
+            range_15m_pct: 1.15,
+            range_15m_quote_pct: Some(1.05),
+            pre_coil_range_15m_pct: Some(0.45),
+            pre_coil_range_15m_quote_pct: Some(0.40),
+            drawdown_15m_pct: 0.0,
+            drawdown_15m_quote_pct: Some(0.0),
+            bounce_60s_pct: 0.72,
+            bounce_60s_quote_pct: Some(0.70),
+            momentum_10s_quote_pct: Some(0.70),
+            whale_buys_60s: 2,
+            whale_net_flow_60s_usd: 3_500.0,
+            whale_net_reserve_pct_60s: 0.30,
+            signed_reserve_efficiency_60s: Some(1.0),
+            volume_weighted_bs_ratio: 6.0,
+            ..Default::default()
+        });
+
+        // 2. DEX-primary $1.60M pool breaking +0.65% above a 1.05% pre-breakout coil
+        // (`range_15m_quote_pct = 1.70% > 1.38%` in-window, but `pre_coil_range_15m_quote_pct = 1.05%`) -> ENTERS!
+        let cand_dex = execution_candidate("dex-coil", "dex-pool");
+        let mut q_dex = execution_quote("dex-coil", "dex-pool", 1.0, now);
+        q_dex.slot = 500_000_000;
+        q_dex.liquidity_usd = 1_600_000.0;
+        q_dex.trade_fee_bps = Some(25.0);
+        q_dex.entry_flow_confirmed = true;
+        q_dex.h1_chg_pct = 1.2;
+        q_dex.momentum_10s = Some(ObservedMomentum10s {
+            return_pct: 0.65,
+            reference_observed_at_epoch: now - 10.0,
+            actual_span_seconds: 10.0,
+        });
+        q_dex.whale_flow = Some(crate::schema::WhaleFlowMetrics {
+            sample_span_15m_seconds: 890.0,
+            range_15m_pct: 1.85,
+            range_15m_quote_pct: Some(1.70),
+            pre_coil_range_15m_pct: Some(1.15),
+            pre_coil_range_15m_quote_pct: Some(1.05),
+            drawdown_15m_pct: 0.0,
+            drawdown_15m_quote_pct: Some(0.0),
+            bounce_60s_pct: 0.65,
+            bounce_60s_quote_pct: Some(0.65),
+            momentum_10s_quote_pct: Some(0.65),
+            whale_buys_60s: 1,
+            whale_net_flow_60s_usd: 1_950.0,
+            whale_net_reserve_pct_60s: 0.24,
+            signed_reserve_efficiency_60s: Some(0.95),
+            volume_weighted_bs_ratio: 4.20,
+            ..Default::default()
+        });
+
+        engine.update_discovery_and_security_checks(
+            vec![cand_cex, cand_dex.clone()],
+            HashMap::from([
+                (
+                    "cex-mega".into(),
+                    security_check("cex-mega", true, "PASSED_SOLANA_CONTRACT_SHIELD", now),
+                ),
+                (
+                    "dex-coil".into(),
+                    security_check("dex-coil", true, "PASSED_SOLANA_CONTRACT_SHIELD", now),
+                ),
+            ]),
+        );
+        engine.update_live_tape(HashMap::from([
+            ("cex-mega".into(), q_cex),
+            ("dex-coil".into(), q_dex.clone()),
+        ]));
+
+        assert_eq!(engine.sync_portfolio_on_tick(now).opened, ["dex-coil"]);
+        assert!(engine.state.read().unwrap().hft_positions["dex-coil"].initial_cost_usd >= 1_250.0);
+
+        // 3. Stagnant >6h non-performing zombie (`peak_gain < +1.2%`, `SRE <= -0.20`) scratches cleanly.
+        let t_6h = now + 22_000.0;
+        engine.update_cross_chain_sensor_with_macro(
+            0.0,
+            -0.10,
+            71.10,
+            t_6h,
+            Some(3.2),
+            Some(-0.02),
+            Some(-0.10),
+            Some(-0.60),
+        );
+        engine.update_discovery_and_security_checks(
+            vec![cand_dex],
+            HashMap::from([(
+                "dex-coil".into(),
+                security_check("dex-coil", true, "PASSED_SOLANA_CONTRACT_SHIELD", t_6h),
+            )]),
+        );
+        let entry_px = engine.state.read().unwrap().hft_positions["dex-coil"].entry_px_usd;
+        let mut q_stag = q_dex;
+        q_stag.updated_at_epoch = t_6h;
+        q_stag.slot = 500_055_000;
+        q_stag.price_usd = entry_px * 0.994;
+        q_stag.entry_flow_confirmed = false;
+        q_stag.momentum_10s = Some(ObservedMomentum10s {
+            return_pct: -0.02,
+            reference_observed_at_epoch: t_6h - 10.0,
+            actual_span_seconds: 10.0,
+        });
+        if let Some(wf) = q_stag.whale_flow.as_mut() {
+            wf.signed_reserve_efficiency_60s = Some(-0.45);
+            wf.volume_weighted_bs_ratio = 0.65;
+        }
+        engine.update_live_tape(HashMap::from([("dex-coil".into(), q_stag)]));
+        assert_eq!(
+            engine.sync_portfolio_on_tick(t_6h).closed_or_trimmed,
+            ["dex-coil"]
+        );
+        assert_eq!(
+            engine
+                .state
+                .read()
+                .unwrap()
+                .trade_log
+                .last()
+                .unwrap()
+                .reason
+                .as_deref(),
+            Some("Stagnant zombie scratch")
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 }

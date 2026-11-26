@@ -411,6 +411,10 @@ pub struct WhaleFlowMetrics {
     pub drawdown_15m_quote_pct: Option<f64>,
     pub range_15m_quote_pct: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub pre_coil_range_15m_pct: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pre_coil_range_15m_quote_pct: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub return_5m_quote_pct: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bipower_continuity_5m: Option<f64>,

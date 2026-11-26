@@ -1014,7 +1014,10 @@ pub(crate) fn evaluate_v_bounce_scalp_tick_with_whale(
     let eff_peak = peak_px.max(cur_px);
     let peak_gain = (eff_peak - entry_px) / entry_px;
     if peak_gain >= eff_tp_pct * 0.72 {
-        let lock_gain = (eff_tp_pct * 0.45).max(0.019);
+        // Baurdoux / Pedersen trailing-drawdown cushion: preserve >=36 bps of breathing room
+        // right at activation (`+2.05% -> +1.69%` instead of a 15 bps hair-trigger choke at
+        // `+1.90%`), while scaling 1:1 upward (`+2.45% -> +2.09%`) and keeping net PnL > $0.
+        let lock_gain = (eff_tp_pct * 0.45).max(0.0155).max(peak_gain - 0.0036);
         new_sl = new_sl.max(entry_px * (1.0 + lock_gain));
     }
     let gain = (cur_px - entry_px) / entry_px;
@@ -1024,6 +1027,14 @@ pub(crate) fn evaluate_v_bounce_scalp_tick_with_whale(
             w.whale_sells_180s >= 3
                 && w.whale_buys_180s == 0
                 && w.whale_net_flow_180s_usd <= -8_000.0
+        });
+    let zombie_6h_adverse = hold_seconds > 21_600.0
+        && peak_gain < 0.012
+        && gain >= -0.015
+        && whale.is_some_and(|w| {
+            w.signed_reserve_efficiency_60s
+                .is_some_and(|sre| sre <= -0.20)
+                || (w.volume_weighted_bs_ratio > 0.0 && w.volume_weighted_bs_ratio <= 0.85)
         });
 
     let action_code = if security_failed {
@@ -1038,6 +1049,7 @@ pub(crate) fn evaluate_v_bounce_scalp_tick_with_whale(
         || cur_px <= new_sl
         || gain <= VBOUNCE_STOP_LOSS_PCT
         || heavy_whale_liquidation
+        || zombie_6h_adverse
     {
         4
     } else {
@@ -1054,9 +1066,14 @@ pub(crate) fn evaluate_v_bounce_scalp_tick_with_whale(
 
     let is_profit_ratchet =
         action_code == 4 && !security_failed && pool_liquidity_usd >= 65_000.0 && new_sl > entry_px;
+    let is_proactive_flow_exit = action_code == 4
+        && !security_failed
+        && pool_liquidity_usd >= 65_000.0
+        && cur_px > new_sl
+        && (heavy_whale_liquidation || zombie_6h_adverse);
     let exit_slippage_bps = if action_code == 1 {
         HFT_COPY_WAVE_SLIPPAGE_BPS
-    } else if is_profit_ratchet || (heavy_whale_liquidation && cur_px > new_sl) {
+    } else if is_profit_ratchet || is_proactive_flow_exit {
         HFT_RUNNER_EXIT_SLIPPAGE_BPS
     } else {
         stress_exit_slippage_bps(
@@ -1086,6 +1103,9 @@ pub(crate) fn evaluate_v_bounce_scalp_tick_with_whale(
             4 if security_failed => "Security verification failed",
             4 if pool_liquidity_usd < 65_000.0 => "Pool liquidity below exit threshold",
             4 if is_profit_ratchet => "Price-ratchet stop",
+            4 if zombie_6h_adverse && cur_px > new_sl && gain > VBOUNCE_STOP_LOSS_PCT => {
+                "Stagnant zombie scratch"
+            }
             4 if heavy_whale_liquidation && cur_px > new_sl && gain > VBOUNCE_STOP_LOSS_PCT => {
                 "Whale distribution exit"
             }

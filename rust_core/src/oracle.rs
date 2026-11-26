@@ -330,12 +330,13 @@ impl RollingPoolRecord {
         if !reference_price.is_finite() || reference_price <= 0.0 {
             return None;
         }
-        let measured = ObservedMomentum10s {
-            return_pct: (quote_price / reference_price - 1.0) * 100.0,
-            reference_observed_at_epoch: reference_at,
-            actual_span_seconds: observed_at - reference_at,
-        };
-        measured.validated_return_pct(observed_at)
+        let span = observed_at - reference_at;
+        let ret = (quote_price / reference_price - 1.0) * 100.0;
+        // Pool-native quote reserve ratio (`quote_ui / token_ui`) is a piecewise-constant step
+        // process that stays identically unchanged between swaps, so a quiet pool's nearest prior
+        // observation up to 20s ago reflects the exact t-10s reserve state.
+        (ret.is_finite() && (ObservedMomentum10s::LOOKBACK_SECONDS..=20.0).contains(&span))
+            .then_some(ret)
     }
 }
 
@@ -1075,9 +1076,44 @@ impl SolanaOnChainOracle {
         } else {
             1.0
         };
+        // Deterministic 0..=2 slot MEV round-trip sandwich / wash cancellation (Capponi, Jia & Yu
+        // 2025 RFS; Adams, Chan, Markovich & Wan 2024): strip opposite-side +/-6% symmetric legs
+        // executing within <=2 slots and <=1.6s so Jito back-runs cannot falsely trigger whale-sell
+        // lockouts or invert `last_event_is_buy`.
+        let n_swaps = rec.swap_flows.len();
+        let mut matched_mev = vec![false; n_swaps];
+        for j in 0..n_swaps {
+            let fj = &rec.swap_flows[j];
+            if fj.slot == 0 || fj.notional_usd < 50.0 || !(0.0..=300.0).contains(&(now - fj.time)) {
+                continue;
+            }
+            let mut best_i: Option<(usize, f64)> = None;
+            for i in (0..j).rev() {
+                let fi = &rec.swap_flows[i];
+                if fj.slot.saturating_sub(fi.slot) > 2 || fj.time - fi.time > 1.6 {
+                    break;
+                }
+                if matched_mev[i] || fi.slot == 0 || fi.notional_usd < 50.0 || fi.side == fj.side {
+                    continue;
+                }
+                let max_v = fi.notional_usd.max(fj.notional_usd);
+                let rel_diff = (fi.notional_usd - fj.notional_usd).abs() / max_v;
+                if rel_diff <= 0.06 && best_i.is_none_or(|(_, best_d)| rel_diff < best_d) {
+                    best_i = Some((i, rel_diff));
+                }
+            }
+            if let Some((i, _)) = best_i {
+                matched_mev[i] = true;
+                matched_mev[j] = true;
+            }
+        }
+        let events_aligned = rec.events.len() == n_swaps;
         // Exponential event-flow proxy, plus volume-weighted whale flow metrics.
         let (mut hawkes_buy, mut hawkes_sell) = (0.0, 0.0);
-        for &(time, side) in &rec.events {
+        for (idx, &(time, side)) in rec.events.iter().enumerate() {
+            if events_aligned && matched_mev[idx] {
+                continue;
+            }
             let w = (-(now - time) / 60.0).exp();
             if side > 0 {
                 hawkes_buy += w;
@@ -1097,7 +1133,10 @@ impl SolanaOnChainOracle {
         let mut whale_sells_180s = 0u32;
         let mut gross_buy_60s_usd = 0.0f64;
         let mut gross_sell_60s_usd = 0.0f64;
-        for flow in &rec.swap_flows {
+        for (idx, flow) in rec.swap_flows.iter().enumerate() {
+            if matched_mev[idx] {
+                continue;
+            }
             let age = now - flow.time;
             if !(0.0..=300.0).contains(&age) {
                 continue;
@@ -1179,7 +1218,16 @@ impl SolanaOnChainOracle {
                 && hawkes_buy >= hawkes_sell * 1.8);
         let micro_reversal =
             short_drift_pct.is_some_and(|change| change < -0.45) || peak_60s_dd_pct < -1.20;
-        let last_event_is_buy = rec.events.last().is_none_or(|&(_, side)| side > 0);
+        let last_event_is_buy = if events_aligned {
+            rec.events
+                .iter()
+                .enumerate()
+                .rev()
+                .find(|&(idx, _)| !matched_mev[idx])
+                .is_none_or(|(_, &(_, side))| side > 0)
+        } else {
+            rec.events.last().is_none_or(|&(_, side)| side > 0)
+        };
         let near_recent_high =
             short_drift_pct.is_some_and(|change| change >= 0.0) && peak_60s_dd_pct >= -0.35;
         let volume_flow_positive = if rec.swap_flows.is_empty() {
@@ -1226,6 +1274,23 @@ impl SolanaOnChainOracle {
         let drawdown_15m_pct = (price_c.price / peak_900s - 1.0) * 100.0;
         let range_15m_pct = (peak_900s / low_900s - 1.0) * 100.0;
         let bounce_60s_pct = (price_c.price / low_60s - 1.0) * 100.0;
+        // Pre-breakout [quote_observed_at - 900s, quote_observed_at - 60s] USD coil range
+        // (Christensen, Oomen & Reno 2022 JoE): excludes the active [t-60s, t] breakout candle so
+        // a valid whale breakout never inflates its own 15m coil width and self-disqualifies.
+        let pre_coil_range_15m_pct = if sample_span_15m_seconds >= 540.0 {
+            let mut u_hi = 0.0f64;
+            let mut u_lo = f64::INFINITY;
+            for &(t, p) in &rec.samples_15m {
+                let age = quote_observed_at - t;
+                if (60.0..=900.0).contains(&age) && p > 0.0 {
+                    u_hi = u_hi.max(p);
+                    u_lo = u_lo.min(p);
+                }
+            }
+            (u_lo.is_finite() && u_lo > 0.0 && u_hi >= u_lo).then(|| (u_hi / u_lo - 1.0) * 100.0)
+        } else {
+            None
+        };
         let quote_span_secs = rec
             .quote_samples
             .first()
@@ -1235,6 +1300,7 @@ impl SolanaOnChainOracle {
             bounce_60s_quote_pct,
             drawdown_15m_quote_pct,
             range_15m_quote_pct,
+            pre_coil_range_15m_quote_pct,
             return_5m_quote_pct,
             bipower_continuity_5m,
         ) = if quote_span_secs >= 10.0 && native_quote_price.is_finite() && native_quote_price > 0.0
@@ -1270,6 +1336,21 @@ impl SolanaOnChainOracle {
                 .first()
                 .map(|(t, _)| (now - *t).max(quote_span_secs))
                 .unwrap_or(quote_span_secs);
+            let pre_q_rng = if q_span_15m >= 540.0 {
+                let mut q_hi = 0.0f64;
+                let mut q_lo = f64::INFINITY;
+                for &(t, p) in &rec.quote_samples_15m {
+                    let age = now - t;
+                    if (60.0..=900.0).contains(&age) && p > 0.0 {
+                        q_hi = q_hi.max(p);
+                        q_lo = q_lo.min(p);
+                    }
+                }
+                (q_lo.is_finite() && q_lo > 0.0 && q_hi >= q_lo)
+                    .then(|| (q_hi / q_lo - 1.0) * 100.0)
+            } else {
+                None
+            };
             let r5m_q = if q_span_15m >= 240.0 {
                 rec.quote_samples_15m
                     .iter()
@@ -1281,31 +1362,52 @@ impl SolanaOnChainOracle {
             } else {
                 None
             };
-            // Andersen, Bollerslev & Diebold (2007) / Lee & Wang (2024) 5m Bipower Continuity BV / RV
-            let mut prev_pt: Option<f64> = None;
-            let mut prev_abs_u: Option<f64> = None;
-            let mut rv_5m = 0.0f64;
-            let mut bv_raw_5m = 0.0f64;
-            let mut u_cnt = 0usize;
+            // Zero-return-invariant 5m Non-Jump Continuity (Kolokolov & Reno 2024 JBES; Corsi,
+            // Pirino & Reno 2010 JoE): evaluate `(1 - max(u^2)/sum(u^2)) * |sum(u)|/sum(|u|)` over
+            // non-trivial (>=2 bps) quote-reserve revisions. Completely invariant to quiet 5s
+            // intervals (`u = 0`), while rejecting both 1-swap jumps and 2-swap consecutive split
+            // spikes (where `nz_cnt <= 2` or `1 - J_max <= 0.50`).
+            let mut anchor_p: Option<f64> = None;
+            let mut sum_u = 0.0f64;
+            let mut sum_abs_u = 0.0f64;
+            let mut sum_u2 = 0.0f64;
+            let mut max_u2 = 0.0f64;
+            let mut nz_cnt = 0usize;
             for &(t, p) in &rec.quote_samples_15m {
                 if (0.0..=300.0).contains(&(now - t)) && p > 0.0 {
-                    if let Some(p0) = prev_pt {
+                    if let Some(p0) = anchor_p {
                         let u = (p / p0).ln();
-                        let abs_u = u.abs();
-                        rv_5m += u * u;
-                        if let Some(prev_a) = prev_abs_u {
-                            bv_raw_5m += prev_a * abs_u;
+                        if u.abs() >= 2e-4 {
+                            let u2 = u * u;
+                            sum_u += u;
+                            sum_abs_u += u.abs();
+                            sum_u2 += u2;
+                            max_u2 = max_u2.max(u2);
+                            nz_cnt += 1;
+                            anchor_p = Some(p);
                         }
-                        prev_abs_u = Some(abs_u);
-                        u_cnt += 1;
+                    } else {
+                        anchor_p = Some(p);
                     }
-                    prev_pt = Some(p);
                 }
             }
-            let cont_5m = if u_cnt >= 11 && rv_5m > 1e-10 {
-                let bv_5m =
-                    std::f64::consts::FRAC_PI_2 * (u_cnt as f64 / (u_cnt - 1) as f64) * bv_raw_5m;
-                Some((bv_5m / (rv_5m + 1e-12)).clamp(0.0, 1.0))
+            if let Some(p0) = anchor_p {
+                let u_last = (native_quote_price / p0).ln();
+                if u_last.abs() >= 2e-4 {
+                    let u2 = u_last * u_last;
+                    sum_u += u_last;
+                    sum_abs_u += u_last.abs();
+                    sum_u2 += u2;
+                    max_u2 = max_u2.max(u2);
+                    nz_cnt += 1;
+                }
+            }
+            let cont_5m = if nz_cnt >= 3 && sum_u2 > 1e-10 && sum_abs_u > 1e-10 {
+                let j_comp = (1.0 - max_u2 / sum_u2).clamp(0.0, 1.0);
+                let er = (sum_u.abs() / sum_abs_u).clamp(0.0, 1.0);
+                Some((j_comp * er).clamp(0.0, 1.0))
+            } else if nz_cnt >= 1 {
+                Some(0.0)
             } else if q_span_15m >= 240.0 {
                 Some(0.5)
             } else {
@@ -1315,11 +1417,12 @@ impl SolanaOnChainOracle {
                 Some((native_quote_price / q_low_60s - 1.0) * 100.0),
                 Some((native_quote_price / q_peak_900s - 1.0) * 100.0),
                 Some((q_peak_900s / q_low_900s - 1.0) * 100.0),
+                pre_q_rng,
                 r5m_q,
                 cont_5m,
             )
         } else {
-            (None, None, None, None, None)
+            (None, None, None, None, None, None)
         };
         let gross_60s_usd = gross_buy_60s_usd + gross_sell_60s_usd;
         let signed_reserve_efficiency_60s = (gross_60s_usd > 0.0)
@@ -1366,6 +1469,8 @@ impl SolanaOnChainOracle {
                 bounce_60s_quote_pct,
                 drawdown_15m_quote_pct,
                 range_15m_quote_pct,
+                pre_coil_range_15m_pct,
+                pre_coil_range_15m_quote_pct,
                 return_5m_quote_pct,
                 bipower_continuity_5m,
                 signed_reserve_efficiency_60s,
