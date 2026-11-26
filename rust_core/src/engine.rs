@@ -711,7 +711,7 @@ impl HftExecutionEngine {
             && state
                 .cross_chain_sensor
                 .sol_drawdown_6h_pct
-                .is_none_or(|dd6h| dd6h >= -0.90)
+                .is_none_or(|dd6h| dd6h >= -1.20)
             && state
                 .cross_chain_sensor
                 .sol_15m_chg_pct
@@ -1157,7 +1157,7 @@ impl HftExecutionEngine {
                 // calm-regime gating (`range_15m <= 12%`, `ws180 <= 1`) on sub-$550k midcaps where
                 // single-slot whale dumps otherwise gap 350-480 bps past the binding stop.
                 let vbounce_ready = cand.discovery_source.has_indexed_market_data()
-                    && (crate::config::VBOUNCE_MIN_LIQUIDITY_USD..=2_100_000.0).contains(&liq)
+                    && (crate::config::VBOUNCE_MIN_LIQUIDITY_USD..=2_400_000.0).contains(&liq)
                     && trade_fee_bps <= crate::config::MAX_ENTRY_POOL_FEE_BPS
                     && quote_slot_lag <= MAX_CABAL_SLOTS_DELTA
                     && (-20.0..=28.0).contains(&obs.h1_chg_pct)
@@ -1200,7 +1200,7 @@ impl HftExecutionEngine {
 
                 let deep_multi_whale_ready = cand.discovery_source.has_indexed_market_data()
                     && sol_macro_bull
-                    && (600_000.0..=2_100_000.0).contains(&liq)
+                    && (600_000.0..=2_400_000.0).contains(&liq)
                     && trade_fee_bps <= 30.0
                     && quote_slot_lag <= crate::config::MAX_WHALE_CHASE_SLOTS_DELTA
                     && obs.entry_flow_confirmed
@@ -1224,7 +1224,7 @@ impl HftExecutionEngine {
                 // cannot suffer 400+ bps single-swap stop overshoot.
                 let dd15_thresh = if liq >= 800_000.0 { -6.0 } else { -8.0 };
                 let dd15m_base_ready = cand.discovery_source.has_indexed_market_data()
-                    && (600_000.0..=2_100_000.0).contains(&liq)
+                    && (600_000.0..=2_400_000.0).contains(&liq)
                     && trade_fee_bps <= 33.0
                     && quote_slot_lag <= MAX_CABAL_SLOTS_DELTA
                     && obs.entry_flow_confirmed
@@ -1257,7 +1257,7 @@ impl HftExecutionEngine {
                 // Pillar 4: 3-Minute TWAP Multi-Whale Accumulation (`>=3` buys over 180s, `0` sells, `>=$5k`)
                 let twap_3m_whale_ready = cand.discovery_source.has_indexed_market_data()
                     && sol_macro_bull
-                    && (500_000.0..=2_100_000.0).contains(&liq)
+                    && (500_000.0..=2_400_000.0).contains(&liq)
                     && trade_fee_bps <= 30.0
                     && quote_slot_lag <= crate::config::MAX_WHALE_CHASE_SLOTS_DELTA
                     && obs.entry_flow_confirmed
@@ -1277,19 +1277,18 @@ impl HftExecutionEngine {
                     })
                     && eff_m10_opt.is_some_and(|m| (0.30..=1.25).contains(&m));
 
-                // Pillar 5: SOL-Synchronized Quote-Reserve 15m Volatility-Compression Breakout (`$500k..=$2.10M`).
-                // Requires macro SOL near-high uptrend (`dd6h >= -0.90%`, `r15m >= +0.02%`), >=1 verified whale buy,
-                // and BOTH USD price AND native pool quote-reserve ratio (`SOL/token` on WSOL pools) coiling tightly.
+                // Pillar 5: SOL-Synchronized Quote-Reserve 15m Volatility-Compression Breakout (`$500k..=$2.40M`).
+                // Uses pure on-chain Signed Reserve Efficiency (`SRE_60s`) and Bipower Continuity (`BV/RV`)
+                // instead of lagging third-party `dex_bs5`, admitting both verified >=$1k whale breakouts and
+                // Jupiter/DFlow split-clip TWAP coils (`BV/RV >= 0.65`, `SRE >= 0.85`, implied 5m inflow >= $1.5k).
                 let compression_15m_breakout_ready =
                     cand.discovery_source.has_indexed_market_data()
                         && sol_macro_bull
-                        && (500_000.0..=2_100_000.0).contains(&liq)
+                        && (500_000.0..=2_400_000.0).contains(&liq)
                         && trade_fee_bps <= 30.0
                         && quote_slot_lag <= crate::config::MAX_WHALE_CHASE_SLOTS_DELTA
                         && obs.entry_flow_confirmed
-                        && obs.m5_buys >= 1.0
                         && (-4.0..=15.0).contains(&obs.h1_chg_pct)
-                        && obs.m5_bs_ratio >= 2.70
                         && sol_impulse >= 0.01
                         && sol_obi >= 0.30
                         && obs.whale_flow.is_some_and(|w| {
@@ -1298,9 +1297,20 @@ impl HftExecutionEngine {
                             let eff_b60 = w
                                 .bounce_60s_quote_pct
                                 .map_or(w.bounce_60s_pct, |bq| w.bounce_60s_pct.min(bq));
-                            let whale_conviction = w.whale_buys_60s >= 1
+                            let whale_coil = w.whale_buys_60s >= 1
                                 && w.whale_net_flow_60s_usd >= 1_000.0
-                                && w.whale_net_reserve_pct_60s >= 0.14;
+                                && w.whale_net_reserve_pct_60s >= 0.12
+                                && w.signed_reserve_efficiency_60s
+                                    .is_none_or(|sre| sre >= 0.50)
+                                && w.volume_weighted_bs_ratio >= 2.40;
+                            let implied_inflow_5m_usd =
+                                liq * 0.25 * w.return_5m_quote_pct.unwrap_or(0.0).max(0.0) / 100.0;
+                            let jup_split_coil = w.bipower_continuity_5m.is_some_and(|c| c >= 0.65)
+                                && w.signed_reserve_efficiency_60s
+                                    .is_some_and(|sre| sre >= 0.85)
+                                && w.volume_weighted_bs_ratio >= 5.00
+                                && sol_obi >= 0.50
+                                && implied_inflow_5m_usd >= 1_500.0;
                             w.sample_span_15m_seconds >= 600.0
                                 && (0.15..=1.52).contains(&w.range_15m_pct)
                                 && (0.15..=1.38).contains(&rng15_q)
@@ -1308,15 +1318,14 @@ impl HftExecutionEngine {
                                 && dd15_q >= -0.05
                                 && w.whale_sells_60s == 0
                                 && w.whale_sells_180s == 0
-                                && w.volume_weighted_bs_ratio >= 3.20
                                 && eff_b60 <= 1.35
-                                && whale_conviction
+                                && (whale_coil || jup_split_coil)
                         })
                         && eff_m10_opt.is_some_and(|m| (0.38..=1.25).contains(&m));
 
                 // Pillar 6: Cross-Sectional Relative Strength + Continuous Bipower Diffusion Whale Leader
                 // (Liu, Tsyvinski & Wu 2022; Andersen, Bollerslev & Diebold 2007; Lee & Wang 2024 JFQA).
-                // Captures idiosyncratic `$500k..=$2.10M` multi-whale decoupling leaders (`Z_5m >= +2.00`,
+                // Captures idiosyncratic `$500k..=$2.40M` multi-whale decoupling leaders (`Z_5m >= +2.00`,
                 // smooth continuous diffusion `BV/RV >= 0.50`, anti-wash `SRE_60s >= 0.22`) even when SOL
                 // is consolidating flat (`sol_15m >= -0.15%`, `OBI >= 0.0`).
                 let sol_non_dumping = state
@@ -1328,7 +1337,7 @@ impl HftExecutionEngine {
                 let xs_diffusive_leader_ready = cand.discovery_source.has_indexed_market_data()
                     && sol_non_dumping
                     && xs_pool_count >= 6
-                    && (500_000.0..=2_100_000.0).contains(&liq)
+                    && (500_000.0..=2_400_000.0).contains(&liq)
                     && trade_fee_bps <= 30.0
                     && quote_slot_lag <= crate::config::MAX_WHALE_CHASE_SLOTS_DELTA
                     && obs.entry_flow_confirmed
