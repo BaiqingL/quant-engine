@@ -950,10 +950,13 @@ impl HftExecutionEngine {
                     3 => "WS_HFT_CROSS_CHAIN_SOL_DUMP_EJECT",
                     _ => "HFT_SCALP_EXIT",
                 };
-                let was_vbounce = state
-                    .hft_positions
-                    .get(&t_addr)
-                    .is_some_and(|p| p.strategy_id == "SOLANA_VBOUNCE_ABSORPTION");
+                let (was_vbounce, closed_liq_usd) =
+                    state.hft_positions.get(&t_addr).map_or((false, 0.0), |p| {
+                        (
+                            p.strategy_id == "SOLANA_VBOUNCE_ABSORPTION",
+                            p.liquidity_usd,
+                        )
+                    });
                 if should_remove {
                     state.hft_positions.remove(&t_addr);
                 }
@@ -975,7 +978,11 @@ impl HftExecutionEngine {
                         }
                     }
                 } else if should_remove {
-                    let cd_secs = if was_vbounce {
+                    let cd_secs = if was_vbounce
+                        && closed_liq_usd >= crate::config::DEEP_WIN_REACCUM_MIN_LIQUIDITY_USD
+                    {
+                        crate::config::DEEP_WIN_REACCUM_COOLDOWN_SECONDS
+                    } else if was_vbounce {
                         crate::config::VBOUNCE_COOLDOWN_SECONDS
                     } else {
                         TOKEN_COOLDOWN_SECONDS
@@ -1145,6 +1152,30 @@ impl HftExecutionEngine {
                     .floor()
                     / 100.0;
 
+                // Two-stage post-win re-accumulation guard (Toth, Palit, Lillo & Farmer 2015;
+                // Christensen, Oomen & Reno 2022; Flora & Reno 2025): during `[1800s, 10800s)`
+                // after a profitable exit, allow re-entry ONLY via a fresh disjoint 15m coil
+                // breakout (`compression_15m_breakout_ready`), blocking post-pump dip-catching.
+                let recent_win_reaccum_only = state
+                    .trade_log
+                    .iter()
+                    .rev()
+                    .find(|ev| {
+                        ev.token_address.as_deref() == Some(t_addr.as_str())
+                            && ev.realized_pnl_usd.is_some()
+                    })
+                    .and_then(|ev| {
+                        let pnl = ev.realized_pnl_usd?;
+                        let exit_ts = ev.diagnostics.as_ref()?.decision_epoch;
+                        Some(
+                            pnl > 0.0
+                                && exit_ts > 0.0
+                                && (0.0..crate::config::VBOUNCE_COOLDOWN_SECONDS)
+                                    .contains(&(now_epoch - exit_ts)),
+                        )
+                    })
+                    .unwrap_or(false);
+
                 let eff_m10_opt = obs.observed_momentum_10s().map(|m| {
                     obs.whale_flow
                         .and_then(|w| w.momentum_10s_quote_pct)
@@ -1156,7 +1187,8 @@ impl HftExecutionEngine {
                 // mid-cascade dead-cat veto, 3-minute multi-clip TWAP whale liquidation veto, and
                 // calm-regime gating (`range_15m <= 12%`, `ws180 <= 1`) on sub-$550k midcaps where
                 // single-slot whale dumps otherwise gap 350-480 bps past the binding stop.
-                let vbounce_ready = cand.discovery_source.has_indexed_market_data()
+                let vbounce_ready = !recent_win_reaccum_only
+                    && cand.discovery_source.has_indexed_market_data()
                     && (crate::config::VBOUNCE_MIN_LIQUIDITY_USD..=2_000_000.0).contains(&liq)
                     && trade_fee_bps <= crate::config::MAX_ENTRY_POOL_FEE_BPS
                     && quote_slot_lag <= MAX_CABAL_SLOTS_DELTA
@@ -1201,7 +1233,8 @@ impl HftExecutionEngine {
                     })
                     && eff_m10_opt.is_some_and(|m| (0.35..=1.60).contains(&m));
 
-                let deep_multi_whale_ready = cand.discovery_source.has_indexed_market_data()
+                let deep_multi_whale_ready = !recent_win_reaccum_only
+                    && cand.discovery_source.has_indexed_market_data()
                     && sol_macro_bull
                     && (650_000.0..=2_000_000.0).contains(&liq)
                     && trade_fee_bps <= 30.0
@@ -1226,7 +1259,8 @@ impl HftExecutionEngine {
                 // Requires net-non-negative 180s whale flow (`>= $0`, `ws180 <= wb180`) so slow 15m
                 // whale liquidations (`MOODENG -$46.74`) cannot fire on an isolated 60s pause buy.
                 let dd15_thresh = if liq >= 800_000.0 { -6.0 } else { -8.0 };
-                let dd15m_base_ready = cand.discovery_source.has_indexed_market_data()
+                let dd15m_base_ready = !recent_win_reaccum_only
+                    && cand.discovery_source.has_indexed_market_data()
                     && (600_000.0..=2_000_000.0).contains(&liq)
                     && trade_fee_bps <= 33.0
                     && quote_slot_lag <= MAX_CABAL_SLOTS_DELTA
@@ -1256,7 +1290,8 @@ impl HftExecutionEngine {
                     && eff_m10_opt.is_some_and(|m| (0.35..=1.60).contains(&m));
 
                 // Pillar 4: 3-Minute TWAP Multi-Whale Accumulation (`>=3` buys over 180s, `0` sells, `>=$5k`)
-                let twap_3m_whale_ready = cand.discovery_source.has_indexed_market_data()
+                let twap_3m_whale_ready = !recent_win_reaccum_only
+                    && cand.discovery_source.has_indexed_market_data()
                     && sol_macro_bull
                     && (500_000.0..=2_000_000.0).contains(&liq)
                     && trade_fee_bps <= 30.0
@@ -1308,12 +1343,24 @@ impl HftExecutionEngine {
                                 || (w.whale_sells_180s == 1
                                     && w.whale_buys_180s >= 2
                                     && w.whale_net_flow_180s_usd >= 2_000.0);
-                            let whale_coil = w.whale_buys_60s >= 1
+                            let whale_coil_60s = w.whale_buys_60s >= 1
                                 && w.whale_net_flow_60s_usd >= 1_000.0
                                 && w.whale_net_reserve_pct_60s >= 0.12
                                 && w.signed_reserve_efficiency_60s
                                     .is_none_or(|sre| sre >= 0.50)
                                 && w.volume_weighted_bs_ratio >= 2.40;
+                            let min_whale_180s_usd = (2_200.0_f64).max(liq * 0.0013);
+                            let whale_coil_180s = w.whale_buys_180s >= 2
+                                && w.whale_sells_180s == 0
+                                && w.whale_net_flow_180s_usd >= min_whale_180s_usd
+                                && w.whale_net_flow_60s_usd >= 0.0
+                                && w.momentum_10s_quote_pct.is_some()
+                                && w.bounce_60s_quote_pct.is_some()
+                                && eff_b60 >= 0.40
+                                && w.signed_reserve_efficiency_60s
+                                    .is_some_and(|sre| sre >= 0.65)
+                                && w.volume_weighted_bs_ratio >= 2.60;
+                            let whale_coil = whale_coil_60s || whale_coil_180s;
                             w.sample_span_15m_seconds >= 600.0
                                 && (0.05..=1.68).contains(&pre_rng_u)
                                 && (0.05..=1.38).contains(&pre_rng_q)
@@ -1338,7 +1385,8 @@ impl HftExecutionEngine {
                     .is_none_or(|r15m| r15m >= -0.15)
                     && sol_impulse >= -0.08
                     && sol_obi >= 0.0;
-                let xs_diffusive_leader_ready = cand.discovery_source.has_indexed_market_data()
+                let xs_diffusive_leader_ready = !recent_win_reaccum_only
+                    && cand.discovery_source.has_indexed_market_data()
                     && sol_non_dumping
                     && xs_pool_count >= 6
                     && (650_000.0..=1_950_000.0).contains(&liq)
@@ -1420,7 +1468,7 @@ impl HftExecutionEngine {
                         {
                             continue;
                         }
-                        let Ok((plan, tp_px)) = crate::hft_engine::plan_v_bounce_entry(
+                        let Ok((mut plan, mut tp_px)) = crate::hft_engine::plan_v_bounce_entry(
                             obs.price_usd,
                             liq,
                             trade_fee_bps,
@@ -1430,6 +1478,35 @@ impl HftExecutionEngine {
                         ) else {
                             continue;
                         };
+                        // Leung & Li (2015) / Cartea, Jaimungal & Penalva (2015) first-passage
+                        // optimal stopping target for tight 15m compression breakouts: eliminates
+                        // the 46 bps ratchet-giveback dead zone in `[2.48%, 2.85%..3.07%)` while
+                        // preserving `liq_tp_pct` for the ratchet activation floor.
+                        if compression_15m_breakout_ready
+                            && !(vbounce_ready
+                                || dd15m_base_ready
+                                || deep_multi_whale_ready
+                                || twap_3m_whale_ready)
+                        {
+                            let coil_tp_pct = (0.0365 * (650_000.0 / liq.max(650_000.0)).sqrt())
+                                .clamp(0.0248, 0.0365);
+                            let coil_tp_px = plan.effective_entry_px_usd * (1.0 + coil_tp_pct);
+                            if coil_tp_px > plan.effective_entry_px_usd && coil_tp_px < tp_px {
+                                let (_, coil_exit_pnl) =
+                                    estimate_net_liquidation_value_usd_with_fee(
+                                        plan.notional_usd,
+                                        plan.effective_entry_px_usd,
+                                        coil_tp_px,
+                                        liq,
+                                        trade_fee_bps,
+                                    );
+                                let coil_net_tp = round2(coil_exit_pnl - plan.entry_fee_usd);
+                                if coil_net_tp > 0.0 {
+                                    tp_px = coil_tp_px;
+                                    plan.modeled_target_pnl_usd = coil_net_tp;
+                                }
+                            }
+                        }
                         let wf = obs.whale_flow.unwrap();
                         let m10 = obs.observed_momentum_10s().unwrap().return_pct;
                         let (score, reason) = if vbounce_ready {
@@ -1475,12 +1552,25 @@ impl HftExecutionEngine {
                                 )),
                             )
                         } else if compression_15m_breakout_ready {
+                            let pre_rng_disp = wf
+                                .pre_coil_range_15m_quote_pct
+                                .or(wf.range_15m_quote_pct)
+                                .unwrap_or(wf.range_15m_pct);
+                            let whale_desc =
+                                if wf.whale_buys_60s >= 1 && wf.whale_net_flow_60s_usd >= 1_000.0 {
+                                    format!("60s whale +${:.0}", wf.whale_net_flow_60s_usd)
+                                } else {
+                                    format!(
+                                        "180s whale +${:.0}/{}b",
+                                        wf.whale_net_flow_180s_usd, wf.whale_buys_180s
+                                    )
+                                };
                             (
-                                (80.0 + (2.20 - wf.range_15m_pct).max(0.0) * 5.0 + m10 * 5.0)
+                                (80.0 + (2.20 - pre_rng_disp).max(0.0) * 5.0 + m10 * 5.0)
                                     .clamp(76.0, 99.9),
                                 Some(format!(
-                                    "15m compression whale breakout (15m rng {:.2}%, 60s whale +${:.0}, vwBS {:.2}x, dSlot={})",
-                                    wf.range_15m_pct, wf.whale_net_flow_60s_usd, wf.volume_weighted_bs_ratio, quote_slot_lag
+                                    "15m compression whale breakout (15m rng {:.2}%, {}, vwBS {:.2}x, dSlot={})",
+                                    pre_rng_disp, whale_desc, wf.volume_weighted_bs_ratio, quote_slot_lag
                                 )),
                             )
                         } else {
@@ -5948,6 +6038,194 @@ mod tests {
                 .as_deref(),
             Some("Stagnant zombie scratch")
         );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn literature_v81_coil_248bps_tp_and_30m_post_win_reaccum_gate() {
+        let (engine, dir) = execution_test_engine("lit-v81-coil-tp-reaccum");
+        let now = 1_760_000_000.0;
+        engine.update_cross_chain_sensor_with_macro(
+            0.02,
+            0.40,
+            72.50,
+            now,
+            Some(3.2),
+            Some(0.15),
+            Some(0.40),
+            Some(-0.30),
+        );
+        engine
+            .state
+            .write()
+            .unwrap()
+            .ws_stream_telemetry
+            .latest_solana_slot = Some(500_000_000);
+
+        // 1. 180s multi-clip whale coil on $1.75M pool -> sets 248 bps optimal TP (`+2.48%`).
+        let cand = execution_candidate("troll-v81", "troll-pool");
+        let mut q = execution_quote("troll-v81", "troll-pool", 1.0, now);
+        q.slot = 500_000_000;
+        q.liquidity_usd = 1_750_000.0;
+        q.trade_fee_bps = Some(30.0);
+        q.entry_flow_confirmed = true;
+        q.h1_chg_pct = 1.5;
+        q.momentum_10s = Some(ObservedMomentum10s {
+            return_pct: 0.52,
+            reference_observed_at_epoch: now - 10.0,
+            actual_span_seconds: 10.0,
+        });
+        q.whale_flow = Some(crate::schema::WhaleFlowMetrics {
+            sample_span_15m_seconds: 880.0,
+            range_15m_pct: 0.85,
+            range_15m_quote_pct: Some(0.75),
+            pre_coil_range_15m_pct: Some(0.32),
+            pre_coil_range_15m_quote_pct: Some(0.28),
+            drawdown_15m_pct: 0.0,
+            drawdown_15m_quote_pct: Some(0.0),
+            bounce_60s_pct: 0.55,
+            bounce_60s_quote_pct: Some(0.52),
+            momentum_10s_quote_pct: Some(0.50),
+            whale_buys_60s: 0,
+            whale_buys_180s: 2,
+            whale_sells_60s: 0,
+            whale_sells_180s: 0,
+            whale_net_flow_60s_usd: 0.0,
+            whale_net_flow_180s_usd: 2_850.0,
+            signed_reserve_efficiency_60s: Some(0.85),
+            volume_weighted_bs_ratio: 3.10,
+            ..Default::default()
+        });
+
+        engine.update_discovery_and_security_checks(
+            vec![cand.clone()],
+            HashMap::from([(
+                "troll-v81".into(),
+                security_check("troll-v81", true, "PASSED_SOLANA_CONTRACT_SHIELD", now),
+            )]),
+        );
+        engine.update_live_tape(HashMap::from([("troll-v81".into(), q.clone())]));
+        assert_eq!(engine.sync_portfolio_on_tick(now).opened, ["troll-v81"]);
+
+        let (entry_px, tp_px) = {
+            let st = engine.state.read().unwrap();
+            let pos = &st.hft_positions["troll-v81"];
+            (pos.entry_px_usd, pos.target_wave_tp_px_usd)
+        };
+        assert!(((tp_px / entry_px - 1.0) - 0.0248).abs() < 1e-6);
+
+        // 2. Rally to +2.52% closes via V-bounce take-profit and sets 1800s deep-win cooldown.
+        let t_win = now + 600.0;
+        engine.update_cross_chain_sensor_with_macro(
+            0.02,
+            0.40,
+            72.80,
+            t_win,
+            Some(3.2),
+            Some(0.20),
+            Some(0.50),
+            Some(-0.20),
+        );
+        engine.update_discovery_and_security_checks(
+            vec![cand.clone()],
+            HashMap::from([(
+                "troll-v81".into(),
+                security_check("troll-v81", true, "PASSED_SOLANA_CONTRACT_SHIELD", t_win),
+            )]),
+        );
+        let mut q_tp = q.clone();
+        q_tp.updated_at_epoch = t_win;
+        q_tp.slot = 500_001_500;
+        q_tp.price_usd = entry_px * 1.0252;
+        q_tp.momentum_10s
+            .as_mut()
+            .unwrap()
+            .reference_observed_at_epoch = t_win - 10.0;
+        engine.update_live_tape(HashMap::from([("troll-v81".into(), q_tp)]));
+        assert_eq!(
+            engine.sync_portfolio_on_tick(t_win).closed_or_trimmed,
+            ["troll-v81"]
+        );
+        assert_eq!(
+            engine.state.read().unwrap().hft_token_cooldowns["troll-v81"],
+            t_win + crate::config::DEEP_WIN_REACCUM_COOLDOWN_SECONDS
+        );
+
+        // 3. At t_win + 2000s (inside [1800s, 10800s]), post-pump dip V-bounce is blocked,
+        //    whereas a fresh 15m compression whale breakout is admitted!
+        let t_re = t_win + 2_000.0;
+        engine.update_cross_chain_sensor_with_macro(
+            0.03,
+            0.45,
+            72.90,
+            t_re,
+            Some(3.2),
+            Some(0.18),
+            Some(0.45),
+            Some(-0.20),
+        );
+        engine.update_discovery_and_security_checks(
+            vec![cand.clone()],
+            HashMap::from([(
+                "troll-v81".into(),
+                security_check("troll-v81", true, "PASSED_SOLANA_CONTRACT_SHIELD", t_re),
+            )]),
+        );
+        let mut q_dip = q.clone();
+        q_dip.updated_at_epoch = t_re;
+        q_dip.slot = 500_006_500;
+        q_dip.h1_chg_pct = -5.0;
+        q_dip
+            .momentum_10s
+            .as_mut()
+            .unwrap()
+            .reference_observed_at_epoch = t_re - 10.0;
+        q_dip.whale_flow = Some(crate::schema::WhaleFlowMetrics {
+            sample_span_15m_seconds: 880.0,
+            drawdown_5m_pct: -6.5,
+            drawdown_15m_pct: -7.5,
+            bounce_60s_pct: 0.70,
+            bounce_60s_quote_pct: Some(0.68),
+            momentum_10s_quote_pct: Some(0.50),
+            whale_buys_60s: 1,
+            whale_net_flow_60s_usd: 1_500.0,
+            whale_net_flow_180s_usd: 1_500.0,
+            volume_weighted_bs_ratio: 2.0,
+            v_bounce_confirmed: true,
+            ..Default::default()
+        });
+        engine.update_live_tape(HashMap::from([("troll-v81".into(), q_dip)]));
+        assert!(engine.sync_portfolio_on_tick(t_re).opened.is_empty());
+
+        let t_re2 = t_re + 10.0;
+        engine.update_cross_chain_sensor_with_macro(
+            0.03,
+            0.45,
+            72.95,
+            t_re2,
+            Some(3.2),
+            Some(0.20),
+            Some(0.45),
+            Some(-0.20),
+        );
+        engine.update_discovery_and_security_checks(
+            vec![cand],
+            HashMap::from([(
+                "troll-v81".into(),
+                security_check("troll-v81", true, "PASSED_SOLANA_CONTRACT_SHIELD", t_re2),
+            )]),
+        );
+        let mut q_coil2 = q;
+        q_coil2.updated_at_epoch = t_re2;
+        q_coil2.slot = 500_006_525;
+        q_coil2.price_usd = 1.03;
+        q_coil2
+            .momentum_10s
+            .as_mut()
+            .unwrap()
+            .reference_observed_at_epoch = t_re2 - 10.0;
+        engine.update_live_tape(HashMap::from([("troll-v81".into(), q_coil2)]));
+        assert_eq!(engine.sync_portfolio_on_tick(t_re2).opened, ["troll-v81"]);
         let _ = std::fs::remove_dir_all(dir);
     }
 }

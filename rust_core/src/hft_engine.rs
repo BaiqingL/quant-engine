@@ -1005,7 +1005,7 @@ pub(crate) fn evaluate_v_bounce_scalp_tick_with_whale(
     } else {
         liq_tp_px
     };
-    let eff_tp_pct = ((eff_tp - entry_px) / entry_px).max(0.0285);
+    let eff_tp_pct = ((eff_tp - entry_px) / entry_px).max(liq_tp_pct).max(0.0285);
     let mut new_sl = if cur_sl_px > 0.0 {
         cur_sl_px
     } else {
