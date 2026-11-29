@@ -73,6 +73,18 @@ pub const VBOUNCE_STOP_LOSS_PCT: f64 = -0.055;
 pub const VBOUNCE_COOLDOWN_SECONDS: f64 = 10_800.0;
 pub const DEEP_WIN_REACCUM_COOLDOWN_SECONDS: f64 = 1_800.0;
 pub const DEEP_WIN_REACCUM_MIN_LIQUIDITY_USD: f64 = 650_000.0;
+
+/// Regime-switching & vertical-stagnation Stage-1 profit floor for `SOLANA_VBOUNCE_ABSORPTION`
+/// (Guo & Zhang 2005; Leung & Li 2015; Peskir 1998; Lopez de Prado 2018 Ch. 3):
+/// activates only when observable SOL macro enters Regime 2 (`sol_15m <= -0.30%` or `sol_1h <= -0.40%`)
+/// or after 40m vertical stagnation (`hold >= 2,400s`), once peak gain clears `c_RT` by >= 45 bps.
+pub const VBOUNCE_REGIME2_SOL_15M_MAX_PCT: f64 = -0.30;
+pub const VBOUNCE_REGIME2_SOL_1H_MAX_PCT: f64 = -0.40;
+pub const VBOUNCE_STAGNATION_RATCHET_SECONDS: f64 = 2_400.0;
+pub const VBOUNCE_STAGE1_TRIGGER_BUFFER_PCT: f64 = 0.0045;
+pub const VBOUNCE_STAGE1_MIN_TRIGGER_PCT: f64 = 0.0148;
+pub const VBOUNCE_STAGE1_NET_FLOOR_BUFFER_PCT: f64 = 0.0012;
+pub const VBOUNCE_STAGE1_MIN_FLOOR_PCT: f64 = 0.0112;
 /// Maximum virtual graduation boost share (300 bps = 3.0% of effective quote
 /// reserve; requires >= 97.0% real backed vault liquidity).
 pub const MAX_SUPPORTED_PUMP_BOOST_BPS: u64 = 300;

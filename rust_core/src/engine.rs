@@ -706,6 +706,14 @@ impl HftExecutionEngine {
             0.0
         };
         let current_sensor = sensor_observation_fresh.then(|| state.cross_chain_sensor.clone());
+        let (sol_15m_in, sol_1h_in) = if sensor_observation_fresh {
+            (
+                state.cross_chain_sensor.sol_15m_chg_pct,
+                state.cross_chain_sensor.sol_1h_chg_pct,
+            )
+        } else {
+            (None, None)
+        };
         let crash_triggered = sensor_fresh && sol_impulse <= -0.80 && sol_obi <= -0.55;
         let sol_macro_bull = sensor_fresh
             && state
@@ -823,6 +831,8 @@ impl HftExecutionEngine {
                     crate::hft_engine::evaluate_v_bounce_scalp_tick_with_whale(
                         exit_input,
                         obs.whale_flow,
+                        sol_15m_in,
+                        sol_1h_in,
                         pos.security_exit_pending,
                         pos.pending_cross_chain_exit.is_some(),
                     )
@@ -1322,7 +1332,7 @@ impl HftExecutionEngine {
                 let compression_15m_breakout_ready =
                     cand.discovery_source.has_indexed_market_data()
                         && sol_macro_bull
-                        && (650_000.0..=2_000_000.0).contains(&liq)
+                        && (900_000.0..=2_080_000.0).contains(&liq)
                         && trade_fee_bps <= 30.0
                         && quote_slot_lag <= crate::config::MAX_WHALE_CHASE_SLOTS_DELTA
                         && obs.entry_flow_confirmed
@@ -1360,6 +1370,14 @@ impl HftExecutionEngine {
                                 && w.signed_reserve_efficiency_60s
                                     .is_some_and(|sre| sre >= 0.65)
                                 && w.volume_weighted_bs_ratio >= 2.60;
+                            // Sub-$1.38M pools (`$900k..<$1.38M`) suffer steeper 269-308 bps TP
+                            // hurdles and 100+ bps single-swap stop overshoot on 30 bps pools
+                            // (`neet -$67.09`), so require either <=25 bps low-fee depth or
+                            // verified >=2-clip institutional TWAP whale accumulation.
+                            let sub_deep_quality_ok = liq >= 1_380_000.0
+                                || trade_fee_bps <= 25.0
+                                || (w.whale_buys_60s >= 2 && w.whale_net_flow_60s_usd >= 2_500.0)
+                                || (w.whale_buys_180s >= 2 && w.whale_net_flow_180s_usd >= 3_200.0);
                             let whale_coil = whale_coil_60s || whale_coil_180s;
                             w.sample_span_15m_seconds >= 600.0
                                 && (0.05..=1.68).contains(&pre_rng_u)
@@ -1370,6 +1388,7 @@ impl HftExecutionEngine {
                                 && clean_180s
                                 && eff_b60 <= 1.45
                                 && whale_coil
+                                && sub_deep_quality_ok
                         })
                         && eff_m10_opt.is_some_and(|m| (0.36..=1.35).contains(&m));
 
@@ -1429,18 +1448,18 @@ impl HftExecutionEngine {
                         || compression_15m_breakout_ready
                         || xs_diffusive_leader_ready
                     {
-                        // Empirical Bayes Half-CPMM-Kelly sizing (Kelly 1956; Thorp 2006;
-                        // Almgren & Chriss 2000): eliminates the $360/$720 step-cliff under-sizing
-                        // on $650k..<$1.15M DEX-primary pools where `b(L) = 2.75%..3.65%`.
+                        // Empirical Bayes Half-CPMM-Kelly sizing concentrated in our 6W/0L
+                        // (`+$115.39`) `>=$1.38M..=$2.08M` DEX-primary flagship tier while
+                        // bounding single-swap overshoot risk on sub-$1.38M pools.
                         let (tier_notional_cap, tier_loss_cap) =
-                            if liq >= 1_450_000.0 && trade_fee_bps <= 30.0 {
+                            if liq >= 1_380_000.0 && trade_fee_bps <= 30.0 {
                                 (1_300.0_f64, 66.0_f64)
-                            } else if liq >= 1_150_000.0 && trade_fee_bps <= 30.0 {
-                                (1_050.0_f64, 54.0_f64)
+                            } else if liq >= 1_100_000.0 && trade_fee_bps <= 30.0 {
+                                (750.0_f64, 40.0_f64)
                             } else if liq >= 800_000.0 && trade_fee_bps <= 30.0 {
-                                (900.0_f64, 48.0_f64)
+                                (650.0_f64, 36.0_f64)
                             } else if liq >= 650_000.0 && trade_fee_bps <= 30.0 {
-                                (680.0_f64, 38.0_f64)
+                                (520.0_f64, 30.0_f64)
                             } else if liq >= 400_000.0
                                 && trade_fee_bps <= 30.0
                                 && lp_locked_pct_opt.is_none_or(|lp| lp >= 75.0)
@@ -6231,6 +6250,198 @@ mod tests {
             .reference_observed_at_epoch = t_re2 - 10.0;
         engine.update_live_tape(HashMap::from([("troll-v81".into(), q_coil2)]));
         assert_eq!(engine.sync_portfolio_on_tick(t_re2).opened, ["troll-v81"]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn literature_v83_regime2_stage1_profit_shield_and_sub_deep_overshoot_guard() {
+        let (engine, dir) = execution_test_engine("lit-v83-regime2-stage1");
+        let now = 1_760_000_000.0;
+        engine.update_cross_chain_sensor_with_macro(
+            0.03,
+            0.42,
+            72.20,
+            now,
+            Some(3.2),
+            Some(0.22),
+            Some(0.55),
+            Some(-0.35),
+        );
+        engine
+            .state
+            .write()
+            .unwrap()
+            .ws_stream_telemetry
+            .latest_solana_slot = Some(500_000_000);
+
+        // 1. Thin $1.19M 30 bps single-clip coil (`neet` overshoot archetype) is gated,
+        //    while $1.48M flagship coil (`VINE`/`TROLL` archetype) enters cleanly at $1,300 tier.
+        let cand_thin = execution_candidate("thin-30bps", "thin-pool");
+        let mut q_thin = execution_quote("thin-30bps", "thin-pool", 1.0, now);
+        q_thin.slot = 500_000_000;
+        q_thin.liquidity_usd = 1_190_000.0;
+        q_thin.trade_fee_bps = Some(30.0);
+        q_thin.entry_flow_confirmed = true;
+        q_thin.h1_chg_pct = 1.1;
+        q_thin.momentum_10s = Some(ObservedMomentum10s {
+            return_pct: 0.85,
+            reference_observed_at_epoch: now - 10.0,
+            actual_span_seconds: 10.0,
+        });
+        q_thin.whale_flow = Some(crate::schema::WhaleFlowMetrics {
+            sample_span_15m_seconds: 890.0,
+            range_15m_pct: 1.10,
+            range_15m_quote_pct: Some(0.95),
+            pre_coil_range_15m_pct: Some(0.40),
+            pre_coil_range_15m_quote_pct: Some(0.25),
+            drawdown_15m_pct: 0.0,
+            drawdown_15m_quote_pct: Some(0.0),
+            bounce_60s_pct: 0.85,
+            bounce_60s_quote_pct: Some(0.85),
+            momentum_10s_quote_pct: Some(0.85),
+            whale_buys_60s: 1,
+            whale_net_flow_60s_usd: 1_800.0,
+            whale_net_reserve_pct_60s: 0.30,
+            signed_reserve_efficiency_60s: Some(1.0),
+            volume_weighted_bs_ratio: 4.5,
+            ..Default::default()
+        });
+
+        let cand_flag = execution_candidate("flag-coil", "flag-pool");
+        let mut q_flag = q_thin.clone();
+        q_flag.token_address = "flag-coil".into();
+        q_flag.pool_address = "flag-pool".into();
+        q_flag.liquidity_usd = 1_480_000.0;
+
+        engine.update_discovery_and_security_checks(
+            vec![cand_thin, cand_flag.clone()],
+            HashMap::from([
+                (
+                    "thin-30bps".into(),
+                    security_check("thin-30bps", true, "PASSED_SOLANA_CONTRACT_SHIELD", now),
+                ),
+                (
+                    "flag-coil".into(),
+                    security_check("flag-coil", true, "PASSED_SOLANA_CONTRACT_SHIELD", now),
+                ),
+            ]),
+        );
+        engine.update_live_tape(HashMap::from([
+            ("thin-30bps".into(), q_thin),
+            ("flag-coil".into(), q_flag.clone()),
+        ]));
+        assert_eq!(engine.sync_portfolio_on_tick(now).opened, ["flag-coil"]);
+        let entry_px = engine.state.read().unwrap().hft_positions["flag-coil"].entry_px_usd;
+
+        // 2. Fast [0, 600s] Regime-1 rally to +1.57% then pullback to +1.05% does NOT choke early.
+        let t_r1 = now + 180.0;
+        engine.update_cross_chain_sensor_with_macro(
+            0.01,
+            0.25,
+            72.25,
+            t_r1,
+            Some(3.2),
+            Some(0.12),
+            Some(0.45),
+            Some(-0.30),
+        );
+        engine.update_discovery_and_security_checks(
+            vec![cand_flag.clone()],
+            HashMap::from([(
+                "flag-coil".into(),
+                security_check("flag-coil", true, "PASSED_SOLANA_CONTRACT_SHIELD", t_r1),
+            )]),
+        );
+        let mut q_peak = q_flag.clone();
+        q_peak.updated_at_epoch = t_r1;
+        q_peak.slot = 500_000_450;
+        q_peak.price_usd = entry_px * 1.0157;
+        q_peak
+            .momentum_10s
+            .as_mut()
+            .unwrap()
+            .reference_observed_at_epoch = t_r1 - 10.0;
+        engine.update_live_tape(HashMap::from([("flag-coil".into(), q_peak)]));
+        assert!(engine
+            .sync_portfolio_on_tick(t_r1)
+            .closed_or_trimmed
+            .is_empty());
+        assert!(
+            engine.state.read().unwrap().hft_positions["flag-coil"].stop_loss_px_usd < entry_px
+        );
+
+        let t_dip1 = now + 240.0;
+        engine.update_cross_chain_sensor_with_macro(
+            0.0,
+            0.15,
+            72.20,
+            t_dip1,
+            Some(3.2),
+            Some(0.05),
+            Some(0.35),
+            Some(-0.35),
+        );
+        let mut q_dip1 = q_flag.clone();
+        q_dip1.updated_at_epoch = t_dip1;
+        q_dip1.slot = 500_000_600;
+        q_dip1.price_usd = entry_px * 1.0105;
+        q_dip1
+            .momentum_10s
+            .as_mut()
+            .unwrap()
+            .reference_observed_at_epoch = t_dip1 - 10.0;
+        engine.update_live_tape(HashMap::from([("flag-coil".into(), q_dip1)]));
+        assert!(engine
+            .sync_portfolio_on_tick(t_dip1)
+            .closed_or_trimmed
+            .is_empty());
+
+        // 3. When macro SOL transitions to Regime 2 (`sol_15m = -0.35% <= -0.30%`), Stage-1
+        //    ratchets stop to `+1.15%..+1.18%` and exits in net profit (`> $0`, 0 strikes, 30m CD)!
+        let t_reg2 = now + 480.0;
+        engine.update_cross_chain_sensor_with_macro(
+            -0.02,
+            -0.30,
+            71.85,
+            t_reg2,
+            Some(3.2),
+            Some(-0.35),
+            Some(-0.15),
+            Some(-0.85),
+        );
+        engine.update_discovery_and_security_checks(
+            vec![cand_flag],
+            HashMap::from([(
+                "flag-coil".into(),
+                security_check("flag-coil", true, "PASSED_SOLANA_CONTRACT_SHIELD", t_reg2),
+            )]),
+        );
+        let mut q_reg2 = q_flag;
+        q_reg2.updated_at_epoch = t_reg2;
+        q_reg2.slot = 500_001_200;
+        q_reg2.price_usd = entry_px * 1.0114;
+        q_reg2
+            .momentum_10s
+            .as_mut()
+            .unwrap()
+            .reference_observed_at_epoch = t_reg2 - 10.0;
+        engine.update_live_tape(HashMap::from([("flag-coil".into(), q_reg2)]));
+        assert_eq!(
+            engine.sync_portfolio_on_tick(t_reg2).closed_or_trimmed,
+            ["flag-coil"]
+        );
+        let state = engine.state.read().unwrap();
+        assert_eq!(
+            state.trade_log.last().unwrap().reason.as_deref(),
+            Some("Profit-ratchet stop")
+        );
+        assert!(state.balances.realized_pnl_usd > 0.0);
+        assert!(state.hft_token_strikes.is_empty());
+        assert_eq!(
+            state.hft_token_cooldowns["flag-coil"],
+            t_reg2 + crate::config::DEEP_WIN_REACCUM_COOLDOWN_SECONDS
+        );
+        drop(state);
         let _ = std::fs::remove_dir_all(dir);
     }
 }

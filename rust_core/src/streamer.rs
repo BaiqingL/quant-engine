@@ -867,7 +867,7 @@ impl MultiChainPushStreamer {
             prioritized.sort_by_key(|c| {
                 (
                     u8::from(ineligible_tokens.contains(&c.token_address)),
-                    u8::from(!(650_000.0..=2_000_000.0).contains(&c.liquidity_usd)),
+                    u8::from(!(650_000.0..=2_080_000.0).contains(&c.liquidity_usd)),
                 )
             });
             prioritized.into_iter().take(64).collect()
@@ -1234,7 +1234,7 @@ impl MultiChainPushStreamer {
         pools.sort_by_key(|c| {
             (
                 u8::from(ineligible_tokens.contains(&c.token_address)),
-                u8::from(!(650_000.0..=2_000_000.0).contains(&c.liquidity_usd)),
+                u8::from(!(650_000.0..=2_080_000.0).contains(&c.liquidity_usd)),
             )
         });
 

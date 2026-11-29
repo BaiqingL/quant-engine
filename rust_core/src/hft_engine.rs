@@ -15,7 +15,10 @@ use crate::config::{
 };
 use crate::config::{
     HFT_DRAIN_PENALTY_SLIPPAGE_BPS, HFT_RUNNER_EXIT_SLIPPAGE_BPS, HFT_STRESS_EXIT_SLIPPAGE_BPS,
-    SOLANA_BASE_AND_CU_FEE_USD,
+    SOLANA_BASE_AND_CU_FEE_USD, VBOUNCE_REGIME2_SOL_15M_MAX_PCT, VBOUNCE_REGIME2_SOL_1H_MAX_PCT,
+    VBOUNCE_STAGE1_MIN_FLOOR_PCT, VBOUNCE_STAGE1_MIN_TRIGGER_PCT,
+    VBOUNCE_STAGE1_NET_FLOOR_BUFFER_PCT, VBOUNCE_STAGE1_TRIGGER_BUFFER_PCT,
+    VBOUNCE_STAGNATION_RATCHET_SECONDS,
 };
 use crate::schema::WhaleFlowMetrics;
 use crate::util::{round1, round2};
@@ -936,12 +939,42 @@ pub(crate) fn evaluate_hft_scalp_tick_with_whale_and_risk_exit(
     }
 }
 
+/// Exact round-trip gross gain fraction `(px - entry_px) / entry_px` required for a full exit
+/// at `HFT_RUNNER_EXIT_SLIPPAGE_BPS` (24 bps) to cover both realized entry fees (`trade_fee_bps`
+/// plus Jito/CU) and modeled exit fees (`trade_fee_bps` plus CPMM sell impact, 24 bps, and Jito/CU)
+/// relative to `effective_entry_px_usd`.
+#[inline]
+pub fn vbounce_round_trip_breakeven_gain_pct(
+    remaining_cost_usd: f64,
+    pool_liquidity_usd: f64,
+    trade_fee_bps: f64,
+) -> f64 {
+    let fee_frac = trade_fee_bps / 10_000.0;
+    let runner_slip_frac = HFT_RUNNER_EXIT_SLIPPAGE_BPS / 10_000.0;
+    let sell_impact = cpmm_average_price_impact(remaining_cost_usd, pool_liquidity_usd);
+    let fixed_rt_frac = (2.0 * (JITO_FRANKFURT_TIP_USD + SOLANA_BASE_AND_CU_FEE_USD))
+        / remaining_cost_usd.max(25.0);
+    let exit_prop_drag = (fee_frac + runner_slip_frac + sell_impact).min(0.95);
+    (2.0 * fee_frac + runner_slip_frac + sell_impact + fixed_rt_frac) / (1.0 - exit_prop_drag)
+}
+
+/// Observable Markov Regime-2 macro selloff predicate (Guo & Zhang 2005):
+/// `true` iff fresh finite SOL 15m return `<= -0.30%` or 1h return `<= -0.40%`.
+#[inline]
+pub fn is_sol_regime2_bear(sol_15m_chg_pct: Option<f64>, sol_1h_chg_pct: Option<f64>) -> bool {
+    sol_15m_chg_pct.is_some_and(|r15m| r15m.is_finite() && r15m <= VBOUNCE_REGIME2_SOL_15M_MAX_PCT)
+        || sol_1h_chg_pct
+            .is_some_and(|r1h| r1h.is_finite() && r1h <= VBOUNCE_REGIME2_SOL_1H_MAX_PCT)
+}
+
 /// Exit evaluator for Capitulation V-Bounce Absorption (`SOLANA_VBOUNCE_ABSORPTION`):
 /// sells 100% into strength at `+5.5%` target without premature ratchet give-backs,
 /// and enforces `-5.5%` stop-loss, `$65k` liquidity floor, security, and SOL crash vetoes.
 pub(crate) fn evaluate_v_bounce_scalp_tick_with_whale(
     input: HftExitInput,
     whale: Option<WhaleFlowMetrics>,
+    sol_15m_chg_pct: Option<f64>,
+    sol_1h_chg_pct: Option<f64>,
     security_failed: bool,
     cross_chain_exit_pending: bool,
 ) -> HftTickExit {
@@ -1005,7 +1038,7 @@ pub(crate) fn evaluate_v_bounce_scalp_tick_with_whale(
     } else {
         liq_tp_px
     };
-    let eff_tp_pct = ((eff_tp - entry_px) / entry_px).max(liq_tp_pct).max(0.0285);
+    let eff_tp_pct = ((eff_tp - entry_px) / entry_px).max(0.0248);
     let mut new_sl = if cur_sl_px > 0.0 {
         cur_sl_px
     } else {
@@ -1013,20 +1046,46 @@ pub(crate) fn evaluate_v_bounce_scalp_tick_with_whale(
     };
     let eff_peak = peak_px.max(cur_px);
     let peak_gain = (eff_peak - entry_px) / entry_px;
+    // Stage 1 — Guo & Zhang (2005) Regime-2 / Lopez de Prado (2018) 2,400s vertical-stagnation floor:
+    // Never activates during fast [0, 600s] (or <2,400s) breakouts while SOL stays in Regime 1.
+    // Once SOL transitions to Regime 2 (`sol_15m <= -0.30%` or `sol_1h <= -0.40%`) OR hold >= 2,400s,
+    // any net-profitable position (`peak_gain >= max(c_RT + 45 bps, +1.48%)`) locks a strictly
+    // net-positive floor (`max(c_RT + 12 bps, +1.12%)`, i.e., `+1.12%..+1.18%` on $1.2M-$2.0M pools).
+    let c_rt = vbounce_round_trip_breakeven_gain_pct(
+        remaining_cost_usd,
+        pool_liquidity_usd,
+        trade_fee_bps,
+    );
+    let stage1_trigger =
+        (c_rt + VBOUNCE_STAGE1_TRIGGER_BUFFER_PCT).max(VBOUNCE_STAGE1_MIN_TRIGGER_PCT);
+    let regime2_or_stagnant = is_sol_regime2_bear(sol_15m_chg_pct, sol_1h_chg_pct)
+        || hold_seconds >= VBOUNCE_STAGNATION_RATCHET_SECONDS;
+    if regime2_or_stagnant && peak_gain >= stage1_trigger {
+        let stage1_floor = (c_rt + VBOUNCE_STAGE1_NET_FLOOR_BUFFER_PCT)
+            .max(VBOUNCE_STAGE1_MIN_FLOOR_PCT)
+            .min(eff_tp_pct - 0.0025);
+        if stage1_floor > 0.0 {
+            new_sl = new_sl.max(entry_px * (1.0 + stage1_floor));
+        }
+    }
     if peak_gain >= eff_tp_pct * 0.72 {
-        // Baurdoux / Pedersen trailing-drawdown cushion: preserve >=36 bps of breathing room
-        // right at activation (`+2.05% -> +1.69%` instead of a 15 bps hair-trigger choke at
-        // `+1.90%`), while scaling 1:1 upward (`+2.45% -> +2.09%`) and keeping net PnL > $0.
-        let lock_gain = (eff_tp_pct * 0.45).max(0.0155).max(peak_gain - 0.0036);
+        // Stage 2 — Baurdoux / Pedersen trailing-drawdown cushion: preserve >=36 bps of breathing room
+        // right at activation (`+1.79% -> +1.43%` on 248 bps coil TP, `+2.05% -> +1.69%` on 285 bps TP),
+        // while scaling 1:1 upward (`+2.45% -> +2.09%`) and keeping net PnL > $0.
+        let lock_gain = (eff_tp_pct * 0.56).max(0.0142).max(peak_gain - 0.0036);
         new_sl = new_sl.max(entry_px * (1.0 + lock_gain));
     }
     let gain = (cur_px - entry_px) / entry_px;
     let heavy_whale_liquidation = hold_seconds >= 60.0
         && gain <= -0.022
         && whale.is_some_and(|w| {
-            w.whale_sells_180s >= 3
+            (w.whale_sells_180s >= 3
                 && w.whale_buys_180s == 0
-                && w.whale_net_flow_180s_usd <= -8_000.0
+                && w.whale_net_flow_180s_usd <= -8_000.0)
+                || (gain <= -0.025
+                    && w.whale_sells_60s >= 1
+                    && w.whale_buys_60s == 0
+                    && w.whale_net_reserve_pct_60s <= -1.10)
         });
     let zombie_6h_adverse = hold_seconds > 21_600.0
         && peak_gain < 0.012
@@ -1102,6 +1161,7 @@ pub(crate) fn evaluate_v_bounce_scalp_tick_with_whale(
             3 => "Cross-chain SOL crash",
             4 if security_failed => "Security verification failed",
             4 if pool_liquidity_usd < 65_000.0 => "Pool liquidity below exit threshold",
+            4 if is_profit_ratchet && peak_gain < eff_tp_pct * 0.72 => "Profit-ratchet stop",
             4 if is_profit_ratchet => "Price-ratchet stop",
             4 if zombie_6h_adverse && cur_px > new_sl && gain > VBOUNCE_STOP_LOSS_PCT => {
                 "Stagnant zombie scratch"
