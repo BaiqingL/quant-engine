@@ -864,7 +864,12 @@ impl MultiChainPushStreamer {
                 })
                 .unwrap_or_default();
             let mut prioritized = all_cands.clone();
-            prioritized.sort_by_key(|c| u8::from(ineligible_tokens.contains(&c.token_address)));
+            prioritized.sort_by_key(|c| {
+                (
+                    u8::from(ineligible_tokens.contains(&c.token_address)),
+                    u8::from(!(650_000.0..=2_000_000.0).contains(&c.liquidity_usd)),
+                )
+            });
             prioritized.into_iter().take(64).collect()
         };
         if let Ok(st) = self.engine.state.read() {
@@ -1333,12 +1338,20 @@ impl MultiChainPushStreamer {
             });
         }
 
-        let safe_pools: Vec<DiscoveredTokenCandidate> = pools
+        // Retain safe pools AND pools with transient RugCheck unavailability (excluding any
+        // observed contract/RugCheck danger) so oracle 15m coil buffers and dashboard telemetry
+        // stay 100% hot across provider outages; `engine.rs` independently requires `is_safe`
+        // before authorizing any entry.
+        let tracked_pools: Vec<DiscoveredTokenCandidate> = pools
             .into_iter()
-            .filter(|c| verdicts.get(&c.token_address).is_some_and(|v| v.is_safe))
+            .filter(|c| {
+                verdicts
+                    .get(&c.token_address)
+                    .is_some_and(|v| v.is_safe || v.is_transient_failure())
+            })
             .collect();
         self.engine
-            .update_discovery_and_security_checks(safe_pools, verdicts);
+            .update_discovery_and_security_checks(tracked_pools, verdicts);
         self.engine.sync_portfolio_on_tick(now_epoch_seconds());
         // Metadata hydration belongs to this bounded discovery cycle. The
         // candidate worker independently prices cached markets throughout slow
