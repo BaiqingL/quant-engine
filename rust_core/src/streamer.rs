@@ -1224,7 +1224,14 @@ impl MultiChainPushStreamer {
                     .collect()
             })
             .unwrap_or_default();
-        pools.sort_by_key(|c| u8::from(ineligible_tokens.contains(&c.token_address)));
+        // Prioritize eligible `$650k..=$2.00M` DEX-primary pools at the front of `.take(64)` so
+        // noisy sub-$400k microcaps cannot evict coiled primary targets from RugCheck renewal.
+        pools.sort_by_key(|c| {
+            (
+                u8::from(ineligible_tokens.contains(&c.token_address)),
+                u8::from(!(650_000.0..=2_000_000.0).contains(&c.liquidity_usd)),
+            )
+        });
 
         let open_pools: HashMap<String, String> = self
             .engine

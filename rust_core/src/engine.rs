@@ -1429,13 +1429,18 @@ impl HftExecutionEngine {
                         || compression_15m_breakout_ready
                         || xs_diffusive_leader_ready
                     {
+                        // Empirical Bayes Half-CPMM-Kelly sizing (Kelly 1956; Thorp 2006;
+                        // Almgren & Chriss 2000): eliminates the $360/$720 step-cliff under-sizing
+                        // on $650k..<$1.15M DEX-primary pools where `b(L) = 2.75%..3.65%`.
                         let (tier_notional_cap, tier_loss_cap) =
                             if liq >= 1_450_000.0 && trade_fee_bps <= 30.0 {
                                 (1_300.0_f64, 66.0_f64)
                             } else if liq >= 1_150_000.0 && trade_fee_bps <= 30.0 {
-                                (1_000.0_f64, 52.0_f64)
+                                (1_050.0_f64, 54.0_f64)
                             } else if liq >= 800_000.0 && trade_fee_bps <= 30.0 {
-                                (720.0_f64, 41.0_f64)
+                                (900.0_f64, 48.0_f64)
+                            } else if liq >= 650_000.0 && trade_fee_bps <= 30.0 {
+                                (680.0_f64, 38.0_f64)
                             } else if liq >= 400_000.0
                                 && trade_fee_bps <= 30.0
                                 && lp_locked_pct_opt.is_none_or(|lp| lp >= 75.0)

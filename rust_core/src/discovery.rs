@@ -924,12 +924,15 @@ impl ContractSecurityShield {
             .set("Accept", "application/json")
             .call();
         let final_attempt = match first_attempt {
-            Err(ureq::Error::Transport(_))
+            Err(ureq::Error::Transport(_)) | Err(ureq::Error::Status(400 | 502 | 503 | 504, _))
                 if self.rugcheck_url_template == RUGCHECK_SUMMARY_URL_TEMPLATE =>
             {
-                std::thread::sleep(Duration::from_millis(35));
+                std::thread::sleep(Duration::from_millis(50));
                 provenance.request_started_at_epoch = now_epoch_seconds();
-                self.agent
+                let fresh_agent = ureq::AgentBuilder::new()
+                    .timeout(Duration::from_secs(5))
+                    .build();
+                fresh_agent
                     .get(&url)
                     .set("Accept", "application/json")
                     .call()
@@ -1061,12 +1064,15 @@ impl ContractSecurityShield {
             .set("Accept", "application/json")
             .call();
         let final_attempt = match first_attempt {
-            Err(ureq::Error::Transport(_))
+            Err(ureq::Error::Transport(_)) | Err(ureq::Error::Status(400 | 502 | 503 | 504, _))
                 if self.rugcheck_url_template == RUGCHECK_SUMMARY_URL_TEMPLATE =>
             {
-                std::thread::sleep(Duration::from_millis(35));
+                std::thread::sleep(Duration::from_millis(50));
                 provenance.request_started_at_epoch = now_epoch_seconds();
-                self.agent
+                let fresh_agent = ureq::AgentBuilder::new()
+                    .timeout(Duration::from_secs(5))
+                    .build();
+                fresh_agent
                     .get(&url)
                     .set("Accept", "application/json")
                     .call()
