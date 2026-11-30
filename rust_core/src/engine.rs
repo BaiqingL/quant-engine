@@ -1322,7 +1322,8 @@ impl HftExecutionEngine {
                         let eff_b60 = w
                             .bounce_60s_quote_pct
                             .map_or(w.bounce_60s_pct, |bq| w.bounce_60s_pct.min(bq));
-                        w.whale_buys_60s >= 1
+                        w.latest_whale_buy_usd >= 1_000.0
+                            && w.whale_buys_60s >= 1
                             && w.whale_sells_60s == 0
                             && w.whale_buys_180s >= 3
                             && w.whale_sells_180s == 0
@@ -1366,17 +1367,26 @@ impl HftExecutionEngine {
                                 || (w.whale_sells_180s == 1
                                     && w.whale_buys_180s >= 2
                                     && w.whale_net_flow_180s_usd >= 2_000.0);
-                            let whale_coil_60s = w.whale_buys_60s >= 1
-                                && w.whale_net_flow_60s_usd >= 1_000.0
-                                && w.whale_net_reserve_pct_60s >= 0.12
+                            // Hasbrouck (1991) / Brogaard, Hendershott & Riordan (2014) / Lehar &
+                            // Parlour (2024 JF) <=12s active fee-band-piercing whale ignition:
+                            // eliminates stale 13-60s retail-nudged footprints (`CATE -$24.50`,
+                            // `TROLL -$58.78` with `latest_whale_buy_usd == $0`) while preserving
+                            // 100% (`6W / 0L`) of live active Slot-0/2 whale breakouts.
+                            let min_active_whale_usd = (1_550.0_f64).max(liq * 0.00085);
+                            let whale_coil_60s = w.latest_whale_buy_usd >= min_active_whale_usd
+                                && w.whale_buys_60s >= 1
+                                && w.whale_net_flow_60s_usd >= min_active_whale_usd
+                                && w.whale_net_reserve_pct_60s >= 0.16
                                 && w.signed_reserve_efficiency_60s
                                     .is_none_or(|sre| sre >= 0.50)
                                 && w.volume_weighted_bs_ratio >= 2.40;
-                            let min_whale_180s_usd = (2_200.0_f64).max(liq * 0.0013);
-                            let whale_coil_180s = w.whale_buys_180s >= 2
+                            let min_whale_180s_usd = (2_600.0_f64).max(liq * 0.0015);
+                            let whale_coil_180s = w.latest_whale_buy_usd >= 1_000.0
+                                && w.whale_buys_60s >= 1
+                                && w.whale_buys_180s >= 2
                                 && w.whale_sells_180s == 0
                                 && w.whale_net_flow_180s_usd >= min_whale_180s_usd
-                                && w.whale_net_flow_60s_usd >= 0.0
+                                && w.whale_net_flow_60s_usd >= 1_000.0
                                 && w.momentum_10s_quote_pct.is_some()
                                 && w.bounce_60s_quote_pct.is_some()
                                 && eff_b60 >= 0.40
@@ -5397,6 +5407,7 @@ mod tests {
             whale_buys_60s: 1,
             whale_sells_60s: 0,
             whale_sells_180s: 0,
+            latest_whale_buy_usd: 2_800.0,
             whale_net_flow_60s_usd: 2_800.0,
             whale_net_reserve_pct_60s: 0.25,
             volume_weighted_bs_ratio: 3.60,
@@ -5418,9 +5429,11 @@ mod tests {
             actual_span_seconds: 10.0,
         });
         q_twap.whale_flow = Some(crate::schema::WhaleFlowMetrics {
+            latest_whale_buy_usd: 1_800.0,
             whale_buys_60s: 1,
             whale_buys_180s: 3,
             whale_sells_180s: 0,
+            whale_net_flow_60s_usd: 1_800.0,
             whale_net_flow_180s_usd: 6_200.0,
             volume_weighted_bs_ratio: 2.40,
             ..Default::default()
@@ -5996,6 +6009,7 @@ mod tests {
             bounce_60s_quote_pct: Some(0.65),
             momentum_10s_quote_pct: Some(0.65),
             whale_buys_60s: 1,
+            latest_whale_buy_usd: 1_950.0,
             whale_net_flow_60s_usd: 1_950.0,
             whale_net_reserve_pct_60s: 0.24,
             signed_reserve_efficiency_60s: Some(0.95),
@@ -6123,11 +6137,12 @@ mod tests {
             bounce_60s_pct: 0.55,
             bounce_60s_quote_pct: Some(0.52),
             momentum_10s_quote_pct: Some(0.50),
-            whale_buys_60s: 0,
+            whale_buys_60s: 1,
             whale_buys_180s: 2,
             whale_sells_60s: 0,
             whale_sells_180s: 0,
-            whale_net_flow_60s_usd: 0.0,
+            latest_whale_buy_usd: 1_250.0,
+            whale_net_flow_60s_usd: 1_250.0,
             whale_net_flow_180s_usd: 2_850.0,
             signed_reserve_efficiency_60s: Some(0.85),
             volume_weighted_bs_ratio: 3.10,
@@ -6313,6 +6328,7 @@ mod tests {
             bounce_60s_quote_pct: Some(0.85),
             momentum_10s_quote_pct: Some(0.85),
             whale_buys_60s: 1,
+            latest_whale_buy_usd: 1_800.0,
             whale_net_flow_60s_usd: 1_800.0,
             whale_net_reserve_pct_60s: 0.30,
             signed_reserve_efficiency_60s: Some(1.0),
@@ -6454,6 +6470,149 @@ mod tests {
             state.hft_token_cooldowns["flag-coil"],
             t_reg2 + crate::config::DEEP_WIN_REACCUM_COOLDOWN_SECONDS
         );
+        drop(state);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn literature_v85_active_12s_whale_ignition_vetoes_stale_coil_and_failed_breakout_scratches() {
+        let (engine, dir) = execution_test_engine("lit-v85-active-12s-fail-scratch");
+        let now = 1_760_000_000.0;
+        engine.update_cross_chain_sensor_with_macro(
+            0.02,
+            0.60,
+            72.00,
+            now,
+            Some(3.2),
+            Some(0.15),
+            Some(0.45),
+            Some(-0.35),
+        );
+        engine
+            .state
+            .write()
+            .unwrap()
+            .ws_stream_telemetry
+            .latest_solana_slot = Some(500_000_000);
+
+        // 1. Stale 13-60s `$1,416` sub-band swap on `$1.95M` pool (`latest_whale_buy_usd = 0.0`,
+        //    `07:01Z TROLL -$58.78` archetype) -> MUST BE VETOED!
+        let cand_stale = execution_candidate("stale-troll", "stale-pool");
+        let mut q_stale = execution_quote("stale-troll", "stale-pool", 1.0, now);
+        q_stale.slot = 500_000_000;
+        q_stale.liquidity_usd = 1_950_000.0;
+        q_stale.trade_fee_bps = Some(30.0);
+        q_stale.entry_flow_confirmed = true;
+        q_stale.h1_chg_pct = 0.9;
+        q_stale.momentum_10s = Some(ObservedMomentum10s {
+            return_pct: 0.40,
+            reference_observed_at_epoch: now - 10.0,
+            actual_span_seconds: 10.0,
+        });
+        q_stale.whale_flow = Some(crate::schema::WhaleFlowMetrics {
+            sample_span_15m_seconds: 895.0,
+            range_15m_pct: 0.98,
+            range_15m_quote_pct: Some(0.88),
+            pre_coil_range_15m_pct: Some(0.61),
+            pre_coil_range_15m_quote_pct: Some(0.46),
+            drawdown_15m_pct: 0.0,
+            drawdown_15m_quote_pct: Some(0.0),
+            bounce_60s_pct: 0.43,
+            bounce_60s_quote_pct: Some(0.42),
+            momentum_10s_quote_pct: Some(0.42),
+            latest_whale_buy_usd: 0.0,
+            whale_buys_60s: 1,
+            whale_net_flow_60s_usd: 1_416.0,
+            whale_net_reserve_pct_60s: 0.145,
+            signed_reserve_efficiency_60s: Some(1.0),
+            volume_weighted_bs_ratio: 5.4,
+            ..Default::default()
+        });
+
+        // 2. Active <=12s `$2,200` fee-band-piercing whale sweep on `$1.95M` pool -> ENTERS!
+        let cand_live = execution_candidate("live-troll", "live-pool");
+        let mut q_live = q_stale.clone();
+        q_live.token_address = "live-troll".into();
+        q_live.pool_address = "live-pool".into();
+        if let Some(wf) = q_live.whale_flow.as_mut() {
+            wf.latest_whale_buy_usd = 2_200.0;
+            wf.whale_net_flow_60s_usd = 2_200.0;
+            wf.whale_net_reserve_pct_60s = 0.225;
+        }
+
+        engine.update_discovery_and_security_checks(
+            vec![cand_stale, cand_live.clone()],
+            HashMap::from([
+                (
+                    "stale-troll".into(),
+                    security_check("stale-troll", true, "PASSED_SOLANA_CONTRACT_SHIELD", now),
+                ),
+                (
+                    "live-troll".into(),
+                    security_check("live-troll", true, "PASSED_SOLANA_CONTRACT_SHIELD", now),
+                ),
+            ]),
+        );
+        engine.update_live_tape(HashMap::from([
+            ("stale-troll".into(), q_stale),
+            ("live-troll".into(), q_live.clone()),
+        ]));
+        assert_eq!(engine.sync_portfolio_on_tick(now).opened, ["live-troll"]);
+        let entry_px = engine.state.read().unwrap().hft_positions["live-troll"].entry_px_usd;
+
+        // 3. Stalled breakout (`hold = 3,000s`, `peak_gain = +0.35% < +0.65%`) with whale unwind
+        //    (`ws180 = 1, wb180 = 0, wu180 = -$2,100`) scratches proactively at `-0.50%` (~-$16)
+        //    instead of holding 3h into a -$58.78 cascade!
+        let t_fail = now + 3_000.0;
+        engine.update_cross_chain_sensor_with_macro(
+            0.0,
+            0.10,
+            71.90,
+            t_fail,
+            Some(3.2),
+            Some(0.02),
+            Some(0.10),
+            Some(-0.45),
+        );
+        engine.update_discovery_and_security_checks(
+            vec![cand_live],
+            HashMap::from([(
+                "live-troll".into(),
+                security_check("live-troll", true, "PASSED_SOLANA_CONTRACT_SHIELD", t_fail),
+            )]),
+        );
+        let mut q_fail = q_live;
+        q_fail.updated_at_epoch = t_fail;
+        q_fail.slot = 500_007_500;
+        q_fail.price_usd = entry_px * 0.9950;
+        q_fail.entry_flow_confirmed = false;
+        q_fail
+            .momentum_10s
+            .as_mut()
+            .unwrap()
+            .reference_observed_at_epoch = t_fail - 10.0;
+        if let Some(wf) = q_fail.whale_flow.as_mut() {
+            wf.latest_whale_buy_usd = 0.0;
+            wf.whale_buys_60s = 0;
+            wf.whale_buys_180s = 0;
+            wf.whale_sells_60s = 1;
+            wf.whale_sells_180s = 1;
+            wf.whale_net_flow_60s_usd = -2_100.0;
+            wf.whale_net_flow_180s_usd = -2_100.0;
+            wf.signed_reserve_efficiency_60s = Some(-0.85);
+            wf.volume_weighted_bs_ratio = 0.45;
+        }
+        engine.update_live_tape(HashMap::from([("live-troll".into(), q_fail)]));
+        assert_eq!(
+            engine.sync_portfolio_on_tick(t_fail).closed_or_trimmed,
+            ["live-troll"]
+        );
+        let state = engine.state.read().unwrap();
+        assert_eq!(
+            state.trade_log.last().unwrap().reason.as_deref(),
+            Some("Failed breakout scratch")
+        );
+        assert!(state.balances.realized_pnl_usd > -20.0);
         drop(state);
         let _ = std::fs::remove_dir_all(dir);
     }

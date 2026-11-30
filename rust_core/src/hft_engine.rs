@@ -1077,15 +1077,46 @@ pub(crate) fn evaluate_v_bounce_scalp_tick_with_whale(
     }
     let gain = (cur_px - entry_px) / entry_px;
     let heavy_whale_liquidation = hold_seconds >= 60.0
-        && gain <= -0.022
         && whale.is_some_and(|w| {
-            (w.whale_sells_180s >= 3
+            let severe_dump = gain <= -0.022
+                && ((w.whale_sells_180s >= 3
+                    && w.whale_buys_180s == 0
+                    && w.whale_net_flow_180s_usd <= -8_000.0)
+                    || (gain <= -0.025
+                        && w.whale_sells_60s >= 1
+                        && w.whale_buys_60s == 0
+                        && w.whale_net_reserve_pct_60s <= -1.10));
+            let early_coil_whale_abort = pool_liquidity_usd >= 900_000.0
+                && hold_seconds >= 300.0
+                && peak_gain < 0.0065
+                && gain <= -0.0135
+                && w.whale_sells_180s >= 2
+                && w.whale_sells_60s >= 1
                 && w.whale_buys_180s == 0
-                && w.whale_net_flow_180s_usd <= -8_000.0)
-                || (gain <= -0.025
-                    && w.whale_sells_60s >= 1
-                    && w.whale_buys_60s == 0
-                    && w.whale_net_reserve_pct_60s <= -1.10)
+                && w.whale_buys_60s == 0
+                && w.whale_net_flow_180s_usd <= -(4_500.0_f64).max(pool_liquidity_usd * 0.0030)
+                && w.volume_weighted_bs_ratio > 0.0
+                && w.volume_weighted_bs_ratio <= 0.80;
+            severe_dump || early_coil_whale_abort
+        });
+    // Christensen, Oomen & Reno (2022) Drift Burst exhaustion + Easley, Lopez de Prado &
+    // O'Hara (2012) Signed-VPIN toxicity: if after >=45m a breakout never even reached
+    // `+0.65%` MFE and whales begin unwinding (`TROLL -$58.78` held 3h at `+0.36%` peak),
+    // scratch proactively at 24 bps runner slippage before multi-whale cascade dump.
+    let failed_breakout_scratch = hold_seconds >= 2_700.0
+        && peak_gain < 0.0065
+        && gain <= -0.0020
+        && whale.is_some_and(|w| {
+            let whale_unwind_180s = w.whale_sells_180s >= 1
+                && w.whale_buys_180s == 0
+                && w.whale_net_flow_180s_usd <= -1_500.0;
+            let toxic_vpin_60s = hold_seconds >= 4_500.0
+                && gain <= -0.0025
+                && w.signed_reserve_efficiency_60s
+                    .is_some_and(|sre| sre <= -0.35)
+                && w.volume_weighted_bs_ratio > 0.0
+                && w.volume_weighted_bs_ratio <= 0.70;
+            whale_unwind_180s || toxic_vpin_60s
         });
     let zombie_6h_adverse = hold_seconds > 21_600.0
         && peak_gain < 0.012
@@ -1108,6 +1139,7 @@ pub(crate) fn evaluate_v_bounce_scalp_tick_with_whale(
         || cur_px <= new_sl
         || gain <= VBOUNCE_STOP_LOSS_PCT
         || heavy_whale_liquidation
+        || failed_breakout_scratch
         || zombie_6h_adverse
     {
         4
@@ -1129,7 +1161,7 @@ pub(crate) fn evaluate_v_bounce_scalp_tick_with_whale(
         && !security_failed
         && pool_liquidity_usd >= 65_000.0
         && cur_px > new_sl
-        && (heavy_whale_liquidation || zombie_6h_adverse);
+        && (heavy_whale_liquidation || failed_breakout_scratch || zombie_6h_adverse);
     let exit_slippage_bps = if action_code == 1 {
         HFT_COPY_WAVE_SLIPPAGE_BPS
     } else if is_profit_ratchet || is_proactive_flow_exit {
@@ -1165,6 +1197,9 @@ pub(crate) fn evaluate_v_bounce_scalp_tick_with_whale(
             4 if is_profit_ratchet => "Price-ratchet stop",
             4 if zombie_6h_adverse && cur_px > new_sl && gain > VBOUNCE_STOP_LOSS_PCT => {
                 "Stagnant zombie scratch"
+            }
+            4 if failed_breakout_scratch && cur_px > new_sl && gain > VBOUNCE_STOP_LOSS_PCT => {
+                "Failed breakout scratch"
             }
             4 if heavy_whale_liquidation && cur_px > new_sl && gain > VBOUNCE_STOP_LOSS_PCT => {
                 "Whale distribution exit"

@@ -1178,8 +1178,7 @@ impl SolanaOnChainOracle {
             }
             if age <= 12.0
                 && flow.side > 0
-                && (flow.notional_usd >= crate::config::WHALE_SINGLE_BUY_MIN_USD
-                    || flow.reserve_pct >= crate::config::WHALE_SINGLE_BUY_MIN_RESERVE_PCT)
+                && is_whale_swap
                 && flow.notional_usd >= latest_whale_buy_usd
             {
                 latest_whale_buy_usd = flow.notional_usd;
