@@ -73,6 +73,8 @@ pub const VBOUNCE_STOP_LOSS_PCT: f64 = -0.055;
 pub const VBOUNCE_COOLDOWN_SECONDS: f64 = 10_800.0;
 pub const DEEP_WIN_REACCUM_COOLDOWN_SECONDS: f64 = 1_800.0;
 pub const DEEP_WIN_REACCUM_MIN_LIQUIDITY_USD: f64 = 650_000.0;
+pub const DEEP_LOSS_COOLDOWN_SECONDS: f64 = 7_200.0;
+pub const DEEP_LOSS_MIN_LIQUIDITY_USD: f64 = 900_000.0;
 
 /// Regime-switching & vertical-stagnation Stage-1 profit floor for `SOLANA_VBOUNCE_ABSORPTION`
 /// (Guo & Zhang 2005; Leung & Li 2015; Peskir 1998; Lopez de Prado 2018 Ch. 3):

@@ -977,17 +977,36 @@ impl HftExecutionEngine {
                     && (position_net_pnl.is_none_or(|pnl| pnl <= 0.0)
                         || exit_reason == "Security verification failed")
                 {
+                    let is_deep_non_security_loss = exit_reason != "Security verification failed"
+                        && position_net_pnl.is_some()
+                        && closed_liq_usd >= crate::config::DEEP_LOSS_MIN_LIQUIDITY_USD;
+                    let loss_cd_secs = if is_deep_non_security_loss {
+                        crate::config::DEEP_LOSS_COOLDOWN_SECONDS
+                    } else {
+                        LOSS_QUARANTINE_SECONDS
+                    };
                     state
                         .hft_token_cooldowns
-                        .insert(t_addr.clone(), now_epoch + LOSS_QUARANTINE_SECONDS);
+                        .insert(t_addr.clone(), now_epoch + loss_cd_secs);
                     if position_net_pnl.is_some() || exit_reason == "Security verification failed" {
                         let strikes = state.hft_token_strikes.entry(t_addr.clone()).or_insert(0);
                         *strikes = strikes.saturating_add(1);
-                        if *strikes >= 2 && !state.tokens_bought_once.contains(&t_addr) {
+                        let allow_permanent_ban = exit_reason == "Security verification failed"
+                            || closed_liq_usd < 1_380_000.0;
+                        if allow_permanent_ban
+                            && *strikes >= 2
+                            && !state.tokens_bought_once.contains(&t_addr)
+                        {
                             state.tokens_bought_once.push(t_addr.clone());
                         }
                     }
                 } else if should_remove {
+                    if closed_liq_usd >= crate::config::DEEP_LOSS_MIN_LIQUIDITY_USD {
+                        if let Some(strikes) = state.hft_token_strikes.get_mut(&t_addr) {
+                            *strikes = strikes.saturating_sub(1);
+                        }
+                        state.hft_token_strikes.retain(|_, s| *s > 0);
+                    }
                     let cd_secs = if was_vbounce
                         && closed_liq_usd >= crate::config::DEEP_WIN_REACCUM_MIN_LIQUIDITY_USD
                     {
@@ -1028,7 +1047,36 @@ impl HftExecutionEngine {
             }
         }
 
-        // Prune expired token cooldowns
+        // Normalize legacy 24h quarantines on >=$900k non-security exits to the 2h deep-pool
+        // institutional cooldown, then prune expired token cooldowns.
+        {
+            let PortfolioState {
+                ref trade_log,
+                ref mut hft_token_cooldowns,
+                ..
+            } = *state;
+            for (tok, exp) in hft_token_cooldowns.iter_mut() {
+                if *exp > now_epoch + crate::config::DEEP_LOSS_COOLDOWN_SECONDS {
+                    if let Some(last_ev) = trade_log.iter().rev().find(|ev| {
+                        ev.token_address.as_deref() == Some(tok.as_str())
+                            && ev.realized_pnl_usd.is_some()
+                    }) {
+                        if last_ev.reason.as_deref() != Some("Security verification failed") {
+                            if let Some(diag) = last_ev.diagnostics.as_ref() {
+                                if diag.liquidity_usd >= crate::config::DEEP_LOSS_MIN_LIQUIDITY_USD
+                                    && diag.decision_epoch > 0.0
+                                {
+                                    *exp = (*exp).min(
+                                        diag.decision_epoch
+                                            + crate::config::DEEP_LOSS_COOLDOWN_SECONDS,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
         state.hft_token_cooldowns.retain(|_, exp| now_epoch <= *exp);
 
         // ---------------------------------------------------------------------
