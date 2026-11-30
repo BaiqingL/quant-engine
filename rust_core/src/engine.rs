@@ -1246,11 +1246,11 @@ impl HftExecutionEngine {
                 let deep_multi_whale_ready = !recent_win_reaccum_only
                     && cand.discovery_source.has_indexed_market_data()
                     && sol_macro_bull
-                    && (650_000.0..=2_000_000.0).contains(&liq)
+                    && (650_000.0..=2_080_000.0).contains(&liq)
                     && trade_fee_bps <= 30.0
                     && quote_slot_lag <= crate::config::MAX_WHALE_CHASE_SLOTS_DELTA
                     && obs.entry_flow_confirmed
-                    && (0.0..=25.0).contains(&obs.h1_chg_pct)
+                    && (0.0..=18.0).contains(&obs.h1_chg_pct)
                     && obs.m5_bs_ratio >= 1.50
                     && sol_impulse > -0.35
                     && sol_obi >= 0.10
@@ -1260,7 +1260,11 @@ impl HftExecutionEngine {
                             .map_or(w.bounce_60s_pct, |bq| w.bounce_60s_pct.min(bq));
                         w.whale_buys_60s >= 3
                             && w.whale_sells_60s == 0
+                            && w.whale_sells_180s == 0
                             && w.whale_net_flow_60s_usd >= 3_500.0
+                            && w.return_5m_quote_pct.is_none_or(|r5q| r5q <= 2.40)
+                            && w.range_15m_pct <= 3.50
+                            && w.range_15m_quote_pct.is_none_or(|rq| rq <= 3.20)
                             && eff_b60 <= 2.10
                     })
                     && eff_m10_opt.is_some_and(|m| (0.42..=1.25).contains(&m));
@@ -1299,15 +1303,18 @@ impl HftExecutionEngine {
                     })
                     && eff_m10_opt.is_some_and(|m| (0.35..=1.60).contains(&m));
 
-                // Pillar 4: 3-Minute TWAP Multi-Whale Accumulation (`>=3` buys over 180s, `0` sells, `>=$5k`)
+                // Pillar 4: 3-Minute TWAP Multi-Whale Accumulation (`>=3` buys over 180s, `0` sells, `>=$5k`).
+                // Requires `liq >= $900k`, active 60s whale participation (`wb60 >= 1`), and unexhausted
+                // 5m/15m range (`r5m_q <= 2.40%`, `rng15_q <= 3.20%`) so 61-180s stale post-pump tops
+                // (`DADDY -$23.07` after `+6.05%` 5m spike with `wb60 == 0`) never age into eligibility.
                 let twap_3m_whale_ready = !recent_win_reaccum_only
                     && cand.discovery_source.has_indexed_market_data()
                     && sol_macro_bull
-                    && (500_000.0..=2_000_000.0).contains(&liq)
+                    && (800_000.0..=2_080_000.0).contains(&liq)
                     && trade_fee_bps <= 30.0
                     && quote_slot_lag <= crate::config::MAX_WHALE_CHASE_SLOTS_DELTA
                     && obs.entry_flow_confirmed
-                    && (0.0..=25.0).contains(&obs.h1_chg_pct)
+                    && (0.0..=18.0).contains(&obs.h1_chg_pct)
                     && obs.m5_bs_ratio >= 1.50
                     && sol_impulse > -0.35
                     && sol_obi >= 0.10
@@ -1315,9 +1322,15 @@ impl HftExecutionEngine {
                         let eff_b60 = w
                             .bounce_60s_quote_pct
                             .map_or(w.bounce_60s_pct, |bq| w.bounce_60s_pct.min(bq));
-                        w.whale_buys_180s >= 3
+                        w.whale_buys_60s >= 1
+                            && w.whale_sells_60s == 0
+                            && w.whale_buys_180s >= 3
                             && w.whale_sells_180s == 0
+                            && w.whale_net_flow_60s_usd >= 0.0
                             && w.whale_net_flow_180s_usd >= 5_000.0
+                            && w.return_5m_quote_pct.is_none_or(|r5q| r5q <= 2.40)
+                            && w.range_15m_pct <= 3.50
+                            && w.range_15m_quote_pct.is_none_or(|rq| rq <= 3.20)
                             && w.volume_weighted_bs_ratio >= 1.80
                             && eff_b60 <= 2.10
                     })
