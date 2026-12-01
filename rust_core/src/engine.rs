@@ -1514,8 +1514,17 @@ impl HftExecutionEngine {
                                     || w.whale_buys_60s >= 2
                                     || w.latest_whale_buy_usd >= (3_800.0_f64).max(liq * 0.0022)
                                     || second_leg_micro_shelf;
+                            // Hasbrouck (1995 JF) / Makarov & Schoar (2020 JFE) fresh-impulse
+                            // concentration: when 60s quote run-up already exceeds +0.75% on a
+                            // single whale clip, require >=62% of the 60s move inside the fresh
+                            // 10s window so terminal basis-closing CEX-DEX arb steps are rejected.
+                            let fresh_impulse_concentrated = w.whale_buys_60s >= 2
+                                || w.momentum_10s_quote_pct
+                                    .zip(w.bounce_60s_quote_pct)
+                                    .is_none_or(|(m10q, b60q)| b60q <= 0.75 || m10q >= b60q * 0.62);
                             let whale_coil_60s = w.latest_whale_buy_usd >= min_active_whale_usd
                                 && multi_swap_or_block_sweep
+                                && fresh_impulse_concentrated
                                 && w.whale_buys_60s >= 1
                                 && w.whale_net_flow_60s_usd >= min_active_whale_usd
                                 && w.whale_net_reserve_pct_60s >= 0.16

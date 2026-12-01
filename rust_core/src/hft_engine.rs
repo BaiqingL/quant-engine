@@ -1102,11 +1102,19 @@ pub(crate) fn evaluate_v_bounce_scalp_tick_with_whale(
             }
         }
     }
-    if peak_gain >= eff_tp_pct * 0.72 {
-        // Stage 2 — Baurdoux / Pedersen trailing-drawdown cushion: preserve >=36 bps of breathing room
-        // right at activation (`+1.79% -> +1.43%` on 248 bps coil TP, `+2.05% -> +1.69%` on 285 bps TP),
-        // while scaling 1:1 upward (`+2.45% -> +2.09%`) and keeping net PnL > $0.
-        let lock_gain = (eff_tp_pct * 0.56).max(0.0142).max(peak_gain - 0.0036);
+    let stage2_trigger = (eff_tp_pct * 0.72).max(0.0205);
+    if peak_gain >= stage2_trigger {
+        // Stage 2 — Baurdoux / Pedersen trailing-drawdown cushion: preserve >=36 bps of breathing
+        // room on >=$1.35M flagship pools (`>=44 bps` on shallower `<$1.35M` pools so 1-2 swap dips
+        // on `$1.2M` `swarms` do not choke a `+2.09% -> +2.50%` TP wave), scaling 1:1 upward.
+        let trail_cushion = if pool_liquidity_usd >= 1_350_000.0 {
+            0.0036
+        } else {
+            0.0044
+        };
+        let lock_gain = (eff_tp_pct * 0.56)
+            .max(0.0142)
+            .max(peak_gain - trail_cushion);
         new_sl = new_sl.max(entry_px * (1.0 + lock_gain));
     }
     let gain = (cur_px - entry_px) / entry_px;
@@ -1138,7 +1146,13 @@ pub(crate) fn evaluate_v_bounce_scalp_tick_with_whale(
     // (`peak_gain <= +0.10%` after 35m with `gain <= -0.45%` and `!entry_flow_confirmed`,
     // saving 56% vs `05:15Z VINE -$34.25` while preserving 100% of live winners `>= +0.40%`),
     // and (b) >=45m `whale_unwind_180s || toxic_vpin_60s` cuts stalled `< +0.65%` MFE positions.
-    let dead_on_arrival_scratch = hold_seconds >= 2_100.0
+    let slow_base_or_diffusive_lane = eff_tp_pct <= 0.0252;
+    let doa_min_hold = if slow_base_or_diffusive_lane {
+        3_600.0
+    } else {
+        2_100.0
+    };
+    let dead_on_arrival_scratch = hold_seconds >= doa_min_hold
         && !entry_flow_confirmed
         && ((peak_gain <= 0.0010 && gain <= -0.0045) || (peak_gain < 0.0035 && gain <= -0.0115))
         && whale.is_none_or(|w| {
@@ -1147,8 +1161,13 @@ pub(crate) fn evaluate_v_bounce_scalp_tick_with_whale(
                 && w.whale_net_flow_60s_usd >= 1_000.0
                 && w.volume_weighted_bs_ratio >= 1.50)
         });
+    let fail_min_hold = if slow_base_or_diffusive_lane {
+        4_500.0
+    } else {
+        2_700.0
+    };
     let failed_breakout_scratch = dead_on_arrival_scratch
-        || (hold_seconds >= 2_700.0
+        || (hold_seconds >= fail_min_hold
             && peak_gain < 0.0065
             && gain <= -0.0020
             && whale.is_some_and(|w| {
@@ -1163,9 +1182,11 @@ pub(crate) fn evaluate_v_bounce_scalp_tick_with_whale(
                     && w.volume_weighted_bs_ratio <= 0.70;
                 whale_unwind_180s || toxic_vpin_60s
             }));
+    // Cap zombie_6h_adverse at `gain <= +0.0015` so slow diffusive winners grinding in gross
+    // profit (`UFD +0.81% -> +2.50% TP`) are never dumped at a fee-drag loss on a minor tick.
     let zombie_6h_adverse = hold_seconds > 21_600.0
         && peak_gain < 0.012
-        && gain >= -0.015
+        && (-0.015..=0.0015).contains(&gain)
         && whale.is_some_and(|w| {
             w.signed_reserve_efficiency_60s
                 .is_some_and(|sre| sre <= -0.20)
@@ -1238,7 +1259,7 @@ pub(crate) fn evaluate_v_bounce_scalp_tick_with_whale(
             3 => "Cross-chain SOL crash",
             4 if security_failed => "Security verification failed",
             4 if pool_liquidity_usd < 65_000.0 => "Pool liquidity below exit threshold",
-            4 if is_profit_ratchet && peak_gain < eff_tp_pct * 0.72 => "Profit-ratchet stop",
+            4 if is_profit_ratchet && peak_gain < stage2_trigger => "Profit-ratchet stop",
             4 if is_profit_ratchet => "Price-ratchet stop",
             4 if zombie_6h_adverse && cur_px > new_sl && gain > VBOUNCE_STOP_LOSS_PCT => {
                 "Stagnant zombie scratch"
