@@ -833,6 +833,7 @@ impl HftExecutionEngine {
                         obs.whale_flow,
                         sol_15m_in,
                         sol_1h_in,
+                        obs.entry_flow_confirmed,
                         pos.security_exit_pending,
                         pos.pending_cross_chain_exit.is_some(),
                     )
@@ -1421,7 +1422,16 @@ impl HftExecutionEngine {
                             // `TROLL -$58.78` with `latest_whale_buy_usd == $0`) while preserving
                             // 100% (`6W / 0L`) of live active Slot-0/2 whale breakouts.
                             let min_active_whale_usd = (1_550.0_f64).max(liq * 0.00085);
+                            // Kolokolov & Reno (2024 JBES) + Christensen, Oomen & Reno (2022 JoE) +
+                            // Capponi, Jia & Yu (2025 RFS) tripartite separation: reject isolated
+                            // 1-swap mechanical jumps (`cont_5m == 0.0` and `< $2,800`, e.g. `05:15Z
+                            // VINE -$34.25`), admitting ONLY multi-swap drift bursts (`cont_5m >= 0.15`)
+                            // OR institutional jump-bidding block sweeps (`>= max($2,800, 0.0015*liq)`).
+                            let multi_swap_or_block_sweep =
+                                w.bipower_continuity_5m.is_none_or(|c| c >= 0.15)
+                                    || w.latest_whale_buy_usd >= (2_800.0_f64).max(liq * 0.0015);
                             let whale_coil_60s = w.latest_whale_buy_usd >= min_active_whale_usd
+                                && multi_swap_or_block_sweep
                                 && w.whale_buys_60s >= 1
                                 && w.whale_net_flow_60s_usd >= min_active_whale_usd
                                 && w.whale_net_reserve_pct_60s >= 0.16
@@ -6654,6 +6664,146 @@ mod tests {
         assert_eq!(
             engine.sync_portfolio_on_tick(t_fail).closed_or_trimmed,
             ["live-troll"]
+        );
+        let state = engine.state.read().unwrap();
+        assert_eq!(
+            state.trade_log.last().unwrap().reason.as_deref(),
+            Some("Failed breakout scratch")
+        );
+        assert!(state.balances.realized_pnl_usd > -20.0);
+        drop(state);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn literature_v86_tripartite_continuity_or_block_sweep_and_35m_doa_scratch() {
+        let (engine, dir) = execution_test_engine("lit-v86-tripartite-doa");
+        let now = 1_760_000_000.0;
+        engine.update_cross_chain_sensor_with_macro(
+            0.01,
+            0.55,
+            73.50,
+            now,
+            Some(3.2),
+            Some(0.16),
+            Some(-0.35),
+            Some(-0.70),
+        );
+        engine
+            .state
+            .write()
+            .unwrap()
+            .ws_stream_telemetry
+            .latest_solana_slot = Some(500_000_000);
+
+        // 1. Isolated 1-swap `$1,613` jump (`bipower_continuity_5m = Some(0.0)`, `05:15Z VINE -$34.25`
+        //    archetype) -> REJECTED!
+        let cand_one = execution_candidate("one-swap", "one-pool");
+        let mut q_one = execution_quote("one-swap", "one-pool", 1.0, now);
+        q_one.slot = 500_000_000;
+        q_one.liquidity_usd = 1_490_000.0;
+        q_one.trade_fee_bps = Some(25.0);
+        q_one.entry_flow_confirmed = true;
+        q_one.h1_chg_pct = 0.5;
+        q_one.momentum_10s = Some(ObservedMomentum10s {
+            return_pct: 0.43,
+            reference_observed_at_epoch: now - 10.0,
+            actual_span_seconds: 10.0,
+        });
+        q_one.whale_flow = Some(crate::schema::WhaleFlowMetrics {
+            sample_span_15m_seconds: 897.0,
+            range_15m_pct: 0.95,
+            range_15m_quote_pct: Some(0.77),
+            pre_coil_range_15m_pct: Some(0.55),
+            pre_coil_range_15m_quote_pct: Some(0.34),
+            drawdown_15m_pct: 0.0,
+            drawdown_15m_quote_pct: Some(0.0),
+            bounce_60s_pct: 0.50,
+            bounce_60s_quote_pct: Some(0.43),
+            momentum_10s_quote_pct: Some(0.43),
+            bipower_continuity_5m: Some(0.0),
+            latest_whale_buy_usd: 1_613.0,
+            whale_buys_60s: 1,
+            whale_net_flow_60s_usd: 1_613.0,
+            whale_net_reserve_pct_60s: 0.217,
+            signed_reserve_efficiency_60s: Some(1.0),
+            volume_weighted_bs_ratio: 3.54,
+            ..Default::default()
+        });
+
+        // 2. Multi-swap diffusive breakout (`bipower_continuity_5m = Some(0.30)`, `10:49Z VINE +$9.87`
+        //    archetype) -> ENTERS!
+        let cand_diff = execution_candidate("diff-vine", "diff-pool");
+        let mut q_diff = q_one.clone();
+        q_diff.token_address = "diff-vine".into();
+        q_diff.pool_address = "diff-pool".into();
+        if let Some(wf) = q_diff.whale_flow.as_mut() {
+            wf.bipower_continuity_5m = Some(0.30);
+            wf.latest_whale_buy_usd = 1_692.0;
+            wf.whale_net_flow_60s_usd = 1_692.0;
+        }
+
+        engine.update_discovery_and_security_checks(
+            vec![cand_one, cand_diff.clone()],
+            HashMap::from([
+                (
+                    "one-swap".into(),
+                    security_check("one-swap", true, "PASSED_SOLANA_CONTRACT_SHIELD", now),
+                ),
+                (
+                    "diff-vine".into(),
+                    security_check("diff-vine", true, "PASSED_SOLANA_CONTRACT_SHIELD", now),
+                ),
+            ]),
+        );
+        engine.update_live_tape(HashMap::from([
+            ("one-swap".into(), q_one),
+            ("diff-vine".into(), q_diff.clone()),
+        ]));
+        assert_eq!(engine.sync_portfolio_on_tick(now).opened, ["diff-vine"]);
+        let entry_px = engine.state.read().unwrap().hft_positions["diff-vine"].entry_px_usd;
+
+        // 3. Dead-on-arrival scratch at 35m (`2,150s`, `peak_gain = 0.0% <= +0.10%`, `gain = -0.50%`)
+        //    even when `ws180 == 0` and `vw_bs == 1.0`!
+        let t_doa = now + 2_150.0;
+        engine.update_cross_chain_sensor_with_macro(
+            0.0,
+            0.10,
+            73.40,
+            t_doa,
+            Some(3.2),
+            Some(0.05),
+            Some(-0.10),
+            Some(-0.80),
+        );
+        engine.update_discovery_and_security_checks(
+            vec![cand_diff],
+            HashMap::from([(
+                "diff-vine".into(),
+                security_check("diff-vine", true, "PASSED_SOLANA_CONTRACT_SHIELD", t_doa),
+            )]),
+        );
+        let mut q_doa = q_diff;
+        q_doa.updated_at_epoch = t_doa;
+        q_doa.slot = 500_005_375;
+        q_doa.price_usd = entry_px * 0.9950;
+        q_doa.entry_flow_confirmed = false;
+        q_doa
+            .momentum_10s
+            .as_mut()
+            .unwrap()
+            .reference_observed_at_epoch = t_doa - 10.0;
+        if let Some(wf) = q_doa.whale_flow.as_mut() {
+            wf.latest_whale_buy_usd = 0.0;
+            wf.whale_buys_60s = 0;
+            wf.whale_net_flow_60s_usd = 0.0;
+            wf.signed_reserve_efficiency_60s = None;
+            wf.volume_weighted_bs_ratio = 1.0;
+        }
+        engine.update_live_tape(HashMap::from([("diff-vine".into(), q_doa)]));
+        assert_eq!(
+            engine.sync_portfolio_on_tick(t_doa).closed_or_trimmed,
+            ["diff-vine"]
         );
         let state = engine.state.read().unwrap();
         assert_eq!(

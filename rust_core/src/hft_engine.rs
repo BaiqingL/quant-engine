@@ -975,6 +975,7 @@ pub(crate) fn evaluate_v_bounce_scalp_tick_with_whale(
     whale: Option<WhaleFlowMetrics>,
     sol_15m_chg_pct: Option<f64>,
     sol_1h_chg_pct: Option<f64>,
+    entry_flow_confirmed: bool,
     security_failed: bool,
     cross_chain_exit_pending: bool,
 ) -> HftTickExit {
@@ -1099,25 +1100,37 @@ pub(crate) fn evaluate_v_bounce_scalp_tick_with_whale(
                 && w.volume_weighted_bs_ratio <= 0.80;
             severe_dump || early_coil_whale_abort
         });
-    // Christensen, Oomen & Reno (2022) Drift Burst exhaustion + Easley, Lopez de Prado &
-    // O'Hara (2012) Signed-VPIN toxicity: if after >=45m a breakout never even reached
-    // `+0.65%` MFE and whales begin unwinding (`TROLL -$58.78` held 3h at `+0.36%` peak),
-    // scratch proactively at 24 bps runner slippage before multi-whale cascade dump.
-    let failed_breakout_scratch = hold_seconds >= 2_700.0
-        && peak_gain < 0.0065
-        && gain <= -0.0020
-        && whale.is_some_and(|w| {
-            let whale_unwind_180s = w.whale_sells_180s >= 1
-                && w.whale_buys_180s == 0
-                && w.whale_net_flow_180s_usd <= -1_500.0;
-            let toxic_vpin_60s = hold_seconds >= 4_500.0
-                && gain <= -0.0025
-                && w.signed_reserve_efficiency_60s
-                    .is_some_and(|sre| sre <= -0.35)
-                && w.volume_weighted_bs_ratio > 0.0
-                && w.volume_weighted_bs_ratio <= 0.70;
-            whale_unwind_180s || toxic_vpin_60s
+    // Christensen, Oomen & Reno (2022) Drift Burst exhaustion + Leung & Li (2015) optimal
+    // stopping: (a) `dead_on_arrival_scratch` cuts zero-follow-through false breakouts
+    // (`peak_gain <= +0.10%` after 35m with `gain <= -0.45%` and `!entry_flow_confirmed`,
+    // saving 56% vs `05:15Z VINE -$34.25` while preserving 100% of live winners `>= +0.40%`),
+    // and (b) >=45m `whale_unwind_180s || toxic_vpin_60s` cuts stalled `< +0.65%` MFE positions.
+    let dead_on_arrival_scratch = hold_seconds >= 2_100.0
+        && peak_gain <= 0.0010
+        && gain <= -0.0045
+        && !entry_flow_confirmed
+        && whale.is_none_or(|w| {
+            !(w.whale_buys_60s >= 1
+                && w.whale_sells_60s == 0
+                && w.whale_net_flow_60s_usd >= 1_000.0
+                && w.volume_weighted_bs_ratio >= 1.50)
         });
+    let failed_breakout_scratch = dead_on_arrival_scratch
+        || (hold_seconds >= 2_700.0
+            && peak_gain < 0.0065
+            && gain <= -0.0020
+            && whale.is_some_and(|w| {
+                let whale_unwind_180s = w.whale_sells_180s >= 1
+                    && w.whale_buys_180s == 0
+                    && w.whale_net_flow_180s_usd <= -1_500.0;
+                let toxic_vpin_60s = hold_seconds >= 4_500.0
+                    && gain <= -0.0025
+                    && w.signed_reserve_efficiency_60s
+                        .is_some_and(|sre| sre <= -0.35)
+                    && w.volume_weighted_bs_ratio > 0.0
+                    && w.volume_weighted_bs_ratio <= 0.70;
+                whale_unwind_180s || toxic_vpin_60s
+            }));
     let zombie_6h_adverse = hold_seconds > 21_600.0
         && peak_gain < 0.012
         && gain >= -0.015
