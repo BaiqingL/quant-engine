@@ -422,6 +422,12 @@ pub struct WhaleFlowMetrics {
     pub bipower_continuity_5m: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub signed_reserve_efficiency_60s: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub h6_chg_pct: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub quote_pos_12h: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub quote_runup_12h_pct: Option<f64>,
     pub v_bounce_confirmed: bool,
 }
 

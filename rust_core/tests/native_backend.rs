@@ -27,6 +27,7 @@ fn native_entry_exit_telemetry_and_atomic_mirror() {
         liquidity_usd: 220_000.0,
         price_change_5m_pct: 2.4,
         price_change_1h_pct: 5.0,
+        price_change_6h_pct: None,
         buys_5m: 40,
         sells_5m: 12,
     };

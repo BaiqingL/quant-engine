@@ -117,6 +117,15 @@ struct RaydiumPoolIdentity {
     volume_24h_usd: f64,
 }
 
+#[inline]
+fn parse_optional_f64(val: Option<&Value>) -> Option<f64> {
+    match val? {
+        Value::Number(n) => n.as_f64().filter(|v| v.is_finite()),
+        Value::String(s) => s.trim().parse::<f64>().ok().filter(|v| v.is_finite()),
+        _ => None,
+    }
+}
+
 impl AutoDiscoveryEngine {
     pub fn new(config: Option<AppConfig>) -> Self {
         let agent = ureq::AgentBuilder::new()
@@ -425,6 +434,7 @@ impl AutoDiscoveryEngine {
                     liquidity_usd: liquidity,
                     price_change_5m_pct: parse_f64(changes.and_then(|c| c.get("m5"))),
                     price_change_1h_pct: parse_f64(changes.and_then(|c| c.get("h1"))),
+                    price_change_6h_pct: parse_optional_f64(changes.and_then(|c| c.get("h6"))),
                     buys_5m,
                     sells_5m,
                 });
@@ -505,6 +515,7 @@ impl AutoDiscoveryEngine {
             liquidity_usd: parse_f64(pair.pointer("/liquidity/usd")),
             price_change_5m_pct: parse_f64(pair.pointer("/priceChange/m5")),
             price_change_1h_pct: parse_f64(pair.pointer("/priceChange/h1")),
+            price_change_6h_pct: parse_optional_f64(pair.pointer("/priceChange/h6")),
             buys_5m: pair
                 .pointer("/txns/m5/buys")
                 .and_then(Value::as_u64)

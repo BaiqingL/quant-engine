@@ -402,6 +402,8 @@ pub struct RpcSnapshotTiming {
     pub last_failure: Option<RpcFailureDiagnostic>,
 }
 
+pub type QuoteRing12hMap = HashMap<(String, String), VecDeque<(f64, f64)>>;
+
 /// Processed-Commitment Solana On-Chain Pool Vault Oracle (`SolanaOnChainOracle`).
 pub struct SolanaOnChainOracle {
     pub rpc_url: String,
@@ -411,6 +413,7 @@ pub struct SolanaOnChainOracle {
     pub mint_decimals_cache: RwLock<BoundedFifoCache<String, i32>>,
     pub account_raw_cache: RwLock<BoundedFifoCache<String, CachedRawAccount>>,
     pub rolling_tape: Mutex<HashMap<(String, String), RollingPoolRecord>>,
+    pub quote_ring_12h: Mutex<QuoteRing12hMap>,
     pub last_errors: RwLock<BoundedFifoCache<String, String>>,
     pub last_rtt_ms: AtomicU64, // scaled by 100 (e.g. 431 = 4.31ms)
     rpc_routing: Mutex<RpcRoutingState>,
@@ -490,6 +493,7 @@ impl SolanaOnChainOracle {
             pool_meta_cache: RwLock::new(BoundedFifoCache::new(512)),
             fee_inputs_cache: RwLock::new(BoundedFifoCache::new(512)),
             rolling_tape: Mutex::new(HashMap::new()),
+            quote_ring_12h: Mutex::new(HashMap::new()),
             last_errors: RwLock::new(BoundedFifoCache::new(512)),
             last_rtt_ms: AtomicU64::new(431),
             rpc_routing: Mutex::new(RpcRoutingState {
@@ -1020,6 +1024,7 @@ impl SolanaOnChainOracle {
             }
         }
         rolling.retain(|_, rec| now - rec.time <= 960.0);
+        let ring_key = key.clone();
         let rec = rolling.entry(key).or_insert_with(|| RollingPoolRecord {
             samples: Vec::new(),
             samples_15m: Vec::new(),
@@ -1062,6 +1067,66 @@ impl SolanaOnChainOracle {
         rec.time = now;
         rec.slot = slot;
         drop(rpc_cache);
+
+        let (quote_pos_12h, quote_runup_12h_pct) = if now.is_finite()
+            && now > 0.0
+            && native_quote_price.is_finite()
+            && native_quote_price > 0.0
+        {
+            let mut ring_map = self
+                .quote_ring_12h
+                .lock()
+                .expect("quote_ring_12h lock poisoned");
+            ring_map.retain(|_, dq| {
+                dq.back()
+                    .is_some_and(|&(t, _)| (0.0..=43_200.0).contains(&(now - t)))
+            });
+            if !ring_map.contains_key(&ring_key) && ring_map.len() >= 512 {
+                if let Some(oldest_k) = ring_map
+                    .iter()
+                    .min_by(|a, b| {
+                        let ta = a.1.back().map_or(0.0, |x| x.0);
+                        let tb = b.1.back().map_or(0.0, |x| x.0);
+                        ta.total_cmp(&tb)
+                    })
+                    .map(|(k, _)| k.clone())
+                {
+                    ring_map.remove(&oldest_k);
+                }
+            }
+            let dq = ring_map.entry(ring_key).or_default();
+            while dq.front().is_some_and(|&(t, _)| now - t > 43_200.0) || dq.len() > 720 {
+                dq.pop_front();
+            }
+            match dq.back_mut() {
+                None => dq.push_back((now, native_quote_price)),
+                Some(back) if now - back.0 >= 60.0 => dq.push_back((now, native_quote_price)),
+                Some(back) if (now - back.0).abs() <= 1e-9 => back.1 = native_quote_price,
+                Some(_) => {}
+            }
+            let span_12h = dq.front().map_or(0.0, |&(t0, _)| (now - t0).max(0.0));
+            if span_12h >= 3_600.0 {
+                let mut q_lo = native_quote_price;
+                let mut q_hi = native_quote_price;
+                for &(_, q_hist) in dq.iter() {
+                    if q_hist.is_finite() && q_hist > 0.0 {
+                        q_lo = q_lo.min(q_hist);
+                        q_hi = q_hi.max(q_hist);
+                    }
+                }
+                let pos12 = if q_hi > q_lo {
+                    Some(((native_quote_price - q_lo) / (q_hi - q_lo)).clamp(0.0, 1.0))
+                } else {
+                    Some(0.5)
+                };
+                let run12 = (q_lo > 0.0).then(|| (native_quote_price / q_lo - 1.0) * 100.0);
+                (pos12, run12)
+            } else {
+                (None, None)
+            }
+        } else {
+            (None, None)
+        };
 
         let momentum_10s = price_time_valid
             .then(|| rec.momentum_10s(quote_observed_at, price_c.price))
@@ -1491,6 +1556,13 @@ impl SolanaOnChainOracle {
                 return_5m_quote_pct,
                 bipower_continuity_5m,
                 signed_reserve_efficiency_60s,
+                h6_chg_pct: cand
+                    .discovery_source
+                    .has_indexed_market_data()
+                    .then_some(cand.price_change_6h_pct)
+                    .flatten(),
+                quote_pos_12h,
+                quote_runup_12h_pct,
                 v_bounce_confirmed,
             },
         );
@@ -2290,6 +2362,7 @@ pub(crate) mod tests {
             liquidity_usd: 400_000.0,
             price_change_5m_pct: 12.0,
             price_change_1h_pct: 15.0,
+            price_change_6h_pct: None,
             buys_5m: 39,
             sells_5m: 9,
         };
@@ -3100,6 +3173,7 @@ pub(crate) mod tests {
                 liquidity_usd: 400_000.0,
                 price_change_5m_pct: 0.0,
                 price_change_1h_pct: 0.0,
+                price_change_6h_pct: None,
                 buys_5m: 0,
                 sells_5m: 0,
             };
@@ -3366,6 +3440,7 @@ pub(crate) mod tests {
             liquidity_usd: 0.0,
             price_change_5m_pct: 0.0,
             price_change_1h_pct: 0.0,
+            price_change_6h_pct: None,
             buys_5m: 0,
             sells_5m: 0,
         };
@@ -3470,6 +3545,7 @@ pub(crate) mod tests {
             liquidity_usd: 0.0,
             price_change_5m_pct: 0.0,
             price_change_1h_pct: 0.0,
+            price_change_6h_pct: None,
             buys_5m: 0,
             sells_5m: 0,
         };
@@ -4463,6 +4539,7 @@ pub(crate) mod tests {
             liquidity_usd: 200_000.0,
             price_change_5m_pct: 1.2,
             price_change_1h_pct: 4.5,
+            price_change_6h_pct: None,
             buys_5m: 35,
             sells_5m: 10,
         };

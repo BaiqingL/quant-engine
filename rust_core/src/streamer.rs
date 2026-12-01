@@ -897,6 +897,7 @@ impl MultiChainPushStreamer {
                             liquidity_usd: pos.liquidity_usd,
                             price_change_5m_pct: 0.0,
                             price_change_1h_pct: 0.0,
+                            price_change_6h_pct: None,
                             buys_5m: 0,
                             sells_5m: 0,
                         });
@@ -1128,6 +1129,7 @@ impl MultiChainPushStreamer {
                     liquidity_usd: 0.0,
                     price_change_5m_pct: 0.0,
                     price_change_1h_pct: 0.0,
+                    price_change_6h_pct: None,
                     buys_5m: 0,
                     sells_5m: 0,
                 });
@@ -2294,6 +2296,7 @@ mod tests {
                 liquidity_usd: 200000.0,
                 price_change_5m_pct: 4.0,
                 price_change_1h_pct: 5.0,
+                price_change_6h_pct: None,
                 buys_5m: 30,
                 sells_5m: 2,
             });
