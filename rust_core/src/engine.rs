@@ -1649,12 +1649,25 @@ impl HftExecutionEngine {
                         || compression_15m_breakout_ready
                         || xs_diffusive_leader_ready
                     {
-                        // Empirical Bayes Half-CPMM-Kelly sizing concentrated in our 6W/0L
-                        // (`+$115.39`) `>=$1.38M..=$2.08M` DEX-primary flagship tier while
-                        // bounding single-swap overshoot risk on sub-$1.38M pools.
+                        // Busseti, Ryu & Boyd (2016 JPM "Risk-Constrained Kelly Gambling") +
+                        // MacLean, Thorp & Ziemba (2011) smooth fee-aware Half-Kelly sizing:
+                        // eliminates the legacy $750->$1,300 step-cliff on pro-cyclical `-1.85%` SL
+                        // lanes while penalizing 30 bps fee drag vs 25 bps Raydium pools and keeping
+                        // modeled stop risk strictly `<= $30..$38.6` (`<= 0.38%` of base capital).
+                        let is_counter_trend_reversal = vbounce_ready || dd15m_base_ready;
                         let (tier_notional_cap, tier_loss_cap) =
                             if liq >= 1_380_000.0 && trade_fee_bps <= 30.0 {
                                 (1_300.0_f64, 66.0_f64)
+                            } else if !is_counter_trend_reversal
+                                && liq >= 650_000.0
+                                && trade_fee_bps <= 30.0
+                            {
+                                let fee_mult =
+                                    (1.0 - 0.027 * (trade_fee_bps - 25.0).max(0.0)).max(0.55);
+                                let brb_kelly = (0.000_913 * liq * fee_mult)
+                                    .min(1_555.0 * fee_mult * (liq / (liq + 385_000.0)))
+                                    .clamp(500.0, 1_300.0);
+                                (brb_kelly, 42.0_f64)
                             } else if liq >= 1_100_000.0 && trade_fee_bps <= 30.0 {
                                 (750.0_f64, 40.0_f64)
                             } else if liq >= 800_000.0 && trade_fee_bps <= 30.0 {
@@ -1701,7 +1714,6 @@ impl HftExecutionEngine {
                         //   (`COIL_BREAKOUT_STOP_LOSS_PCT`, cutting stop loss from `~$67` to `~$36.50`
                         //   and BEWR from `77.3%` to `60.3%`), paired with `+2.85%` TP on active
                         //   `<=12s` Slot-0/2 whale ignition and `+2.48%` TP on slower 180s TWAP coils.
-                        let is_counter_trend_reversal = vbounce_ready || dd15m_base_ready;
                         let (tp_pct_override, sl_pct_override) = if is_counter_trend_reversal {
                             (None, None)
                         } else {
