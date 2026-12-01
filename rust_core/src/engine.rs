@@ -1299,22 +1299,25 @@ impl HftExecutionEngine {
                     && trade_fee_bps <= 30.0
                     && quote_slot_lag <= crate::config::MAX_WHALE_CHASE_SLOTS_DELTA
                     && obs.entry_flow_confirmed
-                    && (0.0..=18.0).contains(&obs.h1_chg_pct)
+                    && (0.0..=15.0).contains(&obs.h1_chg_pct)
                     && obs.m5_bs_ratio >= 1.50
-                    && sol_impulse > -0.35
-                    && sol_obi >= 0.10
+                    && sol_impulse >= 0.00
+                    && sol_obi >= 0.25
                     && obs.whale_flow.is_some_and(|w| {
                         let eff_b60 = w
                             .bounce_60s_quote_pct
                             .map_or(w.bounce_60s_pct, |bq| w.bounce_60s_pct.min(bq));
-                        w.whale_buys_60s >= 3
+                        w.latest_whale_buy_usd >= 1_550.0
+                            && w.whale_buys_60s >= 3
                             && w.whale_sells_60s == 0
                             && w.whale_sells_180s == 0
                             && w.whale_net_flow_60s_usd >= 3_500.0
-                            && w.return_5m_quote_pct.is_none_or(|r5q| r5q <= 2.40)
-                            && w.range_15m_pct <= 3.50
-                            && w.range_15m_quote_pct.is_none_or(|rq| rq <= 3.20)
-                            && eff_b60 <= 2.10
+                            && w.pre_coil_range_15m_quote_pct
+                                .is_none_or(|pre_q| pre_q <= 1.38)
+                            && w.return_5m_quote_pct.is_none_or(|r5q| r5q <= 1.65)
+                            && w.range_15m_pct <= 2.20
+                            && w.range_15m_quote_pct.is_none_or(|rq| rq <= 1.90)
+                            && eff_b60 <= 1.45
                     })
                     && eff_m10_opt.is_some_and(|m| (0.42..=1.25).contains(&m));
 
@@ -1363,10 +1366,10 @@ impl HftExecutionEngine {
                     && trade_fee_bps <= 30.0
                     && quote_slot_lag <= crate::config::MAX_WHALE_CHASE_SLOTS_DELTA
                     && obs.entry_flow_confirmed
-                    && (0.0..=18.0).contains(&obs.h1_chg_pct)
+                    && (0.0..=15.0).contains(&obs.h1_chg_pct)
                     && obs.m5_bs_ratio >= 1.50
-                    && sol_impulse > -0.35
-                    && sol_obi >= 0.10
+                    && sol_impulse >= 0.00
+                    && sol_obi >= 0.25
                     && obs.whale_flow.is_some_and(|w| {
                         let eff_b60 = w
                             .bounce_60s_quote_pct
@@ -1378,11 +1381,13 @@ impl HftExecutionEngine {
                             && w.whale_sells_180s == 0
                             && w.whale_net_flow_60s_usd >= 0.0
                             && w.whale_net_flow_180s_usd >= 5_000.0
-                            && w.return_5m_quote_pct.is_none_or(|r5q| r5q <= 2.40)
-                            && w.range_15m_pct <= 3.50
-                            && w.range_15m_quote_pct.is_none_or(|rq| rq <= 3.20)
+                            && w.pre_coil_range_15m_quote_pct
+                                .is_none_or(|pre_q| pre_q <= 1.38)
+                            && w.return_5m_quote_pct.is_none_or(|r5q| r5q <= 1.65)
+                            && w.range_15m_pct <= 2.20
+                            && w.range_15m_quote_pct.is_none_or(|rq| rq <= 1.90)
                             && w.volume_weighted_bs_ratio >= 1.80
-                            && eff_b60 <= 2.10
+                            && eff_b60 <= 1.45
                     })
                     && eff_m10_opt.is_some_and(|m| (0.30..=1.25).contains(&m));
 
@@ -1427,9 +1432,20 @@ impl HftExecutionEngine {
                             // 1-swap mechanical jumps (`cont_5m == 0.0` and `< $2,800`, e.g. `05:15Z
                             // VINE -$34.25`), admitting ONLY multi-swap drift bursts (`cont_5m >= 0.15`)
                             // OR institutional jump-bidding block sweeps (`>= max($2,800, 0.0015*liq)`).
+                            let second_leg_micro_shelf = pre_rng_q <= 0.60
+                                && w.pre_coil_range_5m_quote_pct.is_some_and(|p5q| p5q <= 0.18)
+                                && (1.5..=12.0).contains(&obs.h1_chg_pct)
+                                && state
+                                    .cross_chain_sensor
+                                    .sol_1h_chg_pct
+                                    .is_some_and(|s1h| s1h >= 0.40)
+                                && w.latest_whale_buy_usd >= (2_000.0_f64).max(liq * 0.0011)
+                                && w.signed_reserve_efficiency_60s
+                                    .is_some_and(|sre| sre >= 0.85);
                             let multi_swap_or_block_sweep =
                                 w.bipower_continuity_5m.is_none_or(|c| c >= 0.15)
-                                    || w.latest_whale_buy_usd >= (2_800.0_f64).max(liq * 0.0015);
+                                    || w.latest_whale_buy_usd >= (2_800.0_f64).max(liq * 0.0015)
+                                    || second_leg_micro_shelf;
                             let whale_coil_60s = w.latest_whale_buy_usd >= min_active_whale_usd
                                 && multi_swap_or_block_sweep
                                 && w.whale_buys_60s >= 1
@@ -1587,11 +1603,10 @@ impl HftExecutionEngine {
                         // optimal stopping target for tight 15m compression breakouts: eliminates
                         // the 46 bps ratchet-giveback dead zone in `[2.48%, 2.85%..3.07%)` while
                         // preserving `liq_tp_pct` for the ratchet activation floor.
-                        if compression_15m_breakout_ready
-                            && !(vbounce_ready
-                                || dd15m_base_ready
-                                || deep_multi_whale_ready
-                                || twap_3m_whale_ready)
+                        if (compression_15m_breakout_ready
+                            || deep_multi_whale_ready
+                            || twap_3m_whale_ready)
+                            && !(vbounce_ready || dd15m_base_ready)
                         {
                             let coil_tp_pct = (0.0365 * (650_000.0 / liq.max(650_000.0)).sqrt())
                                 .clamp(0.0248, 0.0365);

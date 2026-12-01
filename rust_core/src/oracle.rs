@@ -1300,6 +1300,7 @@ impl SolanaOnChainOracle {
             drawdown_15m_quote_pct,
             range_15m_quote_pct,
             pre_coil_range_15m_quote_pct,
+            pre_coil_range_5m_quote_pct,
             return_5m_quote_pct,
             bipower_continuity_5m,
         ) = if quote_span_secs >= 10.0 && native_quote_price.is_finite() && native_quote_price > 0.0
@@ -1347,6 +1348,21 @@ impl SolanaOnChainOracle {
                 }
                 (q_lo.is_finite() && q_lo > 0.0 && q_hi >= q_lo)
                     .then(|| (q_hi / q_lo - 1.0) * 100.0)
+            } else {
+                None
+            };
+            let pre_q_5m_rng = if q_span_15m >= 240.0 {
+                let mut q5_hi = 0.0f64;
+                let mut q5_lo = f64::INFINITY;
+                for &(t, p) in &rec.quote_samples_15m {
+                    let age = now - t;
+                    if (60.0..=300.0).contains(&age) && p > 0.0 {
+                        q5_hi = q5_hi.max(p);
+                        q5_lo = q5_lo.min(p);
+                    }
+                }
+                (q5_lo.is_finite() && q5_lo > 0.0 && q5_hi >= q5_lo)
+                    .then(|| (q5_hi / q5_lo - 1.0) * 100.0)
             } else {
                 None
             };
@@ -1417,11 +1433,12 @@ impl SolanaOnChainOracle {
                 Some((native_quote_price / q_peak_900s - 1.0) * 100.0),
                 Some((q_peak_900s / q_low_900s - 1.0) * 100.0),
                 pre_q_rng,
+                pre_q_5m_rng,
                 r5m_q,
                 cont_5m,
             )
         } else {
-            (None, None, None, None, None, None)
+            (None, None, None, None, None, None, None)
         };
         let gross_60s_usd = gross_buy_60s_usd + gross_sell_60s_usd;
         let signed_reserve_efficiency_60s = (gross_60s_usd > 0.0)
@@ -1470,6 +1487,7 @@ impl SolanaOnChainOracle {
                 range_15m_quote_pct,
                 pre_coil_range_15m_pct,
                 pre_coil_range_15m_quote_pct,
+                pre_coil_range_5m_quote_pct,
                 return_5m_quote_pct,
                 bipower_continuity_5m,
                 signed_reserve_efficiency_60s,

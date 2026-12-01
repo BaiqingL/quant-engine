@@ -1106,9 +1106,8 @@ pub(crate) fn evaluate_v_bounce_scalp_tick_with_whale(
     // saving 56% vs `05:15Z VINE -$34.25` while preserving 100% of live winners `>= +0.40%`),
     // and (b) >=45m `whale_unwind_180s || toxic_vpin_60s` cuts stalled `< +0.65%` MFE positions.
     let dead_on_arrival_scratch = hold_seconds >= 2_100.0
-        && peak_gain <= 0.0010
-        && gain <= -0.0045
         && !entry_flow_confirmed
+        && ((peak_gain <= 0.0010 && gain <= -0.0045) || (peak_gain < 0.0035 && gain <= -0.0115))
         && whale.is_none_or(|w| {
             !(w.whale_buys_60s >= 1
                 && w.whale_sells_60s == 0
