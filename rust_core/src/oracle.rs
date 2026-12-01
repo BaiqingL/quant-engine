@@ -403,6 +403,7 @@ pub struct RpcSnapshotTiming {
 }
 
 pub type QuoteRing12hMap = HashMap<(String, String), VecDeque<(f64, f64)>>;
+pub type PersistedQuoteRing = Vec<(String, String, Vec<(f64, f64)>)>;
 
 /// Processed-Commitment Solana On-Chain Pool Vault Oracle (`SolanaOnChainOracle`).
 pub struct SolanaOnChainOracle {
@@ -501,6 +502,83 @@ impl SolanaOnChainOracle {
                 preferred: None,
             }),
             last_snapshot_timing: RwLock::new(None),
+        }
+    }
+
+    /// Loads persisted 12-hour 1-minute native pool-quote anchors from `quote_ring_12h.json`
+    /// (`Vec<(token_address, pool_address, Vec<(epoch, native_quote_price)>)>`) so `quote_pos_12h`
+    /// and `quote_runup_12h_pct` stay warm across daemon restarts with zero network latency.
+    pub fn load_quote_ring_12h_from_path(&self, path: &std::path::Path, now: f64) {
+        if !now.is_finite() || now <= 0.0 {
+            return;
+        }
+        let Ok(raw) = std::fs::read(path) else {
+            return;
+        };
+        let Ok(rows) = serde_json::from_slice::<PersistedQuoteRing>(&raw) else {
+            return;
+        };
+        let Ok(mut ring_map) = self.quote_ring_12h.lock() else {
+            return;
+        };
+        for (tok, pool, pts) in rows.into_iter().take(512) {
+            if tok.is_empty() || pool.is_empty() {
+                continue;
+            }
+            let mut valid: Vec<(f64, f64)> = pts
+                .into_iter()
+                .filter(|&(t, q)| {
+                    t.is_finite()
+                        && t > 0.0
+                        && (0.0..=43_200.0).contains(&(now - t))
+                        && q.is_finite()
+                        && q > 0.0
+                })
+                .collect();
+            if valid.is_empty() {
+                continue;
+            }
+            valid.sort_by(|a, b| a.0.total_cmp(&b.0));
+            valid.dedup_by(|b, a| (b.0 - a.0).abs() < 30.0);
+            if valid.len() > 720 {
+                let drop_n = valid.len() - 720;
+                valid.drain(0..drop_n);
+            }
+            ring_map.insert((tok, pool), VecDeque::from(valid));
+        }
+    }
+
+    /// Atomically persists the bounded 12-hour 1-minute native pool-quote ring buffer to disk.
+    pub fn save_quote_ring_12h_to_path(&self, path: &std::path::Path, now: f64) {
+        if !now.is_finite() || now <= 0.0 {
+            return;
+        }
+        let snapshot: PersistedQuoteRing = {
+            let Ok(ring_map) = self.quote_ring_12h.lock() else {
+                return;
+            };
+            ring_map
+                .iter()
+                .filter_map(|((tok, pool), dq)| {
+                    let pts: Vec<(f64, f64)> = dq
+                        .iter()
+                        .copied()
+                        .filter(|&(t, q)| (0.0..=43_200.0).contains(&(now - t)) && q > 0.0)
+                        .collect();
+                    (!pts.is_empty()).then(|| (tok.clone(), pool.clone(), pts))
+                })
+                .collect()
+        };
+        if snapshot.is_empty() {
+            return;
+        }
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+        }
+        if let Ok(bytes) = serde_json::to_vec(&snapshot) {
+            let _ = crate::io_uring_writer::write_path_atomic(path, &bytes);
         }
     }
 

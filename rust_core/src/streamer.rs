@@ -278,6 +278,8 @@ pub struct MultiChainPushStreamer {
     geyser_qualified_pools: Mutex<HashMap<String, (String, Instant)>>,
     geyser_ineligible_pools: Mutex<crate::oracle::BoundedFifoCache<String, Instant>>,
     last_open_refresh: Mutex<Option<Instant>>,
+    quote_ring_path: std::path::PathBuf,
+    last_quote_ring_save: Mutex<Option<Instant>>,
     pub stop_flag: Arc<AtomicBool>,
 }
 
@@ -328,6 +330,13 @@ impl MultiChainPushStreamer {
             DEFAULT_SOLANA_FALLBACK_WS_URL.to_string(),
         ];
         let oracle = Arc::new(SolanaOnChainOracle::new(None));
+        let quote_ring_path = engine
+            .state_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| std::path::Path::new("data"))
+            .join("quote_ring_12h.json");
+        oracle.load_quote_ring_12h_from_path(&quote_ring_path, now_epoch_seconds());
         let security_shield = Arc::new(crate::discovery::ContractSecurityShield::new(Some(
             oracle.rpc_url.clone(),
         )));
@@ -354,6 +363,8 @@ impl MultiChainPushStreamer {
             geyser_qualified_pools: Mutex::new(HashMap::new()),
             geyser_ineligible_pools: Mutex::new(crate::oracle::BoundedFifoCache::new(2048)),
             last_open_refresh: Mutex::new(None),
+            quote_ring_path,
+            last_quote_ring_save: Mutex::new(None),
             stop_flag: Arc::new(AtomicBool::new(false)),
         }
     }
@@ -1360,6 +1371,21 @@ impl MultiChainPushStreamer {
         // or unsupported lookups; discovery does not duplicate reserve RPCs.
         self.oracle
             .hydrate_missing_pool_metadata(&self.oracle_items(false));
+        let should_save_ring = self
+            .last_quote_ring_save
+            .lock()
+            .ok()
+            .is_some_and(|mut guard| {
+                let due = guard.is_none_or(|t| t.elapsed() >= Duration::from_secs(60));
+                if due {
+                    *guard = Some(Instant::now());
+                }
+                due
+            });
+        if should_save_ring {
+            self.oracle
+                .save_quote_ring_12h_to_path(&self.quote_ring_path, now_epoch_seconds());
+        }
     }
 
     pub fn start_background_threads(self: &Arc<Self>) -> Vec<std::thread::JoinHandle<()>> {

@@ -1344,7 +1344,8 @@ impl HftExecutionEngine {
                             && w.return_5m_quote_pct.is_none_or(|r5q| r5q <= 1.65)
                             && w.range_15m_pct <= 2.20
                             && w.range_15m_quote_pct.is_none_or(|rq| rq <= 1.90)
-                            && eff_b60 <= 1.45
+                            && w.bounce_60s_quote_pct.is_none_or(|bq| bq <= 1.12)
+                            && eff_b60 <= 1.12
                     })
                     && eff_m10_opt.is_some_and(|m| (0.42..=1.25).contains(&m));
 
@@ -1451,7 +1452,8 @@ impl HftExecutionEngine {
                             && w.range_15m_pct <= 2.20
                             && w.range_15m_quote_pct.is_none_or(|rq| rq <= 1.90)
                             && w.volume_weighted_bs_ratio >= 1.80
-                            && eff_b60 <= 1.45
+                            && w.bounce_60s_quote_pct.is_none_or(|bq| bq <= 1.12)
+                            && eff_b60 <= 1.12
                     })
                     && eff_m10_opt.is_some_and(|m| (0.30..=1.25).contains(&m));
 
@@ -1549,7 +1551,8 @@ impl HftExecutionEngine {
                                 && dd15_q >= -0.05
                                 && w.whale_sells_60s == 0
                                 && clean_180s
-                                && eff_b60 <= 1.45
+                                && w.bounce_60s_quote_pct.is_none_or(|bq| bq <= 1.12)
+                                && eff_b60 <= 1.12
                                 && whale_coil
                                 && sub_deep_quality_ok
                         })
