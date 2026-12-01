@@ -325,6 +325,32 @@ pub fn plan_v_bounce_entry(
     proposed_notional_usd: f64,
     max_loss_usd: f64,
 ) -> Result<(CostAwareEntryPlan, f64), EntryPlanRejection> {
+    plan_v_bounce_entry_with_barriers(
+        spot_px_usd,
+        pool_liquidity_usd,
+        trade_fee_bps,
+        sol_perp_3s_impulse_pct,
+        proposed_notional_usd,
+        max_loss_usd,
+        None,
+        None,
+    )
+}
+
+/// Barrier-customizable cost-aware planner for `SOLANA_VBOUNCE_ABSORPTION` and pro-cyclical
+/// volatility-coil / multi-whale breakouts, computing exact `effective_stop_px_usd`,
+/// `modeled_stop_loss_usd`, and `modeled_target_pnl_usd` directly inside the cent-grid search.
+#[allow(clippy::too_many_arguments)]
+pub fn plan_v_bounce_entry_with_barriers(
+    spot_px_usd: f64,
+    pool_liquidity_usd: f64,
+    trade_fee_bps: f64,
+    sol_perp_3s_impulse_pct: f64,
+    proposed_notional_usd: f64,
+    max_loss_usd: f64,
+    tp_pct_override: Option<f64>,
+    sl_pct_override: Option<f64>,
+) -> Result<(CostAwareEntryPlan, f64), EntryPlanRejection> {
     use EntryPlanRejection::*;
     if [
         spot_px_usd,
@@ -342,10 +368,14 @@ pub fn plan_v_bounce_entry(
         || !(0.0..10_000.0).contains(&trade_fee_bps)
         || proposed_notional_usd < 25.0
         || proposed_notional_usd * 100.0 > (1_u64 << 53) as f64 - 1.0
+        || tp_pct_override.is_some_and(|tp| !tp.is_finite() || !(0.005..=1.0).contains(&tp))
+        || sl_pct_override.is_some_and(|sl| !sl.is_finite() || !(-0.95..-0.005).contains(&sl))
     {
         return Err(InvalidEntryInputs);
     }
-    let (dyn_tp_pct, dyn_sl_pct) = vbounce_liquidity_scaled_tp_sl_pct(pool_liquidity_usd);
+    let (base_tp_pct, base_sl_pct) = vbounce_liquidity_scaled_tp_sl_pct(pool_liquidity_usd);
+    let dyn_tp_pct = tp_pct_override.unwrap_or(base_tp_pct);
+    let dyn_sl_pct = sl_pct_override.unwrap_or(base_sl_pct);
     let eval_at = |notional_usd: f64| -> Option<(CostAwareEntryPlan, f64)> {
         let entry_fee_usd = round2(
             notional_usd * trade_fee_bps / 10_000.0
@@ -1059,14 +1089,17 @@ pub(crate) fn evaluate_v_bounce_scalp_tick_with_whale(
     );
     let stage1_trigger =
         (c_rt + VBOUNCE_STAGE1_TRIGGER_BUFFER_PCT).max(VBOUNCE_STAGE1_MIN_TRIGGER_PCT);
-    let regime2_or_stagnant = is_sol_regime2_bear(sol_15m_chg_pct, sol_1h_chg_pct)
-        || hold_seconds >= VBOUNCE_STAGNATION_RATCHET_SECONDS;
+    let is_reg2 = is_sol_regime2_bear(sol_15m_chg_pct, sol_1h_chg_pct);
+    let regime2_or_stagnant = is_reg2 || hold_seconds >= VBOUNCE_STAGNATION_RATCHET_SECONDS;
     if regime2_or_stagnant && peak_gain >= stage1_trigger {
         let stage1_floor = (c_rt + VBOUNCE_STAGE1_NET_FLOOR_BUFFER_PCT)
             .max(VBOUNCE_STAGE1_MIN_FLOOR_PCT)
             .min(eff_tp_pct - 0.0025);
         if stage1_floor > 0.0 {
-            new_sl = new_sl.max(entry_px * (1.0 + stage1_floor));
+            let stage1_sl_px = entry_px * (1.0 + stage1_floor);
+            if is_reg2 || cur_px > stage1_sl_px {
+                new_sl = new_sl.max(stage1_sl_px);
+            }
         }
     }
     if peak_gain >= eff_tp_pct * 0.72 {

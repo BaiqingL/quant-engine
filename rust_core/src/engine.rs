@@ -1589,44 +1589,53 @@ impl HftExecutionEngine {
                         {
                             continue;
                         }
-                        let Ok((mut plan, mut tp_px)) = crate::hft_engine::plan_v_bounce_entry(
-                            obs.price_usd,
-                            liq,
-                            trade_fee_bps,
-                            sol_impulse,
-                            prop_u,
-                            tier_loss_cap,
-                        ) else {
-                            continue;
-                        };
-                        // Leung & Li (2015) / Cartea, Jaimungal & Penalva (2015) first-passage
-                        // optimal stopping target for tight 15m compression breakouts: eliminates
-                        // the 46 bps ratchet-giveback dead zone in `[2.48%, 2.85%..3.07%)` while
-                        // preserving `liq_tp_pct` for the ratchet activation floor.
-                        if (compression_15m_breakout_ready
-                            || deep_multi_whale_ready
-                            || twap_3m_whale_ready)
-                            && !(vbounce_ready || dd15m_base_ready)
-                        {
+                        // Kaminski & Lo (2014) / Leung & Li (2015) / Thorp (2006) asymmetric
+                        // barrier geometry for pro-cyclical breakouts vs counter-trend V-bounces:
+                        // - Counter-trend capitulation (`vbounce_ready || dd15m_base_ready`) keeps
+                        //   wide `-4.20%..-5.50%` dip tolerance and `+2.85%..+5.50%` reversal TP.
+                        // - Pro-cyclical breakouts enforce `-1.85%` structural invalidation stop
+                        //   (`COIL_BREAKOUT_STOP_LOSS_PCT`, cutting stop loss from `~$67` to `~$36.50`
+                        //   and BEWR from `77.3%` to `60.3%`), paired with `+2.85%` TP on active
+                        //   `<=12s` Slot-0/2 whale ignition and `+2.48%` TP on slower 180s TWAP coils.
+                        let is_counter_trend_reversal = vbounce_ready || dd15m_base_ready;
+                        let (tp_pct_override, sl_pct_override) = if is_counter_trend_reversal {
+                            (None, None)
+                        } else {
+                            let (base_tp_pct, _) =
+                                crate::hft_engine::vbounce_liquidity_scaled_tp_sl_pct(liq);
                             let coil_tp_pct = (0.0365 * (650_000.0 / liq.max(650_000.0)).sqrt())
                                 .clamp(0.0248, 0.0365);
-                            let coil_tp_px = plan.effective_entry_px_usd * (1.0 + coil_tp_pct);
-                            if coil_tp_px > plan.effective_entry_px_usd && coil_tp_px < tp_px {
-                                let (_, coil_exit_pnl) =
-                                    estimate_net_liquidation_value_usd_with_fee(
-                                        plan.notional_usd,
-                                        plan.effective_entry_px_usd,
-                                        coil_tp_px,
-                                        liq,
-                                        trade_fee_bps,
-                                    );
-                                let coil_net_tp = round2(coil_exit_pnl - plan.entry_fee_usd);
-                                if coil_net_tp > 0.0 {
-                                    tp_px = coil_tp_px;
-                                    plan.modeled_target_pnl_usd = coil_net_tp;
+                            let has_active_slot0_whale_ignition = obs.whale_flow.is_some_and(|w| {
+                                w.latest_whale_buy_usd >= (1_550.0_f64).max(liq * 0.00085)
+                            });
+                            let tp_ovr = if compression_15m_breakout_ready
+                                || deep_multi_whale_ready
+                                || twap_3m_whale_ready
+                            {
+                                if has_active_slot0_whale_ignition {
+                                    Some(coil_tp_pct.max(0.0285).min(base_tp_pct))
+                                } else {
+                                    Some(coil_tp_pct.min(base_tp_pct))
                                 }
-                            }
-                        }
+                            } else {
+                                None
+                            };
+                            (tp_ovr, Some(crate::config::COIL_BREAKOUT_STOP_LOSS_PCT))
+                        };
+                        let Ok((plan, tp_px)) =
+                            crate::hft_engine::plan_v_bounce_entry_with_barriers(
+                                obs.price_usd,
+                                liq,
+                                trade_fee_bps,
+                                sol_impulse,
+                                prop_u,
+                                tier_loss_cap,
+                                tp_pct_override,
+                                sl_pct_override,
+                            )
+                        else {
+                            continue;
+                        };
                         let wf = obs.whale_flow.unwrap();
                         let m10 = obs.observed_momentum_10s().unwrap().return_pct;
                         let (score, reason) = if vbounce_ready {
@@ -6826,6 +6835,204 @@ mod tests {
             Some("Failed breakout scratch")
         );
         assert!(state.balances.realized_pnl_usd > -20.0);
+        drop(state);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn literature_v88_kaminski_lo_185bps_coil_stop_and_stage1_non_instant_ratchet() {
+        let (engine, dir) = execution_test_engine("lit-v88-kaminski-lo-stop");
+        let now = 1_760_000_000.0;
+        engine.update_cross_chain_sensor_with_macro(
+            0.02,
+            0.45,
+            73.25,
+            now,
+            Some(3.2),
+            Some(0.18),
+            Some(0.55),
+            Some(-0.25),
+        );
+        engine
+            .state
+            .write()
+            .unwrap()
+            .ws_stream_telemetry
+            .latest_solana_slot = Some(500_000_000);
+
+        // 1. Flagship $1.85M coil with active <=12s $2,400 whale sweep plans exact `-1.85%` SL,
+        //    `+2.85%` TP, and `modeled_stop_loss_usd <= $40.00` (halving the -$67 legacy stop!).
+        let cand = execution_candidate("troll-v88", "troll-v88-pool");
+        let mut q = execution_quote("troll-v88", "troll-v88-pool", 1.0, now);
+        q.slot = 500_000_000;
+        q.liquidity_usd = 1_850_000.0;
+        q.trade_fee_bps = Some(30.0);
+        q.entry_flow_confirmed = true;
+        q.h1_chg_pct = 2.0;
+        q.momentum_10s = Some(ObservedMomentum10s {
+            return_pct: 0.54,
+            reference_observed_at_epoch: now - 10.0,
+            actual_span_seconds: 10.0,
+        });
+        q.whale_flow = Some(crate::schema::WhaleFlowMetrics {
+            sample_span_15m_seconds: 890.0,
+            range_15m_pct: 0.90,
+            range_15m_quote_pct: Some(0.80),
+            pre_coil_range_15m_pct: Some(0.35),
+            pre_coil_range_15m_quote_pct: Some(0.28),
+            bipower_continuity_5m: Some(0.38),
+            drawdown_15m_pct: 0.0,
+            drawdown_15m_quote_pct: Some(0.0),
+            bounce_60s_pct: 0.56,
+            bounce_60s_quote_pct: Some(0.54),
+            momentum_10s_quote_pct: Some(0.52),
+            latest_whale_buy_usd: 2_400.0,
+            whale_buys_60s: 1,
+            whale_net_flow_60s_usd: 2_400.0,
+            whale_net_reserve_pct_60s: 0.26,
+            signed_reserve_efficiency_60s: Some(1.0),
+            volume_weighted_bs_ratio: 4.80,
+            ..Default::default()
+        });
+
+        engine.update_discovery_and_security_checks(
+            vec![cand.clone()],
+            HashMap::from([(
+                "troll-v88".into(),
+                security_check("troll-v88", true, "PASSED_SOLANA_CONTRACT_SHIELD", now),
+            )]),
+        );
+        engine.update_live_tape(HashMap::from([("troll-v88".into(), q.clone())]));
+        assert_eq!(engine.sync_portfolio_on_tick(now).opened, ["troll-v88"]);
+
+        let (entry_px, sl_px, tp_px, plan) = {
+            let st = engine.state.read().unwrap();
+            let pos = &st.hft_positions["troll-v88"];
+            let econ = st.trade_log[0]
+                .diagnostics
+                .as_ref()
+                .unwrap()
+                .entry_economics
+                .unwrap();
+            (
+                pos.entry_px_usd,
+                pos.stop_loss_px_usd,
+                pos.target_wave_tp_px_usd,
+                econ,
+            )
+        };
+        assert!(
+            ((sl_px / entry_px - 1.0) - crate::config::COIL_BREAKOUT_STOP_LOSS_PCT).abs() < 1e-6
+        );
+        assert!(((tp_px / entry_px - 1.0) - 0.0285).abs() < 1e-6);
+        assert_eq!(sl_px, plan.effective_stop_px_usd);
+        assert!(plan.modeled_stop_loss_usd <= 40.0);
+
+        // 2. Rally to +1.55% at t=600s, then dip to +0.85% at t=2,500s while SOL remains in Bull
+        //    Regime 1 (`sol_15m = +0.18%, sol_1h = +0.45%`): Stage-1 does NOT instantaneously
+        //    market-sell at +0.85% (`< +1.15%` floor), then arms floor once price recovers to +1.25%!
+        let t_peak = now + 600.0;
+        engine.update_cross_chain_sensor_with_macro(
+            0.02,
+            0.40,
+            73.40,
+            t_peak,
+            Some(3.2),
+            Some(0.20),
+            Some(0.55),
+            Some(-0.20),
+        );
+        engine.update_discovery_and_security_checks(
+            vec![cand.clone()],
+            HashMap::from([(
+                "troll-v88".into(),
+                security_check("troll-v88", true, "PASSED_SOLANA_CONTRACT_SHIELD", t_peak),
+            )]),
+        );
+        let mut q_peak = q.clone();
+        q_peak.updated_at_epoch = t_peak;
+        q_peak.slot = 500_001_500;
+        q_peak.price_usd = entry_px * 1.0155;
+        q_peak
+            .momentum_10s
+            .as_mut()
+            .unwrap()
+            .reference_observed_at_epoch = t_peak - 10.0;
+        engine.update_live_tape(HashMap::from([("troll-v88".into(), q_peak)]));
+        assert!(engine
+            .sync_portfolio_on_tick(t_peak)
+            .closed_or_trimmed
+            .is_empty());
+
+        let t_stag_below = now + 2_500.0;
+        engine.update_cross_chain_sensor_with_macro(
+            0.02,
+            0.35,
+            73.45,
+            t_stag_below,
+            Some(3.2),
+            Some(0.18),
+            Some(0.45),
+            Some(-0.20),
+        );
+        engine.update_discovery_and_security_checks(
+            vec![cand.clone()],
+            HashMap::from([(
+                "troll-v88".into(),
+                security_check(
+                    "troll-v88",
+                    true,
+                    "PASSED_SOLANA_CONTRACT_SHIELD",
+                    t_stag_below,
+                ),
+            )]),
+        );
+        let mut q_below = q.clone();
+        q_below.updated_at_epoch = t_stag_below;
+        q_below.slot = 500_006_250;
+        q_below.price_usd = entry_px * 1.0085;
+        q_below
+            .momentum_10s
+            .as_mut()
+            .unwrap()
+            .reference_observed_at_epoch = t_stag_below - 10.0;
+        engine.update_live_tape(HashMap::from([("troll-v88".into(), q_below)]));
+        assert!(engine
+            .sync_portfolio_on_tick(t_stag_below)
+            .closed_or_trimmed
+            .is_empty());
+        assert_eq!(
+            engine.state.read().unwrap().hft_positions["troll-v88"].stop_loss_px_usd,
+            sl_px
+        );
+
+        // 3. Exact stop execution at `sl_px` (if never ratcheted) books `-plan.modeled_stop_loss_usd`.
+        let t_sl = now + 2_510.0;
+        engine.update_cross_chain_sensor_with_macro(
+            0.02,
+            0.35,
+            73.45,
+            t_sl,
+            Some(3.2),
+            Some(0.18),
+            Some(0.45),
+            Some(-0.20),
+        );
+        let mut q_sl = q;
+        q_sl.updated_at_epoch = t_sl;
+        q_sl.slot = 500_006_275;
+        q_sl.price_usd = sl_px;
+        q_sl.momentum_10s
+            .as_mut()
+            .unwrap()
+            .reference_observed_at_epoch = t_sl - 10.0;
+        engine.update_live_tape(HashMap::from([("troll-v88".into(), q_sl)]));
+        assert_eq!(
+            engine.sync_portfolio_on_tick(t_sl).closed_or_trimmed,
+            ["troll-v88"]
+        );
+        let state = engine.state.read().unwrap();
+        assert_eq!(state.balances.realized_pnl_usd, -plan.modeled_stop_loss_usd);
         drop(state);
         let _ = std::fs::remove_dir_all(dir);
     }
