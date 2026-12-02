@@ -1102,7 +1102,11 @@ pub(crate) fn evaluate_v_bounce_scalp_tick_with_whale(
             }
         }
     }
-    let stage2_trigger = (eff_tp_pct * 0.72).max(0.0205);
+    let stage2_trigger = if eff_tp_pct <= 0.0300 {
+        (eff_tp_pct * 0.72).min(0.0175)
+    } else {
+        eff_tp_pct * 0.72
+    };
     if peak_gain >= stage2_trigger {
         // Stage 2 — Baurdoux / Pedersen trailing-drawdown cushion: preserve >=36 bps of breathing
         // room on >=$1.35M flagship pools (`>=44 bps` on shallower `<$1.35M` pools so 1-2 swap dips
@@ -1112,8 +1116,8 @@ pub(crate) fn evaluate_v_bounce_scalp_tick_with_whale(
         } else {
             0.0044
         };
-        let lock_gain = (eff_tp_pct * 0.56)
-            .max(0.0142)
+        let lock_gain = (eff_tp_pct * 0.54)
+            .max(0.0138)
             .max(peak_gain - trail_cushion);
         new_sl = new_sl.max(entry_px * (1.0 + lock_gain));
     }

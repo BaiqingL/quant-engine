@@ -1554,7 +1554,7 @@ impl HftExecutionEngine {
                                 && w.whale_net_reserve_pct_60s >= 0.16
                                 && w.signed_reserve_efficiency_60s
                                     .is_none_or(|sre| sre >= 0.50)
-                                && w.volume_weighted_bs_ratio >= 2.40;
+                                && w.volume_weighted_bs_ratio >= 3.05;
                             let min_whale_180s_usd = (2_600.0_f64).max(liq * 0.0015);
                             let whale_coil_180s = w.latest_whale_buy_usd >= 1_000.0
                                 && w.whale_buys_60s >= 1
@@ -1567,7 +1567,7 @@ impl HftExecutionEngine {
                                 && eff_b60 >= 0.40
                                 && w.signed_reserve_efficiency_60s
                                     .is_some_and(|sre| sre >= 0.65)
-                                && w.volume_weighted_bs_ratio >= 2.60;
+                                && w.volume_weighted_bs_ratio >= 3.05;
                             // Sub-$1.38M pools (`$900k..<$1.38M`) suffer steeper 269-308 bps TP
                             // hurdles and 100+ bps single-swap stop overshoot on 30 bps pools
                             // (`neet -$67.09`), so require either <=25 bps low-fee depth or
@@ -1579,7 +1579,9 @@ impl HftExecutionEngine {
                             let whale_coil = whale_coil_60s || whale_coil_180s;
                             w.sample_span_15m_seconds >= 600.0
                                 && (0.05..=1.68).contains(&pre_rng_u)
-                                && (0.05..=1.38).contains(&pre_rng_q)
+                                && (0.05..=1.10).contains(&pre_rng_q)
+                                && w.pre_coil_range_5m_quote_pct.is_none_or(|p5q| p5q <= 0.72)
+                                && w.return_5m_quote_pct.is_none_or(|r5q| r5q <= 1.25)
                                 && w.drawdown_15m_pct >= -0.10
                                 && dd15_q >= -0.05
                                 && w.whale_sells_60s == 0
