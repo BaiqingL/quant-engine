@@ -1394,11 +1394,14 @@ impl HftExecutionEngine {
                             || (w.whale_buys_180s >= 2
                                 && w.whale_buys_180s > w.whale_sells_180s
                                 && w.whale_net_flow_180s_usd >= 1_500.0);
+                        let pre_bounce_dd15 = w
+                            .drawdown_15m_pct
+                            .min(w.drawdown_15m_pct - eff_b60.max(0.0));
                         w.sample_span_15m_seconds >= 300.0
                             && whale_dip_absorbed
                             && w.whale_net_flow_180s_usd >= 0.0
                             && w.whale_sells_180s <= w.whale_buys_180s
-                            && (-20.0..=dd15_thresh).contains(&w.drawdown_15m_pct)
+                            && (-20.0..=dd15_thresh).contains(&pre_bounce_dd15)
                             && w.whale_sells_60s == 0
                             && w.whale_net_flow_60s_usd >= 0.0
                             && w.volume_weighted_bs_ratio >= 1.50
@@ -1418,7 +1421,7 @@ impl HftExecutionEngine {
                     && trade_fee_bps <= 30.0
                     && quote_slot_lag <= 5
                     && obs.entry_flow_confirmed
-                    && (-5.0..=1.80).contains(&obs.h1_chg_pct)
+                    && (-7.50..=1.80).contains(&obs.h1_chg_pct)
                     && sol_impulse >= -0.20
                     && sol_obi >= -0.45
                     && obs.whale_flow.is_some_and(|w| {
@@ -1426,9 +1429,9 @@ impl HftExecutionEngine {
                             .bounce_60s_quote_pct
                             .map_or(w.bounce_60s_pct, |bq| w.bounce_60s_pct.min(bq));
                         w.sample_span_15m_seconds >= 480.0
-                            && (-5.50..=-1.00).contains(&w.drawdown_15m_pct)
+                            && (-6.20..=-1.00).contains(&w.drawdown_15m_pct)
                             && w.drawdown_15m_quote_pct
-                                .is_some_and(|ddq| (-5.50..=-0.80).contains(&ddq))
+                                .is_some_and(|ddq| (-6.20..=-0.80).contains(&ddq))
                             && w.return_5m_quote_pct
                                 .is_some_and(|r5q| (0.25..=1.40).contains(&r5q))
                             && w.whale_sells_60s == 0
