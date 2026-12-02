@@ -530,7 +530,7 @@ impl SolanaOnChainOracle {
                 .filter(|&(t, q)| {
                     t.is_finite()
                         && t > 0.0
-                        && (0.0..=43_200.0).contains(&(now - t))
+                        && (-60.0..=43_200.0).contains(&(now - t))
                         && q.is_finite()
                         && q > 0.0
                 })
@@ -563,7 +563,7 @@ impl SolanaOnChainOracle {
                     let pts: Vec<(f64, f64)> = dq
                         .iter()
                         .copied()
-                        .filter(|&(t, q)| (0.0..=43_200.0).contains(&(now - t)) && q > 0.0)
+                        .filter(|&(t, q)| (-60.0..=43_200.0).contains(&(now - t)) && q > 0.0)
                         .collect();
                     (!pts.is_empty()).then(|| (tok.clone(), pool.clone(), pts))
                 })
@@ -1157,7 +1157,7 @@ impl SolanaOnChainOracle {
                 .expect("quote_ring_12h lock poisoned");
             ring_map.retain(|_, dq| {
                 dq.back()
-                    .is_some_and(|&(t, _)| (0.0..=43_200.0).contains(&(now - t)))
+                    .is_some_and(|&(t, _)| (-60.0..=43_200.0).contains(&(now - t)))
             });
             if !ring_map.contains_key(&ring_key) && ring_map.len() >= 512 {
                 if let Some(oldest_k) = ring_map
