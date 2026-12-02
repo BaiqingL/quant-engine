@@ -1242,12 +1242,13 @@ impl MultiChainPushStreamer {
                     .collect()
             })
             .unwrap_or_default();
-        // Prioritize eligible `$650k..=$2.00M` DEX-primary pools at the front of `.take(64)` so
-        // noisy sub-$400k microcaps cannot evict coiled primary targets from RugCheck renewal.
+        // Prioritize eligible `$650k..=$2.08M` DEX-primary pools (tier 0) and `$300k..<$650k`
+        // V-bounce/midcap pools (tier 1) ahead of dead `<$300k` microcaps at the front of `.take(64)`.
         pools.sort_by_key(|c| {
             (
                 u8::from(ineligible_tokens.contains(&c.token_address)),
                 u8::from(!(650_000.0..=2_080_000.0).contains(&c.liquidity_usd)),
+                u8::from(!(300_000.0..650_000.0).contains(&c.liquidity_usd)),
             )
         });
 
@@ -1302,6 +1303,20 @@ impl MultiChainPushStreamer {
                     } else {
                         retained_fresh_verdicts.insert(cand.token_address.clone(), existing);
                     }
+                }
+                Some(existing)
+                    if !existing.is_safe
+                        && !existing.is_transient_failure()
+                        && (0.0..600.0).contains(&(now_sec - existing.checked_at_epoch)) =>
+                {
+                    // Negative-cache hard RugCheck/authority denials for 10m on non-held pools
+                    // so ~35-40 unsafe tokens do not burn RugCheck rate limits every 60s.
+                }
+                Some(existing)
+                    if existing.is_transient_failure()
+                        && (0.0..30.0).contains(&(now_sec - existing.checked_at_epoch)) =>
+                {
+                    retained_fresh_verdicts.insert(cand.token_address.clone(), existing);
                 }
                 Some(_) => {
                     tokens_to_verify.push(cand.token_address.clone());

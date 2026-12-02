@@ -316,9 +316,24 @@ impl AutoDiscoveryEngine {
                 });
         }
         let mut identities: Vec<_> = by_pool.into_values().collect();
+        let tier_rank = |id: &RaydiumPoolIdentity| -> u8 {
+            if limit <= MAX_RAYDIUM_ENRICHMENT_POOLS
+                || ((650_000.0..=2_080_000.0).contains(&id.liquidity_usd)
+                    && id.volume_24h_usd >= 2_000.0)
+            {
+                0
+            } else if (300_000.0..650_000.0).contains(&id.liquidity_usd)
+                && id.volume_24h_usd >= 4_000.0
+            {
+                1
+            } else {
+                2
+            }
+        };
         identities.sort_by(|a, b| {
-            b.volume_24h_usd
-                .total_cmp(&a.volume_24h_usd)
+            tier_rank(a)
+                .cmp(&tier_rank(b))
+                .then_with(|| b.volume_24h_usd.total_cmp(&a.volume_24h_usd))
                 .then_with(|| b.liquidity_usd.total_cmp(&a.liquidity_usd))
                 .then_with(|| a.pool_address.cmp(&b.pool_address))
         });
@@ -621,7 +636,13 @@ impl AutoDiscoveryEngine {
         // Production mode: rotate 1 GeckoTerminal trending URL per 15s cycle (4 req/min,
         // avoiding HTTP 429 burst blocks) while serving warm cached GT pages up to 240s,
         // alongside broadened DexScreener search queries and Raydium Standard pages 1-3.
-        let gecko_urls = self.build_solana_pool_urls();
+        let mut gecko_urls = self.build_solana_pool_urls();
+        let root = format!("{}/networks/solana", self.base_url.trim_end_matches('/'));
+        for page in [1, 2] {
+            gecko_urls.push(format!(
+                "{root}/dexes/pumpswap/pools?include=base_token&page={page}"
+            ));
+        }
         let scheduled_gecko_url = if gecko_urls.is_empty() {
             None
         } else {
@@ -636,8 +657,8 @@ impl AutoDiscoveryEngine {
             "So11111111111111111111111111111111111111112",
             "pump",
             "bonk",
-            "ai",
-            "meme",
+            "solana%20pumpswap",
+            "wsol%20raydium",
         ] {
             fetch_urls.push(format!(
                 "https://api.dexscreener.com/latest/dex/search?q={query}"
@@ -701,9 +722,23 @@ impl AutoDiscoveryEngine {
             }
             let mut merged: Vec<RaydiumPoolIdentity> =
                 seed_cache.values().map(|(_, id)| id.clone()).collect();
+            let tier_rank = |id: &RaydiumPoolIdentity| -> u8 {
+                if (650_000.0..=2_080_000.0).contains(&id.liquidity_usd)
+                    && id.volume_24h_usd >= 2_000.0
+                {
+                    0
+                } else if (300_000.0..650_000.0).contains(&id.liquidity_usd)
+                    && id.volume_24h_usd >= 4_000.0
+                {
+                    1
+                } else {
+                    2
+                }
+            };
             merged.sort_by(|a, b| {
-                b.volume_24h_usd
-                    .total_cmp(&a.volume_24h_usd)
+                tier_rank(a)
+                    .cmp(&tier_rank(b))
+                    .then_with(|| b.volume_24h_usd.total_cmp(&a.volume_24h_usd))
                     .then_with(|| b.liquidity_usd.total_cmp(&a.liquidity_usd))
                     .then_with(|| a.pool_address.cmp(&b.pool_address))
             });
