@@ -1064,15 +1064,30 @@ impl HftExecutionEngine {
                         ev.token_address.as_deref() == Some(tok.as_str())
                             && ev.realized_pnl_usd.is_some()
                     }) {
-                        if last_ev.reason.as_deref() != Some("Security verification failed") {
-                            if let Some(diag) = last_ev.diagnostics.as_ref() {
-                                if diag.liquidity_usd >= crate::config::DEEP_LOSS_MIN_LIQUIDITY_USD
-                                    && diag.decision_epoch > 0.0
-                                {
-                                    *exp = (*exp).min(
-                                        diag.decision_epoch
-                                            + crate::config::DEEP_LOSS_COOLDOWN_SECONDS,
-                                    );
+                        if let Some(diag) = last_ev.diagnostics.as_ref() {
+                            if diag.liquidity_usd >= crate::config::DEEP_LOSS_MIN_LIQUIDITY_USD
+                                && diag.decision_epoch > 0.0
+                            {
+                                let non_security = last_ev.reason.as_deref()
+                                    != Some("Security verification failed");
+                                let resolved_secondary_lp_glitch = !non_security
+                                    && diag.security_check.as_ref().is_some_and(|sc| {
+                                        sc.mint_authority.is_none()
+                                            && sc.freeze_authority.is_none()
+                                            && sc.verdict.contains("Large Amount of LP Unlocked")
+                                    })
+                                    && sec_cache
+                                        .get(tok)
+                                        .is_some_and(|st| st.permits_entry(now_epoch));
+                                if non_security || resolved_secondary_lp_glitch {
+                                    let target_cd = if resolved_secondary_lp_glitch
+                                        && diag.position_realized_pnl_usd.is_some_and(|p| p > 0.0)
+                                    {
+                                        crate::config::DEEP_WIN_REACCUM_COOLDOWN_SECONDS
+                                    } else {
+                                        crate::config::DEEP_LOSS_COOLDOWN_SECONDS
+                                    };
+                                    *exp = (*exp).min(diag.decision_epoch + target_cd);
                                 }
                             }
                         }

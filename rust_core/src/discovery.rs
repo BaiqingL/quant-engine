@@ -1243,14 +1243,14 @@ impl ContractSecurityShield {
             danger_risks.push("Invalid RugCheck markets".to_string());
             return (score, 0.0, danger_risks, Some(provenance));
         };
-        if !danger_risks.is_empty() || score > 35 {
-            provenance.failure_category = Some("report_risk_or_invalid_data".into());
-            return (score, 0.0, danger_risks, Some(provenance));
-        }
         let Some(pool_market) = markets
             .iter()
             .find(|m| m.get("pubkey").and_then(Value::as_str) == Some(pool_address))
         else {
+            if !danger_risks.is_empty() || score > 35 {
+                provenance.failure_category = Some("report_risk_or_invalid_data".into());
+                return (score, 0.0, danger_risks, Some(provenance));
+            }
             provenance.failure_category = Some("pool_market_missing".into());
             return (
                 score,
@@ -1275,7 +1275,28 @@ impl ContractSecurityShield {
             danger_risks.push("Invalid RugCheck LP percentage".to_string());
             return (score, 0.0, danger_risks, Some(provenance));
         };
-        (score, lp_locked, danger_risks, Some(provenance))
+        // Disambiguate secondary Meteora DLMM / CLMM `0%` LP markets (`CATE` `qhJ7kLjr...` = 0%
+        // while held primary PumpSwap pool `HMzvs...` = 99.9996% locked): when our exact held
+        // `pool_address` has verified `lp_locked >= 25.0%` and the ONLY token-level danger risk
+        // is `"Reported danger: Large Amount of LP Unlocked"` (+50 score penalty), clear the
+        // secondary-market LP-unlocked artifact while preserving every non-LP danger check.
+        let mut eff_score = score;
+        if lp_locked >= 25.0
+            && !danger_risks.is_empty()
+            && danger_risks
+                .iter()
+                .all(|r| r == "Reported danger: Large Amount of LP Unlocked")
+        {
+            danger_risks.clear();
+            if eff_score > 35 {
+                eff_score = (eff_score - 50).max(0);
+            }
+        }
+        if !danger_risks.is_empty() || eff_score > 35 {
+            provenance.failure_category = Some("report_risk_or_invalid_data".into());
+            return (eff_score, 0.0, danger_risks, Some(provenance));
+        }
+        (eff_score, lp_locked, danger_risks, Some(provenance))
     }
 
     fn parse_rugcheck_lp(rc: &Value) -> Option<f64> {
@@ -1481,11 +1502,14 @@ impl ContractSecurityShield {
         let (mint_auth, freeze_auth, rpc_err) = rpc_res;
         let (mut rugcheck_score, mut lp_locked_pct, mut danger_risks, mut provenance) = rc_res;
         if let Some(pool) = pool_address.filter(|pool| !pool.is_empty()) {
+            let lp_only_summary_alarm = danger_risks
+                .iter()
+                .all(|r| r == "Reported danger: Large Amount of LP Unlocked")
+                && rugcheck_score <= if danger_risks.is_empty() { 35 } else { 85 };
             if mint_auth.is_none()
                 && freeze_auth.is_none()
                 && rpc_err.is_none()
-                && danger_risks.is_empty()
-                && rugcheck_score <= 35
+                && lp_only_summary_alarm
                 && lp_locked_pct < 25.0
             {
                 (rugcheck_score, lp_locked_pct, danger_risks, provenance) =
@@ -2710,6 +2734,22 @@ mod tests {
         assert!(!unlocked.is_safe);
         assert!(!unlocked.is_transient_failure());
         assert_eq!(unlocked.verdict, "UNLOCKED_LP (0.0%)");
+
+        // 4. Secondary DLMM triggers token-wide `Large Amount of LP Unlocked` (`score=51`) while
+        //    held primary pool (`pool-kitty`) has 99.99% LP locked (`CATE` live regression) -> SAFE.
+        let cate_dlmm = run_case(json!({
+            "mint": "mint-kitty",
+            "rugged": false,
+            "score_normalised": 51,
+            "risks": [{"level": "danger", "name": "Large Amount of LP Unlocked"}],
+            "markets": [
+                {"pubkey": "pool-kitty", "lp": {"lpLockedPct": 99.99}},
+                {"pubkey": "secondary-dlmm", "lp": {"lpLockedPct": 0.0}}
+            ]
+        }));
+        assert!(cate_dlmm.is_safe);
+        assert_eq!(cate_dlmm.lp_locked_pct, 99.99);
+        assert_eq!(cate_dlmm.verdict, "PASSED_SOLANA_CONTRACT_SHIELD");
     }
 
     #[test]
