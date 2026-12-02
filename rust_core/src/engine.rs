@@ -994,8 +994,8 @@ impl HftExecutionEngine {
                     if position_net_pnl.is_some() || exit_reason == "Security verification failed" {
                         let strikes = state.hft_token_strikes.entry(t_addr.clone()).or_insert(0);
                         *strikes = strikes.saturating_add(1);
-                        let allow_permanent_ban = exit_reason == "Security verification failed"
-                            || closed_liq_usd < 1_380_000.0;
+                        let allow_permanent_ban =
+                            closed_liq_usd < crate::config::DEEP_LOSS_MIN_LIQUIDITY_USD;
                         if allow_permanent_ban
                             && *strikes >= 2
                             && !state.tokens_bought_once.contains(&t_addr)
@@ -1096,6 +1096,14 @@ impl HftExecutionEngine {
             }
         }
         state.hft_token_cooldowns.retain(|_, exp| now_epoch <= *exp);
+        state.tokens_bought_once.retain(|tok| {
+            !(sec_cache
+                .get(tok)
+                .is_some_and(|st| st.permits_entry(now_epoch))
+                && tape.get(tok).is_some_and(|obs| {
+                    obs.liquidity_usd >= crate::config::DEEP_LOSS_MIN_LIQUIDITY_USD
+                }))
+        });
 
         // ---------------------------------------------------------------------
         // STEP B: Evaluate New Slot-0 Jito Frankfurt HFT Entries (`evaluate_hft_slot0_entry`)
@@ -1516,12 +1524,13 @@ impl HftExecutionEngine {
                             // OR institutional jump-bidding block sweeps (`>= max($2,800, 0.0015*liq)`).
                             let second_leg_micro_shelf = pre_rng_q <= 0.60
                                 && w.pre_coil_range_5m_quote_pct.is_some_and(|p5q| p5q <= 0.18)
-                                && (1.5..=12.0).contains(&obs.h1_chg_pct)
+                                && (1.5..=4.5).contains(&obs.h1_chg_pct)
                                 && state
                                     .cross_chain_sensor
                                     .sol_1h_chg_pct
                                     .is_some_and(|s1h| s1h >= 0.40)
-                                && w.latest_whale_buy_usd >= (2_000.0_f64).max(liq * 0.0011)
+                                && (w.whale_buys_180s >= 2
+                                    || w.latest_whale_buy_usd >= (2_800.0_f64).max(liq * 0.0019))
                                 && w.signed_reserve_efficiency_60s
                                     .is_some_and(|sre| sre >= 0.85);
                             let multi_swap_or_block_sweep =
