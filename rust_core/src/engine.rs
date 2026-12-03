@@ -1266,6 +1266,19 @@ impl HftExecutionEngine {
                         .map_or(m.return_pct, |mq| m.return_pct.min(mq))
                 });
 
+                // Daniel & Moskowitz (2016 JFE "Momentum Crashes") / Nagel (2012 QJE):
+                // wait for active SOL liquidation waterfalls (`sol_15m < -0.60%` or `sol_1h < -2.50%`)
+                // and chaotic `>18%` 15m liquidation cascades (`ws180 > 3`, `wb60 == 0`) to stabilize
+                // before providing counter-trend reversal liquidity (`06:00Z TROLL -$44.43` fix).
+                let sol_not_freefalling = state
+                    .cross_chain_sensor
+                    .sol_15m_chg_pct
+                    .is_none_or(|s15| s15 >= -0.60)
+                    && state
+                        .cross_chain_sensor
+                        .sol_1h_chg_pct
+                        .is_none_or(|s1h| s1h >= -2.50);
+
                 // Lane A: Capitulation V-Bounce Absorption ($180k..=$2.10M, <=45 bps pools).
                 // Enforces dual USD + pool-native quote-reserve rebound, 15m -20% structural floor,
                 // mid-cascade dead-cat veto, 3-minute multi-clip TWAP whale liquidation veto, and
@@ -1273,6 +1286,7 @@ impl HftExecutionEngine {
                 // single-slot whale dumps otherwise gap 350-480 bps past the binding stop.
                 let vbounce_ready = !recent_win_reaccum_only
                     && cand.discovery_source.has_indexed_market_data()
+                    && sol_not_freefalling
                     && (crate::config::VBOUNCE_MIN_LIQUIDITY_USD..=2_000_000.0).contains(&liq)
                     && trade_fee_bps <= crate::config::MAX_ENTRY_POOL_FEE_BPS
                     && quote_slot_lag <= MAX_CABAL_SLOTS_DELTA
@@ -1295,20 +1309,22 @@ impl HftExecutionEngine {
                             && w.whale_sells_180s > w.whale_buys_180s
                             && w.whale_net_flow_180s_usd <= -2_000.0;
                         // Nagel (2012) / Lehar & Parlour (2025): once 3m+ history is warmed,
-                        // capitulation reversal requires net-positive 3m whale absorption rather than
-                        // catching a single pause clip inside an ongoing 15m distribution cascade.
+                        // capitulation reversal requires active 60s whale absorption (`wb60 >= 1`)
+                        // and bounded 15m cascade volatility (`range_15m <= 18%`, `ws180 <= 3`)
+                        // rather than stale 61-180s MEV backruns (`06:00Z TROLL` `ws180=11, wb60=0`).
                         let whale_dip_absorbed = w.sample_span_15m_seconds < 180.0
-                            || (((w.whale_buys_60s >= 1 && w.whale_net_flow_60s_usd >= 1_000.0)
-                                || (w.whale_buys_180s >= 2
-                                    && w.whale_buys_180s > w.whale_sells_180s
-                                    && w.whale_net_flow_180s_usd >= 1_500.0))
+                            || (w.whale_buys_60s >= 1
+                                && w.whale_net_flow_60s_usd >= 1_000.0
                                 && w.whale_net_flow_180s_usd >= 0.0
-                                && w.whale_sells_180s <= w.whale_buys_180s);
+                                && w.whale_sells_180s <= 3
+                                && w.whale_sells_180s <= w.whale_buys_180s
+                                && w.volume_weighted_bs_ratio >= 1.60);
                         w.v_bounce_confirmed
                             && whale_dip_absorbed
                             && midcap_depth_safe
                             && !mid_cascade_dump
                             && !active_180s_whale_liquidation
+                            && w.range_15m_pct <= 18.0
                             && w.drawdown_15m_pct >= -20.0
                             && w.whale_sells_60s == 0
                             && w.whale_net_flow_60s_usd >= 0.0
@@ -1378,6 +1394,7 @@ impl HftExecutionEngine {
                 let dd15_thresh = if liq >= 800_000.0 { -6.0 } else { -8.0 };
                 let dd15m_base_ready = !recent_win_reaccum_only
                     && cand.discovery_source.has_indexed_market_data()
+                    && sol_not_freefalling
                     && (600_000.0..=2_000_000.0).contains(&liq)
                     && trade_fee_bps <= 33.0
                     && quote_slot_lag <= MAX_CABAL_SLOTS_DELTA
@@ -1389,22 +1406,21 @@ impl HftExecutionEngine {
                         let eff_b60 = w
                             .bounce_60s_quote_pct
                             .map_or(w.bounce_60s_pct, |bq| w.bounce_60s_pct.min(bq));
-                        let whale_dip_absorbed = (w.whale_buys_60s >= 1
-                            && w.whale_net_flow_60s_usd >= 1_000.0)
-                            || (w.whale_buys_180s >= 2
-                                && w.whale_buys_180s > w.whale_sells_180s
-                                && w.whale_net_flow_180s_usd >= 1_500.0);
+                        let whale_dip_absorbed =
+                            w.whale_buys_60s >= 1 && w.whale_net_flow_60s_usd >= 1_000.0;
                         let pre_bounce_dd15 = w
                             .drawdown_15m_pct
                             .min(w.drawdown_15m_pct - eff_b60.max(0.0));
                         w.sample_span_15m_seconds >= 300.0
                             && whale_dip_absorbed
                             && w.whale_net_flow_180s_usd >= 0.0
+                            && w.whale_sells_180s <= 3
                             && w.whale_sells_180s <= w.whale_buys_180s
+                            && w.range_15m_pct <= 18.0
                             && (-20.0..=dd15_thresh).contains(&pre_bounce_dd15)
                             && w.whale_sells_60s == 0
                             && w.whale_net_flow_60s_usd >= 0.0
-                            && w.volume_weighted_bs_ratio >= 1.50
+                            && w.volume_weighted_bs_ratio >= 1.60
                             && (0.35..=1.85).contains(&eff_b60)
                     })
                     && eff_m10_opt.is_some_and(|m| (0.35..=1.60).contains(&m));
@@ -1416,6 +1432,7 @@ impl HftExecutionEngine {
                 let absorbed_pullback_base_ready = !recent_win_reaccum_only
                     && cand.discovery_source.has_indexed_market_data()
                     && sensor_fresh
+                    && sol_not_freefalling
                     && pro_cyclical_unexhausted
                     && (900_000.0..=1_960_000.0).contains(&liq)
                     && trade_fee_bps <= 30.0
