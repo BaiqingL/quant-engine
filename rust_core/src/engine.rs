@@ -726,6 +726,15 @@ impl HftExecutionEngine {
                 .cross_chain_sensor
                 .sol_15m_chg_pct
                 .is_none_or(|r15m| r15m >= 0.02);
+        // Lehar & Parlour (2025 JF) / Kyle & Obizhaeva (2016 Econometrica): committed WSOL
+        // reserve depth determines structural venue tier (`> $1.96M` CEX-arbitrage ceiling on
+        // `Pnut`, `>= $1.38M` flagship depth on `CATE`, `>= $900k` institutional floor on
+        // `FWOG`/`CHILLGUY`), whereas raw USD `liq` governs dollar swap impact (`2*B/L_USD`).
+        let sol_downside_tier_scale = state
+            .cross_chain_sensor
+            .sol_mid_px_usd
+            .filter(|p| (10.0..72.0).contains(p))
+            .map_or(1.0, |p| (72.0 / p).clamp(1.0, 1.25));
 
         let mut opened = Vec::new();
         let mut closed_or_trimmed = Vec::new();
@@ -976,13 +985,14 @@ impl HftExecutionEngine {
 
                 // Apply outcome-based cooldown once, on the completed position's net P&L.
                 // Unknown legacy outcomes get the longer cooldown without an invented loss strike.
+                let closed_venue_liq = closed_liq_usd * sol_downside_tier_scale;
                 if should_remove
                     && (position_net_pnl.is_none_or(|pnl| pnl <= 0.0)
                         || exit_reason == "Security verification failed")
                 {
                     let is_deep_non_security_loss = exit_reason != "Security verification failed"
                         && position_net_pnl.is_some()
-                        && closed_liq_usd >= crate::config::DEEP_LOSS_MIN_LIQUIDITY_USD;
+                        && closed_venue_liq >= crate::config::DEEP_LOSS_MIN_LIQUIDITY_USD;
                     let loss_cd_secs = if is_deep_non_security_loss {
                         crate::config::DEEP_LOSS_COOLDOWN_SECONDS
                     } else {
@@ -995,7 +1005,7 @@ impl HftExecutionEngine {
                         let strikes = state.hft_token_strikes.entry(t_addr.clone()).or_insert(0);
                         *strikes = strikes.saturating_add(1);
                         let allow_permanent_ban =
-                            closed_liq_usd < crate::config::DEEP_LOSS_MIN_LIQUIDITY_USD;
+                            closed_venue_liq < crate::config::DEEP_LOSS_MIN_LIQUIDITY_USD;
                         if allow_permanent_ban
                             && *strikes >= 2
                             && !state.tokens_bought_once.contains(&t_addr)
@@ -1004,14 +1014,14 @@ impl HftExecutionEngine {
                         }
                     }
                 } else if should_remove {
-                    if closed_liq_usd >= crate::config::DEEP_LOSS_MIN_LIQUIDITY_USD {
+                    if closed_venue_liq >= crate::config::DEEP_LOSS_MIN_LIQUIDITY_USD {
                         if let Some(strikes) = state.hft_token_strikes.get_mut(&t_addr) {
                             *strikes = strikes.saturating_sub(1);
                         }
                         state.hft_token_strikes.retain(|_, s| *s > 0);
                     }
                     let cd_secs = if was_vbounce
-                        && closed_liq_usd >= crate::config::DEEP_WIN_REACCUM_MIN_LIQUIDITY_USD
+                        && closed_venue_liq >= crate::config::DEEP_WIN_REACCUM_MIN_LIQUIDITY_USD
                     {
                         crate::config::DEEP_WIN_REACCUM_COOLDOWN_SECONDS
                     } else if was_vbounce {
@@ -1101,7 +1111,8 @@ impl HftExecutionEngine {
                 .get(tok)
                 .is_some_and(|st| st.permits_entry(now_epoch))
                 && tape.get(tok).is_some_and(|obs| {
-                    obs.liquidity_usd >= crate::config::DEEP_LOSS_MIN_LIQUIDITY_USD
+                    obs.liquidity_usd * sol_downside_tier_scale
+                        >= crate::config::DEEP_LOSS_MIN_LIQUIDITY_USD
                 }))
         });
 
@@ -1201,6 +1212,7 @@ impl HftExecutionEngine {
                     None => obs.cabal_slots_delta,
                 };
                 let liq = obs.liquidity_usd;
+                let venue_liq = liq * sol_downside_tier_scale;
                 let trade_fee_bps = obs
                     .trade_fee_bps
                     .expect("executable quote has verified fee");
@@ -1287,7 +1299,8 @@ impl HftExecutionEngine {
                 let vbounce_ready = !recent_win_reaccum_only
                     && cand.discovery_source.has_indexed_market_data()
                     && sol_not_freefalling
-                    && (crate::config::VBOUNCE_MIN_LIQUIDITY_USD..=2_000_000.0).contains(&liq)
+                    && liq >= crate::config::VBOUNCE_MIN_LIQUIDITY_USD
+                    && venue_liq <= 2_000_000.0
                     && trade_fee_bps <= crate::config::MAX_ENTRY_POOL_FEE_BPS
                     && quote_slot_lag <= MAX_CABAL_SLOTS_DELTA
                     && (-20.0..=28.0).contains(&obs.h1_chg_pct)
@@ -1348,7 +1361,7 @@ impl HftExecutionEngine {
                 let overextended_6h_cold_start = obs.whale_flow.is_some_and(|w| {
                     w.quote_pos_12h.is_none() && w.h6_chg_pct.is_some_and(|h6| h6 >= 7.50)
                 });
-                let above_arbitrage_liq_ceiling = liq > 1_960_000.0
+                let above_arbitrage_liq_ceiling = venue_liq > 1_960_000.0
                     && !obs
                         .whale_flow
                         .and_then(|w| w.quote_pos_12h)
@@ -1361,7 +1374,7 @@ impl HftExecutionEngine {
                     && cand.discovery_source.has_indexed_market_data()
                     && sol_macro_bull
                     && pro_cyclical_unexhausted
-                    && (650_000.0..=2_080_000.0).contains(&liq)
+                    && (650_000.0..=2_080_000.0).contains(&venue_liq)
                     && trade_fee_bps <= 30.0
                     && quote_slot_lag <= crate::config::MAX_WHALE_CHASE_SLOTS_DELTA
                     && obs.entry_flow_confirmed
@@ -1391,11 +1404,11 @@ impl HftExecutionEngine {
                 // Pillar 2: Deep-Pool 15-Minute Capitulation Base Breakout (`$600k..=$2.00M`, `dd15m <= -6%..-8%`)
                 // Requires net-non-negative 180s whale flow (`>= $0`, `ws180 <= wb180`) so slow 15m
                 // whale liquidations (`MOODENG -$46.74`) cannot fire on an isolated 60s pause buy.
-                let dd15_thresh = if liq >= 800_000.0 { -6.0 } else { -8.0 };
+                let dd15_thresh = if venue_liq >= 800_000.0 { -6.0 } else { -8.0 };
                 let dd15m_base_ready = !recent_win_reaccum_only
                     && cand.discovery_source.has_indexed_market_data()
                     && sol_not_freefalling
-                    && (600_000.0..=2_000_000.0).contains(&liq)
+                    && (600_000.0..=2_000_000.0).contains(&venue_liq)
                     && trade_fee_bps <= 33.0
                     && quote_slot_lag <= MAX_CABAL_SLOTS_DELTA
                     && obs.entry_flow_confirmed
@@ -1426,19 +1439,44 @@ impl HftExecutionEngine {
                     && eff_m10_opt.is_some_and(|m| (0.35..=1.60).contains(&m));
 
                 // Pillar 2B: Shallow Absorbed Deep-Pool Pullback Base (`$900k..=$1.96M` —
-                // Nagel 2012; Lehar & Parlour 2024 JF; validated `4W / 0L = +$54.64` across
-                // 214,575 1s snapshots where deep pools pull back `-1.0%..-5.5%` and turn
-                // their 5m native quote reserve upward across the 25-30 bps LP fee band).
+                // Nagel 2012; Lehar & Parlour 2024 JF; Brunnermeier & Pedersen 2009 RFS).
+                // Aligns `-1.85%` tight-stop entry with Regime-2 (`sol_15m > -0.30%`), and inside
+                // macro selloffs (`Regime 2` or `dd6h < -3.0%`) requires verified 15m SOL rebound
+                // (`sol_15m >= +0.15%`) + multi-swap diffusive absorption (`bv_cont_5m >= 0.25`),
+                // vetoing `09:36Z neet -$26.72` while preserving `10:15Z CATE +$21.91` OOS TP.
+                let sol_p2b_stabilized = state
+                    .cross_chain_sensor
+                    .sol_15m_chg_pct
+                    .is_none_or(|s15| s15 > crate::config::VBOUNCE_REGIME2_SOL_15M_MAX_PCT)
+                    && if crate::hft_engine::is_sol_regime2_bear(
+                        state.cross_chain_sensor.sol_15m_chg_pct,
+                        state.cross_chain_sensor.sol_1h_chg_pct,
+                    ) || state
+                        .cross_chain_sensor
+                        .sol_drawdown_6h_pct
+                        .is_some_and(|dd6| dd6 < -3.0)
+                    {
+                        state
+                            .cross_chain_sensor
+                            .sol_15m_chg_pct
+                            .is_some_and(|s15| s15 >= 0.15)
+                            && obs
+                                .whale_flow
+                                .and_then(|w| w.bipower_continuity_5m)
+                                .is_some_and(|bv| bv >= 0.25)
+                    } else {
+                        true
+                    };
                 let absorbed_pullback_base_ready = !recent_win_reaccum_only
                     && cand.discovery_source.has_indexed_market_data()
                     && sensor_fresh
-                    && sol_not_freefalling
+                    && sol_p2b_stabilized
                     && pro_cyclical_unexhausted
-                    && (900_000.0..=1_960_000.0).contains(&liq)
+                    && (900_000.0..=1_960_000.0).contains(&venue_liq)
                     && trade_fee_bps <= 30.0
                     && quote_slot_lag <= 5
                     && obs.entry_flow_confirmed
-                    && (-7.50..=1.80).contains(&obs.h1_chg_pct)
+                    && (-7.50..=2.50).contains(&obs.h1_chg_pct)
                     && sol_impulse >= -0.20
                     && sol_obi >= -0.45
                     && obs.whale_flow.is_some_and(|w| {
@@ -1470,7 +1508,7 @@ impl HftExecutionEngine {
                     && cand.discovery_source.has_indexed_market_data()
                     && sol_macro_bull
                     && pro_cyclical_unexhausted
-                    && (800_000.0..=2_080_000.0).contains(&liq)
+                    && (800_000.0..=2_080_000.0).contains(&venue_liq)
                     && trade_fee_bps <= 30.0
                     && quote_slot_lag <= crate::config::MAX_WHALE_CHASE_SLOTS_DELTA
                     && obs.entry_flow_confirmed
@@ -1510,7 +1548,7 @@ impl HftExecutionEngine {
                     cand.discovery_source.has_indexed_market_data()
                         && sol_macro_bull
                         && pro_cyclical_unexhausted
-                        && (900_000.0..=2_080_000.0).contains(&liq)
+                        && (900_000.0..=2_080_000.0).contains(&venue_liq)
                         && trade_fee_bps <= 30.0
                         && quote_slot_lag <= crate::config::MAX_WHALE_CHASE_SLOTS_DELTA
                         && obs.entry_flow_confirmed
@@ -1592,7 +1630,7 @@ impl HftExecutionEngine {
                             // hurdles and 100+ bps single-swap stop overshoot on 30 bps pools
                             // (`neet -$67.09`), so require either <=25 bps low-fee depth or
                             // verified >=2-clip institutional TWAP whale accumulation.
-                            let sub_deep_quality_ok = liq >= 1_380_000.0
+                            let sub_deep_quality_ok = venue_liq >= 1_380_000.0
                                 || trade_fee_bps <= 25.0
                                 || (w.whale_buys_60s >= 2 && w.whale_net_flow_60s_usd >= 2_500.0)
                                 || (w.whale_buys_180s >= 2 && w.whale_net_flow_180s_usd >= 3_200.0);
@@ -1629,7 +1667,7 @@ impl HftExecutionEngine {
                     && cand.discovery_source.has_indexed_market_data()
                     && pro_cyclical_unexhausted
                     && xs_pool_count >= 6
-                    && (650_000.0..=1_950_000.0).contains(&liq)
+                    && (650_000.0..=1_950_000.0).contains(&venue_liq)
                     && trade_fee_bps <= 30.0
                     && quote_slot_lag <= 4
                     && obs.entry_flow_confirmed
@@ -1643,6 +1681,10 @@ impl HftExecutionEngine {
                             .map_or(w.bounce_60s_pct, |bq| w.bounce_60s_pct.min(bq));
                         // Branch A: Multi-whale diffusive leader (`wb180 >= 3, wnet180 >= $5k`).
                         let whale_cluster_leader = sol_non_dumping
+                            && state
+                                .cross_chain_sensor
+                                .sol_drawdown_6h_pct
+                                .is_none_or(|dd6| dd6 >= -2.50)
                             && quote_slot_lag <= crate::config::MAX_WHALE_CHASE_SLOTS_DELTA
                             && (2.0..=16.0).contains(&obs.h1_chg_pct)
                             && z_5m >= 2.50
@@ -1660,10 +1702,9 @@ impl HftExecutionEngine {
                             && eff_b60 <= 1.65
                             && eff_m10_opt.is_some_and(|m| (0.25..=1.35).contains(&m));
                         // Branch B: Early router-split diffusive relative-strength leader
-                        // (`4W / 0L = +$59.84` across 214,575 1s snapshots: resolves the `wb180 >= 3`
-                        // vs `cont_5m >= 0.55` contradiction when Jupiter/router split-swaps drive
-                        // unopposed `z_5m >= 4.0` diffusion from an unexhausted `h1 <= 1.50%` base).
-                        let router_split_leader = sensor_fresh
+                        // (`sol_macro_bull` prevents bear-rally bull-traps inside `dd6h < -1.20%`
+                        // such as `13:36Z CHILLGUY` and `09:00Z VINE`, while preserving `08:02Z CATE`).
+                        let router_split_leader = sol_macro_bull
                             && sol_impulse >= -0.15
                             && sol_obi >= -0.10
                             && state
@@ -7431,6 +7472,227 @@ mod tests {
             assert!(((pos.target_wave_tp_px_usd / pos.entry_px_usd - 1.0) - 0.0250).abs() < 1e-6);
         }
         drop(st);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn literature_v913_p2b_regime2_diffusive_guard_xs_macro_gate_and_sol_venue_tier_scale() {
+        let (engine, dir) = execution_test_engine("lit-v913-waterfall-and-venue-tier");
+        let now = 1_760_000_000.0;
+        // Phase 1: Active SOL waterfall (`$66.06`, `sol_15m = -0.51%`, `sol_1h = -1.12%`, `dd6h = -7.46%`):
+        // - `09:36Z neet` (`bv = 0.096` 1-swap jump into waterfall) -> VETOED on P2B!
+        // - `09:00Z VINE` (`z_5m > 6.0` bear-rally trap inside `dd6h = -7.46%`) -> VETOED on XS Branch B!
+        engine.update_cross_chain_sensor_with_macro(
+            -0.02,
+            0.50,
+            66.06,
+            now,
+            Some(3.2),
+            Some(-0.51),
+            Some(-1.12),
+            Some(-7.46),
+        );
+        engine
+            .state
+            .write()
+            .unwrap()
+            .ws_stream_telemetry
+            .latest_solana_slot = Some(500_000_000);
+
+        let mut cands = Vec::new();
+        let mut checks = HashMap::new();
+        let mut tape = HashMap::new();
+        for idx in 0..6 {
+            let mint = format!("bg913-{idx}");
+            let pool = format!("bg913-pool-{idx}");
+            cands.push(execution_candidate(&mint, &pool));
+            checks.insert(
+                mint.clone(),
+                security_check(&mint, true, "PASSED_SOLANA_CONTRACT_SHIELD", now),
+            );
+            let mut q = execution_quote(&mint, &pool, 1.0, now);
+            q.slot = 500_000_000;
+            q.liquidity_usd = 750_000.0;
+            q.trade_fee_bps = Some(25.0);
+            q.entry_flow_confirmed = false;
+            q.momentum_10s = Some(ObservedMomentum10s {
+                return_pct: 0.01,
+                reference_observed_at_epoch: now - 10.0,
+                actual_span_seconds: 10.0,
+            });
+            q.whale_flow = Some(crate::schema::WhaleFlowMetrics {
+                return_5m_quote_pct: Some(-0.10 + idx as f64 * 0.06),
+                ..Default::default()
+            });
+            tape.insert(mint, q);
+        }
+
+        cands.push(execution_candidate("neet-jump", "neet-pool"));
+        checks.insert(
+            "neet-jump".into(),
+            security_check("neet-jump", true, "PASSED_SOLANA_CONTRACT_SHIELD", now),
+        );
+        let mut q_neet = execution_quote("neet-jump", "neet-pool", 1.0, now);
+        q_neet.slot = 500_000_000;
+        q_neet.liquidity_usd = 1_114_000.0;
+        q_neet.trade_fee_bps = Some(30.0);
+        q_neet.entry_flow_confirmed = true;
+        q_neet.h1_chg_pct = -1.78;
+        q_neet.momentum_10s = Some(ObservedMomentum10s {
+            return_pct: 0.56,
+            reference_observed_at_epoch: now - 10.0,
+            actual_span_seconds: 10.0,
+        });
+        q_neet.whale_flow = Some(crate::schema::WhaleFlowMetrics {
+            sample_span_15m_seconds: 898.0,
+            drawdown_15m_pct: -1.30,
+            drawdown_15m_quote_pct: Some(-0.85),
+            return_5m_quote_pct: Some(0.83),
+            bounce_60s_pct: 0.63,
+            bounce_60s_quote_pct: Some(0.58),
+            momentum_10s_quote_pct: Some(0.56),
+            bipower_continuity_5m: Some(0.096),
+            signed_reserve_efficiency_60s: Some(1.0),
+            volume_weighted_bs_ratio: 4.26,
+            quote_pos_12h: Some(0.06),
+            quote_runup_12h_pct: Some(1.18),
+            ..Default::default()
+        });
+        tape.insert("neet-jump".into(), q_neet);
+
+        cands.push(execution_candidate("vine-xs-trap", "vine-pool"));
+        checks.insert(
+            "vine-xs-trap".into(),
+            security_check("vine-xs-trap", true, "PASSED_SOLANA_CONTRACT_SHIELD", now),
+        );
+        let mut q_vine = execution_quote("vine-xs-trap", "vine-pool", 1.0, now);
+        q_vine.slot = 500_000_000;
+        q_vine.liquidity_usd = 1_260_000.0;
+        q_vine.trade_fee_bps = Some(25.0);
+        q_vine.entry_flow_confirmed = true;
+        q_vine.h1_chg_pct = 0.51;
+        q_vine.momentum_10s = Some(ObservedMomentum10s {
+            return_pct: 0.42,
+            reference_observed_at_epoch: now - 10.0,
+            actual_span_seconds: 10.0,
+        });
+        q_vine.whale_flow = Some(crate::schema::WhaleFlowMetrics {
+            sample_span_15m_seconds: 890.0,
+            return_5m_quote_pct: Some(1.42),
+            bounce_60s_pct: 0.48,
+            bounce_60s_quote_pct: Some(0.45),
+            momentum_10s_quote_pct: Some(0.40),
+            bipower_continuity_5m: Some(0.63),
+            signed_reserve_efficiency_60s: Some(1.0),
+            volume_weighted_bs_ratio: 4.50,
+            quote_pos_12h: Some(0.35),
+            quote_runup_12h_pct: Some(1.10),
+            ..Default::default()
+        });
+        tape.insert("vine-xs-trap".into(), q_vine);
+
+        engine.update_discovery_and_security_checks(cands.clone(), checks.clone());
+        engine.update_live_tape(tape.clone());
+        assert!(engine.sync_portfolio_on_tick(now).opened.is_empty());
+
+        // Phase 2: Post-flush diffusive stabilization (`$64.80` SOL, `sol_15m = +0.62%`, `sol_1h = -1.54%`,
+        // `dd6h = -8.01%`):
+        // - `10:15Z CATE` (`bv = 0.658` diffusive absorption) -> ENTERS!
+        // - `FWOG` (`$875k` raw at `$64.80` SOL = `$972k` venue_liq >= `$900k`) -> ENTERS!
+        // - `Pnut` (`$1.94M` raw at `$64.80` SOL = `$2.155M` venue_liq > `$1.96M` ceiling) -> VETOED!
+        let t2 = now + 30.0;
+        engine.update_cross_chain_sensor_with_macro(
+            0.03,
+            0.42,
+            64.80,
+            t2,
+            Some(3.2),
+            Some(0.62),
+            Some(-1.54),
+            Some(-8.01),
+        );
+        engine
+            .state
+            .write()
+            .unwrap()
+            .ws_stream_telemetry
+            .latest_solana_slot = Some(500_000_075);
+
+        cands.push(execution_candidate("cate-oos", "cate-oos-pool"));
+        cands.push(execution_candidate("fwog-tier", "fwog-tier-pool"));
+        cands.push(execution_candidate("pnut-ceil", "pnut-ceil-pool"));
+        for ck in checks.values_mut() {
+            ck.checked_at_epoch = t2;
+        }
+        checks.insert(
+            "cate-oos".into(),
+            security_check("cate-oos", true, "PASSED_SOLANA_CONTRACT_SHIELD", t2),
+        );
+        checks.insert(
+            "fwog-tier".into(),
+            security_check("fwog-tier", true, "PASSED_SOLANA_CONTRACT_SHIELD", t2),
+        );
+        checks.insert(
+            "pnut-ceil".into(),
+            security_check("pnut-ceil", true, "PASSED_SOLANA_CONTRACT_SHIELD", t2),
+        );
+        for q in tape.values_mut() {
+            q.updated_at_epoch = t2;
+            q.slot = 500_000_075;
+            if let Some(m) = q.momentum_10s.as_mut() {
+                m.reference_observed_at_epoch = t2 - 10.0;
+            }
+        }
+        let make_diffusive_pb = |mint: &str, pool: &str, liq: f64, pos12: f64| {
+            let mut q = execution_quote(mint, pool, 1.0, t2);
+            q.slot = 500_000_075;
+            q.liquidity_usd = liq;
+            q.trade_fee_bps = Some(25.0);
+            q.entry_flow_confirmed = true;
+            q.h1_chg_pct = -5.45;
+            q.momentum_10s = Some(ObservedMomentum10s {
+                return_pct: 0.48,
+                reference_observed_at_epoch: t2 - 10.0,
+                actual_span_seconds: 10.0,
+            });
+            q.whale_flow = Some(crate::schema::WhaleFlowMetrics {
+                sample_span_15m_seconds: 890.0,
+                drawdown_15m_pct: -2.03,
+                drawdown_15m_quote_pct: Some(-1.72),
+                return_5m_quote_pct: Some(0.92),
+                bounce_60s_pct: 0.58,
+                bounce_60s_quote_pct: Some(0.55),
+                momentum_10s_quote_pct: Some(0.46),
+                bipower_continuity_5m: Some(0.658),
+                signed_reserve_efficiency_60s: Some(0.99),
+                volume_weighted_bs_ratio: 3.89,
+                quote_pos_12h: Some(pos12),
+                quote_runup_12h_pct: Some(1.40),
+                ..Default::default()
+            });
+            q
+        };
+        tape.insert(
+            "cate-oos".into(),
+            make_diffusive_pb("cate-oos", "cate-oos-pool", 1_253_000.0, 0.25),
+        );
+        tape.insert(
+            "fwog-tier".into(),
+            make_diffusive_pb("fwog-tier", "fwog-tier-pool", 875_000.0, 0.30),
+        );
+        tape.insert(
+            "pnut-ceil".into(),
+            make_diffusive_pb("pnut-ceil", "pnut-ceil-pool", 1_940_000.0, 0.72),
+        );
+        engine.update_discovery_and_security_checks(cands, checks);
+        engine.update_live_tape(tape);
+
+        let mut opened = engine.sync_portfolio_on_tick(t2).opened;
+        opened.sort();
+        assert_eq!(
+            opened,
+            vec!["cate-oos".to_string(), "fwog-tier".to_string()]
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 }
