@@ -27,7 +27,7 @@ const RAYDIUM_POOL_LIST: &str = "https://api-v3.raydium.io/pools/info/list";
 const USDT_MINT: &str = "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB";
 const MAX_RAYDIUM_ENRICHMENT_POOLS: usize = 30;
 const MAX_PRODUCTION_RAYDIUM_ENRICHMENT_POOLS: usize = 60;
-const GECKO_PAGE_CACHE_TTL: Duration = Duration::from_secs(240);
+const GECKO_PAGE_CACHE_TTL: Duration = Duration::from_secs(420);
 const MAX_DISCOVERY_PAGE_BYTES: u64 = 2 * 1024 * 1024;
 const RUGCHECK_SUMMARY_URL_TEMPLATE: &str =
     "https://api.rugcheck.xyz/v1/tokens/{mint}/report/summary";

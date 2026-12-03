@@ -1234,7 +1234,16 @@ impl HftExecutionEngine {
                     .map(|c| c.lp_locked_pct);
                 let lp_locked_ok =
                     liq >= 600_000.0 || lp_locked_pct_opt.is_none_or(|lp| lp >= 68.0);
-                if !lp_locked_ok {
+                // Block sub-$900k sybil supply-dump clones (`VIDA`, `ABR`, `OTF`, `FODF` at
+                // `rc = 29..34`, `100%` burned LP -> drained to `$6`), while preserving 100%
+                // (`11/11`) of legitimate sub-$900k Solana communities (`rc == 1`) and `>=$900k`
+                // institutional pools (`MOODENG` `rc = 22`).
+                let sub_deep_sybil_ok = venue_liq >= 900_000.0
+                    || sec_cache
+                        .get(t_addr)
+                        .and_then(|s| s.check.as_ref())
+                        .is_none_or(|c| c.rugcheck_normalised_score <= 20);
+                if !lp_locked_ok || !sub_deep_sybil_ok {
                     continue;
                 }
 
@@ -1746,13 +1755,12 @@ impl HftExecutionEngine {
                             if liq >= 1_380_000.0 && trade_fee_bps <= 30.0 {
                                 (1_300.0_f64, 66.0_f64)
                             } else if !is_counter_trend_reversal
-                                && liq >= 650_000.0
+                                && venue_liq >= 650_000.0
                                 && trade_fee_bps <= 30.0
                             {
-                                let fee_mult =
-                                    (1.0 - 0.027 * (trade_fee_bps - 25.0).max(0.0)).max(0.55);
-                                let brb_kelly = (0.000_913 * liq * fee_mult)
-                                    .min(1_555.0 * fee_mult * (liq / (liq + 385_000.0)))
+                                let fee_mult = (1.0 - 0.0145 * (trade_fee_bps - 25.0).max(0.0))
+                                    .clamp(0.55, 1.0);
+                                let brb_kelly = (2_930.0 * fee_mult * (liq / (liq + 1_295_000.0)))
                                     .clamp(500.0, 1_300.0);
                                 (brb_kelly, 42.0_f64)
                             } else if liq >= 1_100_000.0 && trade_fee_bps <= 30.0 {
@@ -7621,6 +7629,7 @@ mod tests {
         cands.push(execution_candidate("cate-oos", "cate-oos-pool"));
         cands.push(execution_candidate("fwog-tier", "fwog-tier-pool"));
         cands.push(execution_candidate("pnut-ceil", "pnut-ceil-pool"));
+        cands.push(execution_candidate("vida-sybil", "vida-sybil-pool"));
         for ck in checks.values_mut() {
             ck.checked_at_epoch = t2;
         }
@@ -7636,6 +7645,9 @@ mod tests {
             "pnut-ceil".into(),
             security_check("pnut-ceil", true, "PASSED_SOLANA_CONTRACT_SHIELD", t2),
         );
+        let mut vida_ck = security_check("vida-sybil", true, "PASSED_SOLANA_CONTRACT_SHIELD", t2);
+        vida_ck.rugcheck_normalised_score = 31;
+        checks.insert("vida-sybil".into(), vida_ck);
         for q in tape.values_mut() {
             q.updated_at_epoch = t2;
             q.slot = 500_000_075;
@@ -7684,6 +7696,34 @@ mod tests {
             "pnut-ceil".into(),
             make_diffusive_pb("pnut-ceil", "pnut-ceil-pool", 1_940_000.0, 0.72),
         );
+        let mut q_vida = execution_quote("vida-sybil", "vida-sybil-pool", 1.0, t2);
+        q_vida.slot = 500_000_075;
+        q_vida.liquidity_usd = 720_000.0;
+        q_vida.trade_fee_bps = Some(30.0);
+        q_vida.entry_flow_confirmed = true;
+        q_vida.h1_chg_pct = -8.0;
+        q_vida.momentum_10s = Some(ObservedMomentum10s {
+            return_pct: 0.55,
+            reference_observed_at_epoch: t2 - 10.0,
+            actual_span_seconds: 10.0,
+        });
+        q_vida.whale_flow = Some(crate::schema::WhaleFlowMetrics {
+            sample_span_15m_seconds: 600.0,
+            v_bounce_confirmed: true,
+            drawdown_5m_pct: -8.5,
+            drawdown_15m_pct: -9.0,
+            range_15m_pct: 10.5,
+            bounce_60s_pct: 0.75,
+            bounce_60s_quote_pct: Some(0.72),
+            momentum_10s_quote_pct: Some(0.52),
+            whale_buys_60s: 2,
+            whale_buys_180s: 2,
+            whale_net_flow_60s_usd: 2_500.0,
+            whale_net_flow_180s_usd: 2_500.0,
+            volume_weighted_bs_ratio: 3.5,
+            ..Default::default()
+        });
+        tape.insert("vida-sybil".into(), q_vida);
         engine.update_discovery_and_security_checks(cands, checks);
         engine.update_live_tape(tape);
 
@@ -7693,6 +7733,7 @@ mod tests {
             opened,
             vec!["cate-oos".to_string(), "fwog-tier".to_string()]
         );
+        assert!(engine.state.read().unwrap().hft_positions["cate-oos"].initial_cost_usd >= 1_290.0);
         let _ = std::fs::remove_dir_all(dir);
     }
 }
