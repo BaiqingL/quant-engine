@@ -279,6 +279,22 @@ pub struct HftPosition {
     pub pending_cross_chain_exit: Option<CrossChainSensor>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub execution_blocked_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub side: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size_coins: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sz_decimals: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oracle_px_usd: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_funding_hour: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cum_funding_pnl_usd: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resting_tp_px_usd: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dynamic_band_px_usd: Option<f64>,
 }
 
 impl Default for HftPosition {
@@ -318,16 +334,31 @@ impl Default for HftPosition {
             pending_security_check: None,
             pending_cross_chain_exit: None,
             execution_blocked_reason: None,
+            side: None,
+            size_coins: None,
+            sz_decimals: None,
+            oracle_px_usd: None,
+            last_funding_hour: None,
+            cum_funding_pnl_usd: None,
+            resting_tp_px_usd: None,
+            dynamic_band_px_usd: None,
         }
     }
 }
 
 impl HftPosition {
+    #[inline]
+    pub fn is_short(&self) -> bool {
+        self.side
+            .as_deref()
+            .is_some_and(|s| s.eq_ignore_ascii_case("SHORT"))
+    }
+
     /// Validate financial identity and arithmetic inputs without inventing a
     /// replacement entry or cost basis. Zero optional marks/targets remain valid
     /// legacy defaults; the remaining open cost and entry price are indispensable.
     pub fn validate_open_position(&self, token_key: &str) -> Result<(), String> {
-        if self.chain != "solana"
+        if !matches!(self.chain.as_str(), "solana" | "hyperliquid")
             || token_key.is_empty()
             || self.token_address != token_key
             || self.pool_address.trim().is_empty()
@@ -377,10 +408,18 @@ impl HftPosition {
             ("peak_gain_pct", Some(self.peak_gain_pct)),
             ("impulse_score", Some(self.impulse_score)),
             ("quote_age_seconds", self.quote_age_seconds),
+            ("size_coins", self.size_coins),
+            ("oracle_px_usd", self.oracle_px_usd),
+            ("cum_funding_pnl_usd", self.cum_funding_pnl_usd),
+            ("resting_tp_px_usd", self.resting_tp_px_usd),
+            ("dynamic_band_px_usd", self.dynamic_band_px_usd),
         ] {
             if value.is_some_and(|value| !value.is_finite()) {
                 return Err(format!("{name} must be finite when present"));
             }
+        }
+        if self.size_coins.is_some_and(|q| q <= 0.0) {
+            return Err("size_coins must be positive when present".into());
         }
         Ok(())
     }
@@ -471,6 +510,14 @@ pub struct TradeDiagnostics {
     /// Persisted original crash trigger, which may precede the execution sensor.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cross_chain_trigger: Option<CrossChainSensor>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub side: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spread_bps: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub funding_rate_1h_bps: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub premium_bps: Option<f64>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Default)]
@@ -480,6 +527,8 @@ pub struct TradeEvent {
     pub mode: String,
     pub engine: String,
     pub action: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub side: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub chain: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -692,16 +741,24 @@ impl PortfolioState {
             let entry = pos.entry_px_usd;
             let current = pos.current_px_usd;
             if entry > 0.0 && current > 0.0 {
-                let gain = current / entry - 1.0;
-                pos.gain_pct = round2(gain * 100.0);
-                (pos.current_value_usd, pos.unrealized_pnl_usd) =
-                    crate::hft_engine::estimate_net_liquidation_value_usd_with_fee(
-                        cost,
-                        entry,
-                        current,
-                        pos.liquidity_usd,
-                        pos.trade_fee_bps.unwrap_or(crate::config::DEX_LP_FEE_BPS),
-                    );
+                if pos.chain == "hyperliquid" {
+                    let side_sign = if pos.is_short() { -1.0 } else { 1.0 };
+                    let gain = side_sign * (current / entry - 1.0);
+                    pos.gain_pct = round2(gain * 100.0);
+                    (pos.current_value_usd, pos.unrealized_pnl_usd) =
+                        crate::hl_perp::estimate_hl_liquidation(pos, current);
+                } else {
+                    let gain = current / entry - 1.0;
+                    pos.gain_pct = round2(gain * 100.0);
+                    (pos.current_value_usd, pos.unrealized_pnl_usd) =
+                        crate::hft_engine::estimate_net_liquidation_value_usd_with_fee(
+                            cost,
+                            entry,
+                            current,
+                            pos.liquidity_usd,
+                            pos.trade_fee_bps.unwrap_or(crate::config::DEX_LP_FEE_BPS),
+                        );
+                }
             }
             if pos.opened_at_epoch > 0.0 && now_epoch >= pos.opened_at_epoch {
                 pos.hold_seconds = round1(now_epoch - pos.opened_at_epoch);
@@ -842,7 +899,7 @@ fn normalize_portfolio_value_inner(state: &mut Value) -> Result<(), String> {
             .ok_or("HFT positions must be a JSON object")?;
         for (k, p) in hft_pos {
             let chain = p.get("chain").and_then(Value::as_str).unwrap_or("solana");
-            if chain != "solana" || k.starts_with("L2:") {
+            if !matches!(chain, "solana" | "hyperliquid") || k.starts_with("L2:") {
                 return Err(
                     "Portfolio contains retired strategy exposure; reconcile it before running Solana HFT"
                         .to_string(),

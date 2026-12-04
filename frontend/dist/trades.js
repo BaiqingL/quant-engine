@@ -23,12 +23,17 @@ export function enrichTradeHistory(events) {
     const sorted = events.map(t => ({ ...t })).sort((a, b) => a.timestamp.localeCompare(b.timestamp));
     const open = [];
     for (const event of sorted) {
-        if (event.action === 'HFT_SLOT0_JITO_BUY') {
+        if (event.action === 'HFT_SLOT0_JITO_BUY' ||
+            event.action === 'HL_PERP_LONG_OPEN' ||
+            event.action === 'HL_PERP_SHORT_OPEN') {
             open.push(event);
             continue;
         }
         const partial = event.action === 'HFT_WAVE_TP_60PCT_AT_8_5PCT';
-        if (!partial && event.action !== 'HFT_SCALP_EXIT' && event.action !== 'WS_HFT_CROSS_CHAIN_SOL_DUMP_EJECT')
+        if (!partial &&
+            event.action !== 'HFT_SCALP_EXIT' &&
+            event.action !== 'HL_PERP_EXIT' &&
+            event.action !== 'WS_HFT_CROSS_CHAIN_SOL_DUMP_EJECT')
             continue;
         const matches = open.filter(entry => compatibleMarket(entry, event));
         if (matches.length === 1) {

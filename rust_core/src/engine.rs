@@ -256,15 +256,27 @@ impl TelegramNotifier {
     fn format_trade_html(event: &TradeEvent) -> Option<String> {
         let sym = event.symbol.as_deref().unwrap_or("SOL");
         match event.action.as_str() {
-            "HFT_SLOT0_JITO_BUY" => {
+            "HFT_SLOT0_JITO_BUY"
+            | crate::hl_perp::ACTION_HL_LONG_OPEN
+            | crate::hl_perp::ACTION_HL_SHORT_OPEN => {
                 let bullet = event.bullet_usd.unwrap_or(DEFAULT_BASE_BULLET_USD);
                 let px = event.entry_px_usd.unwrap_or(0.0);
                 let score = event.impulse_score.unwrap_or(0.0);
+                let header = match event.action.as_str() {
+                    crate::hl_perp::ACTION_HL_LONG_OPEN => "📈 <b>[HL PERP LONG]",
+                    crate::hl_perp::ACTION_HL_SHORT_OPEN => "📉 <b>[HL PERP SHORT]",
+                    _ => "🚀 <b>[SOLANA JITO SLOT-0 BUY]",
+                };
+                let eng_label = if event.chain.as_deref() == Some("hyperliquid") {
+                    "Hyperliquid Perp CLOB Engine"
+                } else {
+                    "Solana DEX HFT Engine"
+                };
                 Some(format!(
-                    "🚀 <b>[SOLANA JITO SLOT-0 BUY] {sym} — ${bullet:.2}</b>\n\
-                     <b>Engine:</b> Solana DEX HFT Engine\n\
+                    "{header} {sym} — ${bullet:.2}</b>\n\
+                     <b>Engine:</b> {eng_label}\n\
                      <b>Entry Price:</b> <code>${px:.6}</code>\n\
-                     <b>Impulse Score:</b> <code>{score:.1}</code>\n\
+                     <b>Signal Score:</b> <code>{score:.1}</code>\n\
                      <i>{} · {}</i>",
                     event.timestamp, event.mode
                 ))
@@ -274,8 +286,13 @@ impl TelegramNotifier {
                 let fee = event.fee_paid_usd.unwrap_or(0.0);
                 let emoji = if pnl >= 0.0 { "🟢" } else { "🔴" };
                 let sign = if pnl >= 0.0 { "+" } else { "-" };
+                let venue_tag = if event.chain.as_deref() == Some("hyperliquid") {
+                    "HL PERP EXIT"
+                } else {
+                    "SOLANA HFT EXIT"
+                };
                 Some(format!(
-                    "{emoji} <b>[SOLANA HFT EXIT] {sym} — {sign}${:.2} Net PnL</b>\n\
+                    "{emoji} <b>[{venue_tag}] {sym} — {sign}${:.2} Net PnL</b>\n\
                      <b>Action:</b> <code>{act}</code>\n\
                      <b>Fee Paid:</b> <code>-${fee:.2}</code>\n\
                      <i>{} · {}</i>",
@@ -316,6 +333,8 @@ pub struct HftExecutionEngine {
     pub candidates: RwLock<Vec<DiscoveredTokenCandidate>>,
     pub security_cache: RwLock<HashMap<String, SecurityStatus>>,
     pub live_tape: RwLock<HashMap<String, PoolTapeObservation>>,
+    pub hl_perp: Arc<crate::hl_perp::HlPerpStore>,
+    solana_cpmm_entries_enabled: std::sync::atomic::AtomicBool,
     pub telegram: Arc<TelegramNotifier>,
 }
 
@@ -364,12 +383,24 @@ impl HftExecutionEngine {
             candidates: RwLock::new(Vec::new()),
             security_cache: RwLock::new(HashMap::new()),
             live_tape: RwLock::new(HashMap::new()),
+            hl_perp: Arc::new(crate::hl_perp::HlPerpStore::new()),
+            solana_cpmm_entries_enabled: std::sync::atomic::AtomicBool::new(true),
             telegram: Arc::new(TelegramNotifier::new()),
         };
         engine
             .save_state()
             .expect("initial portfolio publication failed");
         engine
+    }
+
+    pub fn set_solana_cpmm_entries_enabled(&self, enabled: bool) {
+        self.solana_cpmm_entries_enabled
+            .store(enabled, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub fn solana_cpmm_entries_enabled(&self) -> bool {
+        self.solana_cpmm_entries_enabled
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     pub fn load_or_init_state(state_path: &Path) -> PortfolioState {
@@ -745,6 +776,93 @@ impl HftExecutionEngine {
         // ---------------------------------------------------------------------
         let open_addrs: Vec<String> = state.hft_positions.keys().cloned().collect();
         for t_addr in open_addrs {
+            if state
+                .hft_positions
+                .get(&t_addr)
+                .is_some_and(|p| p.chain == "hyperliquid")
+            {
+                let hl_outcome = {
+                    let pos = match state.hft_positions.get_mut(&t_addr) {
+                        Some(p) => p,
+                        None => continue,
+                    };
+                    let stop_before = pos.stop_loss_px_usd;
+                    self.hl_perp
+                        .evaluate_open_position(pos, now_epoch)
+                        .map(|dec| (dec, stop_before))
+                };
+                let Some((dec, stop_before)) = hl_outcome else {
+                    continue;
+                };
+                if !dec.should_exit {
+                    continue;
+                }
+                let Some(mut closed_pos) = state.hft_positions.remove(&t_addr) else {
+                    continue;
+                };
+                let cost_sold = closed_pos.remaining_cost_usd;
+                let pnl = dec.net_pnl_usd;
+                let proceeds = dec.proceeds_usd;
+                let fee_u = dec.exit_fee_usd;
+                closed_pos.fees_paid_usd = round2(closed_pos.fees_paid_usd + fee_u);
+                closed_pos.realized_pnl_usd =
+                    closed_pos.realized_pnl_usd.map(|prev| round2(prev + pnl));
+                state.balances.hft_cash_usd = round2(state.balances.hft_cash_usd + proceeds);
+                state.balances.hft_invested_usd =
+                    round2((state.balances.hft_invested_usd - cost_sold).max(0.0));
+                state.balances.realized_pnl_usd = round2(state.balances.realized_pnl_usd + pnl);
+                state.hft_token_cooldowns.insert(
+                    t_addr.clone(),
+                    now_epoch + crate::hl_perp::HL_COOLDOWN_SECONDS,
+                );
+                let diagnostics = TradeDiagnostics {
+                    decision_epoch: now_epoch,
+                    mark_px_usd: dec.exit_px_usd,
+                    quote_observed_at_epoch: dec.quote_observed_at_epoch,
+                    quote_age_seconds: (now_epoch - dec.quote_observed_at_epoch).max(0.0),
+                    quote_slot: 0,
+                    quote_source: "HYPERLIQUID_L2_BOOK".to_string(),
+                    liquidity_usd: dec.depth_usd,
+                    trade_fee_bps: Some(dec.fee_bps),
+                    momentum_10s: None,
+                    entry_flow_confirmed: Some(true),
+                    whale_flow: None,
+                    entry_economics: None,
+                    stop_before_px_usd: stop_before,
+                    stop_after_px_usd: dec.new_stop_px_usd,
+                    stop_overshoot_bps: None,
+                    cost_sold_usd: Some(cost_sold),
+                    position_realized_pnl_usd: closed_pos.realized_pnl_usd,
+                    security_check: None,
+                    cross_chain_sensor: current_sensor.clone(),
+                    cross_chain_trigger: None,
+                    side: closed_pos.side.clone(),
+                    spread_bps: Some(dec.spread_bps),
+                    funding_rate_1h_bps: Some(dec.funding_1h_bps),
+                    premium_bps: Some(dec.premium_bps),
+                };
+                pending_events.push(TradeEvent {
+                    timestamp: String::new(),
+                    mode: state.mode.clone(),
+                    engine: "HFT_ENGINE".to_string(),
+                    action: crate::hl_perp::ACTION_HL_EXIT.to_string(),
+                    side: closed_pos.side,
+                    chain: Some("hyperliquid".to_string()),
+                    symbol: Some(closed_pos.symbol),
+                    token_address: Some(t_addr.clone()),
+                    pool_address: Some(closed_pos.pool_address),
+                    entry_px_usd: Some(closed_pos.entry_px_usd),
+                    proceeds_usd: Some(proceeds),
+                    fee_paid_usd: Some(fee_u),
+                    realized_pnl_usd: Some(pnl),
+                    hold_seconds: Some(closed_pos.hold_seconds),
+                    reason: Some(dec.reason.to_string()),
+                    diagnostics: Some(diagnostics),
+                    ..Default::default()
+                });
+                closed_or_trimmed.push(t_addr);
+                continue;
+            }
             let (
                 action_code,
                 fee_u,
@@ -1117,9 +1235,152 @@ impl HftExecutionEngine {
         });
 
         // ---------------------------------------------------------------------
-        // STEP B: Evaluate New Slot-0 Jito Frankfurt HFT Entries (`evaluate_hft_slot0_entry`)
+        // STEP B: Evaluate New Entries (Hyperliquid Perp CLOB + Optional Legacy Solana HFT)
         // ---------------------------------------------------------------------
-        if sensor_fresh
+        if state.hft_positions.len() < MAX_CONCURRENT_SCALPS
+            && !state.hft_positions.values().any(|pos| {
+                pos.quote_stale
+                    || pos.security_exit_pending
+                    || pos.pending_cross_chain_exit.is_some()
+            })
+        {
+            let hl_signals = self.hl_perp.evaluate_entry_signals(
+                now_epoch,
+                &state.hft_positions,
+                &state.hft_token_cooldowns,
+            );
+            for sig in hl_signals {
+                if state.hft_positions.len() >= MAX_CONCURRENT_SCALPS {
+                    break;
+                }
+                let tok_key = crate::hl_perp::hl_token_key(&sig.coin);
+                if state.hft_positions.contains_key(&tok_key) {
+                    continue;
+                }
+                let avail_cash = (state.balances.hft_cash_usd - MIN_CASH_RESERVE_USD).max(0.0);
+                let Some(fill) = self.hl_perp.plan_hl_entry(&sig, avail_cash, now_epoch) else {
+                    continue;
+                };
+                let pool_key = crate::hl_perp::hl_pool_key(&sig.coin);
+                let cur_hour = now_epoch.floor() as i64 / 3_600;
+                let mut pos = HftPosition {
+                    execution_mode: state.mode.clone(),
+                    execution_endpoint: crate::hl_perp::HL_TRADE_ENDPOINT.to_string(),
+                    strategy_id: sig.strategy_id.to_string(),
+                    chain: "hyperliquid".to_string(),
+                    symbol: sig.coin.clone(),
+                    token_address: tok_key.clone(),
+                    pool_address: pool_key.clone(),
+                    side: Some(sig.side.as_str().to_string()),
+                    size_coins: Some(fill.size_coins),
+                    sz_decimals: Some(fill.sz_decimals),
+                    oracle_px_usd: Some(fill.oracle_px),
+                    last_funding_hour: Some(cur_hour),
+                    cum_funding_pnl_usd: Some(0.0),
+                    resting_tp_px_usd: None,
+                    dynamic_band_px_usd: sig.dynamic_band_px_usd,
+                    entry_px_usd: fill.fill_vwap_px,
+                    current_px_usd: fill.mark_mid_px,
+                    peak_px_usd: fill.fill_vwap_px,
+                    initial_cost_usd: fill.margin_usd,
+                    remaining_cost_usd: fill.margin_usd,
+                    current_value_usd: fill.margin_usd,
+                    fees_paid_usd: fill.entry_fee_usd,
+                    realized_pnl_usd: Some(-fill.entry_fee_usd),
+                    unrealized_pnl_usd: 0.0,
+                    gain_pct: 0.0,
+                    peak_gain_pct: 0.0,
+                    liquidity_usd: fill.depth_usd.max(10_000.0),
+                    trade_fee_bps: Some(fill.fee_bps),
+                    target_wave_tp_px_usd: fill.tp_px_usd,
+                    stop_loss_px_usd: fill.stop_px_usd,
+                    impulse_score: round1(sig.score),
+                    max_hold_seconds: sig.max_hold_seconds,
+                    hold_seconds: 0.0,
+                    wave_tp_triggered: false,
+                    opened_at_epoch: now_epoch,
+                    opened_at: String::new(),
+                    quote_stale: false,
+                    quote_age_seconds: Some((now_epoch - fill.quote_observed_at_epoch).max(0.0)),
+                    security_exit_pending: false,
+                    pending_security_check: None,
+                    pending_cross_chain_exit: None,
+                    execution_blocked_reason: None,
+                };
+                let (val0, upnl0) = crate::hl_perp::estimate_hl_liquidation(&pos, fill.mark_mid_px);
+                pos.current_value_usd = val0;
+                pos.unrealized_pnl_usd = upnl0;
+
+                state.hft_token_cooldowns.insert(
+                    tok_key.clone(),
+                    now_epoch + crate::hl_perp::HL_COOLDOWN_SECONDS,
+                );
+                state.hft_positions.insert(tok_key.clone(), pos);
+                state.balances.hft_cash_usd =
+                    round2(state.balances.hft_cash_usd - fill.margin_usd - fill.entry_fee_usd);
+                state.balances.hft_invested_usd =
+                    round2(state.balances.hft_invested_usd + fill.margin_usd);
+                state.balances.realized_pnl_usd =
+                    round2(state.balances.realized_pnl_usd - fill.entry_fee_usd);
+                opened.push(tok_key.clone());
+
+                let econ = crate::hft_engine::CostAwareEntryPlan {
+                    notional_usd: fill.margin_usd,
+                    entry_fee_usd: fill.entry_fee_usd,
+                    effective_entry_px_usd: fill.fill_vwap_px,
+                    effective_stop_px_usd: fill.stop_px_usd,
+                    modeled_stop_loss_usd: fill.modeled_stop_loss_usd,
+                    modeled_profit_floor_pnl_usd: round2(fill.margin_usd * 0.0020),
+                    modeled_target_pnl_usd: fill.modeled_target_pnl_usd,
+                };
+                pending_events.push(TradeEvent {
+                    timestamp: String::new(),
+                    mode: state.mode.clone(),
+                    engine: "HFT_ENGINE".to_string(),
+                    action: sig.side.open_action().to_string(),
+                    side: Some(sig.side.as_str().to_string()),
+                    chain: Some("hyperliquid".to_string()),
+                    symbol: Some(sig.coin),
+                    token_address: Some(tok_key),
+                    pool_address: Some(pool_key),
+                    bullet_usd: Some(fill.margin_usd),
+                    entry_px_usd: Some(fill.fill_vwap_px),
+                    impulse_score: Some(round1(sig.score)),
+                    fee_paid_usd: Some(fill.entry_fee_usd),
+                    reason: Some(sig.reason),
+                    diagnostics: Some(TradeDiagnostics {
+                        decision_epoch: now_epoch,
+                        mark_px_usd: fill.mark_mid_px,
+                        quote_observed_at_epoch: fill.quote_observed_at_epoch,
+                        quote_age_seconds: (now_epoch - fill.quote_observed_at_epoch).max(0.0),
+                        quote_slot: 0,
+                        quote_source: "HYPERLIQUID_L2_BOOK".to_string(),
+                        liquidity_usd: fill.depth_usd,
+                        trade_fee_bps: Some(fill.fee_bps),
+                        momentum_10s: None,
+                        entry_flow_confirmed: Some(true),
+                        whale_flow: None,
+                        entry_economics: Some(econ),
+                        stop_before_px_usd: fill.stop_px_usd,
+                        stop_after_px_usd: fill.stop_px_usd,
+                        stop_overshoot_bps: None,
+                        cost_sold_usd: None,
+                        position_realized_pnl_usd: None,
+                        security_check: None,
+                        cross_chain_sensor: current_sensor.clone(),
+                        cross_chain_trigger: None,
+                        side: Some(sig.side.as_str().to_string()),
+                        spread_bps: Some(fill.spread_bps),
+                        funding_rate_1h_bps: Some(fill.funding_1h_bps),
+                        premium_bps: Some(fill.premium_bps),
+                    }),
+                    ..Default::default()
+                });
+            }
+        }
+
+        if self.solana_cpmm_entries_enabled()
+            && sensor_fresh
             && state.hft_positions.len() < MAX_CONCURRENT_SCALPS
             && !state.hft_positions.values().any(|pos| {
                 pos.quote_stale
@@ -2137,6 +2398,7 @@ impl HftExecutionEngine {
                     pending_security_check: None,
                     pending_cross_chain_exit: None,
                     execution_blocked_reason: None,
+                    ..Default::default()
                 };
                 state.hft_positions.insert(t_addr.clone(), pos);
                 state.balances.hft_cash_usd =
@@ -2499,8 +2761,12 @@ fn recover_position_pnl(pos: &HftPosition, log: &[TradeEvent]) -> Option<f64> {
         .collect();
     events.sort_by(|a, b| a.timestamp.cmp(&b.timestamp));
     let entry = events.first()?;
-    if entry.action != "HFT_SLOT0_JITO_BUY"
-        || entry.timestamp != pos.opened_at
+    if !matches!(
+        entry.action.as_str(),
+        "HFT_SLOT0_JITO_BUY"
+            | crate::hl_perp::ACTION_HL_LONG_OPEN
+            | crate::hl_perp::ACTION_HL_SHORT_OPEN
+    ) || entry.timestamp != pos.opened_at
         || entry.bullet_usd != Some(pos.initial_cost_usd)
     {
         return None;
@@ -2538,7 +2804,12 @@ fn completed_hft_trades(log: &[TradeEvent]) -> Vec<CompletedHftTrade> {
     let mut open: Vec<(&TradeEvent, CompletedHftTrade)> = Vec::new();
     let mut completed = Vec::new();
     for event in events {
-        if event.action == "HFT_SLOT0_JITO_BUY" {
+        if matches!(
+            event.action.as_str(),
+            "HFT_SLOT0_JITO_BUY"
+                | crate::hl_perp::ACTION_HL_LONG_OPEN
+                | crate::hl_perp::ACTION_HL_SHORT_OPEN
+        ) {
             if let Some(fee) = event.fee_paid_usd.filter(|v| v.is_finite() && *v >= 0.0) {
                 open.push((
                     event,
@@ -2554,7 +2825,9 @@ fn completed_hft_trades(log: &[TradeEvent]) -> Vec<CompletedHftTrade> {
         if !partial
             && !matches!(
                 event.action.as_str(),
-                "HFT_SCALP_EXIT" | "WS_HFT_CROSS_CHAIN_SOL_DUMP_EJECT"
+                "HFT_SCALP_EXIT"
+                    | "WS_HFT_CROSS_CHAIN_SOL_DUMP_EJECT"
+                    | crate::hl_perp::ACTION_HL_EXIT
             )
         {
             continue;
@@ -7784,6 +8057,125 @@ mod tests {
             vec!["cate-oos".to_string(), "fwog-tier".to_string()]
         );
         assert!(engine.state.read().unwrap().hft_positions["cate-oos"].initial_cost_usd >= 1_290.0);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn v10_hyperliquid_perp_short_roundtrip_preserves_exact_cent_balances_and_scorecard() {
+        use crate::hl_perp::{HlBookSnapshot, HlCandleBar, HlCoinCtx, HL_MAKER_FEE_BPS};
+        let (engine, dir) = execution_test_engine("v10-hl-perp-short-roundtrip");
+        engine.set_solana_cpmm_entries_enabled(false);
+
+        let base_t = 1_760_000_100_i64 - 295 * 300;
+        let mut btc = Vec::new();
+        let mut sol = Vec::new();
+        let mut sui = Vec::new();
+        let (mut p_btc, mut p_sol, mut p_sui) = (90_000.0, 70.0, 2.0000);
+        for i in 0..293 {
+            let t = base_t + i * 300;
+            let osc = if i % 2 == 0 { 0.0012 } else { -0.00118 };
+            let (rb, rs, r_sui, vm) = if i >= 290 {
+                (-0.0050, -0.0055, -0.0010, 2.6)
+            } else {
+                (osc, osc * 1.1, osc * 1.35, 1.0)
+            };
+            let mk = |p: &mut f64, r: f64, v: f64| {
+                let o = *p;
+                let c = o * (1.0 + r);
+                *p = c;
+                HlCandleBar {
+                    open_sec: t,
+                    open: o,
+                    high: o.max(c) * 1.0008,
+                    low: o.min(c) * 0.9992,
+                    close: c,
+                    volume_usd: 1_000_000.0 * v,
+                }
+            };
+            btc.push(mk(&mut p_btc, rb, vm));
+            sol.push(mk(&mut p_sol, rs, vm));
+            sui.push(mk(&mut p_sui, r_sui, 1.0));
+        }
+        engine.hl_perp.upsert_candles("BTC", false, &btc);
+        engine.hl_perp.upsert_candles("SOL", false, &sol);
+        engine.hl_perp.upsert_candles("SUI", false, &sui);
+
+        let mk_book = |coin: &str, mid: f64, ts: f64| {
+            let hs = mid * 0.0001;
+            HlBookSnapshot {
+                coin: coin.into(),
+                bids: vec![(mid - hs, 2_000.0), (mid - 2.0 * hs, 5_000.0)],
+                asks: vec![(mid + hs, 2_000.0), (mid + 2.0 * hs, 5_000.0)],
+                updated_at_epoch: ts,
+                mid_px: mid,
+                spread_bps: 2.0,
+                half_spread_px: hs,
+                top5_depth_usd: mid * 14_000.0,
+                obi_5: 0.0,
+            }
+        };
+        let eval_t = (btc.last().unwrap().open_sec + 305) as f64;
+        for (c, px) in [("BTC", p_btc), ("SOL", p_sol), ("SUI", p_sui)] {
+            engine.hl_perp.update_book(mk_book(c, px, eval_t));
+            engine.hl_perp.update_coin_ctx(HlCoinCtx {
+                coin: c.into(),
+                sz_decimals: 1,
+                max_leverage: 10,
+                is_delisted: false,
+                funding_1h: 0.000_012_5,
+                open_interest_usd: 25_000_000.0,
+                day_ntl_vlm: 30_000_000.0,
+                oracle_px: px,
+                mark_px: px,
+                premium_bps: -0.5,
+                updated_at_epoch: eval_t,
+            });
+        }
+
+        // 1. Opens SHORT HL:SUI
+        let out_open = engine.sync_portfolio_on_tick(eval_t);
+        assert_eq!(out_open.opened, vec!["HL:SUI".to_string()]);
+        let tp_px = {
+            let st = engine.state.read().unwrap();
+            let pos = &st.hft_positions["HL:SUI"];
+            assert_eq!(pos.chain, "hyperliquid");
+            assert_eq!(pos.side.as_deref(), Some("SHORT"));
+            pos.target_wave_tp_px_usd
+        };
+
+        // 2. Next tick arms resting Maker-TP and verifies persisted reload preserves HL position
+        let t_arm = eval_t + 2.0;
+        engine.hl_perp.update_book(mk_book("SUI", p_sui, t_arm));
+        assert!(engine
+            .sync_portfolio_on_tick(t_arm)
+            .closed_or_trimmed
+            .is_empty());
+        let reloaded = HftExecutionEngine::load_or_init_state(&engine.state_path);
+        assert!(reloaded.hft_positions.contains_key("HL:SUI"));
+
+        // 3. Price drops past SHORT TP across an hour boundary -> accrues positive short funding & fills 1.5 bps Maker-TP!
+        let t_tp = eval_t + 3_700.0;
+        engine
+            .hl_perp
+            .update_book(mk_book("SUI", tp_px * 0.996, t_tp));
+        let out_close = engine.sync_portfolio_on_tick(t_tp);
+        assert_eq!(out_close.closed_or_trimmed, vec!["HL:SUI".to_string()]);
+
+        let summary = engine.get_portfolio_summary();
+        assert_eq!(summary.open_hft_positions_count, 0);
+        assert_eq!(summary.quant_scorecard.completed_round_trips, 1);
+        assert_eq!(summary.quant_scorecard.winning_exits, 1);
+        assert!(summary.balances.realized_pnl_usd > 25.0);
+        assert_eq!(
+            summary.trading_equity_usd,
+            Some(round2(10_000.0 + summary.balances.realized_pnl_usd))
+        );
+        let last_ev = summary.trade_log.last().unwrap();
+        assert_eq!(last_ev.action, "HL_PERP_EXIT");
+        assert_eq!(
+            last_ev.diagnostics.as_ref().unwrap().trade_fee_bps,
+            Some(HL_MAKER_FEE_BPS)
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 }

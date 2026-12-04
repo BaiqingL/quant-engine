@@ -866,7 +866,7 @@ impl DashboardServer {
         }
         let method = parts[0].to_uppercase();
         let raw_target = parts[1];
-        let raw_path = raw_target.split('?').next().unwrap_or("/");
+        let (raw_path, query_str) = raw_target.split_once('?').unwrap_or((raw_target, ""));
         let path = if raw_path.len() > 1 {
             raw_path.trim_end_matches('/')
         } else {
@@ -921,7 +921,7 @@ impl DashboardServer {
             return self.handle_post(&mut stream, &mut reader, path, &headers);
         }
         if method == "GET" {
-            return self.handle_get(stream, path, &headers);
+            return self.handle_get(stream, path, query_str, &headers);
         }
         write_http_response(
             &mut stream,
@@ -1049,6 +1049,7 @@ impl DashboardServer {
         &self,
         mut stream: TcpStream,
         path: &str,
+        query_str: &str,
         headers: &HashMap<String, String>,
     ) -> std::io::Result<()> {
         // Static compiled TypeScript modules in `/dist/*`
@@ -1136,6 +1137,10 @@ impl DashboardServer {
             );
         }
 
+        if path == "/api/v5/candles" {
+            return self.serve_hl_candles(&mut stream, query_str);
+        }
+
         if matches!(path, "/api/v5/status" | "/api/status") {
             let summary = self.get_current_summary();
             match serde_json::to_vec(&summary) {
@@ -1170,6 +1175,77 @@ impl DashboardServer {
             "text/html; charset=utf-8",
             html.as_bytes(),
             &[],
+        )
+    }
+
+    fn serve_hl_candles(&self, stream: &mut TcpStream, query_str: &str) -> std::io::Result<()> {
+        let mut coin = String::new();
+        let mut interval = "5m".to_string();
+        let mut end_ts: Option<u64> = None;
+        for pair in query_str.split('&') {
+            if let Some((k, v)) = pair.split_once('=') {
+                match k {
+                    "coin" => coin = v.trim().to_string(),
+                    "interval" => interval = v.trim().to_string(),
+                    "end_ts" => end_ts = v.trim().parse::<u64>().ok(),
+                    _ => {}
+                }
+            }
+        }
+        if coin.is_empty()
+            || coin.len() > 16
+            || !coin.bytes().all(|b| b.is_ascii_alphanumeric())
+            || !matches!(interval.as_str(), "1m" | "5m" | "15m" | "1h")
+        {
+            return write_http_response(
+                stream,
+                400,
+                "Bad Request",
+                "application/json; charset=utf-8",
+                b"{\"error\":\"invalid coin or interval\"}",
+                &[],
+            );
+        }
+        let bar_sec: u64 = match interval.as_str() {
+            "1m" => 60,
+            "15m" => 900,
+            "1h" => 3_600,
+            _ => 300,
+        };
+        let now_sec = crate::util::now_epoch_seconds().max(0.0) as u64;
+        let end_sec = end_ts
+            .filter(|&t| t > 1_600_000_000)
+            .unwrap_or(now_sec + 60)
+            .min(now_sec + 120);
+        let end_ms = end_sec.saturating_mul(1_000);
+        let start_ms = end_ms.saturating_sub(175 * bar_sec * 1_000);
+        let agent = ureq::AgentBuilder::new()
+            .timeout(std::time::Duration::from_secs(6))
+            .build();
+        let bars = crate::hl_perp::fetch_hl_candles(&agent, &coin, &interval, start_ms, end_ms)
+            .unwrap_or_default();
+        let rows: Vec<[f64; 6]> = bars
+            .into_iter()
+            .map(|b| {
+                [
+                    b.open_sec as f64,
+                    b.open,
+                    b.high,
+                    b.low,
+                    b.close,
+                    b.volume_usd,
+                ]
+            })
+            .collect();
+        let body = serde_json::to_vec(&serde_json::json!({ "candles": rows }))
+            .map_err(std::io::Error::other)?;
+        write_http_response(
+            stream,
+            200,
+            "OK",
+            "application/json; charset=utf-8",
+            &body,
+            &[("Cache-Control", "no-store")],
         )
     }
 

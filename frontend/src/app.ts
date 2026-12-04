@@ -23,9 +23,17 @@ let lastChartSnapshot: string | null = null;
 let lastMeasuredRttMs: number | null = null;
 let latestEnrichedTrades: TradeEvent[] = [];
 
-function formatActionLabel(action?: string | null, pnl?: number | null): string {
+function formatActionLabel(action?: string | null, pnl?: number | null, side?: string | null): string {
   const a = String(action || '').toUpperCase();
+  if (a === 'HL_PERP_LONG_OPEN') return 'LONG OPEN';
+  if (a === 'HL_PERP_SHORT_OPEN') return 'SHORT OPEN';
   if (isHftEntry(a)) return 'BUY IN';
+  if (a === 'HL_PERP_EXIT') {
+    const sTag = side ? `${String(side).toUpperCase()} ` : '';
+    if (pnl != null && Number(pnl) >= 0) return `${sTag}EXIT (PROFIT)`;
+    if (pnl != null && Number(pnl) < 0) return `${sTag}EXIT (STOP)`;
+    return `${sTag}EXIT`;
+  }
   if (a.includes('WAVE_TP')) return 'SELL 60% (WAVE TP)';
   if (a.includes('DUMP_EJECT')) return 'SELL (SOL CRASH EJECT)';
   if (pnl != null && Number(pnl) >= 0) return 'SELL (PROFIT EXIT)';
@@ -48,7 +56,13 @@ function knownUsd(value: number | null, signed = false): string {
 
 function isHftEntry(action?: string | null): boolean {
   const a = String(action || '').toUpperCase();
-  return a.includes('BUY') || a.endsWith('_LONG') || a.endsWith('_SHORT') || a.endsWith('_ENTRY');
+  return (
+    a.includes('BUY') ||
+    a.endsWith('_LONG') ||
+    a.endsWith('_SHORT') ||
+    a.endsWith('_OPEN') ||
+    a.endsWith('_ENTRY')
+  );
 }
 
 function fmtDuration(sec: number): string {
@@ -71,6 +85,8 @@ function fmtPx(px?: number | string | null): string {
 
 interface TokenLinkMeta {
   symbol?: string | null;
+  chain?: string | null;
+  side?: string | null;
   poolAddress?: string | null;
   tokenAddress?: string | null;
   entryPx?: number | null;
@@ -84,17 +100,30 @@ function renderTokenLink(meta: TokenLinkMeta): string {
   const sym = (meta.symbol || '').trim();
   if (!sym || sym === '-') return '<b>-</b>';
   const target = (meta.poolAddress || meta.tokenAddress || '').trim();
-  const href = target
-    ? `https://dexscreener.com/solana/${encodeURIComponent(target)}`
-    : `https://dexscreener.com/solana?q=${encodeURIComponent(sym)}`;
+  const isHl =
+    meta.chain === 'hyperliquid' ||
+    target.startsWith('HL_PERP:') ||
+    target.startsWith('HL:');
+  const href = isHl
+    ? `https://app.hyperliquid.xyz/trade/${encodeURIComponent(sym)}`
+    : target
+      ? `https://dexscreener.com/solana/${encodeURIComponent(target)}`
+      : `https://dexscreener.com/solana?q=${encodeURIComponent(sym)}`;
   const entryStr = meta.entryPx && meta.entryPx > 0 ? String(meta.entryPx) : '';
   const curStr = meta.currentPx && meta.currentPx > 0 ? String(meta.currentPx) : '';
   const tpStr = meta.tpPx && meta.tpPx > 0 ? String(meta.tpPx) : '';
   const slStr = meta.slPx && meta.slPx > 0 ? String(meta.slPx) : '';
+  const sideStr = (meta.side || '').toUpperCase();
+  const sideBadge =
+    sideStr === 'SHORT'
+      ? ' <span class="badge badge-red" style="font-size:10px;padding:1px 5px;">SHORT</span>'
+      : sideStr === 'LONG'
+        ? ' <span class="badge badge-green" style="font-size:10px;padding:1px 5px;">LONG</span>'
+        : '';
   const titleHint = entryStr
     ? `Click to view ${sym} chart with Entry @ ${fmtPx(entryStr)}`
     : `Click to view ${sym} market ticker`;
-  return `<a class="token-link" href="${escapeHtml(href)}" target="_blank" rel="noopener noreferrer" title="${escapeHtml(titleHint)}" data-sym="${escapeHtml(sym)}" data-pool="${escapeHtml(meta.poolAddress || '')}" data-token="${escapeHtml(meta.tokenAddress || '')}" data-entry="${escapeHtml(entryStr)}" data-cur="${escapeHtml(curStr)}" data-tp="${escapeHtml(tpStr)}" data-sl="${escapeHtml(slStr)}" data-ts="${escapeHtml(meta.timestamp || '')}" ${target ? 'onclick="if(!event.metaKey&&!event.ctrlKey){event.preventDefault();openTickerModal(this.dataset);}"' : ''}><b>${escapeHtml(sym)}</b><span class="token-link-arrow">↗</span></a>`;
+  return `<a class="token-link" href="${escapeHtml(href)}" target="_blank" rel="noopener noreferrer" title="${escapeHtml(titleHint)}" data-sym="${escapeHtml(sym)}" data-chain="${escapeHtml(isHl ? 'hyperliquid' : meta.chain || '')}" data-side="${escapeHtml(sideStr)}" data-pool="${escapeHtml(meta.poolAddress || '')}" data-token="${escapeHtml(meta.tokenAddress || '')}" data-entry="${escapeHtml(entryStr)}" data-cur="${escapeHtml(curStr)}" data-tp="${escapeHtml(tpStr)}" data-sl="${escapeHtml(slStr)}" data-ts="${escapeHtml(meta.timestamp || '')}" ${target ? 'onclick="if(!event.metaKey&&!event.ctrlKey){event.preventDefault();openTickerModal(this.dataset);}"' : ''}><b>${escapeHtml(sym)}</b><span class="token-link-arrow">↗</span></a>${sideBadge}`;
 }
 
 interface ExecutionMarker {
@@ -128,14 +157,20 @@ export function getExecutionMarkersForMarket(
     if (isBuy) {
       const bPx = Number(t.entry_px_usd || 0);
       const bullet = Number(t.bullet_usd || 0);
+      const isShortEntry = t.action === 'HL_PERP_SHORT_OPEN' || t.side === 'SHORT';
+      const entryVerb = isShortEntry
+        ? 'SHORT'
+        : t.action === 'HL_PERP_LONG_OPEN'
+          ? 'LONG'
+          : 'BUY IN';
       if (bPx > 0) {
         markers.push({
           epochSec: ep,
           price: bPx,
-          isBuy: true,
-          label: `BUY IN ${fmtUsd(bullet)} @ ${fmtPx(bPx)} (${timeTag})`,
+          isBuy: !isShortEntry,
+          label: `${entryVerb} ${fmtUsd(bullet)} @ ${fmtPx(bPx)} (${timeTag})`,
           subLabel: timeTag,
-          color: '#3b82f6',
+          color: isShortEntry ? '#f59e0b' : '#3b82f6',
         });
       }
     } else {
@@ -143,12 +178,14 @@ export function getExecutionMarkersForMarket(
       const isWave = String(t.action || '').includes('WAVE_TP');
       const sellPx = exitMarkPrice(t);
       const pnl = Number(t.realized_pnl_usd || 0);
+      const isShortExit = t.side === 'SHORT' || t.diagnostics?.side === 'SHORT';
+      const exitVerb = isWave ? 'SELL 60% TP' : isShortExit ? 'COVER EXIT' : 'SELL EXIT';
       if (sellPx !== null) {
         markers.push({
           epochSec: ep,
           price: sellPx,
-          isBuy: false,
-          label: `${isWave ? 'SELL 60% TP' : 'SELL EXIT'} (${fmtUsd(pnl, true)}) @ ${fmtPx(sellPx)} (${timeTag})`,
+          isBuy: isShortExit,
+          label: `${exitVerb} (${fmtUsd(pnl, true)}) @ ${fmtPx(sellPx)} (${timeTag})`,
           subLabel: timeTag,
           color: pnl >= 0 ? '#10b981' : '#f43f5e',
         });
@@ -568,25 +605,71 @@ export async function openTickerModal(dataset: DOMStringMap): Promise<void> {
   modalViewEnd = 0;
 
   const timeDesc = ts ? ` · ${fmtShortUtc(ts)}` : '';
-  setText('modal-sym-title', `${sym} / SOL · ${activeModalTimeframe}${timeDesc}`);
-  setText('modal-entry-pill', `Buy In: ${fmtPx(entryPx)}`);
+  const isHlModal =
+    dataset.chain === 'hyperliquid' ||
+    pool.startsWith('HL_PERP:') ||
+    token.startsWith('HL:');
+  const isShortModal = dataset.side === 'SHORT' || (tpPx > 0 && slPx > tpPx);
+  setText(
+    'modal-sym-title',
+    isHlModal
+      ? `${sym}-PERP · ${activeModalTimeframe}${timeDesc}`
+      : `${sym} / SOL · ${activeModalTimeframe}${timeDesc}`
+  );
+  setText('modal-entry-pill', `${isShortModal ? 'Short Entry' : 'Buy In'}: ${fmtPx(entryPx)}`);
   setText('modal-cur-pill', `Sell / Mark: ${fmtPx(curPx || entryPx)}`);
-  setText('modal-tp-pill', `Sell Target (TP): ${fmtPx(tpPx)}`);
-  setText('modal-sl-pill', `Stop-Loss Sell: ${fmtPx(slPx)}`);
+  setText('modal-tp-pill', `Target (TP): ${fmtPx(tpPx)}`);
+  setText('modal-sl-pill', `Stop-Loss: ${fmtPx(slPx)}`);
 
   redrawModalViewport();
 
   const target = pool || token;
   const extLink = document.getElementById('modal-dex-ext') as HTMLAnchorElement | null;
   if (extLink) {
-    extLink.href = target
-      ? `https://dexscreener.com/solana/${encodeURIComponent(target)}`
-      : `https://dexscreener.com/solana?q=${encodeURIComponent(sym)}`;
+    extLink.href = isHlModal
+      ? `https://app.hyperliquid.xyz/trade/${encodeURIComponent(sym)}`
+      : target
+        ? `https://dexscreener.com/solana/${encodeURIComponent(target)}`
+        : `https://dexscreener.com/solana?q=${encodeURIComponent(sym)}`;
   }
 
   modal.classList.add('open');
 
   try {
+    if (isHlModal) {
+      const barSec =
+        timeframe === '1h'
+          ? 3600
+          : timeframe === '15m'
+            ? 900
+            : timeframe === '1m'
+              ? 60
+              : 300;
+      const nowSec = Math.floor(Date.now() / 1000);
+      const beforeTs =
+        focusEpoch > 0
+          ? Math.min(nowSec + 60, Math.floor(focusEpoch + 55 * barSec))
+          : nowSec + 60;
+      const hlRes = await fetch(
+        `/api/v5/candles?coin=${encodeURIComponent(sym)}&interval=${encodeURIComponent(timeframe)}&end_ts=${beforeTs}`
+      );
+      if (hlRes.ok) {
+        const hlJson = (await hlRes.json()) as {
+          candles?: Array<[number, number, number, number, number, number?]>;
+        };
+        if (requestId !== modalRequestId) return;
+        const candles = hlJson.candles || [];
+        if (candles.length >= 2) {
+          if (!curPx) curPx = candles[candles.length - 1][4];
+          modalState.curPx = curPx;
+          modalAllCandles = candles;
+          setText('modal-cur-pill', `Sell / Mark: ${fmtPx(curPx || entryPx)}`);
+          centerViewportOnEpoch(candles, focusEpoch, 56);
+          redrawModalViewport();
+        }
+      }
+      return;
+    }
     if (!pool && token) {
       const q = token;
       const dsRes = await fetch(
@@ -685,6 +768,8 @@ function renderHftPositions(hfts: HftPosition[]): string {
           const peak = Number(h.peak_gain_pct || 0);
           const symHtml = renderTokenLink({
             symbol: h.symbol || h.coin,
+            chain: h.chain,
+            side: h.side,
             poolAddress: h.pool_address,
             tokenAddress: h.token_address,
             entryPx: h.entry_px_usd,
@@ -718,7 +803,7 @@ function renderHftPositions(hfts: HftPosition[]): string {
     </tr>`;
         })
         .join('')
-    : '<tr><td colspan="10" style="color:#a1a1aa;text-align:center;">No open positions — scanning live Solana pools</td></tr>';
+    : '<tr><td colspan="10" style="color:#a1a1aa;text-align:center;">No open positions — scanning 18 live Hyperliquid Perp L2 books</td></tr>';
 }
 
 export function applySnapshot(d: PortfolioSummary): void {
@@ -890,8 +975,11 @@ export function applySnapshot(d: PortfolioSummary): void {
                   : 'neg';
             const fp = t.fee_paid_usd != null ? '-' + fmtUsd(t.fee_paid_usd) : '-';
             const asset = t.symbol || t.coin || '-';
+            const tSide = t.side || t.diagnostics?.side;
             const assetHtml = renderTokenLink({
               symbol: asset,
+              chain: t.chain,
+              side: tSide,
               poolAddress: t.pool_address,
               tokenAddress: t.token_address,
               entryPx: t.entry_px_usd,
@@ -899,17 +987,18 @@ export function applySnapshot(d: PortfolioSummary): void {
             });
             const holdStr =
               t.hold_seconds != null ? fmtDuration(Number(t.hold_seconds)) : isBuy ? 'Entry' : '—';
-            const actLabel = formatActionLabel(t.action, t.realized_pnl_usd);
+            const actLabel = formatActionLabel(t.action, t.realized_pnl_usd, tSide);
             const entryTimeTag = t.entry_timestamp ? ` (${fmtShortUtc(t.entry_timestamp)})` : '';
+            const isShortT = tSide === 'SHORT' || t.action === 'HL_PERP_SHORT_OPEN';
             const entryRef =
               !isBuy && t.entry_px_usd != null
-                ? `Buy In: ${escapeHtml(fmtPx(t.entry_px_usd))}${escapeHtml(entryTimeTag)} → `
+                ? `${isShortT ? 'Shorted' : 'Buy In'}: ${escapeHtml(fmtPx(t.entry_px_usd))}${escapeHtml(entryTimeTag)} → `
                 : '';
             const detailStr =
               (isBuy
-                ? `Bought ${fmtUsd(t.bullet_usd || 0)} @ ${escapeHtml(fmtPx(t.entry_px_usd))} · Score ${escapeHtml(t.impulse_score ?? '-')}`
+                ? `${isShortT ? 'Shorted' : 'Bought'} ${fmtUsd(t.bullet_usd || 0)} @ ${escapeHtml(fmtPx(t.entry_px_usd))} · Score ${escapeHtml(t.impulse_score ?? '-')}`
                 : t.proceeds_usd != null
-                  ? `${entryRef}Sold for ${fmtUsd(t.proceeds_usd)} (${escapeHtml(fmtShortUtc(t.timestamp))})`
+                  ? `${entryRef}${isShortT ? 'Covered' : 'Sold'} for ${fmtUsd(t.proceeds_usd)} (${escapeHtml(fmtShortUtc(t.timestamp))})`
                   : '') + (t.reason ? ` · ${escapeHtml(t.reason)}` : '');
             const diagnosticParts: string[] = [];
             const diagnostics = t.diagnostics;

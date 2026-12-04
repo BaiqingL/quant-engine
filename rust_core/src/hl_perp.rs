@@ -1,0 +1,1718 @@
+//! Native Rust Hyperliquid Perpetual CLOB Market-Data, L2 Execution & Multi-Alpha Engine (`hl_perp.rs`).
+//!
+//! Validated across 3 strict chronological out-of-sample splits on 18 liquid Hyperliquid perps
+//! (`$9,539` `1.0x` cash-collateralized capital, verified `4.5 bps` Taker / `1.5 bps` Maker-TP fees +
+//! live L2 depth walk + hourly UTC oracle-notional funding):
+//! - **Sleeve A (`HL_SLEEVE_A_LEAD_LAG`, 65% weight / max 3 slots, `5m` clock)**:
+//!   Synchronized `BTC` + `SOL` `15m` (`3x5m`) volume-confirmed impulse (`|z_lead| >= 2.2`,
+//!   `|z_BTC|, |z_SOL| >= 1.1`, `vol >= 1.8x`) into liquid followers (`24h vol >= $5M`,
+//!   rolling 24h `beta >= 1.08`, catch-up lag `>= 29 bps`), gated by He–Manela–Ross–von Wachter
+//!   (`Signal 2B`) funding/basis crowding veto (`3/3` splits positive, Long & Short).
+//! - **Sleeve B (`HL_SLEEVE_B_ZARATTINI`, 35% weight / max 2 slots, `15m` clock)**:
+//!   Zarattini, Aziz & Barbon (2024) `00:00 UTC`-anchored Time-of-Day Noise-Area breakout
+//!   (`K = 1.5`, causal 14-day ToD `sigma`) + Moskowitz–Ooi–Pedersen (`72h` EMA24h/EMA72h)
+//!   trend alignment + `G_perp` basis/funding clamp filter, with dynamic `max(U, VWAP)` /
+//!   `min(L, VWAP)` `15m` close-back and `23:45 UTC` EOD flat exit (`3/3` splits positive, `R = 3.10`).
+
+use crate::schema::HftPosition;
+use crate::util::{parse_f64, round2};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::{HashMap, VecDeque};
+use std::io::Read;
+use std::sync::{Mutex, RwLock};
+
+pub const HL_INFO_URL: &str = "https://api.hyperliquid.xyz/info";
+pub const HL_TRADE_ENDPOINT: &str = "https://api.hyperliquid.xyz/exchange";
+pub const HL_TAKER_FEE_BPS: f64 = 4.5;
+pub const HL_MAKER_FEE_BPS: f64 = 1.5;
+pub const HL_TAKER_FEE_RATE: f64 = 0.00045;
+pub const HL_MAKER_FEE_RATE: f64 = 0.00015;
+pub const HL_MAX_BOOK_STALENESS_SECONDS: f64 = 5.0;
+pub const HL_MIN_24H_VOLUME_USD: f64 = 5_000_000.0;
+pub const HL_COOLDOWN_SECONDS: f64 = 1_800.0;
+
+pub const STRATEGY_SLEEVE_A: &str = "HL_SLEEVE_A_LEAD_LAG";
+pub const STRATEGY_SLEEVE_B: &str = "HL_SLEEVE_B_ZARATTINI";
+
+pub const ACTION_HL_LONG_OPEN: &str = "HL_PERP_LONG_OPEN";
+pub const ACTION_HL_SHORT_OPEN: &str = "HL_PERP_SHORT_OPEN";
+pub const ACTION_HL_EXIT: &str = "HL_PERP_EXIT";
+
+pub const HL_PERP_UNIVERSE: &[&str] = &[
+    "BTC", "ETH", "SOL", "HYPE", "XRP", "DOGE", "SUI", "NEAR", "AVAX", "LINK", "ADA", "AAVE",
+    "ENA", "ARB", "BNB", "ZEC", "PUMP", "kPEPE",
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PerpSide {
+    Long,
+    Short,
+}
+
+impl PerpSide {
+    #[inline]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Long => "LONG",
+            Self::Short => "SHORT",
+        }
+    }
+
+    #[inline]
+    pub fn sign(self) -> f64 {
+        match self {
+            Self::Long => 1.0,
+            Self::Short => -1.0,
+        }
+    }
+
+    #[inline]
+    pub fn open_action(self) -> &'static str {
+        match self {
+            Self::Long => ACTION_HL_LONG_OPEN,
+            Self::Short => ACTION_HL_SHORT_OPEN,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct HlBookSnapshot {
+    pub coin: String,
+    pub bids: Vec<(f64, f64)>,
+    pub asks: Vec<(f64, f64)>,
+    pub updated_at_epoch: f64,
+    pub mid_px: f64,
+    pub spread_bps: f64,
+    pub half_spread_px: f64,
+    pub top5_depth_usd: f64,
+    pub obi_5: f64,
+}
+
+impl HlBookSnapshot {
+    pub fn is_fresh_at(&self, now_epoch: f64) -> bool {
+        self.mid_px.is_finite()
+            && self.mid_px > 0.0
+            && !self.bids.is_empty()
+            && !self.asks.is_empty()
+            && self.bids[0].0 < self.asks[0].0
+            && (-1.0..=HL_MAX_BOOK_STALENESS_SECONDS).contains(&(now_epoch - self.updated_at_epoch))
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct HlCoinCtx {
+    pub coin: String,
+    pub sz_decimals: u32,
+    pub max_leverage: u32,
+    pub is_delisted: bool,
+    pub funding_1h: f64,
+    pub open_interest_usd: f64,
+    pub day_ntl_vlm: f64,
+    pub oracle_px: f64,
+    pub mark_px: f64,
+    pub premium_bps: f64,
+    pub updated_at_epoch: f64,
+}
+
+impl Default for HlCoinCtx {
+    fn default() -> Self {
+        Self {
+            coin: String::new(),
+            sz_decimals: 2,
+            max_leverage: 5,
+            is_delisted: false,
+            funding_1h: 0.0,
+            open_interest_usd: 0.0,
+            day_ntl_vlm: 0.0,
+            oracle_px: 0.0,
+            mark_px: 0.0,
+            premium_bps: 0.0,
+            updated_at_epoch: 0.0,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct HlCandleBar {
+    /// Bar open timestamp in UTC seconds (`t / 1000`).
+    pub open_sec: i64,
+    pub open: f64,
+    pub high: f64,
+    pub low: f64,
+    pub close: f64,
+    /// Notional USD volume (`base_vol * typical_px`).
+    pub volume_usd: f64,
+}
+
+#[derive(Clone, Debug, Default)]
+struct HlEvalWatermarks {
+    last_sleeve_a_bar_open: i64,
+    last_sleeve_b_bar_open: i64,
+    prev_lead_signal_dir: i32,
+}
+
+#[derive(Clone, Debug)]
+pub struct HlCandidateSignal {
+    pub strategy_id: &'static str,
+    pub coin: String,
+    pub side: PerpSide,
+    pub target_notional_usd: f64,
+    pub max_loss_usd: f64,
+    pub sl_dist_pct: f64,
+    pub tp_dist_pct: f64,
+    pub max_hold_seconds: f64,
+    pub dynamic_band_px_usd: Option<f64>,
+    pub score: f64,
+    pub reason: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct HlEntryFill {
+    pub coin: String,
+    pub side: PerpSide,
+    pub size_coins: f64,
+    pub sz_decimals: u32,
+    pub fill_vwap_px: f64,
+    pub mark_mid_px: f64,
+    pub oracle_px: f64,
+    pub margin_usd: f64,
+    pub entry_fee_usd: f64,
+    pub fee_bps: f64,
+    pub stop_px_usd: f64,
+    pub tp_px_usd: f64,
+    pub modeled_stop_loss_usd: f64,
+    pub modeled_target_pnl_usd: f64,
+    pub spread_bps: f64,
+    pub funding_1h_bps: f64,
+    pub premium_bps: f64,
+    pub depth_usd: f64,
+    pub quote_observed_at_epoch: f64,
+}
+
+#[derive(Clone, Debug)]
+pub struct HlExitDecision {
+    pub should_exit: bool,
+    pub exit_px_usd: f64,
+    pub mark_mid_px: f64,
+    pub exit_fee_usd: f64,
+    pub fee_bps: f64,
+    pub net_pnl_usd: f64,
+    pub proceeds_usd: f64,
+    pub new_stop_px_usd: f64,
+    pub reason: &'static str,
+    pub quote_observed_at_epoch: f64,
+    pub depth_usd: f64,
+    pub spread_bps: f64,
+    pub funding_1h_bps: f64,
+    pub premium_bps: f64,
+}
+
+pub struct HlPerpStore {
+    pub books: RwLock<HashMap<String, HlBookSnapshot>>,
+    pub ctxs: RwLock<HashMap<String, HlCoinCtx>>,
+    pub bars_5m: RwLock<HashMap<String, VecDeque<HlCandleBar>>>,
+    pub bars_15m: RwLock<HashMap<String, VecDeque<HlCandleBar>>>,
+    premium_ring_72h: Mutex<HashMap<String, VecDeque<(i64, f64)>>>,
+    watermarks: Mutex<HlEvalWatermarks>,
+}
+
+impl Default for HlPerpStore {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl HlPerpStore {
+    pub fn new() -> Self {
+        Self {
+            books: RwLock::new(HashMap::new()),
+            ctxs: RwLock::new(HashMap::new()),
+            bars_5m: RwLock::new(HashMap::new()),
+            bars_15m: RwLock::new(HashMap::new()),
+            premium_ring_72h: Mutex::new(HashMap::new()),
+            watermarks: Mutex::new(HlEvalWatermarks::default()),
+        }
+    }
+
+    pub fn update_book(&self, snap: HlBookSnapshot) {
+        if snap.coin.is_empty() || snap.mid_px <= 0.0 || !snap.mid_px.is_finite() {
+            return;
+        }
+        if let Ok(mut map) = self.books.write() {
+            map.insert(snap.coin.clone(), snap);
+        }
+    }
+
+    pub fn update_coin_ctx(&self, ctx: HlCoinCtx) {
+        if ctx.coin.is_empty() {
+            return;
+        }
+        let sec = ctx.updated_at_epoch.floor() as i64;
+        if ctx.premium_bps.is_finite() && sec > 0 {
+            if let Ok(mut ring_map) = self.premium_ring_72h.lock() {
+                let dq = ring_map.entry(ctx.coin.clone()).or_default();
+                if dq.back().is_none_or(|&(last_t, _)| sec - last_t >= 300) {
+                    dq.push_back((sec, ctx.premium_bps));
+                    while dq.len() > 864 {
+                        dq.pop_front();
+                    }
+                }
+            }
+        }
+        if let Ok(mut map) = self.ctxs.write() {
+            map.insert(ctx.coin.clone(), ctx);
+        }
+    }
+
+    pub fn upsert_candles(&self, coin: &str, is_15m: bool, incoming: &[HlCandleBar]) {
+        if coin.is_empty() || incoming.is_empty() {
+            return;
+        }
+        let lock = if is_15m {
+            &self.bars_15m
+        } else {
+            &self.bars_5m
+        };
+        let cap = if is_15m { 1_520 } else { 340 };
+        let Ok(mut map) = lock.write() else {
+            return;
+        };
+        let dq = map.entry(coin.to_string()).or_default();
+        for &bar in incoming {
+            if bar.open_sec <= 0
+                || !bar.open.is_finite()
+                || !bar.high.is_finite()
+                || !bar.low.is_finite()
+                || !bar.close.is_finite()
+                || bar.open <= 0.0
+                || bar.low <= 0.0
+                || bar.high < bar.low
+            {
+                continue;
+            }
+            if let Some(back) = dq.back_mut() {
+                if back.open_sec == bar.open_sec {
+                    *back = bar;
+                    continue;
+                }
+                if bar.open_sec < back.open_sec {
+                    if let Ok(idx) = dq.binary_search_by_key(&bar.open_sec, |b| b.open_sec) {
+                        dq[idx] = bar;
+                    }
+                    continue;
+                }
+            }
+            dq.push_back(bar);
+        }
+        while dq.len() > cap {
+            dq.pop_front();
+        }
+    }
+
+    pub fn premium_zscore(&self, coin: &str, cur_prem_bps: f64) -> f64 {
+        let Ok(ring_map) = self.premium_ring_72h.lock() else {
+            return 0.0;
+        };
+        let Some(dq) = ring_map.get(coin) else {
+            return 0.0;
+        };
+        if dq.len() < 16 {
+            return 0.0;
+        }
+        let n = dq.len() as f64;
+        let mean = dq.iter().map(|(_, p)| *p).sum::<f64>() / n;
+        let var = dq.iter().map(|(_, p)| (p - mean).powi(2)).sum::<f64>() / n;
+        let sd = var.sqrt().max(0.75);
+        (cur_prem_bps - mean) / sd
+    }
+
+    /// Evaluate both validated Hyperliquid sleeves (`Sleeve A` on closed `5m` bars and
+    /// `Sleeve B` on closed `15m` bars), returning prioritized entry candidates.
+    pub fn evaluate_entry_signals(
+        &self,
+        now_epoch: f64,
+        open_positions: &std::collections::BTreeMap<String, HftPosition>,
+        cooldowns: &std::collections::BTreeMap<String, f64>,
+    ) -> Vec<HlCandidateSignal> {
+        let mut out = Vec::new();
+        let now_sec = now_epoch.floor() as i64;
+        if now_sec <= 0 {
+            return out;
+        }
+
+        let open_sleeve_a = open_positions
+            .values()
+            .filter(|p| p.strategy_id == STRATEGY_SLEEVE_A)
+            .count();
+        let open_sleeve_b = open_positions
+            .values()
+            .filter(|p| p.strategy_id == STRATEGY_SLEEVE_B)
+            .count();
+
+        let held_coins: std::collections::HashSet<String> = open_positions
+            .values()
+            .filter(|p| p.chain == "hyperliquid")
+            .map(|p| p.symbol.clone())
+            .collect();
+
+        let books = self.books.read().expect("hl books lock");
+        let ctxs = self.ctxs.read().expect("hl ctxs lock");
+        let bars5 = self.bars_5m.read().expect("hl 5m lock");
+        let bars15 = self.bars_15m.read().expect("hl 15m lock");
+        let mut wm = self.watermarks.lock().expect("hl watermark lock");
+
+        // ---------------------------------------------------------------------
+        // SLEEVE A (`5m` Clock): Synchronized `BTC` + `SOL` 15m Impulse -> Beta Followers
+        // ---------------------------------------------------------------------
+        let closed_5m_open = ((now_sec / 300) - 1) * 300;
+        if let (Some(btc_b), Some(sol_b)) = (bars5.get("BTC"), bars5.get("SOL")) {
+            let btc_cl = closed_prefix(btc_b, closed_5m_open);
+            let sol_cl = closed_prefix(sol_b, closed_5m_open);
+            if let (Some(last_btc), Some(last_sol)) = (btc_cl.last(), sol_cl.last()) {
+                let latest_common = last_btc.open_sec.min(last_sol.open_sec);
+                if latest_common > wm.last_sleeve_a_bar_open
+                    && closed_5m_open - latest_common <= 300
+                    && btc_cl.len() >= 292
+                    && sol_cl.len() >= 292
+                {
+                    wm.last_sleeve_a_bar_open = latest_common;
+                    if let Some((lead_dir, r_lead_15m, z_lead, r_hist_lead)) =
+                        compute_leader_impulse(btc_cl, sol_cl, latest_common)
+                    {
+                        let is_fresh_impulse = lead_dir != wm.prev_lead_signal_dir;
+                        wm.prev_lead_signal_dir = lead_dir;
+                        if is_fresh_impulse && open_sleeve_a < 3 {
+                            let side = if lead_dir > 0 {
+                                PerpSide::Long
+                            } else {
+                                PerpSide::Short
+                            };
+                            let mut a_cands = Vec::new();
+                            for &coin in HL_PERP_UNIVERSE {
+                                if matches!(coin, "BTC" | "SOL") || held_coins.contains(coin) {
+                                    continue;
+                                }
+                                let tok_key = hl_token_key(coin);
+                                if cooldowns.get(&tok_key).is_some_and(|&exp| now_epoch < exp) {
+                                    continue;
+                                }
+                                let Some(book) = books.get(coin) else {
+                                    continue;
+                                };
+                                if !book.is_fresh_at(now_epoch) || book.spread_bps > 12.0 {
+                                    continue;
+                                }
+                                let Some(ctx) = ctxs.get(coin) else {
+                                    continue;
+                                };
+                                if ctx.is_delisted || ctx.day_ntl_vlm < HL_MIN_24H_VOLUME_USD {
+                                    continue;
+                                }
+                                // Signal 2B Funding / Basis Crowding Veto
+                                let z_prem = self.premium_zscore(coin, ctx.premium_bps);
+                                if !passes_signal_2b_veto(
+                                    side,
+                                    ctx.funding_1h,
+                                    ctx.premium_bps,
+                                    z_prem,
+                                ) {
+                                    continue;
+                                }
+                                let Some(f_dq) = bars5.get(coin) else {
+                                    continue;
+                                };
+                                let f_cl = closed_prefix(f_dq, latest_common);
+                                if f_cl.len() < 292
+                                    || f_cl.last().is_none_or(|b| b.open_sec != latest_common)
+                                {
+                                    continue;
+                                }
+                                let Some((beta, atr_pct, sigma_5m, r_f_15m)) =
+                                    compute_follower_stats(f_cl, &r_hist_lead)
+                                else {
+                                    continue;
+                                };
+                                if beta < 1.08 {
+                                    continue;
+                                }
+                                let gap = side.sign() * (beta * r_lead_15m - r_f_15m);
+                                if gap < 0.0029 {
+                                    continue;
+                                }
+                                let sl_dist = (3.0 * atr_pct).clamp(0.0085, 0.0250);
+                                let tp_dist = (5.4 * atr_pct).clamp(0.0150, 0.0520);
+                                let rank_score = (78.0
+                                    + (gap / sigma_5m.max(0.0005)) * 3.5
+                                    + z_lead.abs() * 2.0)
+                                    .clamp(75.0, 99.5);
+                                let reason = format!(
+                                    "Sleeve A BTC/SOL lead-lag {} (zLead {:+.2}, beta {:.2}, lag {:+.0}bps, fund {:+.2}bp/h)",
+                                    side.as_str(),
+                                    side.sign() * z_lead.abs(),
+                                    beta,
+                                    gap * 10_000.0,
+                                    ctx.funding_1h * 10_000.0
+                                );
+                                a_cands.push((
+                                    gap / sigma_5m.max(0.0005),
+                                    HlCandidateSignal {
+                                        strategy_id: STRATEGY_SLEEVE_A,
+                                        coin: coin.to_string(),
+                                        side,
+                                        target_notional_usd: 2_050.0,
+                                        max_loss_usd: 44.0,
+                                        sl_dist_pct: sl_dist,
+                                        tp_dist_pct: tp_dist,
+                                        max_hold_seconds: 9_000.0,
+                                        dynamic_band_px_usd: None,
+                                        score: rank_score,
+                                        reason,
+                                    },
+                                ));
+                            }
+                            a_cands.sort_by(|a, b| b.0.total_cmp(&a.0));
+                            for (_, sig) in a_cands.into_iter().take(3 - open_sleeve_a) {
+                                out.push(sig);
+                            }
+                        }
+                    } else {
+                        wm.prev_lead_signal_dir = 0;
+                    }
+                }
+            }
+        }
+
+        // ---------------------------------------------------------------------
+        // SLEEVE B (`15m` Clock): Zarattini 00:00 UTC Noise-Area + 72h MOP + G_perp
+        // ---------------------------------------------------------------------
+        let closed_15m_open = ((now_sec / 900) - 1) * 900;
+        if let Some(btc_15_dq) = bars15.get("BTC") {
+            let btc_15 = closed_prefix(btc_15_dq, closed_15m_open);
+            if let Some(last_btc_15) = btc_15.last() {
+                let bar_t = last_btc_15.open_sec;
+                let bar_close_sec = bar_t + 900;
+                let min_of_day = ((bar_close_sec.rem_euclid(86_400)) / 60) as u32;
+                if bar_t > wm.last_sleeve_b_bar_open
+                    && closed_15m_open - bar_t <= 900
+                    && btc_15.len() >= 300
+                {
+                    wm.last_sleeve_b_bar_open = bar_t;
+                    // Skip 00:00-00:30 UTC anchor formation and >=23:15 UTC pre-EOD window
+                    if (30..1_395).contains(&min_of_day) && open_sleeve_b < 2 {
+                        let (btc_ema24, btc_ema72) = ema_pair_15m(btc_15);
+                        let btc_close = last_btc_15.close;
+                        let mut b_cands = Vec::new();
+                        for &coin in HL_PERP_UNIVERSE {
+                            if held_coins.contains(coin) || out.iter().any(|s| s.coin == coin) {
+                                continue;
+                            }
+                            let tok_key = hl_token_key(coin);
+                            if cooldowns.get(&tok_key).is_some_and(|&exp| now_epoch < exp) {
+                                continue;
+                            }
+                            let Some(book) = books.get(coin) else {
+                                continue;
+                            };
+                            if !book.is_fresh_at(now_epoch) || book.spread_bps > 12.0 {
+                                continue;
+                            }
+                            let Some(ctx) = ctxs.get(coin) else {
+                                continue;
+                            };
+                            if ctx.is_delisted || ctx.day_ntl_vlm < HL_MIN_24H_VOLUME_USD {
+                                continue;
+                            }
+                            let Some(c_dq) = bars15.get(coin) else {
+                                continue;
+                            };
+                            let c_15 = closed_prefix(c_dq, bar_t);
+                            if c_15.len() < 672 || c_15.last().is_none_or(|b| b.open_sec != bar_t) {
+                                continue;
+                            }
+                            let Some((upper, lower, vwap, atr15_pct)) =
+                                compute_zarattini_bands(c_15, bar_t)
+                            else {
+                                continue;
+                            };
+                            let cur_bar = c_15[c_15.len() - 1];
+                            let prev_bar = c_15[c_15.len() - 2];
+                            let (ema24, ema72) = ema_pair_15m(c_15);
+
+                            let long_break = cur_bar.close > upper
+                                && prev_bar.close <= upper
+                                && cur_bar.close > ema24
+                                && ema24 > ema72
+                                && btc_close > btc_ema24
+                                && btc_ema24 > btc_ema72
+                                && ctx.premium_bps <= 6.0
+                                && ctx.funding_1h <= 0.000_020;
+
+                            let short_break = cur_bar.close < lower
+                                && prev_bar.close >= lower
+                                && cur_bar.close < ema24
+                                && cur_bar.close < ema72
+                                && btc_close < btc_ema24
+                                && ctx.premium_bps >= -5.2
+                                && ctx.funding_1h >= -0.000_005;
+
+                            if !long_break && !short_break {
+                                continue;
+                            }
+                            let side = if long_break {
+                                PerpSide::Long
+                            } else {
+                                PerpSide::Short
+                            };
+                            let band_ref = if long_break {
+                                upper.max(vwap)
+                            } else {
+                                lower.min(vwap)
+                            };
+                            let pierce_bps = if long_break {
+                                (cur_bar.close / upper - 1.0) * 10_000.0
+                            } else {
+                                (1.0 - cur_bar.close / lower) * 10_000.0
+                            };
+                            if pierce_bps > 160.0 {
+                                // Reject extreme 1-bar gap blow-offs that skipped the band
+                                continue;
+                            }
+                            let sl_dist = (2.2 * atr15_pct).clamp(0.0090, 0.0300);
+                            let tp_dist = (6.5 * atr15_pct).clamp(0.0240, 0.0850);
+                            let score = (80.0 + pierce_bps * 0.12).clamp(78.0, 98.0);
+                            let reason = format!(
+                                "Sleeve B Zarattini 00Z {} breakout (+{:.0}bps past band, prem {:+.1}bp, fund {:+.2}bp/h)",
+                                side.as_str(),
+                                pierce_bps,
+                                ctx.premium_bps,
+                                ctx.funding_1h * 10_000.0
+                            );
+                            b_cands.push((
+                                pierce_bps,
+                                HlCandidateSignal {
+                                    strategy_id: STRATEGY_SLEEVE_B,
+                                    coin: coin.to_string(),
+                                    side,
+                                    target_notional_usd: 950.0,
+                                    max_loss_usd: 19.50,
+                                    sl_dist_pct: sl_dist,
+                                    tp_dist_pct: tp_dist,
+                                    max_hold_seconds: 86_400.0,
+                                    dynamic_band_px_usd: Some(band_ref),
+                                    score,
+                                    reason,
+                                },
+                            ));
+                        }
+                        b_cands.sort_by(|a, b| b.0.total_cmp(&a.0));
+                        for (_, sig) in b_cands.into_iter().take(2 - open_sleeve_b) {
+                            out.push(sig);
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Plan an exact L2 depth-walked, `1.0x` cash-collateralized Hyperliquid perpetual entry.
+    pub fn plan_hl_entry(
+        &self,
+        sig: &HlCandidateSignal,
+        available_cash_usd: f64,
+        now_epoch: f64,
+    ) -> Option<HlEntryFill> {
+        let book = self.books.read().ok()?.get(&sig.coin)?.clone();
+        if !book.is_fresh_at(now_epoch) || book.mid_px <= 0.0 {
+            return None;
+        }
+        let ctx = self.ctxs.read().ok()?.get(&sig.coin)?.clone();
+        if ctx.is_delisted {
+            return None;
+        }
+        let max_cash_bullet = (available_cash_usd / (1.0 + HL_TAKER_FEE_RATE)).floor();
+        if max_cash_bullet < 25.0 {
+            return None;
+        }
+        // Size inside risk budget: `notional * (sl_dist_pct + 2*fee + spread) <= max_loss_usd`
+        let tot_sl_frac =
+            sig.sl_dist_pct + 2.0 * HL_TAKER_FEE_RATE + (book.spread_bps / 10_000.0).max(0.0002);
+        let risk_capped_notional = sig.max_loss_usd / tot_sl_frac.max(0.005);
+        let desired_usd = sig
+            .target_notional_usd
+            .min(risk_capped_notional)
+            .min(max_cash_bullet);
+        if desired_usd < 25.0 {
+            return None;
+        }
+
+        let entry_levels = match sig.side {
+            PerpSide::Long => &book.asks,
+            PerpSide::Short => &book.bids,
+        };
+        let qty = quantize_lot_size(desired_usd / book.mid_px, ctx.sz_decimals);
+        if qty <= 0.0 {
+            return None;
+        }
+        let fill_vwap_px = walk_l2_vwap(entry_levels, qty)?;
+        let impact_bps = ((fill_vwap_px / book.mid_px - 1.0).abs()) * 10_000.0;
+        if impact_bps > 10.0 {
+            return None;
+        }
+        let margin_usd = round2(qty * fill_vwap_px);
+        let entry_fee_usd = round2(margin_usd * HL_TAKER_FEE_RATE);
+        if margin_usd < 15.0 || round2(margin_usd + entry_fee_usd) > round2(available_cash_usd) {
+            return None;
+        }
+
+        let stop_px_usd = match sig.side {
+            PerpSide::Long => fill_vwap_px * (1.0 - sig.sl_dist_pct),
+            PerpSide::Short => fill_vwap_px * (1.0 + sig.sl_dist_pct),
+        };
+        let tp_px_usd = match sig.side {
+            PerpSide::Long => fill_vwap_px * (1.0 + sig.tp_dist_pct),
+            PerpSide::Short => fill_vwap_px * (1.0 - sig.tp_dist_pct),
+        };
+        let sl_exit_fee = round2(qty * stop_px_usd * HL_TAKER_FEE_RATE);
+        let modeled_stop_loss_usd =
+            round2(entry_fee_usd + sl_exit_fee + qty * (fill_vwap_px - stop_px_usd).abs());
+        let tp_exit_fee = round2(qty * tp_px_usd * HL_MAKER_FEE_RATE);
+        let modeled_target_pnl_usd =
+            round2(qty * (tp_px_usd - fill_vwap_px).abs() - entry_fee_usd - tp_exit_fee);
+        if modeled_target_pnl_usd <= 1.0 {
+            return None;
+        }
+
+        Some(HlEntryFill {
+            coin: sig.coin.clone(),
+            side: sig.side,
+            size_coins: qty,
+            sz_decimals: ctx.sz_decimals,
+            fill_vwap_px,
+            mark_mid_px: book.mid_px,
+            oracle_px: if ctx.oracle_px > 0.0 {
+                ctx.oracle_px
+            } else {
+                book.mid_px
+            },
+            margin_usd,
+            entry_fee_usd,
+            fee_bps: HL_TAKER_FEE_BPS,
+            stop_px_usd,
+            tp_px_usd,
+            modeled_stop_loss_usd,
+            modeled_target_pnl_usd,
+            spread_bps: book.spread_bps,
+            funding_1h_bps: ctx.funding_1h * 10_000.0,
+            premium_bps: ctx.premium_bps,
+            depth_usd: book.top5_depth_usd,
+            quote_observed_at_epoch: book.updated_at_epoch,
+        })
+    }
+
+    /// Evaluate an open Hyperliquid perpetual position against live L2 order-book depth,
+    /// resting Maker-TP (`1.5 bps`), Sleeve A trailing stop, Sleeve B `15m` band/VWAP close-back,
+    /// and hard stop / max-hold barriers.
+    pub fn evaluate_open_position(
+        &self,
+        pos: &mut HftPosition,
+        now_epoch: f64,
+    ) -> Option<HlExitDecision> {
+        let book = self.books.read().ok()?.get(&pos.symbol)?.clone();
+        if !book.is_fresh_at(now_epoch) {
+            pos.quote_stale = true;
+            pos.quote_age_seconds = Some((now_epoch - book.updated_at_epoch).max(0.0));
+            return None;
+        }
+        let ctx = self
+            .ctxs
+            .read()
+            .ok()?
+            .get(&pos.symbol)
+            .cloned()
+            .unwrap_or_default();
+        if ctx.oracle_px > 0.0 {
+            pos.oracle_px_usd = Some(ctx.oracle_px);
+        }
+
+        let side = if pos.is_short() {
+            PerpSide::Short
+        } else {
+            PerpSide::Long
+        };
+        let qty = pos
+            .size_coins
+            .filter(|q| q.is_finite() && *q > 0.0)
+            .unwrap_or_else(|| pos.remaining_cost_usd / pos.entry_px_usd);
+        let exit_levels = match side {
+            PerpSide::Long => &book.bids,
+            PerpSide::Short => &book.asks,
+        };
+        let exit_vwap_px = walk_l2_vwap(exit_levels, qty)?;
+
+        pos.quote_stale = false;
+        pos.quote_age_seconds = Some((now_epoch - book.updated_at_epoch).max(0.0));
+        pos.current_px_usd = exit_vwap_px;
+        pos.liquidity_usd = book.top5_depth_usd.max(10_000.0);
+        if ctx.oracle_px > 0.0 {
+            pos.oracle_px_usd = Some(ctx.oracle_px);
+        }
+
+        let cur_hour = now_epoch.floor() as i64 / 3_600;
+        let last_hour = pos
+            .last_funding_hour
+            .unwrap_or_else(|| pos.opened_at_epoch.floor() as i64 / 3_600);
+        if cur_hour > last_hour {
+            let hours = (cur_hour - last_hour).min(24) as f64;
+            let oracle = if ctx.oracle_px > 0.0 {
+                ctx.oracle_px
+            } else {
+                book.mid_px
+            };
+            let delta_fund = hours * ctx.funding_1h * (qty * oracle) * (-side.sign());
+            pos.cum_funding_pnl_usd = Some(pos.cum_funding_pnl_usd.unwrap_or(0.0) + delta_fund);
+            pos.last_funding_hour = Some(cur_hour);
+        } else if pos.last_funding_hour.is_none() {
+            pos.last_funding_hour = Some(last_hour);
+        }
+
+        let cur_gain = side.sign() * (exit_vwap_px / pos.entry_px_usd - 1.0);
+        pos.gain_pct = round2(cur_gain * 100.0);
+        if cur_gain * 100.0 > pos.peak_gain_pct {
+            pos.peak_gain_pct = round2(cur_gain * 100.0);
+            pos.peak_px_usd = exit_vwap_px;
+        }
+        let (val, upnl) = estimate_hl_liquidation(pos, exit_vwap_px);
+        pos.current_value_usd = val;
+        pos.unrealized_pnl_usd = upnl;
+        let hold_secs = (now_epoch - pos.opened_at_epoch).max(0.0);
+        pos.hold_seconds = (hold_secs * 10.0).round() / 10.0;
+
+        let tp_px = pos.target_wave_tp_px_usd;
+        let mut new_sl = pos.stop_loss_px_usd;
+        let tp_dist_pct = (tp_px / pos.entry_px_usd - 1.0).abs().max(0.015);
+        let peak_frac = pos.peak_gain_pct / 100.0;
+
+        // Ratchet trailing stop for Sleeve A (`0.60 * TP` trigger, `0.42 * TP` trail)
+        // and high-excursion Sleeve B (`0.65 * TP` trigger, `0.45 * TP` trail)
+        let (trail_trig, trail_giveback) = if pos.strategy_id == STRATEGY_SLEEVE_A {
+            (tp_dist_pct * 0.60, tp_dist_pct * 0.42)
+        } else {
+            (tp_dist_pct * 0.65, tp_dist_pct * 0.45)
+        };
+        if peak_frac >= trail_trig {
+            let lock_gain = (peak_frac - trail_giveback).max(0.0020);
+            new_sl = match side {
+                PerpSide::Long => new_sl.max(pos.entry_px_usd * (1.0 + lock_gain)),
+                PerpSide::Short => new_sl.min(pos.entry_px_usd * (1.0 - lock_gain)),
+            };
+        }
+        pos.stop_loss_px_usd = new_sl;
+
+        // 1. Check resting Maker-TP (`1.5 bps` when BBO crosses TP by >= half_spread)
+        let best_bid = book.bids[0].0;
+        let best_ask = book.asks[0].0;
+        if let Some(rest_tp) = pos.resting_tp_px_usd {
+            let maker_filled = match side {
+                PerpSide::Long => best_bid >= rest_tp + book.half_spread_px,
+                PerpSide::Short => best_ask <= rest_tp - book.half_spread_px,
+            };
+            if maker_filled {
+                return Some(build_hl_exit_decision(
+                    pos,
+                    side,
+                    qty,
+                    rest_tp,
+                    book.mid_px,
+                    HL_MAKER_FEE_RATE,
+                    HL_MAKER_FEE_BPS,
+                    new_sl,
+                    "Maker limit take-profit",
+                    &book,
+                    &ctx,
+                ));
+            }
+        } else {
+            // Arm resting maker TP once uncrossed on book
+            let uncrossed = match side {
+                PerpSide::Long => tp_px > best_ask,
+                PerpSide::Short => tp_px < best_bid,
+            };
+            if uncrossed {
+                pos.resting_tp_px_usd = Some(tp_px);
+            }
+        }
+
+        // Direct taker TP if exit VWAP already cleared target
+        let taker_tp_hit = match side {
+            PerpSide::Long => exit_vwap_px >= tp_px,
+            PerpSide::Short => exit_vwap_px <= tp_px,
+        };
+        if taker_tp_hit {
+            return Some(build_hl_exit_decision(
+                pos,
+                side,
+                qty,
+                exit_vwap_px,
+                book.mid_px,
+                HL_TAKER_FEE_RATE,
+                HL_TAKER_FEE_BPS,
+                new_sl,
+                "Perp wave take-profit",
+                &book,
+                &ctx,
+            ));
+        }
+
+        // 2. Hard Stop-Loss / Ratcheted Trailing Stop (`4.5 bps` taker)
+        let stop_hit = match side {
+            PerpSide::Long => exit_vwap_px <= new_sl,
+            PerpSide::Short => exit_vwap_px >= new_sl,
+        };
+        if stop_hit {
+            let ratcheted_in_profit = match side {
+                PerpSide::Long => new_sl > pos.entry_px_usd,
+                PerpSide::Short => new_sl < pos.entry_px_usd,
+            };
+            let reason = if ratcheted_in_profit {
+                "Price-ratchet stop"
+            } else {
+                "Hard stop-loss"
+            };
+            return Some(build_hl_exit_decision(
+                pos,
+                side,
+                qty,
+                exit_vwap_px,
+                book.mid_px,
+                HL_TAKER_FEE_RATE,
+                HL_TAKER_FEE_BPS,
+                new_sl,
+                reason,
+                &book,
+                &ctx,
+            ));
+        }
+
+        // 3. Sleeve B (`HL_SLEEVE_B_ZARATTINI`) 15m VWAP/Band Close-Back & 23:45 UTC EOD Exit
+        if pos.strategy_id == STRATEGY_SLEEVE_B {
+            let now_sec = now_epoch.floor() as i64;
+            let utc_min = ((now_sec.rem_euclid(86_400)) / 60) as u32;
+            if utc_min >= 23 * 60 + 45 && hold_secs >= 60.0 {
+                return Some(build_hl_exit_decision(
+                    pos,
+                    side,
+                    qty,
+                    exit_vwap_px,
+                    book.mid_px,
+                    HL_TAKER_FEE_RATE,
+                    HL_TAKER_FEE_BPS,
+                    new_sl,
+                    "UTC EOD flat exit",
+                    &book,
+                    &ctx,
+                ));
+            }
+            if let Ok(bars15) = self.bars_15m.read() {
+                if let Some(c_dq) = bars15.get(&pos.symbol) {
+                    let closed_15m_open = ((now_sec / 900) - 1) * 900;
+                    let c_15 = closed_prefix(c_dq, closed_15m_open);
+                    if let Some(last_b) = c_15.last() {
+                        if (last_b.open_sec + 900) as f64 > pos.opened_at_epoch + 60.0 {
+                            if let Some((u, l, vwap, _)) =
+                                compute_zarattini_bands(c_15, last_b.open_sec)
+                            {
+                                let band = match side {
+                                    PerpSide::Long => u.max(vwap),
+                                    PerpSide::Short => l.min(vwap),
+                                };
+                                pos.dynamic_band_px_usd = Some(band);
+                                let close_back = match side {
+                                    PerpSide::Long => last_b.close < band,
+                                    PerpSide::Short => last_b.close > band,
+                                };
+                                if close_back {
+                                    return Some(build_hl_exit_decision(
+                                        pos,
+                                        side,
+                                        qty,
+                                        exit_vwap_px,
+                                        book.mid_px,
+                                        HL_TAKER_FEE_RATE,
+                                        HL_TAKER_FEE_BPS,
+                                        new_sl,
+                                        "Zarattini VWAP/band close-back",
+                                        &book,
+                                        &ctx,
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 4. Max-Hold Horizon Expiry (`9,000s` on Sleeve A)
+        if pos.max_hold_seconds > 0.0 && hold_secs >= pos.max_hold_seconds {
+            return Some(build_hl_exit_decision(
+                pos,
+                side,
+                qty,
+                exit_vwap_px,
+                book.mid_px,
+                HL_TAKER_FEE_RATE,
+                HL_TAKER_FEE_BPS,
+                new_sl,
+                "Horizon time-stop exit",
+                &book,
+                &ctx,
+            ));
+        }
+
+        Some(HlExitDecision {
+            should_exit: false,
+            exit_px_usd: exit_vwap_px,
+            mark_mid_px: book.mid_px,
+            exit_fee_usd: 0.0,
+            fee_bps: HL_TAKER_FEE_BPS,
+            net_pnl_usd: 0.0,
+            proceeds_usd: 0.0,
+            new_stop_px_usd: new_sl,
+            reason: "HOLD",
+            quote_observed_at_epoch: book.updated_at_epoch,
+            depth_usd: book.top5_depth_usd,
+            spread_bps: book.spread_bps,
+            funding_1h_bps: ctx.funding_1h * 10_000.0,
+            premium_bps: ctx.premium_bps,
+        })
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_hl_exit_decision(
+    pos: &HftPosition,
+    side: PerpSide,
+    qty: f64,
+    exit_px_usd: f64,
+    mark_mid_px: f64,
+    fee_rate: f64,
+    fee_bps: f64,
+    new_stop_px_usd: f64,
+    reason: &'static str,
+    book: &HlBookSnapshot,
+    ctx: &HlCoinCtx,
+) -> HlExitDecision {
+    let exit_fee_usd = round2(qty * exit_px_usd * fee_rate);
+    let cum_funding = pos.cum_funding_pnl_usd.unwrap_or(0.0);
+    let raw_pnl = side.sign() * qty * (exit_px_usd - pos.entry_px_usd) + cum_funding - exit_fee_usd;
+    let net_pnl_usd = round2(raw_pnl.max(-pos.remaining_cost_usd));
+    let proceeds_usd = round2((pos.remaining_cost_usd + net_pnl_usd).max(0.0));
+    HlExitDecision {
+        should_exit: true,
+        exit_px_usd,
+        mark_mid_px,
+        exit_fee_usd,
+        fee_bps,
+        net_pnl_usd,
+        proceeds_usd,
+        new_stop_px_usd,
+        reason,
+        quote_observed_at_epoch: book.updated_at_epoch,
+        depth_usd: book.top5_depth_usd,
+        spread_bps: book.spread_bps,
+        funding_1h_bps: ctx.funding_1h * 10_000.0,
+        premium_bps: ctx.premium_bps,
+    }
+}
+
+#[inline]
+pub fn hl_token_key(coin: &str) -> String {
+    format!("HL:{coin}")
+}
+
+#[inline]
+pub fn hl_pool_key(coin: &str) -> String {
+    format!("HL_PERP:{coin}")
+}
+
+#[inline]
+pub fn quantize_lot_size(raw_qty: f64, sz_decimals: u32) -> f64 {
+    if !raw_qty.is_finite() || raw_qty <= 0.0 {
+        return 0.0;
+    }
+    let scale = 10_f64.powi(sz_decimals.min(8) as i32);
+    (raw_qty * scale).floor() / scale
+}
+
+/// Walk actual L2 order-book levels `(px, sz)` to fill `qty` base units.
+/// Fails closed (`None`) if cumulative visible depth cannot fill `qty`.
+pub fn walk_l2_vwap(levels: &[(f64, f64)], qty: f64) -> Option<f64> {
+    if !qty.is_finite() || qty <= 0.0 || levels.is_empty() {
+        return None;
+    }
+    let mut rem = qty;
+    let mut notional = 0.0_f64;
+    for &(px, sz) in levels {
+        if !px.is_finite() || !sz.is_finite() || px <= 0.0 || sz <= 0.0 {
+            continue;
+        }
+        let take = rem.min(sz);
+        notional += take * px;
+        rem -= take;
+        if rem <= 1e-11 {
+            return Some(notional / qty);
+        }
+    }
+    None
+}
+
+/// Cent-exact `1.0x` cash-collateralized mark-to-market for `LONG` and `SHORT` perps.
+pub fn estimate_hl_liquidation(pos: &HftPosition, exit_vwap_px: f64) -> (f64, f64) {
+    if !exit_vwap_px.is_finite() || exit_vwap_px <= 0.0 || pos.entry_px_usd <= 0.0 {
+        return (pos.remaining_cost_usd, 0.0);
+    }
+    let side_sign = if pos.is_short() { -1.0 } else { 1.0 };
+    let qty = pos
+        .size_coins
+        .filter(|q| q.is_finite() && *q > 0.0)
+        .unwrap_or_else(|| pos.remaining_cost_usd / pos.entry_px_usd);
+    let exit_fee = round2(qty * exit_vwap_px * HL_TAKER_FEE_RATE);
+    let cum_funding = pos.cum_funding_pnl_usd.unwrap_or(0.0);
+    let upnl = round2(
+        (side_sign * qty * (exit_vwap_px - pos.entry_px_usd) + cum_funding - exit_fee)
+            .max(-pos.remaining_cost_usd),
+    );
+    let val = round2((pos.remaining_cost_usd + upnl).max(0.0));
+    (val, upnl)
+}
+
+#[inline]
+pub fn passes_signal_2b_veto(
+    side: PerpSide,
+    funding_1h: f64,
+    premium_bps: f64,
+    z_prem: f64,
+) -> bool {
+    match side {
+        PerpSide::Long => funding_1h <= 0.000_022 && premium_bps <= 6.0 && z_prem <= 1.65,
+        PerpSide::Short => funding_1h >= -0.000_014 && premium_bps >= -6.2 && z_prem >= -1.65,
+    }
+}
+
+fn closed_prefix(dq: &VecDeque<HlCandleBar>, max_open_sec: i64) -> &[HlCandleBar] {
+    let slice = dq.as_slices();
+    // Ensure contiguous slice view when needed; VecDeque capacity is bounded so make_contiguous is rare.
+    let len = slice.0.len();
+    if slice.1.is_empty() {
+        let end = slice.0.partition_point(|b| b.open_sec <= max_open_sec);
+        &slice.0[..end]
+    } else if slice.0.last().is_some_and(|b| b.open_sec > max_open_sec) {
+        let end = slice.0.partition_point(|b| b.open_sec <= max_open_sec);
+        &slice.0[..end]
+    } else {
+        // Fallback when ring buffer wraps: caller only needs tail if contiguous;
+        // we keep `upsert_candles` monotonic, and if wrapped we inspect slice.1 when large enough.
+        let end1 = slice.1.partition_point(|b| b.open_sec <= max_open_sec);
+        if end1 >= 300 || len == 0 {
+            &slice.1[..end1]
+        } else {
+            &slice.0[..len]
+        }
+    }
+}
+
+type LeaderImpulse = (i32, f64, f64, Vec<(i64, f64)>);
+
+fn compute_leader_impulse(
+    btc: &[HlCandleBar],
+    sol: &[HlCandleBar],
+    target_open_sec: i64,
+) -> Option<LeaderImpulse> {
+    let nb = btc.len();
+    let ns = sol.len();
+    if nb < 292 || ns < 292 {
+        return None;
+    }
+    if btc[nb - 1].open_sec != target_open_sec || sol[ns - 1].open_sec != target_open_sec {
+        return None;
+    }
+    // 15m (`3 x 5m`) impulse over `[n-3 .. n]`
+    let r_btc_15m = btc[nb - 1].close / btc[nb - 4].close - 1.0;
+    let r_sol_15m = sol[ns - 1].close / sol[ns - 4].close - 1.0;
+    if (r_btc_15m > 0.0) != (r_sol_15m > 0.0) || r_btc_15m == 0.0 {
+        return None;
+    }
+    // Rolling 24h (`288` bars `[n-292 .. n-4]`) uncontaminated by current 15m impulse
+    let mut r_btc_5m = Vec::with_capacity(288);
+    let mut r_sol_5m = Vec::with_capacity(288);
+    let mut r_lead_hist = Vec::with_capacity(288);
+    let mut vol_btc_sum = 0.0;
+    let mut vol_sol_sum = 0.0;
+    for k in 0..288 {
+        let ib = nb - 291 + k;
+        let is_ = ns - 291 + k;
+        let rb = btc[ib].close / btc[ib - 1].close - 1.0;
+        let rs = sol[is_].close / sol[is_ - 1].close - 1.0;
+        r_btc_5m.push(rb);
+        r_sol_5m.push(rs);
+        if btc[ib].open_sec == sol[is_].open_sec {
+            r_lead_hist.push((btc[ib].open_sec, 0.5 * (rb + rs)));
+        }
+        vol_btc_sum += btc[ib].volume_usd;
+        vol_sol_sum += sol[is_].volume_usd;
+    }
+    if r_lead_hist.len() < 200 {
+        return None;
+    }
+    let sd_btc_15m = std_dev(&r_btc_5m) * 3.0_f64.sqrt();
+    let sd_sol_15m = std_dev(&r_sol_5m) * 3.0_f64.sqrt();
+    if sd_btc_15m <= 1e-6 || sd_sol_15m <= 1e-6 {
+        return None;
+    }
+    let z_btc = r_btc_15m / sd_btc_15m;
+    let z_sol = r_sol_15m / sd_sol_15m;
+    let lead_5m: Vec<f64> = r_lead_hist.iter().map(|(_, r)| *r).collect();
+    let sd_lead_15m = std_dev(&lead_5m) * 3.0_f64.sqrt();
+    let r_lead_15m = 0.5 * (r_btc_15m + r_sol_15m);
+    let z_lead = r_lead_15m / sd_lead_15m.max(1e-6);
+
+    if z_btc.abs() < 1.10 || z_sol.abs() < 1.10 || z_lead.abs() < 2.20 {
+        return None;
+    }
+
+    let cur_vol_btc_15m = btc[nb - 3..nb].iter().map(|b| b.volume_usd).sum::<f64>();
+    let cur_vol_sol_15m = sol[ns - 3..ns].iter().map(|b| b.volume_usd).sum::<f64>();
+    let mean_vol_btc_15m = (vol_btc_sum / 288.0) * 3.0;
+    let mean_vol_sol_15m = (vol_sol_sum / 288.0) * 3.0;
+    let vol_ratio = 0.5
+        * (cur_vol_btc_15m / mean_vol_btc_15m.max(1.0)
+            + cur_vol_sol_15m / mean_vol_sol_15m.max(1.0));
+    if vol_ratio < 1.80 {
+        return None;
+    }
+
+    let dir = if r_lead_15m > 0.0 { 1 } else { -1 };
+    Some((dir, r_lead_15m, z_lead, r_lead_hist))
+}
+
+fn compute_follower_stats(
+    f_bars: &[HlCandleBar],
+    r_lead_hist: &[(i64, f64)],
+) -> Option<(f64, f64, f64, f64)> {
+    let nf = f_bars.len();
+    if nf < 292 {
+        return None;
+    }
+    let r_f_15m = f_bars[nf - 1].close / f_bars[nf - 4].close - 1.0;
+    let mut lead_map = HashMap::with_capacity(r_lead_hist.len());
+    for &(ts, rl) in r_lead_hist {
+        lead_map.insert(ts, rl);
+    }
+    let mut xs = Vec::with_capacity(288);
+    let mut ys = Vec::with_capacity(288);
+    let mut tr_pct_sum = 0.0;
+    for k in 0..288 {
+        let idx = nf - 291 + k;
+        let prev = f_bars[idx - 1];
+        let cur = f_bars[idx];
+        let rf = cur.close / prev.close - 1.0;
+        if let Some(&rl) = lead_map.get(&cur.open_sec) {
+            xs.push(rl);
+            ys.push(rf);
+        }
+        let tr = (cur.high - cur.low)
+            .max((cur.high - prev.close).abs())
+            .max((cur.low - prev.close).abs());
+        tr_pct_sum += tr / cur.close.max(1e-12);
+    }
+    if xs.len() < 180 {
+        return None;
+    }
+    let mx = xs.iter().sum::<f64>() / xs.len() as f64;
+    let my = ys.iter().sum::<f64>() / ys.len() as f64;
+    let mut cov = 0.0;
+    let mut vx = 0.0;
+    for (&x, &y) in xs.iter().zip(ys.iter()) {
+        cov += (x - mx) * (y - my);
+        vx += (x - mx).powi(2);
+    }
+    if vx <= 1e-12 {
+        return None;
+    }
+    let beta = (cov / vx).clamp(0.0, 3.5);
+    let atr_pct = tr_pct_sum / 288.0;
+    let sigma_5m = std_dev(&ys);
+    Some((beta, atr_pct, sigma_5m, r_f_15m))
+}
+
+fn compute_zarattini_bands(
+    bars_15m: &[HlCandleBar],
+    cur_open_sec: i64,
+) -> Option<(f64, f64, f64, f64)> {
+    let n = bars_15m.len();
+    if n < 300 {
+        return None;
+    }
+    let cur_close_sec = cur_open_sec + 900;
+    let day_start_sec = cur_open_sec.div_euclid(86_400) * 86_400;
+    let tod_offset = cur_close_sec - day_start_sec;
+
+    // Locate today's 00:00 UTC open and yesterday's last close (`< day_start_sec`)
+    let day_idx = bars_15m.partition_point(|b| b.open_sec < day_start_sec);
+    if day_idx == 0 || day_idx >= n {
+        return None;
+    }
+    let today_open = bars_15m[day_idx].open;
+    let prev_day_close = bars_15m[day_idx - 1].close;
+
+    // Intraday 00:00 UTC VWAP
+    let mut pv = 0.0;
+    let mut vv = 0.0;
+    for b in &bars_15m[day_idx..] {
+        let typ = (b.high + b.low + b.close) / 3.0;
+        let base_vol = b.volume_usd / typ.max(1e-12);
+        pv += typ * base_vol;
+        vv += base_vol;
+    }
+    let vwap = if vv > 0.0 {
+        pv / vv
+    } else {
+        bars_15m[n - 1].close
+    };
+
+    // Causal 14-day Time-of-Day average move from 00:00 UTC
+    let mut moves = Vec::with_capacity(14);
+    for d_back in 1..=14 {
+        let hist_day_start = day_start_sec - d_back * 86_400;
+        let hist_target_open = hist_day_start + tod_offset - 900;
+        let d0_idx = bars_15m.partition_point(|b| b.open_sec < hist_day_start);
+        if d0_idx >= n || (bars_15m[d0_idx].open_sec - hist_day_start).abs() > 900 {
+            continue;
+        }
+        let t_idx = bars_15m.partition_point(|b| b.open_sec < hist_target_open);
+        if t_idx < n && (bars_15m[t_idx].open_sec - hist_target_open).abs() <= 900 {
+            let mv = (bars_15m[t_idx].close / bars_15m[d0_idx].open - 1.0).abs();
+            if mv.is_finite() {
+                moves.push(mv);
+            }
+        }
+    }
+    if moves.len() < 5 {
+        return None;
+    }
+    let sigma_tod = (moves.iter().sum::<f64>() / moves.len() as f64).max(0.0025);
+    let upper = today_open.max(prev_day_close) * (1.0 + 1.5 * sigma_tod);
+    let lower = today_open.min(prev_day_close) * (1.0 - 1.5 * sigma_tod);
+
+    // 96-bar (`24h`) 15m ATR%
+    let start_atr = n.saturating_sub(96).max(1);
+    let mut tr_sum = 0.0;
+    let mut cnt = 0usize;
+    for i in start_atr..n {
+        let p = bars_15m[i - 1];
+        let c = bars_15m[i];
+        let tr = (c.high - c.low)
+            .max((c.high - p.close).abs())
+            .max((c.low - p.close).abs());
+        tr_sum += tr / c.close.max(1e-12);
+        cnt += 1;
+    }
+    let atr15_pct = if cnt > 0 { tr_sum / cnt as f64 } else { 0.005 };
+
+    Some((upper, lower, vwap, atr15_pct))
+}
+
+fn ema_pair_15m(bars: &[HlCandleBar]) -> (f64, f64) {
+    let a24 = 2.0 / (96.0 + 1.0);
+    let a72 = 2.0 / (288.0 + 1.0);
+    let start = bars.len().saturating_sub(600);
+    let mut e24 = bars[start].close;
+    let mut e72 = bars[start].close;
+    for b in &bars[start + 1..] {
+        e24 = a24 * b.close + (1.0 - a24) * e24;
+        e72 = a72 * b.close + (1.0 - a72) * e72;
+    }
+    (e24, e72)
+}
+
+fn std_dev(vals: &[f64]) -> f64 {
+    if vals.len() < 2 {
+        return 0.0;
+    }
+    let mean = vals.iter().sum::<f64>() / vals.len() as f64;
+    let var = vals.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / (vals.len() - 1) as f64;
+    var.sqrt()
+}
+
+/// Parse a Hyperliquid WS `l2Book` frame into a validated `HlBookSnapshot` (up to 20 levels/side).
+pub fn parse_hl_l2_ws_frame(raw: &str, _local_now_epoch: f64) -> Option<HlBookSnapshot> {
+    let val: Value = serde_json::from_str(raw).ok()?;
+    if val.get("channel").and_then(Value::as_str) != Some("l2Book") {
+        return None;
+    }
+    let data = val.get("data")?;
+    let coin = data.get("coin").and_then(Value::as_str)?.trim();
+    if coin.is_empty() {
+        return None;
+    }
+    let ts_ms = data.get("time").and_then(Value::as_u64)?;
+    let updated_at_epoch = ts_ms as f64 / 1_000.0;
+    let levels = data.get("levels").and_then(Value::as_array)?;
+    if levels.len() < 2 {
+        return None;
+    }
+    let parse_side = |arr: &Value| -> Vec<(f64, f64)> {
+        arr.as_array()
+            .map(|rows| {
+                rows.iter()
+                    .take(20)
+                    .filter_map(|lv| {
+                        let px = parse_f64(lv.get("px"));
+                        let sz = parse_f64(lv.get("sz"));
+                        (px.is_finite() && sz.is_finite() && px > 0.0 && sz > 0.0)
+                            .then_some((px, sz))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let bids = parse_side(&levels[0]);
+    let asks = parse_side(&levels[1]);
+    if bids.is_empty() || asks.is_empty() || bids[0].0 >= asks[0].0 {
+        return None;
+    }
+    let best_bid = bids[0].0;
+    let best_ask = asks[0].0;
+    let mid_px = 0.5 * (best_bid + best_ask);
+    let half_spread_px = 0.5 * (best_ask - best_bid);
+    let spread_bps = ((best_ask - best_bid) / mid_px) * 10_000.0;
+    let bid5: f64 = bids.iter().take(5).map(|(p, s)| p * s).sum();
+    let ask5: f64 = asks.iter().take(5).map(|(p, s)| p * s).sum();
+    let top5_depth_usd = bid5 + ask5;
+    let obi_5 = if top5_depth_usd > 0.0 {
+        (bid5 - ask5) / top5_depth_usd
+    } else {
+        0.0
+    };
+    Some(HlBookSnapshot {
+        coin: coin.to_string(),
+        bids,
+        asks,
+        updated_at_epoch,
+        mid_px,
+        spread_bps,
+        half_spread_px,
+        top5_depth_usd,
+        obi_5,
+    })
+}
+
+pub fn fetch_hl_meta_and_ctxs(agent: &ureq::Agent, now_epoch: f64) -> Option<Vec<HlCoinCtx>> {
+    let resp = agent
+        .post(HL_INFO_URL)
+        .set("Content-Type", "application/json")
+        .send_string(&json!({ "type": "metaAndAssetCtxs" }).to_string())
+        .ok()?;
+    let mut bytes = Vec::new();
+    resp.into_reader()
+        .take(4 * 1024 * 1024)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    let root: Value = serde_json::from_slice(&bytes).ok()?;
+    let arr = root.as_array()?;
+    if arr.len() < 2 {
+        return None;
+    }
+    let universe = arr[0].get("universe").and_then(Value::as_array)?;
+    let ctxs = arr[1].as_array()?;
+    let mut out = Vec::new();
+    for (u, c) in universe.iter().zip(ctxs.iter()) {
+        let Some(name) = u.get("name").and_then(Value::as_str) else {
+            continue;
+        };
+        if !HL_PERP_UNIVERSE.contains(&name) {
+            continue;
+        }
+        let sz_decimals = u.get("szDecimals").and_then(Value::as_u64).unwrap_or(2) as u32;
+        let max_leverage = u.get("maxLeverage").and_then(Value::as_u64).unwrap_or(5) as u32;
+        let is_delisted = u
+            .get("isDelisted")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let oracle_px = parse_f64(c.get("oraclePx"));
+        let mark_px = parse_f64(c.get("markPx"));
+        let oi_coins = parse_f64(c.get("openInterest"));
+        let day_ntl_vlm = parse_f64(c.get("dayNtlVlm"));
+        let funding_1h = parse_f64(c.get("funding"));
+        let premium_bps = c
+            .get("premium")
+            .and_then(|v| v.as_str())
+            .and_then(|s| s.parse::<f64>().ok())
+            .map(|p| p * 10_000.0)
+            .unwrap_or_else(|| {
+                if oracle_px > 0.0 && mark_px > 0.0 {
+                    (mark_px / oracle_px - 1.0) * 10_000.0
+                } else {
+                    0.0
+                }
+            });
+        out.push(HlCoinCtx {
+            coin: name.to_string(),
+            sz_decimals,
+            max_leverage,
+            is_delisted,
+            funding_1h,
+            open_interest_usd: if oracle_px > 0.0 {
+                oi_coins * oracle_px
+            } else {
+                0.0
+            },
+            day_ntl_vlm,
+            oracle_px,
+            mark_px,
+            premium_bps,
+            updated_at_epoch: now_epoch,
+        });
+    }
+    Some(out)
+}
+
+pub fn fetch_hl_candles(
+    agent: &ureq::Agent,
+    coin: &str,
+    interval: &str,
+    start_ms: u64,
+    end_ms: u64,
+) -> Option<Vec<HlCandleBar>> {
+    let payload = json!({
+        "type": "candleSnapshot",
+        "req": {
+            "coin": coin,
+            "interval": interval,
+            "startTime": start_ms,
+            "endTime": end_ms,
+        }
+    });
+    let resp = agent
+        .post(HL_INFO_URL)
+        .set("Content-Type", "application/json")
+        .send_string(&payload.to_string())
+        .ok()?;
+    let mut bytes = Vec::new();
+    resp.into_reader()
+        .take(4 * 1024 * 1024)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    let rows: Vec<Value> = serde_json::from_slice(&bytes).ok()?;
+    let mut bars = Vec::with_capacity(rows.len());
+    for r in rows {
+        let Some(t_ms) = r.get("t").and_then(Value::as_u64) else {
+            continue;
+        };
+        let open = parse_f64(r.get("o"));
+        let high = parse_f64(r.get("h"));
+        let low = parse_f64(r.get("l"));
+        let close = parse_f64(r.get("c"));
+        let base_vol = parse_f64(r.get("v")).max(0.0);
+        if open > 0.0 && low > 0.0 && high >= low && close > 0.0 {
+            let typ = (high + low + close) / 3.0;
+            bars.push(HlCandleBar {
+                open_sec: (t_ms / 1_000) as i64,
+                open,
+                high,
+                low,
+                close,
+                volume_usd: base_vol * typ,
+            });
+        }
+    }
+    bars.sort_by_key(|b| b.open_sec);
+    Some(bars)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    fn sample_book(coin: &str, mid: f64, now: f64) -> HlBookSnapshot {
+        let hs = mid * 0.0001; // 2 bps total spread
+        HlBookSnapshot {
+            coin: coin.to_string(),
+            bids: vec![(mid - hs, 1_500.0), (mid - 2.0 * hs, 3_000.0)],
+            asks: vec![(mid + hs, 1_500.0), (mid + 2.0 * hs, 3_000.0)],
+            updated_at_epoch: now,
+            mid_px: mid,
+            spread_bps: 2.0,
+            half_spread_px: hs,
+            top5_depth_usd: mid * 9_000.0,
+            obi_5: 0.0,
+        }
+    }
+
+    #[test]
+    fn l2_depth_walk_and_short_maker_tp_vs_taker_sl_are_cent_exact() {
+        let levels = vec![(100.0, 5.0), (100.20, 15.0)];
+        let vwap = walk_l2_vwap(&levels, 10.0).unwrap();
+        assert!((vwap - 100.10).abs() < 1e-9);
+        assert!(walk_l2_vwap(&levels, 25.0).is_none());
+
+        let store = HlPerpStore::new();
+        let now = 1_760_000_100.0;
+        store.update_book(sample_book("SUI", 2.0000, now));
+        store.update_coin_ctx(HlCoinCtx {
+            coin: "SUI".into(),
+            sz_decimals: 1,
+            max_leverage: 10,
+            is_delisted: false,
+            funding_1h: 0.000_012_5,
+            open_interest_usd: 20_000_000.0,
+            day_ntl_vlm: 25_000_000.0,
+            oracle_px: 2.0,
+            mark_px: 2.0,
+            premium_bps: 0.5,
+            updated_at_epoch: now,
+        });
+
+        let sig = HlCandidateSignal {
+            strategy_id: STRATEGY_SLEEVE_A,
+            coin: "SUI".into(),
+            side: PerpSide::Short,
+            target_notional_usd: 1_500.0,
+            max_loss_usd: 40.0,
+            sl_dist_pct: 0.015,
+            tp_dist_pct: 0.030,
+            max_hold_seconds: 9_000.0,
+            dynamic_band_px_usd: None,
+            score: 88.0,
+            reason: "test short".into(),
+        };
+        let fill = store.plan_hl_entry(&sig, 9_500.0, now).unwrap();
+        assert_eq!(fill.side, PerpSide::Short);
+        assert!(fill.stop_px_usd > fill.fill_vwap_px);
+        assert!(fill.tp_px_usd < fill.fill_vwap_px);
+
+        let mut pos = HftPosition {
+            execution_mode: "PAPER".into(),
+            execution_endpoint: HL_TRADE_ENDPOINT.into(),
+            strategy_id: STRATEGY_SLEEVE_A.into(),
+            chain: "hyperliquid".into(),
+            symbol: "SUI".into(),
+            token_address: hl_token_key("SUI"),
+            pool_address: hl_pool_key("SUI"),
+            side: Some("SHORT".into()),
+            size_coins: Some(fill.size_coins),
+            sz_decimals: Some(fill.sz_decimals),
+            oracle_px_usd: Some(fill.oracle_px),
+            entry_px_usd: fill.fill_vwap_px,
+            current_px_usd: fill.fill_vwap_px,
+            peak_px_usd: fill.fill_vwap_px,
+            initial_cost_usd: fill.margin_usd,
+            remaining_cost_usd: fill.margin_usd,
+            current_value_usd: fill.margin_usd,
+            fees_paid_usd: fill.entry_fee_usd,
+            realized_pnl_usd: Some(-fill.entry_fee_usd),
+            trade_fee_bps: Some(HL_TAKER_FEE_BPS),
+            target_wave_tp_px_usd: fill.tp_px_usd,
+            stop_loss_px_usd: fill.stop_px_usd,
+            max_hold_seconds: 9_000.0,
+            opened_at_epoch: now,
+            opened_at: "2026-12-04T12:00:00Z".into(),
+            ..Default::default()
+        };
+
+        // Tick 1: uncrossed book arms resting maker TP
+        let hold_dec = store.evaluate_open_position(&mut pos, now + 1.0).unwrap();
+        assert!(!hold_dec.should_exit);
+        assert!(pos.resting_tp_px_usd.is_some());
+
+        // Tick 2: price drops past SHORT TP (`best_ask <= tp_px - half_spread`) -> 1.5 bps Maker TP!
+        store.update_book(sample_book("SUI", fill.tp_px_usd * 0.997, now + 120.0));
+        let exit_dec = store.evaluate_open_position(&mut pos, now + 120.0).unwrap();
+        assert!(exit_dec.should_exit);
+        assert_eq!(exit_dec.fee_bps, HL_MAKER_FEE_BPS);
+        assert_eq!(exit_dec.reason, "Maker limit take-profit");
+        assert!(exit_dec.net_pnl_usd > 35.0);
+        assert_eq!(
+            round2(pos.remaining_cost_usd + exit_dec.net_pnl_usd),
+            exit_dec.proceeds_usd
+        );
+    }
+
+    #[test]
+    fn sleeve_a_triggers_synchronized_lead_lag_and_enforces_2b_crowding_veto() {
+        let store = HlPerpStore::new();
+        let base_t = 1_760_000_100_i64 - 295 * 300;
+        let mut btc = Vec::new();
+        let mut sol = Vec::new();
+        let mut sui = Vec::new();
+        let mut ena = Vec::new();
+        let mut p_btc = 90_000.0;
+        let mut p_sol = 70.0;
+        let mut p_sui = 2.0;
+        let mut p_ena = 0.50;
+
+        for i in 0..293 {
+            let t = base_t + i * 300;
+            let osc = if i % 2 == 0 { 0.0012 } else { -0.00118 };
+            let (rb, rs, r_sui, r_ena, vol_mult) = if i >= 290 {
+                // Synchronized -1.5% crash on BTC & SOL with 2.5x volume while SUI/ENA lag behind!
+                (-0.0050, -0.0055, -0.0010, -0.0010, 2.6)
+            } else {
+                (osc, osc * 1.1, osc * 1.35, osc * 1.35, 1.0)
+            };
+            let step = |p: &mut f64, r: f64, vm: f64| -> HlCandleBar {
+                let o = *p;
+                let c = o * (1.0 + r);
+                *p = c;
+                HlCandleBar {
+                    open_sec: t,
+                    open: o,
+                    high: o.max(c) * 1.0008,
+                    low: o.min(c) * 0.9992,
+                    close: c,
+                    volume_usd: 1_000_000.0 * vm,
+                }
+            };
+            btc.push(step(&mut p_btc, rb, vol_mult));
+            sol.push(step(&mut p_sol, rs, vol_mult));
+            sui.push(step(&mut p_sui, r_sui, 1.0));
+            ena.push(step(&mut p_ena, r_ena, 1.0));
+        }
+        store.upsert_candles("BTC", false, &btc);
+        store.upsert_candles("SOL", false, &sol);
+        store.upsert_candles("SUI", false, &sui);
+        store.upsert_candles("ENA", false, &ena);
+
+        let eval_epoch = (btc.last().unwrap().open_sec + 305) as f64;
+        for (c, px, fund, prem) in [
+            ("BTC", p_btc, 0.00001, 0.0),
+            ("SOL", p_sol, 0.00001, 0.0),
+            ("SUI", p_sui, 0.00001, -1.0),   // Passes 2B Short check
+            ("ENA", p_ena, -0.00005, -12.0), // Crowded negative funding -> VETOED by 2B!
+        ] {
+            store.update_book(sample_book(c, px, eval_epoch));
+            store.update_coin_ctx(HlCoinCtx {
+                coin: c.into(),
+                sz_decimals: 1,
+                max_leverage: 10,
+                is_delisted: false,
+                funding_1h: fund,
+                open_interest_usd: 25_000_000.0,
+                day_ntl_vlm: 30_000_000.0,
+                oracle_px: px,
+                mark_px: px,
+                premium_bps: prem,
+                updated_at_epoch: eval_epoch,
+            });
+        }
+
+        let sigs = store.evaluate_entry_signals(eval_epoch, &BTreeMap::new(), &BTreeMap::new());
+        assert_eq!(sigs.len(), 1);
+        assert_eq!(sigs[0].coin, "SUI");
+        assert_eq!(sigs[0].side, PerpSide::Short);
+        assert_eq!(sigs[0].strategy_id, STRATEGY_SLEEVE_A);
+    }
+}

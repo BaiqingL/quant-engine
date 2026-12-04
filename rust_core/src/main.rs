@@ -73,6 +73,15 @@ fn main() {
     let bind_addr = format!("{host}:{port}");
 
     let engine = Arc::new(HftExecutionEngine::new(&state_path));
+    // Retire negative-expectancy 132 bps Solana CPMM memecoin taker entries; run the
+    // 3-split validated Hyperliquid Perpetual CLOB Multi-Alpha Engine (Sleeve A + Sleeve B).
+    engine.set_solana_cpmm_entries_enabled(false);
+    if let Ok(mut st) = engine.state.write() {
+        st.version = "10.0".to_string();
+        st.architecture =
+            "Hyperliquid Perp CLOB Multi-Alpha ($10k 1x L/S; Sleeve A Lead-Lag + Sleeve B Zarattini)"
+                .to_string();
+    }
     let streamer = Arc::new(MultiChainPushStreamer::new(Arc::clone(&engine)));
     let _stream_handles = streamer.start_background_threads();
 
@@ -88,64 +97,24 @@ fn main() {
                 write_live_status_markdown(&engine_hb, &report_path);
                 let summary = engine_hb.get_portfolio_summary();
                 let (cands_cnt, tape_cnt, top_diag) = {
-                    let cands = engine_hb.candidates.read().unwrap();
-                    let tape = engine_hb.live_tape.read().unwrap();
-                    let mut best_str = "none".to_string();
-                    let mut best_key = (0u8, 0u8, f64::NEG_INFINITY);
-                    for c in cands.iter() {
-                        if let Some(obs) = tape.get(&c.token_address) {
-                            let Some(momentum) = obs.observed_momentum_10s() else {
-                                continue;
-                            };
-                            if obs.liquidity_usd < 120_000.0 {
-                                continue;
-                            }
-                            let fee_ok = obs.execution_liquidity_supported
-                                && obs.trade_fee_bps.is_some_and(|f| {
-                                    f <= web3_quant_core::config::MAX_ENTRY_POOL_FEE_BPS
-                                });
-                            let vbounce_near = fee_ok
-                                && obs.liquidity_usd
-                                    >= web3_quant_core::config::VBOUNCE_MIN_LIQUIDITY_USD
-                                && obs
-                                    .whale_flow
-                                    .is_some_and(|wf| wf.drawdown_5m_pct <= -4.0);
-                            let cand_key =
-                                (u8::from(fee_ok), u8::from(vbounce_near), momentum.return_pct);
-                            if cand_key > best_key {
-                                best_key = cand_key;
-                                let whale_tag = obs
-                                    .whale_flow
-                                    .map(|wf| {
-                                        format!(
-                                            ",dd5m={:+.1}%,whale=${:+.0}/{}b",
-                                            wf.drawdown_5m_pct,
-                                            wf.whale_net_flow_60s_usd,
-                                            wf.whale_buys_60s
-                                        )
-                                    })
-                                    .unwrap_or_default();
-                                best_str = format!(
-                                    "{}(10s={:+.2}%/{:.2}s,flow={},h1={:+.2}%,bs={:.2}x,b5={:.0},liq=${:.0}k,fee={}bps{},age={:.1}s,dSlot={},source={},slot={})",
-                                    c.symbol,
-                                    momentum.return_pct,
-                                    momentum.actual_span_seconds,
-                                    obs.entry_flow_confirmed,
-                                    obs.h1_chg_pct,
-                                    obs.m5_bs_ratio,
-                                    obs.m5_buys,
-                                    obs.liquidity_usd / 1000.0,
-                                    obs.trade_fee_bps.map(|f| format!("{f:.0}")).unwrap_or_else(|| "-".into()),
-                                    whale_tag,
-                                    now - obs.updated_at_epoch,
-                                    obs.cabal_slots_delta,
-                                    obs.source,
-                                    obs.slot,
-                                );
-                            }
-                        }
-                    }
-                    (cands.len(), tape.len(), best_str)
+                    let books = engine_hb.hl_perp.books.read().unwrap();
+                    let ctxs = engine_hb.hl_perp.ctxs.read().unwrap();
+                    let bars5 = engine_hb.hl_perp.bars_5m.read().unwrap();
+                    let fresh_books = books.values().filter(|b| b.is_fresh_at(now)).count();
+                    let warmed_5m = bars5.values().filter(|dq| dq.len() >= 292).count();
+                    let btc_str = books
+                        .get("BTC")
+                        .map(|b| format!("BTC=${:.1}({:.2}bp)", b.mid_px, b.spread_bps))
+                        .unwrap_or_else(|| "BTC=warming".into());
+                    let sol_str = books
+                        .get("SOL")
+                        .map(|b| format!("SOL=${:.3}({:.2}bp)", b.mid_px, b.spread_bps))
+                        .unwrap_or_else(|| "SOL=warming".into());
+                    let diag = format!(
+                        "HL[{btc_str},{sol_str},warm5m={warmed_5m}/{}]",
+                        web3_quant_core::hl_perp::HL_PERP_UNIVERSE.len()
+                    );
+                    (ctxs.len(), fresh_books, diag)
                 };
                 println!(
                     "[{}] Equity=${:.2} (Net=${:+.2} | uPnL=${:+.2} | rPnL=${:+.2} | Fees=-${:.2}) | HftPos={} | Cands={}/{} | Top={} | RustTick={}ns | Flush={}ns",

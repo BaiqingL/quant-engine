@@ -52,6 +52,11 @@ export interface HftPosition {
   pending_cross_chain_exit?: CrossChainSensor | null;
   execution_blocked_reason?: string | null;
   trade_fee_bps?: number | null;
+  side?: string | null;
+  size_coins?: number | null;
+  oracle_px_usd?: number | null;
+  cum_funding_pnl_usd?: number | null;
+  resting_tp_px_usd?: number | null;
 }
 
 export interface TokenSecurityVerdict {
@@ -83,6 +88,10 @@ export interface TradeDiagnostics {
   cross_chain_sensor?: CrossChainSensor | null;
   cross_chain_trigger?: CrossChainSensor | null;
   trade_fee_bps?: number | null;
+  side?: string | null;
+  spread_bps?: number | null;
+  funding_rate_1h_bps?: number | null;
+  premium_bps?: number | null;
   entry_economics?: {
     notional_usd: number;
     entry_fee_usd: number;
@@ -99,6 +108,7 @@ export interface TradeEvent {
   mode?: string;
   engine: string;
   action: string;
+  side?: string | null;
   chain?: string;
   symbol?: string;
   coin?: string;

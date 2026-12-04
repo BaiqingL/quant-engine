@@ -411,6 +411,29 @@ impl MultiChainPushStreamer {
         let Some(data) = msg.get("data") else {
             return false;
         };
+        if let Some(hl_snap) = crate::hl_perp::parse_hl_l2_ws_frame(raw_json, now_epoch) {
+            if (-0.5..=crate::hl_perp::HL_MAX_BOOK_STALENESS_SECONDS)
+                .contains(&(now_epoch - hl_snap.updated_at_epoch))
+            {
+                let coin_name = hl_snap.coin.clone();
+                self.engine.hl_perp.update_book(hl_snap);
+                if coin_name != "SOL" {
+                    self.l2_updates_received.fetch_add(1, Ordering::Relaxed);
+                    let tok_key = crate::hl_perp::hl_token_key(&coin_name);
+                    let is_held = self
+                        .engine
+                        .state
+                        .read()
+                        .ok()
+                        .is_some_and(|st| st.hft_positions.contains_key(&tok_key));
+                    if is_held {
+                        self.refresh_ws_telemetry(now_epoch);
+                        self.engine.sync_portfolio_on_tick(now_epoch);
+                    }
+                    return true;
+                }
+            }
+        }
         if data.get("coin").and_then(Value::as_str) != Some("SOL") {
             return false;
         }
@@ -1441,7 +1464,7 @@ impl MultiChainPushStreamer {
             );
         }
 
-        // 1. Hyperliquid SOL l2Book WebSocket thread
+        // 1. Hyperliquid Multi-Perp 20-Level l2Book WebSocket thread
         let s_hl = Arc::clone(self);
         handles.push(
             std::thread::Builder::new()
@@ -1449,6 +1472,20 @@ impl MultiChainPushStreamer {
                 .spawn(move || s_hl.run_hyperliquid_ws_loop())
                 .expect("spawn q5-hl-l2-ws"),
         );
+
+        if self.hl_ws_url == DEFAULT_HL_WS_URL {
+            let s_hl_ctx = Arc::clone(self);
+            handles.push(
+                std::thread::Builder::new()
+                    .name("q5-hl-ctx-candles".to_string())
+                    .spawn(move || s_hl_ctx.run_hyperliquid_ctx_and_candles_loop())
+                    .expect("spawn q5-hl-ctx-candles"),
+            );
+        }
+
+        if !self.engine.solana_cpmm_entries_enabled() {
+            return handles;
+        }
 
         // 2. Helius Frankfurt Solana WebSocket thread
         let s_sol = Arc::clone(self);
@@ -1494,11 +1531,31 @@ impl MultiChainPushStreamer {
         while !self.stop_flag.load(Ordering::Relaxed) {
             if let Ok((mut ws, _)) = connect(self.hl_ws_url.as_str()) {
                 Self::set_tcp_nodelay(&mut ws);
-                let sub = json!({
-                    "method": "subscribe",
-                    "subscription": { "type": "l2Book", "coin": "SOL", "fast": true }
-                });
-                let _ = ws.send(Message::Text(sub.to_string()));
+                if self.hl_ws_url == DEFAULT_HL_WS_URL {
+                    // Subscribe full 20-level L2 books across SOL + all 18 Hyperliquid perps
+                    let sub_sol = json!({
+                        "method": "subscribe",
+                        "subscription": { "type": "l2Book", "coin": "SOL" }
+                    });
+                    let _ = ws.send(Message::Text(sub_sol.to_string()));
+                    for &coin in crate::hl_perp::HL_PERP_UNIVERSE {
+                        if coin == "SOL" || self.stop_flag.load(Ordering::Relaxed) {
+                            continue;
+                        }
+                        std::thread::sleep(Duration::from_millis(45));
+                        let sub_c = json!({
+                            "method": "subscribe",
+                            "subscription": { "type": "l2Book", "coin": coin }
+                        });
+                        let _ = ws.send(Message::Text(sub_c.to_string()));
+                    }
+                } else {
+                    let sub = json!({
+                        "method": "subscribe",
+                        "subscription": { "type": "l2Book", "coin": "SOL", "fast": true }
+                    });
+                    let _ = ws.send(Message::Text(sub.to_string()));
+                }
                 let mut last_hl_ping = Instant::now();
                 while !self.stop_flag.load(Ordering::Relaxed) {
                     if last_hl_ping.elapsed() >= Duration::from_secs(25) {
@@ -1523,6 +1580,119 @@ impl MultiChainPushStreamer {
                 }
             }
             std::thread::sleep(Duration::from_millis(1500));
+        }
+    }
+
+    fn run_hyperliquid_ctx_and_candles_loop(&self) {
+        let agent = ureq::AgentBuilder::new()
+            .timeout_connect(Duration::from_secs(5))
+            .timeout_read(Duration::from_secs(10))
+            .timeout_write(Duration::from_secs(5))
+            .build();
+
+        // 1. Initial metadata + historical 5m (320 bars) & 15m (1,480 bars = 15.4d) warmup
+        let init_now = now_epoch_seconds();
+        if let Some(ctxs) = crate::hl_perp::fetch_hl_meta_and_ctxs(&agent, init_now) {
+            for c in ctxs {
+                self.engine.hl_perp.update_coin_ctx(c);
+            }
+        }
+        let end_ms = (now_epoch_seconds() * 1_000.0) as u64;
+        let start_5m_ms = end_ms.saturating_sub(330 * 300 * 1_000);
+        let start_15m_ms = end_ms.saturating_sub(1_490 * 900 * 1_000);
+        for &coin in crate::hl_perp::HL_PERP_UNIVERSE {
+            if self.stop_flag.load(Ordering::Relaxed) {
+                return;
+            }
+            if let Some(b5) =
+                crate::hl_perp::fetch_hl_candles(&agent, coin, "5m", start_5m_ms, end_ms)
+            {
+                self.engine.hl_perp.upsert_candles(coin, false, &b5);
+            }
+            std::thread::sleep(Duration::from_millis(220));
+            if let Some(b15) =
+                crate::hl_perp::fetch_hl_candles(&agent, coin, "15m", start_15m_ms, end_ms)
+            {
+                self.engine.hl_perp.upsert_candles(coin, true, &b15);
+            }
+            std::thread::sleep(Duration::from_millis(220));
+        }
+
+        let mut last_ctx_fetch = Instant::now() - Duration::from_secs(20);
+        let mut last_synced_5m_slot: i64 = 0;
+        let mut last_synced_15m_slot: i64 = 0;
+
+        while !self.stop_flag.load(Ordering::Relaxed) {
+            let now = now_epoch_seconds();
+            let now_sec = now.floor() as i64;
+
+            if last_ctx_fetch.elapsed() >= Duration::from_secs(10) {
+                last_ctx_fetch = Instant::now();
+                if let Some(ctxs) = crate::hl_perp::fetch_hl_meta_and_ctxs(&agent, now) {
+                    for c in ctxs {
+                        self.engine.hl_perp.update_coin_ctx(c);
+                    }
+                }
+            }
+
+            let cur_5m_slot = now_sec / 300;
+            let sec_into_5m = now_sec.rem_euclid(300);
+            if cur_5m_slot > last_synced_5m_slot && sec_into_5m >= 2 {
+                let end_ms = (now * 1_000.0) as u64;
+                let start_ms = end_ms.saturating_sub(8 * 300 * 1_000);
+                let mut ok_count = 0usize;
+                for &coin in crate::hl_perp::HL_PERP_UNIVERSE {
+                    if self.stop_flag.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    if let Some(b5) =
+                        crate::hl_perp::fetch_hl_candles(&agent, coin, "5m", start_ms, end_ms)
+                    {
+                        self.engine.hl_perp.upsert_candles(coin, false, &b5);
+                        ok_count += 1;
+                    }
+                    std::thread::sleep(Duration::from_millis(80));
+                }
+                if ok_count >= 2 {
+                    last_synced_5m_slot = cur_5m_slot;
+                }
+                let eval_now = now_epoch_seconds();
+                self.refresh_ws_telemetry(eval_now);
+                self.engine.sync_portfolio_on_tick(eval_now);
+            }
+
+            let cur_15m_slot = now_sec / 900;
+            let sec_into_15m = now_sec.rem_euclid(900);
+            if cur_15m_slot > last_synced_15m_slot && sec_into_15m >= 4 {
+                let end_ms = (now_epoch_seconds() * 1_000.0) as u64;
+                let start_ms = end_ms.saturating_sub(6 * 900 * 1_000);
+                let mut ok_count = 0usize;
+                for &coin in crate::hl_perp::HL_PERP_UNIVERSE {
+                    if self.stop_flag.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    if let Some(b15) =
+                        crate::hl_perp::fetch_hl_candles(&agent, coin, "15m", start_ms, end_ms)
+                    {
+                        self.engine.hl_perp.upsert_candles(coin, true, &b15);
+                        ok_count += 1;
+                    }
+                    std::thread::sleep(Duration::from_millis(80));
+                }
+                if ok_count >= 2 {
+                    last_synced_15m_slot = cur_15m_slot;
+                }
+                let eval_now = now_epoch_seconds();
+                self.refresh_ws_telemetry(eval_now);
+                self.engine.sync_portfolio_on_tick(eval_now);
+            }
+
+            for _ in 0..10 {
+                if self.stop_flag.load(Ordering::Relaxed) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
         }
     }
 
