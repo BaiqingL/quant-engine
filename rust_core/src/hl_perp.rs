@@ -357,6 +357,10 @@ impl HlPerpStore {
             .collect();
 
         let books = self.books.read().expect("hl books lock");
+        let fresh_books = books.values().filter(|b| b.is_fresh_at(now_epoch)).count();
+        if fresh_books < 3 {
+            return out;
+        }
         let ctxs = self.ctxs.read().expect("hl ctxs lock");
         let bars5 = self.bars_5m.read().expect("hl 5m lock");
         let bars15 = self.bars_15m.read().expect("hl 15m lock");

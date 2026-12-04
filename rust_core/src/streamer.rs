@@ -376,8 +376,8 @@ impl MultiChainPushStreamer {
             _ => return,
         };
         let _ = tcp.set_nodelay(true);
-        let _ = tcp.set_read_timeout(Some(Duration::from_secs(6)));
-        let _ = tcp.set_write_timeout(Some(Duration::from_secs(6)));
+        let _ = tcp.set_read_timeout(Some(Duration::from_secs(15)));
+        let _ = tcp.set_write_timeout(Some(Duration::from_secs(10)));
         #[cfg(target_os = "linux")]
         {
             use std::os::fd::AsRawFd;
@@ -1542,7 +1542,7 @@ impl MultiChainPushStreamer {
                         if coin == "SOL" || self.stop_flag.load(Ordering::Relaxed) {
                             continue;
                         }
-                        std::thread::sleep(Duration::from_millis(45));
+                        std::thread::sleep(Duration::from_millis(5));
                         let sub_c = json!({
                             "method": "subscribe",
                             "subscription": { "type": "l2Book", "coin": coin }
@@ -1573,6 +1573,20 @@ impl MultiChainPushStreamer {
                         }
                         Ok(Message::Ping(payload)) => {
                             let _ = ws.send(Message::Pong(payload));
+                        }
+                        Err(tungstenite::Error::Io(ref e))
+                            if matches!(
+                                e.kind(),
+                                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                            ) =>
+                        {
+                            last_hl_ping = Instant::now();
+                            if ws
+                                .send(Message::Text(r#"{"method":"ping"}"#.to_string()))
+                                .is_err()
+                            {
+                                break;
+                            }
                         }
                         Ok(Message::Close(_)) | Err(_) => break,
                         _ => {}
