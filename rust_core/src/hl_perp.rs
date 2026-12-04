@@ -378,7 +378,7 @@ impl HlPerpStore {
                 {
                     wm.last_sleeve_a_bar_open = latest_common;
                     if let Some((lead_dir, r_lead_15m, z_lead, r_hist_lead)) =
-                        compute_leader_impulse(btc_cl, sol_cl, latest_common)
+                        compute_leader_impulse(&btc_cl, &sol_cl, latest_common)
                     {
                         let is_fresh_impulse = lead_dir != wm.prev_lead_signal_dir;
                         wm.prev_lead_signal_dir = lead_dir;
@@ -429,7 +429,7 @@ impl HlPerpStore {
                                     continue;
                                 }
                                 let Some((beta, atr_pct, sigma_5m, r_f_15m)) =
-                                    compute_follower_stats(f_cl, &r_hist_lead)
+                                    compute_follower_stats(&f_cl, &r_hist_lead)
                                 else {
                                     continue;
                                 };
@@ -500,7 +500,7 @@ impl HlPerpStore {
                     wm.last_sleeve_b_bar_open = bar_t;
                     // Skip 00:00-00:30 UTC anchor formation and >=23:15 UTC pre-EOD window
                     if (30..1_395).contains(&min_of_day) && open_sleeve_b < 2 {
-                        let (btc_ema24, btc_ema72) = ema_pair_15m(btc_15);
+                        let (btc_ema24, btc_ema72) = ema_pair_15m(&btc_15);
                         let btc_close = last_btc_15.close;
                         let mut b_cands = Vec::new();
                         for &coin in HL_PERP_UNIVERSE {
@@ -531,13 +531,13 @@ impl HlPerpStore {
                                 continue;
                             }
                             let Some((upper, lower, vwap, atr15_pct)) =
-                                compute_zarattini_bands(c_15, bar_t)
+                                compute_zarattini_bands(&c_15, bar_t)
                             else {
                                 continue;
                             };
                             let cur_bar = c_15[c_15.len() - 1];
                             let prev_bar = c_15[c_15.len() - 2];
-                            let (ema24, ema72) = ema_pair_15m(c_15);
+                            let (ema24, ema72) = ema_pair_15m(&c_15);
 
                             let long_break = cur_bar.close > upper
                                 && prev_bar.close <= upper
@@ -921,7 +921,7 @@ impl HlPerpStore {
                     if let Some(last_b) = c_15.last() {
                         if (last_b.open_sec + 900) as f64 > pos.opened_at_epoch + 60.0 {
                             if let Some((u, l, vwap, _)) =
-                                compute_zarattini_bands(c_15, last_b.open_sec)
+                                compute_zarattini_bands(&c_15, last_b.open_sec)
                             {
                                 let band = match side {
                                     PerpSide::Long => u.max(vwap),
@@ -1101,26 +1101,11 @@ pub fn passes_signal_2b_veto(
     }
 }
 
-fn closed_prefix(dq: &VecDeque<HlCandleBar>, max_open_sec: i64) -> &[HlCandleBar] {
-    let slice = dq.as_slices();
-    // Ensure contiguous slice view when needed; VecDeque capacity is bounded so make_contiguous is rare.
-    let len = slice.0.len();
-    if slice.1.is_empty() {
-        let end = slice.0.partition_point(|b| b.open_sec <= max_open_sec);
-        &slice.0[..end]
-    } else if slice.0.last().is_some_and(|b| b.open_sec > max_open_sec) {
-        let end = slice.0.partition_point(|b| b.open_sec <= max_open_sec);
-        &slice.0[..end]
-    } else {
-        // Fallback when ring buffer wraps: caller only needs tail if contiguous;
-        // we keep `upsert_candles` monotonic, and if wrapped we inspect slice.1 when large enough.
-        let end1 = slice.1.partition_point(|b| b.open_sec <= max_open_sec);
-        if end1 >= 300 || len == 0 {
-            &slice.1[..end1]
-        } else {
-            &slice.0[..len]
-        }
-    }
+fn closed_prefix(dq: &VecDeque<HlCandleBar>, max_open_sec: i64) -> Vec<HlCandleBar> {
+    dq.iter()
+        .copied()
+        .take_while(|b| b.open_sec <= max_open_sec)
+        .collect()
 }
 
 type LeaderImpulse = (i32, f64, f64, Vec<(i64, f64)>);
