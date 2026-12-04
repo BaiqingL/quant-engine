@@ -1492,12 +1492,20 @@ impl HftExecutionEngine {
                         let eff_b60 = w
                             .bounce_60s_quote_pct
                             .map_or(w.bounce_60s_pct, |bq| w.bounce_60s_pct.min(bq));
+                        // Lehar & Parlour (2025 JF) + Capponi, Jia & Yu (2026 RFS): require
+                        // 5m quote recovery to pierce the `>= 55 bps` (`2 * tau`) round-trip LP
+                        // fee collar, and on `<= 25 bps` CEX-arbitraged Raydium pools require
+                        // `>= $1,500` 180s whale participation so inverse-SOL CEX-DEX pegging
+                        // (`01:20Z GRIFFAIN -$20.98`, `r5m_q=+0.38%, wb180=0`) is rejected.
+                        let cex_arb_peg_clear = trade_fee_bps > 25.0
+                            || (w.whale_buys_180s >= 1 && w.whale_net_flow_180s_usd >= 1_500.0);
                         w.sample_span_15m_seconds >= 480.0
+                            && cex_arb_peg_clear
                             && (-6.20..=-1.00).contains(&w.drawdown_15m_pct)
                             && w.drawdown_15m_quote_pct
                                 .is_some_and(|ddq| (-6.20..=-0.80).contains(&ddq))
                             && w.return_5m_quote_pct
-                                .is_some_and(|r5q| (0.25..=1.40).contains(&r5q))
+                                .is_some_and(|r5q| (0.55..=1.40).contains(&r5q))
                             && w.whale_sells_60s == 0
                             && w.whale_sells_180s == 0
                             && w.whale_net_flow_60s_usd >= 0.0
@@ -7291,8 +7299,8 @@ mod tests {
         let mut checks = HashMap::new();
         let mut tape = HashMap::new();
 
-        // Background cross-sectional pools (`r5m_q = -0.10%..+0.20%`)
-        for idx in 0..6 {
+        // Background cross-sectional pools (`r5m_q = -0.08%..+0.13%`)
+        for idx in 0..8 {
             let mint = format!("bg89-{idx}");
             let pool = format!("bg89-pool-{idx}");
             cands.push(execution_candidate(&mint, &pool));
@@ -7311,7 +7319,7 @@ mod tests {
                 actual_span_seconds: 10.0,
             });
             q.whale_flow = Some(crate::schema::WhaleFlowMetrics {
-                return_5m_quote_pct: Some(-0.10 + idx as f64 * 0.06),
+                return_5m_quote_pct: Some(-0.08 + idx as f64 * 0.03),
                 ..Default::default()
             });
             tape.insert(mint, q);
@@ -7418,10 +7426,12 @@ mod tests {
             sample_span_15m_seconds: 880.0,
             drawdown_15m_pct: -1.65,
             drawdown_15m_quote_pct: Some(-1.45),
-            return_5m_quote_pct: Some(0.42),
+            return_5m_quote_pct: Some(0.56),
             bounce_60s_pct: 0.52,
             bounce_60s_quote_pct: Some(0.48),
             momentum_10s_quote_pct: Some(0.36),
+            whale_buys_180s: 1,
+            whale_net_flow_180s_usd: 1_850.0,
             signed_reserve_efficiency_60s: Some(0.98),
             volume_weighted_bs_ratio: 4.20,
             quote_pos_12h: Some(0.28),
@@ -7450,7 +7460,7 @@ mod tests {
         });
         q_ufd.whale_flow = Some(crate::schema::WhaleFlowMetrics {
             sample_span_15m_seconds: 890.0,
-            return_5m_quote_pct: Some(1.42),
+            return_5m_quote_pct: Some(1.56),
             bounce_60s_pct: 0.48,
             bounce_60s_quote_pct: Some(0.45),
             momentum_10s_quote_pct: Some(0.40),
@@ -7655,11 +7665,17 @@ mod tests {
                 m.reference_observed_at_epoch = t2 - 10.0;
             }
         }
-        let make_diffusive_pb = |mint: &str, pool: &str, liq: f64, pos12: f64| {
+        let make_diffusive_pb = |mint: &str,
+                                 pool: &str,
+                                 liq: f64,
+                                 fee_bps: f64,
+                                 wb180: u32,
+                                 wnet180: f64,
+                                 pos12: f64| {
             let mut q = execution_quote(mint, pool, 1.0, t2);
             q.slot = 500_000_075;
             q.liquidity_usd = liq;
-            q.trade_fee_bps = Some(25.0);
+            q.trade_fee_bps = Some(fee_bps);
             q.entry_flow_confirmed = true;
             q.h1_chg_pct = -5.45;
             q.momentum_10s = Some(ObservedMomentum10s {
@@ -7675,6 +7691,8 @@ mod tests {
                 bounce_60s_pct: 0.58,
                 bounce_60s_quote_pct: Some(0.55),
                 momentum_10s_quote_pct: Some(0.46),
+                whale_buys_180s: wb180,
+                whale_net_flow_180s_usd: wnet180,
                 bipower_continuity_5m: Some(0.658),
                 signed_reserve_efficiency_60s: Some(0.99),
                 volume_weighted_bs_ratio: 3.89,
@@ -7686,16 +7704,48 @@ mod tests {
         };
         tape.insert(
             "cate-oos".into(),
-            make_diffusive_pb("cate-oos", "cate-oos-pool", 1_253_000.0, 0.25),
+            make_diffusive_pb("cate-oos", "cate-oos-pool", 1_253_000.0, 30.0, 0, 0.0, 0.25),
         );
         tape.insert(
             "fwog-tier".into(),
-            make_diffusive_pb("fwog-tier", "fwog-tier-pool", 875_000.0, 0.30),
+            make_diffusive_pb(
+                "fwog-tier",
+                "fwog-tier-pool",
+                875_000.0,
+                25.0,
+                1,
+                1_800.0,
+                0.30,
+            ),
         );
         tape.insert(
             "pnut-ceil".into(),
-            make_diffusive_pb("pnut-ceil", "pnut-ceil-pool", 1_940_000.0, 0.72),
+            make_diffusive_pb(
+                "pnut-ceil",
+                "pnut-ceil-pool",
+                1_940_000.0,
+                25.0,
+                1,
+                2_000.0,
+                0.72,
+            ),
         );
+        cands.push(execution_candidate("griffain-peg", "griffain-peg-pool"));
+        checks.insert(
+            "griffain-peg".into(),
+            security_check("griffain-peg", true, "PASSED_SOLANA_CONTRACT_SHIELD", t2),
+        );
+        let mut q_griff = make_diffusive_pb(
+            "griffain-peg",
+            "griffain-peg-pool",
+            1_290_000.0,
+            25.0,
+            0,
+            0.0,
+            0.51,
+        );
+        q_griff.whale_flow.as_mut().unwrap().return_5m_quote_pct = Some(0.38);
+        tape.insert("griffain-peg".into(), q_griff);
         let mut q_vida = execution_quote("vida-sybil", "vida-sybil-pool", 1.0, t2);
         q_vida.slot = 500_000_075;
         q_vida.liquidity_usd = 720_000.0;
