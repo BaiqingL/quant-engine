@@ -418,7 +418,7 @@ impl MultiChainPushStreamer {
                 let coin_name = hl_snap.coin.clone();
                 self.engine.hl_perp.update_book(hl_snap);
                 if coin_name != "SOL" {
-                    self.l2_updates_received.fetch_add(1, Ordering::Relaxed);
+                    let cnt = self.l2_updates_received.fetch_add(1, Ordering::Relaxed) + 1;
                     let tok_key = crate::hl_perp::hl_token_key(&coin_name);
                     let is_held = self
                         .engine
@@ -426,7 +426,7 @@ impl MultiChainPushStreamer {
                         .read()
                         .ok()
                         .is_some_and(|st| st.hft_positions.contains_key(&tok_key));
-                    if is_held {
+                    if is_held && cnt.is_multiple_of(4) {
                         self.refresh_ws_telemetry(now_epoch);
                         self.engine.sync_portfolio_on_tick(now_epoch);
                     }
@@ -515,9 +515,9 @@ impl MultiChainPushStreamer {
             }
         }
 
-        self.l2_updates_received.fetch_add(1, Ordering::Relaxed);
-        // Mirror `/dev/shm/q5_live_l2_books.json`
-        if std::path::Path::new("/dev/shm").is_dir() {
+        let cnt = self.l2_updates_received.fetch_add(1, Ordering::Relaxed) + 1;
+        // Mirror `/dev/shm/q5_live_l2_books.json` only when Solana CPMM mode is active
+        if self.engine.solana_cpmm_entries_enabled() && std::path::Path::new("/dev/shm").is_dir() {
             let shm_payload = json!({
                 "updated_at_epoch": now_epoch,
                 "mids": { "SOL": sensor.mid },
@@ -590,7 +590,19 @@ impl MultiChainPushStreamer {
             sol_drawdown_6h_pct,
         );
         self.refresh_ws_telemetry(now_epoch);
-        self.engine.sync_portfolio_on_tick(now_epoch);
+        if self.engine.solana_cpmm_entries_enabled() {
+            self.engine.sync_portfolio_on_tick(now_epoch);
+        } else {
+            let has_open = self
+                .engine
+                .state
+                .read()
+                .ok()
+                .is_some_and(|st| st.hft_positions.contains_key("HL:SOL"));
+            if has_open && cnt.is_multiple_of(4) {
+                self.engine.sync_portfolio_on_tick(now_epoch);
+            }
+        }
         true
     }
 

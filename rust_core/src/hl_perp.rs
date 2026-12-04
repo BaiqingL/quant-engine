@@ -28,7 +28,7 @@ pub const HL_TAKER_FEE_BPS: f64 = 4.5;
 pub const HL_MAKER_FEE_BPS: f64 = 1.5;
 pub const HL_TAKER_FEE_RATE: f64 = 0.00045;
 pub const HL_MAKER_FEE_RATE: f64 = 0.00015;
-pub const HL_MAX_BOOK_STALENESS_SECONDS: f64 = 5.0;
+pub const HL_MAX_BOOK_STALENESS_SECONDS: f64 = 15.0;
 pub const HL_MIN_24H_VOLUME_USD: f64 = 5_000_000.0;
 pub const HL_COOLDOWN_SECONDS: f64 = 1_800.0;
 
