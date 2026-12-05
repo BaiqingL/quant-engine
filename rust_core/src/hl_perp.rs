@@ -593,7 +593,9 @@ impl HlPerpStore {
                             let Some(book) = books.get(coin) else {
                                 continue;
                             };
-                            if !book.is_fresh_at(now_epoch) || book.spread_bps > 12.0 {
+                            // Require <=3.0 bps institutional CLOB spread on 15m Zarattini breakouts
+                            // so tick-constrained >3 bps meme books never churn 15m band whipsaws.
+                            if !book.is_fresh_at(now_epoch) || book.spread_bps > 3.0 {
                                 continue;
                             }
                             let Some(ctx) = ctxs.get(coin) else {
@@ -662,16 +664,18 @@ impl HlPerpStore {
                             }
                             let sl_dist = (2.2 * atr15_pct).clamp(0.0090, 0.0450);
                             let tp_dist = (6.5 * atr15_pct).clamp(0.0240, 0.0850);
-                            let score = (80.0 + pierce_bps * 0.12).clamp(78.0, 98.0);
+                            let norm_pierce = pierce_bps / (atr15_pct * 10_000.0).max(1.0);
+                            let score = (80.0 + norm_pierce * 8.0).clamp(78.0, 98.5);
                             let reason = format!(
-                                "Sleeve B Zarattini 00Z {} breakout (+{:.0}bps past band, prem {:+.1}bp, fund {:+.2}bp/h)",
+                                "Sleeve B Zarattini 00Z {} breakout (+{:.0}bps/{:.2}ATR past band, prem {:+.1}bp, fund {:+.2}bp/h)",
                                 side.as_str(),
                                 pierce_bps,
+                                norm_pierce,
                                 ctx.premium_bps,
                                 ctx.funding_1h * 10_000.0
                             );
                             b_cands.push((
-                                pierce_bps,
+                                norm_pierce,
                                 HlCandidateSignal {
                                     strategy_id: STRATEGY_SLEEVE_B,
                                     coin: coin.to_string(),
@@ -1881,5 +1885,100 @@ mod tests {
 
         store.set_warmup_ready(true);
         assert!(store.is_warmup_ready());
+    }
+
+    #[test]
+    fn sleeve_b_enforces_3bps_spread_cap_and_atr_normalized_ranking() {
+        let store = HlPerpStore::new();
+        // Day anchor at 1_760_054_400 (00:00 UTC); evaluate after 02:00 UTC bar (`+7*900` open -> `+8*900` close)
+        let day0 = 1_760_054_400_i64;
+        let start_15m = day0 - 8 * 86_400; // 768 bars (> 672)
+        let last_open = day0 + 7 * 900;
+        let eval_epoch = (last_open + 905) as f64;
+
+        let build_series = |base_px: f64, atr_half: f64, break_mult: f64| -> Vec<HlCandleBar> {
+            let mut out = Vec::new();
+            let mut t = start_15m;
+            let mut k = 0i64;
+            while t <= last_open {
+                // Smooth gentle uptrend so EMA24 > EMA72 & close > EMA24, with small ToD moves (~0.25% floor)
+                let trend = base_px * (1.0 + 0.000_04 * (k as f64));
+                let c = if t == last_open {
+                    // Today's 00:00 open is `day0`; `sigma_tod` floors at `0.0025` -> `upper = open * 1.005`
+                    let d0_open = base_px * (1.0 + 0.000_04 * ((day0 - start_15m) / 900) as f64);
+                    d0_open * break_mult
+                } else {
+                    trend
+                };
+                out.push(HlCandleBar {
+                    open_sec: t,
+                    open: c,
+                    high: c * (1.0 + atr_half),
+                    low: c * (1.0 - atr_half),
+                    close: c,
+                    volume_usd: 2_000_000.0,
+                });
+                t += 900;
+                k += 1;
+            }
+            out
+        };
+
+        // BTC: gentle uptrend (`btc_close > btc_ema24 > btc_ema72`), no breakout needed
+        let btc_bars = build_series(60_000.0, 0.0015, 1.0020);
+        // ETH: +35 bps pierce above 1.0050 (`1.00852`) on tight 20 bps ATR (`norm_pierce ~ 1.75`)
+        let eth_bars = build_series(3_000.0, 0.0010, 1.00852);
+        // ENA: +55 bps pierce above 1.0050 (`1.01053`) on noisy 120 bps ATR (`norm_pierce ~ 0.46`)
+        let ena_bars = build_series(0.50, 0.0060, 1.01053);
+        // PUMP: +70 bps pierce (`1.01204`) on tight ATR, BUT spread is 4.2 bps (> 3.0 bps cap -> rejected!)
+        let pump_bars = build_series(0.003, 0.0015, 1.01204);
+
+        store.upsert_candles("BTC", true, &btc_bars);
+        store.upsert_candles("ETH", true, &eth_bars);
+        store.upsert_candles("ENA", true, &ena_bars);
+        store.upsert_candles("PUMP", true, &pump_bars);
+
+        for (c, bars, sprd_bps) in [
+            ("BTC", &btc_bars, 0.5),
+            ("ETH", &eth_bars, 0.8),
+            ("ENA", &ena_bars, 1.8),
+            ("PUMP", &pump_bars, 4.2),
+        ] {
+            let mid = bars.last().unwrap().close;
+            let mut bk = sample_book(c, mid, eval_epoch);
+            bk.spread_bps = sprd_bps;
+            store.update_book(bk);
+            store.update_coin_ctx(HlCoinCtx {
+                coin: c.into(),
+                sz_decimals: 2,
+                max_leverage: 10,
+                is_delisted: false,
+                funding_1h: 0.000_01,
+                open_interest_usd: 25_000_000.0,
+                day_ntl_vlm: 30_000_000.0,
+                oracle_px: mid,
+                mark_px: mid,
+                premium_bps: 1.0,
+                updated_at_epoch: eval_epoch,
+            });
+        }
+
+        // Hold 1 existing Sleeve B slot so only 1 top-ranked Sleeve B slot remains
+        let mut open_pos = BTreeMap::new();
+        open_pos.insert(
+            hl_token_key("SOL"),
+            HftPosition {
+                strategy_id: STRATEGY_SLEEVE_B.into(),
+                chain: "hyperliquid".into(),
+                symbol: "SOL".into(),
+                ..Default::default()
+            },
+        );
+        let sigs = store.evaluate_entry_signals(eval_epoch, &open_pos, &BTreeMap::new());
+        assert_eq!(sigs.len(), 1);
+        // PUMP rejected (`4.2 bps > 3.0`), and ETH (`+35 bps / 20 bps ATR`) beats ENA (`+55 bps / 120 bps ATR`)!
+        assert_eq!(sigs[0].coin, "ETH");
+        assert_eq!(sigs[0].strategy_id, STRATEGY_SLEEVE_B);
+        assert_eq!(sigs[0].side, PerpSide::Long);
     }
 }
