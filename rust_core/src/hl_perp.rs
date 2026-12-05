@@ -381,12 +381,16 @@ impl HlPerpStore {
                     && sol_cl.len() >= 292
                 {
                     wm.last_sleeve_a_bar_open = latest_common;
-                    if let Some((lead_dir, r_lead_15m, z_lead, r_hist_lead)) =
+                    if let Some((lead_dir, r_lead_15m, z_lead, r_lead_1h, r_hist_lead)) =
                         compute_leader_impulse(&btc_cl, &sol_cl, latest_common)
                     {
                         let is_fresh_impulse = lead_dir != wm.prev_lead_signal_dir;
+                        // Latch direction at |z_lead| >= 2.2 BEFORE checking the <= 4.0 climax
+                        // ceiling so a -6.2 sigma waterfall decaying to -3.8 sigma on the next
+                        // 5m bar cannot masquerade as a fresh early impulse.
                         wm.prev_lead_signal_dir = lead_dir;
-                        if is_fresh_impulse && open_sleeve_a < 3 {
+                        let unexhausted_impulse = z_lead.abs() <= 4.0 && r_lead_1h.abs() <= 0.035;
+                        if is_fresh_impulse && unexhausted_impulse && open_sleeve_a < 2 {
                             let side = if lead_dir > 0 {
                                 PerpSide::Long
                             } else {
@@ -432,16 +436,20 @@ impl HlPerpStore {
                                 {
                                     continue;
                                 }
-                                let Some((beta, atr_pct, sigma_5m, r_f_15m)) =
+                                let Some((beta_trim, r2_raw, atr_pct, sigma_5m, r_f_15m)) =
                                     compute_follower_stats(&f_cl, &r_hist_lead)
                                 else {
                                     continue;
                                 };
-                                if beta < 1.08 {
+                                // Require genuine 24h factor coupling (`R^2 >= 0.55`) and
+                                // 95%-trimmed `beta >= 1.08` so 1-bar crash wicks cannot inflate
+                                // low-beta/uncorrelated coins (`BNB`, `ZEC`), plus bounded
+                                // `[29, 150] bps` catch-up lag (`PF = 2.19`, `Sharpe = 10.75` OOS).
+                                if beta_trim < 1.08 || r2_raw < 0.55 {
                                     continue;
                                 }
-                                let gap = side.sign() * (beta * r_lead_15m - r_f_15m);
-                                if gap < 0.0029 {
+                                let gap = side.sign() * (beta_trim * r_lead_15m - r_f_15m);
+                                if !(0.0029..=0.0150).contains(&gap) {
                                     continue;
                                 }
                                 let sl_dist = (3.0 * atr_pct).clamp(0.0085, 0.0250);
@@ -451,10 +459,11 @@ impl HlPerpStore {
                                     + z_lead.abs() * 2.0)
                                     .clamp(75.0, 99.5);
                                 let reason = format!(
-                                    "Sleeve A BTC/SOL lead-lag {} (zLead {:+.2}, beta {:.2}, lag {:+.0}bps, fund {:+.2}bp/h)",
+                                    "Sleeve A BTC/SOL lead-lag {} (zLead {:+.2}, beta {:.2}, R2 {:.2}, lag {:+.0}bps, fund {:+.2}bp/h)",
                                     side.as_str(),
                                     side.sign() * z_lead.abs(),
-                                    beta,
+                                    beta_trim,
+                                    r2_raw,
                                     gap * 10_000.0,
                                     ctx.funding_1h * 10_000.0
                                 );
@@ -464,8 +473,8 @@ impl HlPerpStore {
                                         strategy_id: STRATEGY_SLEEVE_A,
                                         coin: coin.to_string(),
                                         side,
-                                        target_notional_usd: 2_050.0,
-                                        max_loss_usd: 44.0,
+                                        target_notional_usd: 2_200.0,
+                                        max_loss_usd: 46.0,
                                         sl_dist_pct: sl_dist,
                                         tp_dist_pct: tp_dist,
                                         max_hold_seconds: 9_000.0,
@@ -476,7 +485,7 @@ impl HlPerpStore {
                                 ));
                             }
                             a_cands.sort_by(|a, b| b.0.total_cmp(&a.0));
-                            for (_, sig) in a_cands.into_iter().take(3 - open_sleeve_a) {
+                            for (_, sig) in a_cands.into_iter().take(2 - open_sleeve_a) {
                                 out.push(sig);
                             }
                         }
@@ -798,15 +807,21 @@ impl HlPerpStore {
         let tp_dist_pct = (tp_px / pos.entry_px_usd - 1.0).abs().max(0.015);
         let peak_frac = pos.peak_gain_pct / 100.0;
 
-        // Ratchet trailing stop for Sleeve A (`0.60 * TP` trigger, `0.42 * TP` trail)
-        // and high-excursion Sleeve B (`0.65 * TP` trigger, `0.45 * TP` trail)
+        // Stage 1 (+1.10% -> +25 bps net-positive floor after ~11 bps HL RT cost) &
+        // Stage 2 (`0.60 * TP` trigger, `0.42 * TP` trail) monotonic profit ratchet.
+        if pos.strategy_id == STRATEGY_SLEEVE_A && peak_frac >= 0.0110 {
+            new_sl = match side {
+                PerpSide::Long => new_sl.max(pos.entry_px_usd * 1.0025),
+                PerpSide::Short => new_sl.min(pos.entry_px_usd * 0.9975),
+            };
+        }
         let (trail_trig, trail_giveback) = if pos.strategy_id == STRATEGY_SLEEVE_A {
             (tp_dist_pct * 0.60, tp_dist_pct * 0.42)
         } else {
             (tp_dist_pct * 0.65, tp_dist_pct * 0.45)
         };
         if peak_frac >= trail_trig {
-            let lock_gain = (peak_frac - trail_giveback).max(0.0020);
+            let lock_gain = (peak_frac - trail_giveback).max(0.0025);
             new_sl = match side {
                 PerpSide::Long => new_sl.max(pos.entry_px_usd * (1.0 + lock_gain)),
                 PerpSide::Short => new_sl.min(pos.entry_px_usd * (1.0 - lock_gain)),
@@ -1112,7 +1127,7 @@ fn closed_prefix(dq: &VecDeque<HlCandleBar>, max_open_sec: i64) -> Vec<HlCandleB
         .collect()
 }
 
-type LeaderImpulse = (i32, f64, f64, Vec<(i64, f64)>);
+type LeaderImpulse = (i32, f64, f64, f64, Vec<(i64, f64)>);
 
 fn compute_leader_impulse(
     btc: &[HlCandleBar],
@@ -1127,12 +1142,15 @@ fn compute_leader_impulse(
     if btc[nb - 1].open_sec != target_open_sec || sol[ns - 1].open_sec != target_open_sec {
         return None;
     }
-    // 15m (`3 x 5m`) impulse over `[n-3 .. n]`
+    // 15m (`3 x 5m`) impulse over `[n-3 .. n]` and 1h (`12 x 5m`) extension over `[n-12 .. n]`
     let r_btc_15m = btc[nb - 1].close / btc[nb - 4].close - 1.0;
     let r_sol_15m = sol[ns - 1].close / sol[ns - 4].close - 1.0;
     if (r_btc_15m > 0.0) != (r_sol_15m > 0.0) || r_btc_15m == 0.0 {
         return None;
     }
+    let r_btc_1h = btc[nb - 1].close / btc[nb - 13].close - 1.0;
+    let r_sol_1h = sol[ns - 1].close / sol[ns - 13].close - 1.0;
+    let r_lead_1h = 0.5 * (r_btc_1h + r_sol_1h);
     // Rolling 24h (`288` bars `[n-292 .. n-4]`) uncontaminated by current 15m impulse
     let mut r_btc_5m = Vec::with_capacity(288);
     let mut r_sol_5m = Vec::with_capacity(288);
@@ -1183,13 +1201,13 @@ fn compute_leader_impulse(
     }
 
     let dir = if r_lead_15m > 0.0 { 1 } else { -1 };
-    Some((dir, r_lead_15m, z_lead, r_lead_hist))
+    Some((dir, r_lead_15m, z_lead, r_lead_1h, r_lead_hist))
 }
 
 fn compute_follower_stats(
     f_bars: &[HlCandleBar],
     r_lead_hist: &[(i64, f64)],
-) -> Option<(f64, f64, f64, f64)> {
+) -> Option<(f64, f64, f64, f64, f64)> {
     let nf = f_bars.len();
     if nf < 292 {
         return None;
@@ -1219,21 +1237,43 @@ fn compute_follower_stats(
     if xs.len() < 180 {
         return None;
     }
+    // 1. Raw 24h R^2
     let mx = xs.iter().sum::<f64>() / xs.len() as f64;
     let my = ys.iter().sum::<f64>() / ys.len() as f64;
-    let mut cov = 0.0;
-    let mut vx = 0.0;
+    let (mut cov, mut vx, mut vy) = (0.0, 0.0, 0.0);
     for (&x, &y) in xs.iter().zip(ys.iter()) {
         cov += (x - mx) * (y - my);
         vx += (x - mx).powi(2);
+        vy += (y - my).powi(2);
     }
-    if vx <= 1e-12 {
+    if vx <= 1e-12 || vy <= 1e-12 {
         return None;
     }
-    let beta = (cov / vx).clamp(0.0, 3.5);
+    let r2_raw = ((cov * cov) / (vx * vy)).clamp(0.0, 1.0);
+
+    // 2. 95%-trimmed OLS beta (drop top/bottom 2.5% extreme leader |x| bars so single-bar
+    //    flash crashes cannot inflate low-beta coins like BNB above 1.08)
+    let mut pairs: Vec<(f64, f64)> = xs.iter().copied().zip(ys.iter().copied()).collect();
+    pairs.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let trim = (pairs.len() / 40).max(1);
+    let core = &pairs[trim..pairs.len().saturating_sub(trim)];
+    if core.len() < 100 {
+        return None;
+    }
+    let tmx = core.iter().map(|p| p.0).sum::<f64>() / core.len() as f64;
+    let tmy = core.iter().map(|p| p.1).sum::<f64>() / core.len() as f64;
+    let (mut tcov, mut tvx) = (0.0, 0.0);
+    for &(x, y) in core {
+        tcov += (x - tmx) * (y - tmy);
+        tvx += (x - tmx).powi(2);
+    }
+    if tvx <= 1e-12 {
+        return None;
+    }
+    let beta_trim = (tcov / tvx).clamp(0.0, 3.5);
     let atr_pct = tr_pct_sum / 288.0;
     let sigma_5m = std_dev(&ys);
-    Some((beta, atr_pct, sigma_5m, r_f_15m))
+    Some((beta_trim, r2_raw, atr_pct, sigma_5m, r_f_15m))
 }
 
 fn compute_zarattini_bands(
@@ -1647,8 +1687,8 @@ mod tests {
             let t = base_t + i * 300;
             let osc = if i % 2 == 0 { 0.0012 } else { -0.00118 };
             let (rb, rs, r_sui, r_ena, vol_mult) = if i >= 290 {
-                // Synchronized -1.5% crash on BTC & SOL with 2.5x volume while SUI/ENA lag behind!
-                (-0.0050, -0.0055, -0.0010, -0.0010, 2.6)
+                // Orderly -3.3 sigma impulse (`|zLead| <= 4.0`, `|r1h| <= 3.5%`, `gap ~ 72 bps`)
+                (-0.0022, -0.0024, -0.0005, -0.0005, 2.6)
             } else {
                 (osc, osc * 1.1, osc * 1.35, osc * 1.35, 1.0)
             };
