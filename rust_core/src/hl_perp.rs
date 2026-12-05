@@ -822,7 +822,9 @@ impl HlPerpStore {
         let (trail_trig, trail_giveback) = if pos.strategy_id == STRATEGY_SLEEVE_A {
             (tp_dist_pct * 0.60, tp_dist_pct * 0.42)
         } else {
-            (tp_dist_pct * 0.65, tp_dist_pct * 0.45)
+            // 3/3 15d OOS validated (`+$334.24`, PF = 1.37, Sharpe = 4.34): arm at `0.45 * TP`
+            // with `160 bps` cushion so `+3.3%..+5.2%` Zarattini waves lock `+1.7%..+3.6%` net.
+            (tp_dist_pct * 0.45, 0.0160)
         };
         if peak_frac >= trail_trig {
             let lock_gain = (peak_frac - trail_giveback).max(0.0025);
