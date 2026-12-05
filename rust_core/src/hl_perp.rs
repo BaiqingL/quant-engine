@@ -447,16 +447,15 @@ impl HlPerpStore {
                     && sol_cl.len() >= 292
                 {
                     wm.last_sleeve_a_bar_open = latest_common;
-                    if let Some((lead_dir, r_lead_15m, z_lead, r_lead_1h, r_hist_lead)) =
+                    if let Some((lead_dir, r_lead_15m, z_lead, passes_g1, r_hist_lead)) =
                         compute_leader_impulse(&btc_cl, &sol_cl, latest_common)
                     {
                         let is_fresh_impulse = lead_dir != wm.prev_lead_signal_dir;
-                        // Latch direction at |z_lead| >= 2.2 BEFORE checking the <= 4.0 climax
-                        // ceiling so a -6.2 sigma waterfall decaying to -3.8 sigma on the next
-                        // 5m bar cannot masquerade as a fresh early impulse.
+                        // Latch direction at |z_lead| >= 2.2 BEFORE checking the G1 climax /
+                        // range / hammer-wick quality gate so an overextended waterfall decaying
+                        // on the next 5m bar cannot masquerade as a fresh early impulse.
                         wm.prev_lead_signal_dir = lead_dir;
-                        let unexhausted_impulse = z_lead.abs() <= 4.0 && r_lead_1h.abs() <= 0.035;
-                        if is_fresh_impulse && unexhausted_impulse && open_sleeve_a < 2 {
+                        if is_fresh_impulse && passes_g1 && open_sleeve_a < 2 {
                             let side = if lead_dir > 0 {
                                 PerpSide::Long
                             } else {
@@ -474,7 +473,10 @@ impl HlPerpStore {
                                 let Some(book) = books.get(coin) else {
                                     continue;
                                 };
-                                if !book.is_fresh_at(now_epoch) || book.spread_bps > 12.0 {
+                                if !book.is_fresh_at(now_epoch)
+                                    || book.spread_bps > 12.0
+                                    || side.sign() * book.obi_5 < -0.65
+                                {
                                     continue;
                                 }
                                 let Some(ctx) = ctxs.get(coin) else {
@@ -502,16 +504,29 @@ impl HlPerpStore {
                                 {
                                     continue;
                                 }
-                                let Some((beta_trim, r2_raw, atr_pct, sigma_5m, r_f_15m)) =
-                                    compute_follower_stats(&f_cl, &r_hist_lead)
+                                let Some((
+                                    beta_trim,
+                                    r2_raw,
+                                    atr_pct,
+                                    sigma_5m,
+                                    r_f_15m,
+                                    rebound_15m,
+                                    peak_move_15m,
+                                )) = compute_follower_stats(&f_cl, &r_hist_lead, side)
                                 else {
                                     continue;
                                 };
-                                // Require genuine 24h factor coupling (`R^2 >= 0.55`) and
-                                // 95%-trimmed `beta >= 1.08` so 1-bar crash wicks cannot inflate
-                                // low-beta/uncorrelated coins (`BNB`, `ZEC`), plus bounded
-                                // `[29, 150] bps` catch-up lag (`PF = 2.19`, `Sharpe = 10.75` OOS).
-                                if beta_trim < 1.08 || r2_raw < 0.55 {
+                                // Require genuine 24h factor coupling (`R^2 >= 0.55`),
+                                // 95%-trimmed `beta >= 1.08`, bounded `[29, 150] bps` lag, AND
+                                // G2 un-moved follower verification (`rebound_15m <= 40 bps` and
+                                // `peak_move_15m < |beta * r_lead_15m|`) so followers that already
+                                // wicked & bounced intra-bar cannot masquerade as lagging.
+                                let pred_move = (beta_trim * r_lead_15m).abs();
+                                if beta_trim < 1.08
+                                    || r2_raw < 0.55
+                                    || rebound_15m > 0.0040
+                                    || peak_move_15m >= pred_move
+                                {
                                     continue;
                                 }
                                 let gap = side.sign() * (beta_trim * r_lead_15m - r_f_15m);
@@ -539,8 +554,8 @@ impl HlPerpStore {
                                         strategy_id: STRATEGY_SLEEVE_A,
                                         coin: coin.to_string(),
                                         side,
-                                        target_notional_usd: 2_750.0,
-                                        max_loss_usd: 57.50,
+                                        target_notional_usd: 2_400.0,
+                                        max_loss_usd: 48.0,
                                         sl_dist_pct: sl_dist,
                                         tp_dist_pct: tp_dist,
                                         max_hold_seconds: 9_000.0,
@@ -1204,7 +1219,27 @@ fn closed_prefix(dq: &VecDeque<HlCandleBar>, max_open_sec: i64) -> Vec<HlCandleB
         .collect()
 }
 
-type LeaderImpulse = (i32, f64, f64, f64, Vec<(i64, f64)>);
+type LeaderImpulse = (i32, f64, f64, bool, Vec<(i64, f64)>);
+
+fn window_range_and_clv(bars: &[HlCandleBar], dir: i32) -> (f64, f64) {
+    let max_h = bars
+        .iter()
+        .map(|b| b.high)
+        .fold(f64::NEG_INFINITY, f64::max);
+    let min_l = bars.iter().map(|b| b.low).fold(f64::INFINITY, f64::min);
+    let close = bars.last().map(|b| b.close).unwrap_or(0.0);
+    if min_l <= 0.0 || max_h < min_l {
+        return (1.0, 0.0);
+    }
+    let rng = max_h / min_l - 1.0;
+    let span = (max_h - min_l).max(1e-12);
+    let clv = if dir > 0 {
+        (close - min_l) / span
+    } else {
+        (max_h - close) / span
+    };
+    (rng, clv)
+}
 
 fn compute_leader_impulse(
     btc: &[HlCandleBar],
@@ -1278,18 +1313,60 @@ fn compute_leader_impulse(
     }
 
     let dir = if r_lead_15m > 0.0 { 1 } else { -1 };
-    Some((dir, r_lead_15m, z_lead, r_lead_1h, r_lead_hist))
+    // G1 Impulse-Quality Gate (enforced on BOTH BTC & SOL):
+    // - Rejects >3.2% 15m or >4.2% 1h high-low waterfall blow-offs (which close-to-close |r_1h| missed on hammer bounces!)
+    // - Rejects >9.0x liquidation-cascade volume blow-offs
+    // - Requires Close-Location Value >= 0.65 over 15m and >= 0.60 on the final 5m bar (no >35-40% hammer/shooting-star rejection wicks)
+    let (rng15_b, clv15_b) = window_range_and_clv(&btc[nb - 3..nb], dir);
+    let (rng15_s, clv15_s) = window_range_and_clv(&sol[ns - 3..ns], dir);
+    let (rng1h_b, _) = window_range_and_clv(&btc[nb - 12..nb], dir);
+    let (rng1h_s, _) = window_range_and_clv(&sol[ns - 12..ns], dir);
+    let (_, clv5_b) = window_range_and_clv(&btc[nb - 1..nb], dir);
+    let (_, clv5_s) = window_range_and_clv(&sol[ns - 1..ns], dir);
+    let passes_g1 = z_lead.abs() <= 4.0
+        && r_lead_1h.abs() <= 0.035
+        && vol_ratio <= 9.0
+        && rng15_b.max(rng15_s) <= 0.032
+        && rng1h_b.max(rng1h_s) <= 0.042
+        && clv15_b.min(clv15_s) >= 0.65
+        && clv5_b.min(clv5_s) >= 0.60;
+
+    Some((dir, r_lead_15m, z_lead, passes_g1, r_lead_hist))
 }
+
+type FollowerStats = (f64, f64, f64, f64, f64, f64, f64);
 
 fn compute_follower_stats(
     f_bars: &[HlCandleBar],
     r_lead_hist: &[(i64, f64)],
-) -> Option<(f64, f64, f64, f64, f64)> {
+    side: PerpSide,
+) -> Option<FollowerStats> {
     let nf = f_bars.len();
     if nf < 292 {
         return None;
     }
-    let r_f_15m = f_bars[nf - 1].close / f_bars[nf - 4].close - 1.0;
+    let base_close = f_bars[nf - 4].close.max(1e-12);
+    let cur_close = f_bars[nf - 1].close;
+    let r_f_15m = cur_close / base_close - 1.0;
+    let max_h_15m = f_bars[nf - 3..nf]
+        .iter()
+        .map(|b| b.high)
+        .fold(f64::NEG_INFINITY, f64::max);
+    let min_l_15m = f_bars[nf - 3..nf]
+        .iter()
+        .map(|b| b.low)
+        .fold(f64::INFINITY, f64::min)
+        .max(1e-12);
+    let (rebound_15m, peak_move_15m) = match side {
+        PerpSide::Long => (
+            (max_h_15m / cur_close.max(1e-12) - 1.0).max(0.0),
+            (max_h_15m / base_close - 1.0).max(0.0),
+        ),
+        PerpSide::Short => (
+            (cur_close / min_l_15m - 1.0).max(0.0),
+            (1.0 - min_l_15m / base_close).max(0.0),
+        ),
+    };
     let mut lead_map = HashMap::with_capacity(r_lead_hist.len());
     for &(ts, rl) in r_lead_hist {
         lead_map.insert(ts, rl);
@@ -1350,7 +1427,15 @@ fn compute_follower_stats(
     let beta_trim = (tcov / tvx).clamp(0.0, 3.5);
     let atr_pct = tr_pct_sum / 288.0;
     let sigma_5m = std_dev(&ys);
-    Some((beta_trim, r2_raw, atr_pct, sigma_5m, r_f_15m))
+    Some((
+        beta_trim,
+        r2_raw,
+        atr_pct,
+        sigma_5m,
+        r_f_15m,
+        rebound_15m,
+        peak_move_15m,
+    ))
 }
 
 fn compute_zarattini_bands(
@@ -1862,7 +1947,110 @@ mod tests {
         assert_eq!(sigs[0].coin, "SUI");
         assert_eq!(sigs[0].side, PerpSide::Short);
         assert_eq!(sigs[0].strategy_id, STRATEGY_SLEEVE_A);
-        assert!((sigs[0].target_notional_usd - 2_750.0).abs() < 1e-9);
+        assert!((sigs[0].target_notional_usd - 2_400.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn sleeve_a_g1_and_g2_veto_hammer_rejection_wicks_and_fake_follower_rebound_lag() {
+        let store = HlPerpStore::new();
+        let base_t = 1_760_000_100_i64 - 295 * 300;
+        let mut btc = Vec::new();
+        let mut sol = Vec::new();
+        let mut sui_clean = Vec::new();
+        let mut ena_wicked = Vec::new();
+        let (mut p_btc, mut p_sol, mut p_sui, mut p_ena) = (90_000.0, 70.0, 2.0, 0.50);
+
+        for i in 0..293 {
+            let t = base_t + i * 300;
+            let osc = if i % 2 == 0 { 0.0012 } else { -0.00118 };
+            let (rb, rs, r_f, vm) = if i >= 290 {
+                (-0.0022, -0.0024, -0.0005, 2.6)
+            } else {
+                (osc, osc * 1.1, osc * 1.35, 1.0)
+            };
+            let step = |p: &mut f64, r: f64, v: f64| -> HlCandleBar {
+                let o = *p;
+                let c = o * (1.0 + r);
+                *p = c;
+                HlCandleBar {
+                    open_sec: t,
+                    open: o,
+                    high: o.max(c) * 1.0008,
+                    low: o.min(c) * 0.9992,
+                    close: c,
+                    volume_usd: 1_000_000.0 * v,
+                }
+            };
+            btc.push(step(&mut p_btc, rb, vm));
+            sol.push(step(&mut p_sol, rs, vm));
+            sui_clean.push(step(&mut p_sui, r_f, 1.0));
+            let mut b_ena = step(&mut p_ena, r_f, 1.0);
+            if i == 292 {
+                // ENA already wicked -1.8% intra-bar and bounced +165 bps off its low (fake lag!)
+                b_ena.low = b_ena.close * (1.0 - 0.0165);
+            }
+            ena_wicked.push(b_ena);
+        }
+
+        let eval_epoch = (btc.last().unwrap().open_sec + 305) as f64;
+        for (c, px) in [
+            ("BTC", p_btc),
+            ("SOL", p_sol),
+            ("SUI", p_sui),
+            ("ENA", p_ena),
+        ] {
+            store.update_book(sample_book(c, px, eval_epoch));
+            store.update_coin_ctx(HlCoinCtx {
+                coin: c.into(),
+                sz_decimals: 2,
+                max_leverage: 10,
+                is_delisted: false,
+                funding_1h: 0.000_01,
+                open_interest_usd: 25_000_000.0,
+                day_ntl_vlm: 30_000_000.0,
+                oracle_px: px,
+                mark_px: px,
+                premium_bps: -0.5,
+                updated_at_epoch: eval_epoch,
+            });
+        }
+        store.upsert_candles("SOL", false, &sol);
+        store.upsert_candles("SUI", false, &sui_clean);
+        store.upsert_candles("ENA", false, &ena_wicked);
+
+        // 1. G2 check: clean leader impulse admits SUI (`rebound <= 40 bps`) and vetoes ENA (`rebound = 168 bps`)
+        store.upsert_candles("BTC", false, &btc);
+        let sigs_g2 = store.evaluate_entry_signals(eval_epoch, &BTreeMap::new(), &BTreeMap::new());
+        assert_eq!(sigs_g2.len(), 1);
+        assert_eq!(sigs_g2[0].coin, "SUI");
+
+        // 2. G1 check: if BTC's last bar had a deep -4.5% liquidation wick & hammer bounce (`rng_15m > 3.2%`, `CLV < 0.60`),
+        //    even SUI is vetoed while `prev_lead_signal_dir` still latches `-1`!
+        let store_g1 = HlPerpStore::new();
+        let mut btc_hammer = btc.clone();
+        btc_hammer[292].low = btc_hammer[292].close * 0.960; // >4% hammer wick!
+        store_g1.upsert_candles("BTC", false, &btc_hammer);
+        store_g1.upsert_candles("SOL", false, &sol);
+        store_g1.upsert_candles("SUI", false, &sui_clean);
+        for (c, px) in [("BTC", p_btc), ("SOL", p_sol), ("SUI", p_sui)] {
+            store_g1.update_book(sample_book(c, px, eval_epoch));
+            store_g1.update_coin_ctx(HlCoinCtx {
+                coin: c.into(),
+                sz_decimals: 2,
+                max_leverage: 10,
+                is_delisted: false,
+                funding_1h: 0.000_01,
+                open_interest_usd: 25_000_000.0,
+                day_ntl_vlm: 30_000_000.0,
+                oracle_px: px,
+                mark_px: px,
+                premium_bps: -0.5,
+                updated_at_epoch: eval_epoch,
+            });
+        }
+        assert!(store_g1
+            .evaluate_entry_signals(eval_epoch, &BTreeMap::new(), &BTreeMap::new())
+            .is_empty());
     }
 
     #[test]
