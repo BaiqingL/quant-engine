@@ -1652,10 +1652,12 @@ impl MultiChainPushStreamer {
             }
             std::thread::sleep(Duration::from_millis(220));
         }
+        let post_warmup = now_epoch_seconds();
+        self.engine.hl_perp.seed_startup_watermarks(post_warmup);
 
         let mut last_ctx_fetch = Instant::now() - Duration::from_secs(20);
-        let mut last_synced_5m_slot: i64 = 0;
-        let mut last_synced_15m_slot: i64 = 0;
+        let mut last_synced_5m_slot: i64 = (post_warmup.floor() as i64) / 300;
+        let mut last_synced_15m_slot: i64 = (post_warmup.floor() as i64) / 900;
 
         while !self.stop_flag.load(Ordering::Relaxed) {
             let now = now_epoch_seconds();

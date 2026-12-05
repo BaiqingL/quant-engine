@@ -311,6 +311,35 @@ impl HlPerpStore {
         }
     }
 
+    pub fn seed_startup_watermarks(&self, now_epoch: f64) {
+        let now_sec = now_epoch.floor() as i64;
+        if now_sec <= 0 {
+            return;
+        }
+        let closed_5m_open = ((now_sec / 300) - 1) * 300;
+        let closed_15m_open = ((now_sec / 900) - 1) * 900;
+        let mut init_dir = 0;
+        if let Ok(bars5) = self.bars_5m.read() {
+            if let (Some(btc_b), Some(sol_b)) = (bars5.get("BTC"), bars5.get("SOL")) {
+                let btc_cl = closed_prefix(btc_b, closed_5m_open);
+                let sol_cl = closed_prefix(sol_b, closed_5m_open);
+                if let (Some(lb), Some(ls)) = (btc_cl.last(), sol_cl.last()) {
+                    let common = lb.open_sec.min(ls.open_sec);
+                    if let Some((dir, _, _, _, _)) =
+                        compute_leader_impulse(&btc_cl, &sol_cl, common)
+                    {
+                        init_dir = dir;
+                    }
+                }
+            }
+        }
+        if let Ok(mut wm) = self.watermarks.lock() {
+            wm.last_sleeve_a_bar_open = closed_5m_open;
+            wm.last_sleeve_b_bar_open = closed_15m_open;
+            wm.prev_lead_signal_dir = init_dir;
+        }
+    }
+
     pub fn premium_zscore(&self, coin: &str, cur_prem_bps: f64) -> f64 {
         let Ok(ring_map) = self.premium_ring_72h.lock() else {
             return 0.0;
