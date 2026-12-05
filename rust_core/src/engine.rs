@@ -1315,10 +1315,14 @@ impl HftExecutionEngine {
                 pos.current_value_usd = val0;
                 pos.unrealized_pnl_usd = upnl0;
 
-                state.hft_token_cooldowns.insert(
-                    tok_key.clone(),
-                    now_epoch + crate::hl_perp::HL_COOLDOWN_SECONDS,
-                );
+                let open_cd = if sig.strategy_id == crate::hl_perp::STRATEGY_SLEEVE_B {
+                    crate::hl_perp::HL_SLEEVE_B_COOLDOWN_SECONDS
+                } else {
+                    crate::hl_perp::HL_COOLDOWN_SECONDS
+                };
+                state
+                    .hft_token_cooldowns
+                    .insert(tok_key.clone(), now_epoch + open_cd);
                 state.hft_positions.insert(tok_key.clone(), pos);
                 state.balances.hft_cash_usd =
                     round2(state.balances.hft_cash_usd - fill.margin_usd - fill.entry_fee_usd);

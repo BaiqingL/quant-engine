@@ -76,8 +76,12 @@ fn main() {
     // Retire negative-expectancy 132 bps Solana CPMM memecoin taker entries; run the
     // 3-split validated Hyperliquid Perpetual CLOB Multi-Alpha Engine (Sleeve A + Sleeve B).
     engine.set_solana_cpmm_entries_enabled(false);
+    // Block entry signal evaluation until all 18 HL perps' 5m/15m candles and 72h premium
+    // z-score rings are warmed and startup watermarks are seeded (`evaluate_open_position`
+    // remains active from t=0s).
+    engine.hl_perp.set_warmup_ready(false);
     if let Ok(mut st) = engine.state.write() {
-        st.version = "10.0".to_string();
+        st.version = "10.1.4".to_string();
         st.architecture =
             "Hyperliquid Perp CLOB Multi-Alpha ($10k 1x L/S; Sleeve A Lead-Lag + Sleeve B Zarattini)"
                 .to_string();

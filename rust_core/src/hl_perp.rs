@@ -28,7 +28,7 @@ pub const HL_TAKER_FEE_BPS: f64 = 4.5;
 pub const HL_MAKER_FEE_BPS: f64 = 1.5;
 pub const HL_TAKER_FEE_RATE: f64 = 0.00045;
 pub const HL_MAKER_FEE_RATE: f64 = 0.00015;
-pub const HL_MAX_BOOK_STALENESS_SECONDS: f64 = 15.0;
+pub const HL_MAX_BOOK_STALENESS_SECONDS: f64 = 25.0;
 pub const HL_MIN_24H_VOLUME_USD: f64 = 5_000_000.0;
 pub const HL_COOLDOWN_SECONDS: f64 = 1_800.0;
 pub const HL_SLEEVE_B_COOLDOWN_SECONDS: f64 = 7_200.0;
@@ -216,6 +216,7 @@ pub struct HlPerpStore {
     pub bars_15m: RwLock<HashMap<String, VecDeque<HlCandleBar>>>,
     premium_ring_72h: Mutex<HashMap<String, VecDeque<(i64, f64)>>>,
     watermarks: Mutex<HlEvalWatermarks>,
+    warmup_ready: std::sync::atomic::AtomicBool,
 }
 
 impl Default for HlPerpStore {
@@ -233,6 +234,36 @@ impl HlPerpStore {
             bars_15m: RwLock::new(HashMap::new()),
             premium_ring_72h: Mutex::new(HashMap::new()),
             watermarks: Mutex::new(HlEvalWatermarks::default()),
+            warmup_ready: std::sync::atomic::AtomicBool::new(true),
+        }
+    }
+
+    pub fn set_warmup_ready(&self, ready: bool) {
+        self.warmup_ready
+            .store(ready, std::sync::atomic::Ordering::Release);
+    }
+
+    pub fn is_warmup_ready(&self) -> bool {
+        self.warmup_ready.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub fn seed_premium_history(&self, coin: &str, samples: &[(i64, f64)]) {
+        if coin.is_empty() || samples.is_empty() {
+            return;
+        }
+        if let Ok(mut ring_map) = self.premium_ring_72h.lock() {
+            let dq = ring_map.entry(coin.to_string()).or_default();
+            for &(sec, prem_bps) in samples {
+                if sec <= 0 || !prem_bps.is_finite() {
+                    continue;
+                }
+                if dq.back().is_none_or(|&(last_t, _)| sec - last_t >= 300) {
+                    dq.push_back((sec, prem_bps));
+                }
+            }
+            while dq.len() > 864 {
+                dq.pop_front();
+            }
         }
     }
 
@@ -367,7 +398,7 @@ impl HlPerpStore {
     ) -> Vec<HlCandidateSignal> {
         let mut out = Vec::new();
         let now_sec = now_epoch.floor() as i64;
-        if now_sec <= 0 {
+        if now_sec <= 0 || !self.is_warmup_ready() {
             return out;
         }
 
@@ -387,11 +418,16 @@ impl HlPerpStore {
             .collect();
 
         let books = self.books.read().expect("hl books lock");
+        let ctxs = self.ctxs.read().expect("hl ctxs lock");
         let fresh_books = books.values().filter(|b| b.is_fresh_at(now_epoch)).count();
-        if fresh_books < 3 {
+        let min_fresh_for_latch = if now_sec.rem_euclid(300) < 20 {
+            ((ctxs.len() * 2) / 3).max(3)
+        } else {
+            3
+        };
+        if fresh_books < min_fresh_for_latch {
             return out;
         }
-        let ctxs = self.ctxs.read().expect("hl ctxs lock");
         let bars5 = self.bars_5m.read().expect("hl 5m lock");
         let bars15 = self.bars_15m.read().expect("hl 15m lock");
         let mut wm = self.watermarks.lock().expect("hl watermark lock");
@@ -503,8 +539,8 @@ impl HlPerpStore {
                                         strategy_id: STRATEGY_SLEEVE_A,
                                         coin: coin.to_string(),
                                         side,
-                                        target_notional_usd: 2_200.0,
-                                        max_loss_usd: 46.0,
+                                        target_notional_usd: 2_750.0,
+                                        max_loss_usd: 57.50,
                                         sl_dist_pct: sl_dist,
                                         tp_dist_pct: tp_dist,
                                         max_hold_seconds: 9_000.0,
@@ -640,8 +676,8 @@ impl HlPerpStore {
                                     strategy_id: STRATEGY_SLEEVE_B,
                                     coin: coin.to_string(),
                                     side,
-                                    target_notional_usd: 1_050.0,
-                                    max_loss_usd: 19.50,
+                                    target_notional_usd: 1_312.50,
+                                    max_loss_usd: 24.38,
                                     sl_dist_pct: sl_dist,
                                     tp_dist_pct: tp_dist,
                                     max_hold_seconds: 86_400.0,
@@ -1599,6 +1635,47 @@ pub fn fetch_hl_candles(
     Some(bars)
 }
 
+pub fn fetch_hl_premium_history(
+    agent: &ureq::Agent,
+    coin: &str,
+    start_ms: u64,
+) -> Option<Vec<(i64, f64)>> {
+    let payload = json!({
+        "type": "fundingHistory",
+        "coin": coin,
+        "startTime": start_ms,
+    });
+    let resp = agent
+        .post(HL_INFO_URL)
+        .set("Content-Type", "application/json")
+        .send_string(&payload.to_string())
+        .ok()?;
+    let mut bytes = Vec::new();
+    resp.into_reader()
+        .take(2 * 1024 * 1024)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    let rows: Vec<Value> = serde_json::from_slice(&bytes).ok()?;
+    let mut out = Vec::with_capacity(rows.len());
+    for r in rows {
+        let Some(t_ms) = r.get("time").and_then(Value::as_u64) else {
+            continue;
+        };
+        let Some(prem_dec) = r
+            .get("premium")
+            .and_then(Value::as_str)
+            .and_then(|s| s.parse::<f64>().ok())
+        else {
+            continue;
+        };
+        if prem_dec.is_finite() {
+            out.push(((t_ms / 1_000) as i64, prem_dec * 10_000.0));
+        }
+    }
+    out.sort_by_key(|&(t, _)| t);
+    Some(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1781,5 +1858,28 @@ mod tests {
         assert_eq!(sigs[0].coin, "SUI");
         assert_eq!(sigs[0].side, PerpSide::Short);
         assert_eq!(sigs[0].strategy_id, STRATEGY_SLEEVE_A);
+        assert!((sigs[0].target_notional_usd - 2_750.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn warmup_gate_blocks_mid_warmup_entries_and_premium_history_seeds_zscore() {
+        let store = HlPerpStore::new();
+        store.set_warmup_ready(false);
+        assert!(!store.is_warmup_ready());
+        assert!(store
+            .evaluate_entry_signals(1_760_000_400.0, &BTreeMap::new(), &BTreeMap::new())
+            .is_empty());
+
+        let mut samples = Vec::new();
+        for k in 0..24 {
+            let prem = if k % 2 == 0 { -1.0 } else { 1.0 };
+            samples.push((1_760_000_000 + k * 3_600, prem));
+        }
+        store.seed_premium_history("SUI", &samples);
+        let z = store.premium_zscore("SUI", 3.0);
+        assert!((z - 3.0).abs() < 1e-6);
+
+        store.set_warmup_ready(true);
+        assert!(store.is_warmup_ready());
     }
 }

@@ -920,6 +920,9 @@ impl MultiChainPushStreamer {
         };
         if let Ok(st) = self.engine.state.read() {
             for pos in st.hft_positions.values() {
+                if pos.chain != "solana" {
+                    continue;
+                }
                 // The tape is keyed by token: an alternate discovery pool must
                 // never crowd out the market of an existing position.
                 items.retain(|item| {
@@ -1443,37 +1446,39 @@ impl MultiChainPushStreamer {
 
         // RPC never runs on a stream reader: a slow request must not queue newer
         // account frames behind it. Open positions get a dedicated fallback worker.
-        for (open_only, interval_ms, name) in [
-            (true, 400, "q5-open-quote-refresh"),
-            (false, 1500, "q5-candidate-quote-refresh"),
-        ] {
-            let streamer = Arc::clone(self);
-            handles.push(
-                std::thread::Builder::new()
-                    .name(name.into())
-                    .spawn(move || {
-                        while !streamer.stop_flag.load(Ordering::Relaxed) {
-                            let cycle_started = Instant::now();
-                            streamer.refresh_oracle_and_sync(open_only);
-                            let delay = quote_refresh_delay(
-                                open_only,
-                                Duration::from_millis(interval_ms),
-                                cycle_started.elapsed(),
-                            );
-                            let sleep_started = Instant::now();
+        if self.engine.solana_cpmm_entries_enabled() {
+            for (open_only, interval_ms, name) in [
+                (true, 400, "q5-open-quote-refresh"),
+                (false, 1500, "q5-candidate-quote-refresh"),
+            ] {
+                let streamer = Arc::clone(self);
+                handles.push(
+                    std::thread::Builder::new()
+                        .name(name.into())
+                        .spawn(move || {
                             while !streamer.stop_flag.load(Ordering::Relaxed) {
-                                let remaining = delay.saturating_sub(sleep_started.elapsed());
-                                if remaining.is_zero() {
-                                    break;
+                                let cycle_started = Instant::now();
+                                streamer.refresh_oracle_and_sync(open_only);
+                                let delay = quote_refresh_delay(
+                                    open_only,
+                                    Duration::from_millis(interval_ms),
+                                    cycle_started.elapsed(),
+                                );
+                                let sleep_started = Instant::now();
+                                while !streamer.stop_flag.load(Ordering::Relaxed) {
+                                    let remaining = delay.saturating_sub(sleep_started.elapsed());
+                                    if remaining.is_zero() {
+                                        break;
+                                    }
+                                    // Keep the existing 100ms stop-check granularity,
+                                    // including a shorter final partial interval.
+                                    std::thread::sleep(remaining.min(Duration::from_millis(100)));
                                 }
-                                // Keep the existing 100ms stop-check granularity,
-                                // including a shorter final partial interval.
-                                std::thread::sleep(remaining.min(Duration::from_millis(100)));
                             }
-                        }
-                    })
-                    .expect("spawn quote refresh"),
-            );
+                        })
+                        .expect("spawn quote refresh"),
+                );
+            }
         }
 
         // 1. Hyperliquid Multi-Perp 20-Level l2Book WebSocket thread
@@ -1627,9 +1632,15 @@ impl MultiChainPushStreamer {
         let end_ms = (init_now * 1_000.0) as u64;
         let start_5m_ms = end_ms.saturating_sub(330 * 300 * 1_000);
         let start_15m_ms = end_ms.saturating_sub(1_490 * 900 * 1_000);
+        let start_fund_ms = end_ms.saturating_sub(72 * 3_600 * 1_000);
         for &coin in crate::hl_perp::HL_PERP_UNIVERSE {
             if self.stop_flag.load(Ordering::Relaxed) {
                 return;
+            }
+            if let Some(prem_hist) =
+                crate::hl_perp::fetch_hl_premium_history(&agent, coin, start_fund_ms)
+            {
+                self.engine.hl_perp.seed_premium_history(coin, &prem_hist);
             }
             if let Some(b5) =
                 crate::hl_perp::fetch_hl_candles(&agent, coin, "5m", start_5m_ms, end_ms)
@@ -1640,7 +1651,7 @@ impl MultiChainPushStreamer {
                     .collect();
                 self.engine.hl_perp.upsert_candles(coin, false, &closed);
             }
-            std::thread::sleep(Duration::from_millis(220));
+            std::thread::sleep(Duration::from_millis(180));
             if let Some(b15) =
                 crate::hl_perp::fetch_hl_candles(&agent, coin, "15m", start_15m_ms, end_ms)
             {
@@ -1650,14 +1661,50 @@ impl MultiChainPushStreamer {
                     .collect();
                 self.engine.hl_perp.upsert_candles(coin, true, &closed);
             }
-            std::thread::sleep(Duration::from_millis(220));
+            std::thread::sleep(Duration::from_millis(180));
         }
         let post_warmup = now_epoch_seconds();
-        self.engine.hl_perp.seed_startup_watermarks(post_warmup);
+        let post_sec = post_warmup.floor() as i64;
+        // If warmup straddled a 5m or 15m close boundary, top up closed bars before seeding
+        // watermarks so `prev_lead_signal_dir` reflects the latest closed bar accurately.
+        if post_sec / 300 > init_sec / 300 {
+            let top_end_ms = (post_warmup * 1_000.0) as u64;
+            let top_5m_ms = top_end_ms.saturating_sub(4 * 300 * 1_000);
+            let top_15m_ms = top_end_ms.saturating_sub(3 * 900 * 1_000);
+            for &coin in crate::hl_perp::HL_PERP_UNIVERSE {
+                if self.stop_flag.load(Ordering::Relaxed) {
+                    return;
+                }
+                if let Some(b5) =
+                    crate::hl_perp::fetch_hl_candles(&agent, coin, "5m", top_5m_ms, top_end_ms)
+                {
+                    let closed: Vec<_> = b5
+                        .into_iter()
+                        .filter(|b| b.open_sec + 300 <= post_sec)
+                        .collect();
+                    self.engine.hl_perp.upsert_candles(coin, false, &closed);
+                }
+                if post_sec / 900 > init_sec / 900 {
+                    if let Some(b15) = crate::hl_perp::fetch_hl_candles(
+                        &agent, coin, "15m", top_15m_ms, top_end_ms,
+                    ) {
+                        let closed: Vec<_> = b15
+                            .into_iter()
+                            .filter(|b| b.open_sec + 900 <= post_sec)
+                            .collect();
+                        self.engine.hl_perp.upsert_candles(coin, true, &closed);
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(60));
+            }
+        }
+        let ready_now = now_epoch_seconds();
+        self.engine.hl_perp.seed_startup_watermarks(ready_now);
+        self.engine.hl_perp.set_warmup_ready(true);
 
         let mut last_ctx_fetch = Instant::now() - Duration::from_secs(20);
-        let mut last_synced_5m_slot: i64 = (post_warmup.floor() as i64) / 300;
-        let mut last_synced_15m_slot: i64 = (post_warmup.floor() as i64) / 900;
+        let mut last_synced_5m_slot: i64 = (ready_now.floor() as i64) / 300;
+        let mut last_synced_15m_slot: i64 = (ready_now.floor() as i64) / 900;
 
         while !self.stop_flag.load(Ordering::Relaxed) {
             let now = now_epoch_seconds();
@@ -1672,11 +1719,12 @@ impl MultiChainPushStreamer {
                 }
             }
 
-            // Sync 15m closed candles BEFORE 5m sync so quarter-hour boundaries never
-            // evaluate stale 15m buffers while 5m triggers `sync_portfolio_on_tick`.
+            // Sync 15m closed candles BEFORE 5m sync (`sec_into_15m >= 2` matches `sec_into_5m >= 2`)
+            // so quarter-hour boundaries ALWAYS refresh 15m bars ahead of `sync_portfolio_on_tick`.
             let cur_15m_slot = now_sec / 900;
             let sec_into_15m = now_sec.rem_euclid(900);
-            if cur_15m_slot > last_synced_15m_slot && sec_into_15m >= 3 {
+            let mut synced_15m_this_pass = false;
+            if cur_15m_slot > last_synced_15m_slot && sec_into_15m >= 2 {
                 let sync_now = now_epoch_seconds();
                 let sync_sec = sync_now.floor() as i64;
                 let end_ms = (sync_now * 1_000.0) as u64;
@@ -1700,11 +1748,13 @@ impl MultiChainPushStreamer {
                 }
                 if ok_count >= 2 {
                     last_synced_15m_slot = cur_15m_slot;
+                    synced_15m_this_pass = true;
                 }
             }
 
             let cur_5m_slot = now_sec / 300;
             let sec_into_5m = now_sec.rem_euclid(300);
+            let mut synced_5m_this_pass = false;
             if cur_5m_slot > last_synced_5m_slot && sec_into_5m >= 2 {
                 let sync_now = now_epoch_seconds();
                 let sync_sec = sync_now.floor() as i64;
@@ -1729,7 +1779,11 @@ impl MultiChainPushStreamer {
                 }
                 if ok_count >= 2 {
                     last_synced_5m_slot = cur_5m_slot;
+                    synced_5m_this_pass = true;
                 }
+            }
+
+            if synced_5m_this_pass || synced_15m_this_pass {
                 let eval_now = now_epoch_seconds();
                 self.refresh_ws_telemetry(eval_now);
                 self.engine.sync_portfolio_on_tick(eval_now);
