@@ -811,10 +811,14 @@ impl HftExecutionEngine {
                 state.balances.hft_invested_usd =
                     round2((state.balances.hft_invested_usd - cost_sold).max(0.0));
                 state.balances.realized_pnl_usd = round2(state.balances.realized_pnl_usd + pnl);
-                state.hft_token_cooldowns.insert(
-                    t_addr.clone(),
-                    now_epoch + crate::hl_perp::HL_COOLDOWN_SECONDS,
-                );
+                let exit_cd = if closed_pos.strategy_id == crate::hl_perp::STRATEGY_SLEEVE_B {
+                    crate::hl_perp::HL_SLEEVE_B_COOLDOWN_SECONDS
+                } else {
+                    crate::hl_perp::HL_COOLDOWN_SECONDS
+                };
+                state
+                    .hft_token_cooldowns
+                    .insert(t_addr.clone(), now_epoch + exit_cd);
                 let diagnostics = TradeDiagnostics {
                     decision_epoch: now_epoch,
                     mark_px_usd: dec.exit_px_usd,

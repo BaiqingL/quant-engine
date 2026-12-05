@@ -1623,7 +1623,8 @@ impl MultiChainPushStreamer {
                 self.engine.hl_perp.update_coin_ctx(c);
             }
         }
-        let end_ms = (now_epoch_seconds() * 1_000.0) as u64;
+        let init_sec = init_now.floor() as i64;
+        let end_ms = (init_now * 1_000.0) as u64;
         let start_5m_ms = end_ms.saturating_sub(330 * 300 * 1_000);
         let start_15m_ms = end_ms.saturating_sub(1_490 * 900 * 1_000);
         for &coin in crate::hl_perp::HL_PERP_UNIVERSE {
@@ -1633,13 +1634,21 @@ impl MultiChainPushStreamer {
             if let Some(b5) =
                 crate::hl_perp::fetch_hl_candles(&agent, coin, "5m", start_5m_ms, end_ms)
             {
-                self.engine.hl_perp.upsert_candles(coin, false, &b5);
+                let closed: Vec<_> = b5
+                    .into_iter()
+                    .filter(|b| b.open_sec + 300 <= init_sec)
+                    .collect();
+                self.engine.hl_perp.upsert_candles(coin, false, &closed);
             }
             std::thread::sleep(Duration::from_millis(220));
             if let Some(b15) =
                 crate::hl_perp::fetch_hl_candles(&agent, coin, "15m", start_15m_ms, end_ms)
             {
-                self.engine.hl_perp.upsert_candles(coin, true, &b15);
+                let closed: Vec<_> = b15
+                    .into_iter()
+                    .filter(|b| b.open_sec + 900 <= init_sec)
+                    .collect();
+                self.engine.hl_perp.upsert_candles(coin, true, &closed);
             }
             std::thread::sleep(Duration::from_millis(220));
         }
@@ -1661,36 +1670,14 @@ impl MultiChainPushStreamer {
                 }
             }
 
-            let cur_5m_slot = now_sec / 300;
-            let sec_into_5m = now_sec.rem_euclid(300);
-            if cur_5m_slot > last_synced_5m_slot && sec_into_5m >= 2 {
-                let end_ms = (now * 1_000.0) as u64;
-                let start_ms = end_ms.saturating_sub(8 * 300 * 1_000);
-                let mut ok_count = 0usize;
-                for &coin in crate::hl_perp::HL_PERP_UNIVERSE {
-                    if self.stop_flag.load(Ordering::Relaxed) {
-                        return;
-                    }
-                    if let Some(b5) =
-                        crate::hl_perp::fetch_hl_candles(&agent, coin, "5m", start_ms, end_ms)
-                    {
-                        self.engine.hl_perp.upsert_candles(coin, false, &b5);
-                        ok_count += 1;
-                    }
-                    std::thread::sleep(Duration::from_millis(80));
-                }
-                if ok_count >= 2 {
-                    last_synced_5m_slot = cur_5m_slot;
-                }
-                let eval_now = now_epoch_seconds();
-                self.refresh_ws_telemetry(eval_now);
-                self.engine.sync_portfolio_on_tick(eval_now);
-            }
-
+            // Sync 15m closed candles BEFORE 5m sync so quarter-hour boundaries never
+            // evaluate stale 15m buffers while 5m triggers `sync_portfolio_on_tick`.
             let cur_15m_slot = now_sec / 900;
             let sec_into_15m = now_sec.rem_euclid(900);
-            if cur_15m_slot > last_synced_15m_slot && sec_into_15m >= 4 {
-                let end_ms = (now_epoch_seconds() * 1_000.0) as u64;
+            if cur_15m_slot > last_synced_15m_slot && sec_into_15m >= 3 {
+                let sync_now = now_epoch_seconds();
+                let sync_sec = sync_now.floor() as i64;
+                let end_ms = (sync_now * 1_000.0) as u64;
                 let start_ms = end_ms.saturating_sub(6 * 900 * 1_000);
                 let mut ok_count = 0usize;
                 for &coin in crate::hl_perp::HL_PERP_UNIVERSE {
@@ -1700,13 +1687,46 @@ impl MultiChainPushStreamer {
                     if let Some(b15) =
                         crate::hl_perp::fetch_hl_candles(&agent, coin, "15m", start_ms, end_ms)
                     {
-                        self.engine.hl_perp.upsert_candles(coin, true, &b15);
+                        let closed: Vec<_> = b15
+                            .into_iter()
+                            .filter(|b| b.open_sec + 900 <= sync_sec)
+                            .collect();
+                        self.engine.hl_perp.upsert_candles(coin, true, &closed);
                         ok_count += 1;
                     }
                     std::thread::sleep(Duration::from_millis(80));
                 }
                 if ok_count >= 2 {
                     last_synced_15m_slot = cur_15m_slot;
+                }
+            }
+
+            let cur_5m_slot = now_sec / 300;
+            let sec_into_5m = now_sec.rem_euclid(300);
+            if cur_5m_slot > last_synced_5m_slot && sec_into_5m >= 2 {
+                let sync_now = now_epoch_seconds();
+                let sync_sec = sync_now.floor() as i64;
+                let end_ms = (sync_now * 1_000.0) as u64;
+                let start_ms = end_ms.saturating_sub(8 * 300 * 1_000);
+                let mut ok_count = 0usize;
+                for &coin in crate::hl_perp::HL_PERP_UNIVERSE {
+                    if self.stop_flag.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    if let Some(b5) =
+                        crate::hl_perp::fetch_hl_candles(&agent, coin, "5m", start_ms, end_ms)
+                    {
+                        let closed: Vec<_> = b5
+                            .into_iter()
+                            .filter(|b| b.open_sec + 300 <= sync_sec)
+                            .collect();
+                        self.engine.hl_perp.upsert_candles(coin, false, &closed);
+                        ok_count += 1;
+                    }
+                    std::thread::sleep(Duration::from_millis(80));
+                }
+                if ok_count >= 2 {
+                    last_synced_5m_slot = cur_5m_slot;
                 }
                 let eval_now = now_epoch_seconds();
                 self.refresh_ws_telemetry(eval_now);

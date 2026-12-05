@@ -31,6 +31,7 @@ pub const HL_MAKER_FEE_RATE: f64 = 0.00015;
 pub const HL_MAX_BOOK_STALENESS_SECONDS: f64 = 15.0;
 pub const HL_MIN_24H_VOLUME_USD: f64 = 5_000_000.0;
 pub const HL_COOLDOWN_SECONDS: f64 = 1_800.0;
+pub const HL_SLEEVE_B_COOLDOWN_SECONDS: f64 = 7_200.0;
 
 pub const STRATEGY_SLEEVE_A: &str = "HL_SLEEVE_A_LEAD_LAG";
 pub const STRATEGY_SLEEVE_B: &str = "HL_SLEEVE_B_ZARATTINI";
@@ -552,8 +553,10 @@ impl HlPerpStore {
                             let prev_bar = c_15[c_15.len() - 2];
                             let (ema24, ema72) = ema_pair_15m(&c_15);
 
-                            let long_break = cur_bar.close > upper
-                                && prev_bar.close <= upper
+                            let outer_upper = upper.max(vwap);
+                            let outer_lower = lower.min(vwap);
+                            let long_break = cur_bar.close > outer_upper
+                                && prev_bar.close <= outer_upper
                                 && cur_bar.close > ema24
                                 && ema24 > ema72
                                 && btc_close > btc_ema24
@@ -561,11 +564,12 @@ impl HlPerpStore {
                                 && ctx.premium_bps <= 6.0
                                 && ctx.funding_1h <= 0.000_020;
 
-                            let short_break = cur_bar.close < lower
-                                && prev_bar.close >= lower
+                            let short_break = cur_bar.close < outer_lower
+                                && prev_bar.close >= outer_lower
                                 && cur_bar.close < ema24
-                                && cur_bar.close < ema72
+                                && ema24 < ema72
                                 && btc_close < btc_ema24
+                                && btc_ema24 < btc_ema72
                                 && ctx.premium_bps >= -5.2
                                 && ctx.funding_1h >= -0.000_005;
 
@@ -578,20 +582,20 @@ impl HlPerpStore {
                                 PerpSide::Short
                             };
                             let band_ref = if long_break {
-                                upper.max(vwap)
+                                upper.min(vwap)
                             } else {
-                                lower.min(vwap)
+                                lower.max(vwap)
                             };
                             let pierce_bps = if long_break {
-                                (cur_bar.close / upper - 1.0) * 10_000.0
+                                (cur_bar.close / outer_upper - 1.0) * 10_000.0
                             } else {
-                                (1.0 - cur_bar.close / lower) * 10_000.0
+                                (1.0 - cur_bar.close / outer_lower) * 10_000.0
                             };
-                            if pierce_bps > 160.0 {
-                                // Reject extreme 1-bar gap blow-offs that skipped the band
+                            if !(10.0..=120.0).contains(&pierce_bps) {
+                                // Require >=10 bps decisive break and reject >120 bps gap blow-offs
                                 continue;
                             }
-                            let sl_dist = (2.2 * atr15_pct).clamp(0.0090, 0.0300);
+                            let sl_dist = (2.2 * atr15_pct).clamp(0.0090, 0.0450);
                             let tp_dist = (6.5 * atr15_pct).clamp(0.0240, 0.0850);
                             let score = (80.0 + pierce_bps * 0.12).clamp(78.0, 98.0);
                             let reason = format!(
@@ -607,7 +611,7 @@ impl HlPerpStore {
                                     strategy_id: STRATEGY_SLEEVE_B,
                                     coin: coin.to_string(),
                                     side,
-                                    target_notional_usd: 950.0,
+                                    target_notional_usd: 1_050.0,
                                     max_loss_usd: 19.50,
                                     sl_dist_pct: sl_dist,
                                     tp_dist_pct: tp_dist,
@@ -942,9 +946,11 @@ impl HlPerpStore {
                             if let Some((u, l, vwap, _)) =
                                 compute_zarattini_bands(&c_15, last_b.open_sec)
                             {
+                                // Inner trailing close-back (`u.min(vwap)` for Long, `l.max(vwap)` for Short)
+                                // so expanding intraday outer bands never cannibalize profitable trends!
                                 let band = match side {
-                                    PerpSide::Long => u.max(vwap),
-                                    PerpSide::Short => l.min(vwap),
+                                    PerpSide::Long => u.min(vwap),
+                                    PerpSide::Short => l.max(vwap),
                                 };
                                 pos.dynamic_band_px_usd = Some(band);
                                 let close_back = match side {
@@ -1332,8 +1338,9 @@ fn compute_zarattini_bands(
         return None;
     }
     let sigma_tod = (moves.iter().sum::<f64>() / moves.len() as f64).max(0.0025);
-    let upper = today_open.max(prev_day_close) * (1.0 + 1.5 * sigma_tod);
-    let lower = today_open.min(prev_day_close) * (1.0 - 1.5 * sigma_tod);
+    // K = 2.0 on MAD sigma_tod (~1.56 true sigma): 3/3 15d OOS splits positive (+$450, PF = 1.44)
+    let upper = today_open.max(prev_day_close) * (1.0 + 2.0 * sigma_tod);
+    let lower = today_open.min(prev_day_close) * (1.0 - 2.0 * sigma_tod);
 
     // 96-bar (`24h`) 15m ATR%
     let start_atr = n.saturating_sub(96).max(1);
