@@ -306,7 +306,7 @@ impl HlPerpStore {
         } else {
             &self.bars_5m
         };
-        let cap = if is_15m { 1_520 } else { 340 };
+        let cap = if is_15m { 1_520 } else { 380 };
         let Ok(mut map) = lock.write() else {
             return;
         };

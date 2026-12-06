@@ -1630,7 +1630,7 @@ impl MultiChainPushStreamer {
         }
         let init_sec = init_now.floor() as i64;
         let end_ms = (init_now * 1_000.0) as u64;
-        let start_5m_ms = end_ms.saturating_sub(330 * 300 * 1_000);
+        let start_5m_ms = end_ms.saturating_sub(380 * 300 * 1_000);
         let start_15m_ms = end_ms.saturating_sub(1_490 * 900 * 1_000);
         let start_fund_ms = end_ms.saturating_sub(72 * 3_600 * 1_000);
         for &coin in crate::hl_perp::HL_PERP_UNIVERSE {
@@ -1784,7 +1784,32 @@ impl MultiChainPushStreamer {
     ) -> usize {
         let interval = if is_15m { "15m" } else { "5m" };
         let period_sec = if is_15m { 900_i64 } else { 300_i64 };
+        let min_warm_len = if is_15m { 700_usize } else { 300_usize };
+        let full_backfill_start_ms = if is_15m {
+            end_ms.saturating_sub(1_490 * 900 * 1_000)
+        } else {
+            end_ms.saturating_sub(380 * 300 * 1_000)
+        };
         let universe = crate::hl_perp::HL_PERP_UNIVERSE;
+        let underwarmed: std::collections::HashSet<&'static str> = {
+            let store_lock = if is_15m {
+                &self.engine.hl_perp.bars_15m
+            } else {
+                &self.engine.hl_perp.bars_5m
+            };
+            store_lock
+                .read()
+                .ok()
+                .map(|m| {
+                    universe
+                        .iter()
+                        .copied()
+                        .filter(|&c| m.get(c).map_or(0, |dq| dq.len()) < min_warm_len)
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let underwarmed_ref = &underwarmed;
         let chunk_sz = universe.len().div_ceil(3).max(1);
         std::thread::scope(|s| {
             let mut handles = Vec::with_capacity(3);
@@ -1795,8 +1820,17 @@ impl MultiChainPushStreamer {
                         if self.stop_flag.load(Ordering::Relaxed) {
                             break;
                         }
+                        let coin_start_ms = if underwarmed_ref.contains(coin) {
+                            full_backfill_start_ms
+                        } else {
+                            start_ms
+                        };
                         if let Some(bars) = crate::hl_perp::fetch_hl_candles(
-                            agent, coin, interval, start_ms, end_ms,
+                            agent,
+                            coin,
+                            interval,
+                            coin_start_ms,
+                            end_ms,
                         ) {
                             let closed: Vec<_> = bars
                                 .into_iter()
