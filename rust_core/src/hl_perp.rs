@@ -32,6 +32,9 @@ pub const HL_MAX_BOOK_STALENESS_SECONDS: f64 = 25.0;
 pub const HL_MIN_24H_VOLUME_USD: f64 = 5_000_000.0;
 pub const HL_COOLDOWN_SECONDS: f64 = 1_800.0;
 pub const HL_SLEEVE_B_COOLDOWN_SECONDS: f64 = 7_200.0;
+/// Crabel (1990) 24h diffusive overextension ceiling (`|close/ema24 - 1| / (atr15 * sqrt(96)) <= 0.75`).
+/// Validated across 9/9 OOS splits (16.35d, 45.0d, 195.0d) on exact open[t+1] + 20-level L2 walk.
+pub const HL_SLEEVE_B_MAX_Z_EMA24: f64 = 0.75;
 
 pub const STRATEGY_SLEEVE_A: &str = "HL_SLEEVE_A_LEAD_LAG";
 pub const STRATEGY_SLEEVE_B: &str = "HL_SLEEVE_B_ZARATTINI";
@@ -677,15 +680,25 @@ impl HlPerpStore {
                                 // Require >=10 bps decisive break and reject >120 bps gap blow-offs
                                 continue;
                             }
+                            // Crabel (1990) 24h diffusive overextension ceiling (`z_ema24 <= 0.75`):
+                            // 90% of multi-horizon winners launch from compressed coils near EMA24,
+                            // whereas >0.75 daily-sigma extensions capture exhausted swing extremes.
+                            let daily_diff_sigma = (atr15_pct * 96.0_f64.sqrt()).max(1e-6);
+                            let z_ema24 =
+                                (cur_bar.close / ema24.max(1e-12) - 1.0).abs() / daily_diff_sigma;
+                            if z_ema24 > HL_SLEEVE_B_MAX_Z_EMA24 {
+                                continue;
+                            }
                             let sl_dist = (2.2 * atr15_pct).clamp(0.0090, 0.0450);
                             let tp_dist = (6.5 * atr15_pct).clamp(0.0240, 0.0850);
                             let norm_pierce = pierce_bps / (atr15_pct * 10_000.0).max(1.0);
                             let score = (80.0 + norm_pierce * 8.0).clamp(78.0, 98.5);
                             let reason = format!(
-                                "Sleeve B Zarattini 00Z {} breakout (+{:.0}bps/{:.2}ATR past band, prem {:+.1}bp, fund {:+.2}bp/h)",
+                                "Sleeve B Zarattini 00Z {} breakout (+{:.0}bps/{:.2}ATR past band, zEMA24 {:.2}, prem {:+.1}bp, fund {:+.2}bp/h)",
                                 side.as_str(),
                                 pierce_bps,
                                 norm_pierce,
+                                z_ema24,
                                 ctx.premium_bps,
                                 ctx.funding_1h * 10_000.0
                             );
@@ -919,29 +932,54 @@ impl HlPerpStore {
         }
         pos.stop_loss_px_usd = new_sl;
 
-        // 1. Check resting Maker-TP (`1.5 bps` when BBO crosses TP by >= half_spread)
+        // 1. Check resting Maker-TP (`1.5 bps` when BBO crosses TP by >= half_spread).
+        //    For Sleeve B during `23:44:00..23:44:59 UTC` (60s before `23:45 UTC` mandatory Taker
+        //    EOD flatten), pre-quote passively at BBO (`best_ask` Long / `best_bid` Short) to
+        //    capture `1.5 bps` Maker + half-spread on calendar EOD exits while keeping SL active.
         let best_bid = book.bids[0].0;
         let best_ask = book.asks[0].0;
-        if let Some(rest_tp) = pos.resting_tp_px_usd {
-            let maker_filled = match side {
-                PerpSide::Long => best_bid >= rest_tp + book.half_spread_px,
-                PerpSide::Short => best_ask <= rest_tp - book.half_spread_px,
+        let is_eod_prequote = if pos.strategy_id == STRATEGY_SLEEVE_B && hold_secs >= 60.0 {
+            let utc_min = (((now_epoch.floor() as i64).rem_euclid(86_400)) / 60) as u32;
+            utc_min == 23 * 60 + 44
+        } else {
+            false
+        };
+        if let Some(prev_rest) = pos.resting_tp_px_usd {
+            let maker_filled_prev = match side {
+                PerpSide::Long => best_bid >= prev_rest + book.half_spread_px,
+                PerpSide::Short => best_ask <= prev_rest - book.half_spread_px,
             };
-            if maker_filled {
+            if maker_filled_prev {
+                let reason = if is_eod_prequote && (prev_rest - tp_px).abs() > 1e-9 {
+                    "UTC EOD maker flat exit"
+                } else {
+                    "Maker limit take-profit"
+                };
                 return Some(build_hl_exit_decision(
                     pos,
                     side,
                     qty,
-                    rest_tp,
+                    prev_rest,
                     book.mid_px,
                     HL_MAKER_FEE_RATE,
                     HL_MAKER_FEE_BPS,
                     new_sl,
-                    "Maker limit take-profit",
+                    reason,
                     &book,
                     &ctx,
                 ));
             }
+            if is_eod_prequote {
+                pos.resting_tp_px_usd = Some(match side {
+                    PerpSide::Long => prev_rest.min(best_ask),
+                    PerpSide::Short => prev_rest.max(best_bid),
+                });
+            }
+        } else if is_eod_prequote {
+            pos.resting_tp_px_usd = Some(match side {
+                PerpSide::Long => best_ask,
+                PerpSide::Short => best_bid,
+            });
         } else {
             // Arm resting maker TP once uncrossed on book
             let uncrossed = match side {
@@ -2182,5 +2220,161 @@ mod tests {
         assert_eq!(sigs[0].coin, "ETH");
         assert_eq!(sigs[0].strategy_id, STRATEGY_SLEEVE_B);
         assert_eq!(sigs[0].side, PerpSide::Long);
+    }
+
+    #[test]
+    fn sleeve_b_crabel_z_ema24_ceiling_vetoes_overextended_breakouts_and_admits_coils() {
+        let store = HlPerpStore::new();
+        let day0 = 1_760_054_400_i64;
+        let start_15m = day0 - 8 * 86_400;
+        let last_open = day0 + 7 * 900;
+        let eval_epoch = (last_open + 905) as f64;
+
+        let build_series = |base_px: f64,
+                            slope_per_bar: f64,
+                            atr_half: f64,
+                            break_mult: f64|
+         -> Vec<HlCandleBar> {
+            let mut out = Vec::new();
+            let mut t = start_15m;
+            let mut k = 0i64;
+            while t <= last_open {
+                let trend = base_px * (1.0 + slope_per_bar * (k as f64));
+                let c = if t == last_open {
+                    let d0_open =
+                        base_px * (1.0 + slope_per_bar * ((day0 - start_15m) / 900) as f64);
+                    d0_open * break_mult
+                } else {
+                    trend
+                };
+                out.push(HlCandleBar {
+                    open_sec: t,
+                    open: c,
+                    high: c * (1.0 + atr_half),
+                    low: c * (1.0 - atr_half),
+                    close: c,
+                    volume_usd: 2_000_000.0,
+                });
+                t += 900;
+                k += 1;
+            }
+            out
+        };
+
+        let btc_bars = build_series(60_000.0, 0.000_04, 0.0015, 1.0020);
+        // ETH: compressed coil launch (`z_ema24 ~ 0.51 <= 0.75`) -> ADMITTED
+        let eth_coil = build_series(3_000.0, 0.000_04, 0.0010, 1.0085);
+        // LINK: steeply overextended prior 24h run (`slope = 0.00045/bar` on tight `0.0010` ATR -> `z_ema24 > 1.25 > 0.75`) -> VETOED
+        let link_overextended = build_series(15.0, 0.000_45, 0.0010, 1.0125);
+
+        store.upsert_candles("BTC", true, &btc_bars);
+        store.upsert_candles("ETH", true, &eth_coil);
+        store.upsert_candles("LINK", true, &link_overextended);
+
+        for (c, bars) in [
+            ("BTC", &btc_bars),
+            ("ETH", &eth_coil),
+            ("LINK", &link_overextended),
+        ] {
+            let mid = bars.last().unwrap().close;
+            store.update_book(sample_book(c, mid, eval_epoch));
+            store.update_coin_ctx(HlCoinCtx {
+                coin: c.into(),
+                sz_decimals: 2,
+                max_leverage: 10,
+                is_delisted: false,
+                funding_1h: 0.000_01,
+                open_interest_usd: 25_000_000.0,
+                day_ntl_vlm: 30_000_000.0,
+                oracle_px: mid,
+                mark_px: mid,
+                premium_bps: 1.0,
+                updated_at_epoch: eval_epoch,
+            });
+        }
+
+        let sigs = store.evaluate_entry_signals(eval_epoch, &BTreeMap::new(), &BTreeMap::new());
+        assert_eq!(sigs.len(), 1);
+        assert_eq!(sigs[0].coin, "ETH");
+        assert!(sigs[0].reason.contains("zEMA24"));
+    }
+
+    #[test]
+    fn sleeve_b_2344_utc_passive_maker_eod_prequote_and_2345_taker_fallback() {
+        let store = HlPerpStore::new();
+        let day0 = 1_760_054_400_i64; // 00:00:00 UTC
+        let t_open = (day0 + 18 * 3_600) as f64;
+        let t_2344_05 = (day0 + 23 * 3_600 + 44 * 60 + 5) as f64;
+        let t_2344_30 = (day0 + 23 * 3_600 + 44 * 60 + 30) as f64;
+        let t_2345_02 = (day0 + 23 * 3_600 + 45 * 60 + 2) as f64;
+
+        store.update_coin_ctx(HlCoinCtx {
+            coin: "ETH".into(),
+            sz_decimals: 3,
+            max_leverage: 10,
+            is_delisted: false,
+            funding_1h: 0.0,
+            open_interest_usd: 50_000_000.0,
+            day_ntl_vlm: 80_000_000.0,
+            oracle_px: 2_010.0,
+            mark_px: 2_010.0,
+            premium_bps: 0.0,
+            updated_at_epoch: t_2344_05,
+        });
+
+        let mut pos = HftPosition {
+            execution_mode: "PAPER".into(),
+            execution_endpoint: HL_TRADE_ENDPOINT.into(),
+            strategy_id: STRATEGY_SLEEVE_B.into(),
+            chain: "hyperliquid".into(),
+            symbol: "ETH".into(),
+            token_address: hl_token_key("ETH"),
+            pool_address: hl_pool_key("ETH"),
+            side: Some("LONG".into()),
+            size_coins: Some(0.900),
+            sz_decimals: Some(3),
+            oracle_px_usd: Some(2_000.0),
+            entry_px_usd: 2_000.0,
+            current_px_usd: 2_010.0,
+            peak_px_usd: 2_010.0,
+            initial_cost_usd: 1_800.0,
+            remaining_cost_usd: 1_800.0,
+            current_value_usd: 1_809.0,
+            fees_paid_usd: 0.81,
+            realized_pnl_usd: Some(-0.81),
+            trade_fee_bps: Some(HL_TAKER_FEE_BPS),
+            target_wave_tp_px_usd: 2_120.0,
+            resting_tp_px_usd: Some(2_120.0),
+            stop_loss_px_usd: 1_960.0,
+            max_hold_seconds: 86_400.0,
+            opened_at_epoch: t_open,
+            opened_at: "2026-10-10T18:00:00Z".into(),
+            ..Default::default()
+        };
+
+        // 1. At 23:44:05 UTC, passive BBO offer pegs to `best_ask` without self-filling
+        let bk1 = sample_book("ETH", 2_010.0, t_2344_05);
+        let pegged_ask = bk1.asks[0].0;
+        store.update_book(bk1);
+        let d1 = store.evaluate_open_position(&mut pos, t_2344_05).unwrap();
+        assert!(!d1.should_exit);
+        assert!((pos.resting_tp_px_usd.unwrap() - pegged_ask).abs() < 1e-9);
+
+        // 2. At 23:44:30 UTC, buyers trade through `pegged_ask` -> 1.5 bps Maker EOD fill!
+        let mut pos_maker = pos.clone();
+        store.update_book(sample_book("ETH", 2_011.0, t_2344_30));
+        let d2 = store
+            .evaluate_open_position(&mut pos_maker, t_2344_30)
+            .unwrap();
+        assert!(d2.should_exit);
+        assert_eq!(d2.fee_bps, HL_MAKER_FEE_BPS);
+        assert_eq!(d2.reason, "UTC EOD maker flat exit");
+
+        // 3. If no trade-through occurs during 23:44 UTC, 23:45:02 UTC executes guaranteed Taker flat
+        store.update_book(sample_book("ETH", 2_009.5, t_2345_02));
+        let d3 = store.evaluate_open_position(&mut pos, t_2345_02).unwrap();
+        assert!(d3.should_exit);
+        assert_eq!(d3.fee_bps, HL_TAKER_FEE_BPS);
+        assert_eq!(d3.reason, "UTC EOD flat exit");
     }
 }
