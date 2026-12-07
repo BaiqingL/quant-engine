@@ -105,6 +105,16 @@ impl HlBookSnapshot {
 }
 
 #[derive(Clone, Debug)]
+pub struct HlBboQuote {
+    pub coin: String,
+    pub bid_px: f64,
+    pub bid_sz: f64,
+    pub ask_px: f64,
+    pub ask_sz: f64,
+    pub updated_at_epoch: f64,
+}
+
+#[derive(Clone, Debug)]
 pub struct HlCoinCtx {
     pub coin: String,
     pub sz_decimals: u32,
@@ -214,6 +224,7 @@ pub struct HlExitDecision {
 
 pub struct HlPerpStore {
     pub books: RwLock<HashMap<String, HlBookSnapshot>>,
+    last_l2_epoch: RwLock<HashMap<String, f64>>,
     book_ewma: RwLock<HashMap<String, (f64, f64, f64)>>,
     pub ctxs: RwLock<HashMap<String, HlCoinCtx>>,
     pub bars_5m: RwLock<HashMap<String, VecDeque<HlCandleBar>>>,
@@ -233,6 +244,7 @@ impl HlPerpStore {
     pub fn new() -> Self {
         Self {
             books: RwLock::new(HashMap::new()),
+            last_l2_epoch: RwLock::new(HashMap::new()),
             book_ewma: RwLock::new(HashMap::new()),
             ctxs: RwLock::new(HashMap::new()),
             bars_5m: RwLock::new(HashMap::new()),
@@ -294,9 +306,96 @@ impl HlPerpStore {
                 ewma_map.insert(snap.coin.clone(), next);
             }
         }
+        if let Ok(mut l2_map) = self.last_l2_epoch.write() {
+            l2_map.insert(snap.coin.clone(), snap.updated_at_epoch);
+        }
         if let Ok(mut map) = self.books.write() {
             map.insert(snap.coin.clone(), snap);
         }
+    }
+
+    /// Splice a real-time `~8 Hz` Hyperliquid WS `bbo` top-of-book quote onto the latest
+    /// fresh 20-level `l2Book` snapshot without double-counting replaced L1 quotes or
+    /// retaining crossed deeper levels, keeping resting Maker-TP, `23:44Z` EOD Maker
+    /// pre-quote, and stop-ratchet evaluations accurate at `~125 ms` resolution.
+    pub fn update_bbo(&self, bbo: HlBboQuote) -> bool {
+        if bbo.coin.is_empty()
+            || !bbo.bid_px.is_finite()
+            || !bbo.bid_sz.is_finite()
+            || !bbo.ask_px.is_finite()
+            || !bbo.ask_sz.is_finite()
+            || !bbo.updated_at_epoch.is_finite()
+            || bbo.bid_px <= 0.0
+            || bbo.bid_sz <= 0.0
+            || bbo.ask_px <= bbo.bid_px
+            || bbo.ask_sz <= 0.0
+        {
+            return false;
+        }
+        let l2_fresh = self
+            .last_l2_epoch
+            .read()
+            .ok()
+            .and_then(|m| m.get(&bbo.coin).copied())
+            .is_some_and(|l2_ts| {
+                (-0.5..=HL_MAX_BOOK_STALENESS_SECONDS).contains(&(bbo.updated_at_epoch - l2_ts))
+            });
+        if !l2_fresh {
+            return false;
+        }
+        let Ok(mut map) = self.books.write() else {
+            return false;
+        };
+        let Some(prev) = map.get(&bbo.coin) else {
+            return false;
+        };
+        if bbo.updated_at_epoch < prev.updated_at_epoch {
+            return false;
+        }
+        let mut bids = Vec::with_capacity(prev.bids.len().clamp(1, 20));
+        bids.push((bbo.bid_px, bbo.bid_sz));
+        bids.extend(
+            prev.bids
+                .iter()
+                .skip(1)
+                .copied()
+                .filter(|&(px, _)| px < bbo.bid_px)
+                .take(19),
+        );
+        let mut asks = Vec::with_capacity(prev.asks.len().clamp(1, 20));
+        asks.push((bbo.ask_px, bbo.ask_sz));
+        asks.extend(
+            prev.asks
+                .iter()
+                .skip(1)
+                .copied()
+                .filter(|&(px, _)| px > bbo.ask_px)
+                .take(19),
+        );
+        let mid_px = 0.5 * (bbo.bid_px + bbo.ask_px);
+        let half_spread_px = 0.5 * (bbo.ask_px - bbo.bid_px);
+        let spread_bps = ((bbo.ask_px - bbo.bid_px) / mid_px) * 10_000.0;
+        let bid5: f64 = bids.iter().take(5).map(|(p, s)| p * s).sum();
+        let ask5: f64 = asks.iter().take(5).map(|(p, s)| p * s).sum();
+        let top5_depth_usd = bid5 + ask5;
+        let obi_5 = if bids.len() >= 5 && asks.len() >= 5 && top5_depth_usd > 0.0 {
+            (bid5 - ask5) / top5_depth_usd
+        } else {
+            prev.obi_5
+        };
+        let next = HlBookSnapshot {
+            coin: bbo.coin.clone(),
+            bids,
+            asks,
+            updated_at_epoch: bbo.updated_at_epoch,
+            mid_px,
+            spread_bps,
+            half_spread_px,
+            top5_depth_usd,
+            obi_5,
+        };
+        map.insert(bbo.coin, next);
+        true
     }
 
     pub fn update_coin_ctx(&self, ctx: HlCoinCtx) {
@@ -1740,6 +1839,52 @@ pub fn parse_hl_l2_ws_frame(raw: &str, _local_now_epoch: f64) -> Option<HlBookSn
     })
 }
 
+/// Parse a Hyperliquid WS `bbo` (`~8 Hz` real-time L1 best bid/offer) frame.
+pub fn parse_hl_bbo_ws_frame(raw: &str) -> Option<HlBboQuote> {
+    let val: Value = serde_json::from_str(raw).ok()?;
+    if val.get("channel").and_then(Value::as_str) != Some("bbo") {
+        return None;
+    }
+    let data = val.get("data")?;
+    let coin = data.get("coin").and_then(Value::as_str)?.trim();
+    if coin.is_empty() {
+        return None;
+    }
+    let ts_ms = data
+        .get("time")
+        .and_then(|t| t.as_u64().map(|u| u as f64).or_else(|| t.as_f64()))?;
+    if !ts_ms.is_finite() || ts_ms <= 0.0 {
+        return None;
+    }
+    let bbo_arr = data.get("bbo").and_then(Value::as_array)?;
+    if bbo_arr.len() < 2 || bbo_arr[0].is_null() || bbo_arr[1].is_null() {
+        return None;
+    }
+    let bid_px = parse_f64(bbo_arr[0].get("px"));
+    let bid_sz = parse_f64(bbo_arr[0].get("sz"));
+    let ask_px = parse_f64(bbo_arr[1].get("px"));
+    let ask_sz = parse_f64(bbo_arr[1].get("sz"));
+    if !bid_px.is_finite()
+        || !bid_sz.is_finite()
+        || !ask_px.is_finite()
+        || !ask_sz.is_finite()
+        || bid_px <= 0.0
+        || bid_sz <= 0.0
+        || ask_px <= bid_px
+        || ask_sz <= 0.0
+    {
+        return None;
+    }
+    Some(HlBboQuote {
+        coin: coin.to_string(),
+        bid_px,
+        bid_sz,
+        ask_px,
+        ask_sz,
+        updated_at_epoch: ts_ms / 1_000.0,
+    })
+}
+
 pub fn fetch_hl_meta_and_ctxs(agent: &ureq::Agent, now_epoch: f64) -> Option<Vec<HlCoinCtx>> {
     let resp = agent
         .post(HL_INFO_URL)
@@ -2563,5 +2708,106 @@ mod tests {
             store.evaluate_entry_signals(eval_epoch + 0.2, &BTreeMap::new(), &BTreeMap::new());
         assert_eq!(sigs.len(), 1);
         assert_eq!(sigs[0].coin, "ETH");
+    }
+
+    #[test]
+    fn bbo_ws_splice_preserves_l2_depth_prunes_crossed_levels_and_requires_fresh_l2() {
+        let store = HlPerpStore::new();
+        let t0 = 1_796_662_000.0;
+
+        // Without an underlying 20-level l2Book, L1-only bbo must not synthesize phantom depth.
+        let bbo_raw_early = json!({
+            "channel": "bbo",
+            "data": {
+                "coin": "BTC",
+                "time": 1_796_662_000_125u64,
+                "bbo": [
+                    {"px": "47425.0", "sz": "6.5", "n": 30},
+                    {"px": "47426.0", "sz": "1.2", "n": 7}
+                ]
+            }
+        })
+        .to_string();
+        let parsed_early = parse_hl_bbo_ws_frame(&bbo_raw_early).expect("valid bbo");
+        assert!(!store.update_bbo(parsed_early));
+
+        // Seed 5-level l2Book at t0: bids [100.0, 99.9, 99.8, 99.7, 99.6], asks [100.1, 100.2, 100.3, 100.4, 100.5]
+        store.update_book(HlBookSnapshot {
+            coin: "ETH".into(),
+            bids: vec![
+                (100.0, 5.0),
+                (99.9, 10.0),
+                (99.8, 15.0),
+                (99.7, 20.0),
+                (99.6, 25.0),
+            ],
+            asks: vec![
+                (100.1, 5.0),
+                (100.2, 10.0),
+                (100.3, 15.0),
+                (100.4, 20.0),
+                (100.5, 25.0),
+            ],
+            updated_at_epoch: t0,
+            mid_px: 100.05,
+            spread_bps: 9.995,
+            half_spread_px: 0.05,
+            top5_depth_usd: 15_015.0,
+            obi_5: 0.0,
+        });
+
+        // 1. Stepping bid UP to 100.05 replaces prior L1 (100.0) without double-counting it at index 1.
+        assert!(store.update_bbo(HlBboQuote {
+            coin: "ETH".into(),
+            bid_px: 100.05,
+            bid_sz: 3.0,
+            ask_px: 100.10,
+            ask_sz: 4.0,
+            updated_at_epoch: t0 + 0.125,
+        }));
+        let bk_up = store.books.read().unwrap().get("ETH").cloned().unwrap();
+        assert_eq!(bk_up.bids[0], (100.05, 3.0));
+        assert_eq!(bk_up.bids[1], (99.9, 10.0));
+        assert_eq!(bk_up.asks[0], (100.10, 4.0));
+        assert_eq!(bk_up.asks[1], (100.2, 10.0));
+
+        // 2. Stepping bid DOWN to 99.85 prunes swept 99.9 level while keeping deeper <99.85 levels.
+        assert!(store.update_bbo(HlBboQuote {
+            coin: "ETH".into(),
+            bid_px: 99.85,
+            bid_sz: 8.0,
+            ask_px: 99.95,
+            ask_sz: 6.0,
+            updated_at_epoch: t0 + 0.250,
+        }));
+        let bk_dn = store.books.read().unwrap().get("ETH").cloned().unwrap();
+        assert_eq!(bk_dn.bids[0], (99.85, 8.0));
+        assert_eq!(bk_dn.bids[1], (99.8, 15.0));
+
+        // 3. Out-of-order older bbo and expired underlying l2Book (>25s) are rejected.
+        assert!(!store.update_bbo(HlBboQuote {
+            coin: "ETH".into(),
+            bid_px: 99.86,
+            bid_sz: 8.0,
+            ask_px: 99.96,
+            ask_sz: 6.0,
+            updated_at_epoch: t0 + 0.200,
+        }));
+        assert!(!store.update_bbo(HlBboQuote {
+            coin: "ETH".into(),
+            bid_px: 99.86,
+            bid_sz: 8.0,
+            ask_px: 99.96,
+            ask_sz: 6.0,
+            updated_at_epoch: t0 + 30.0,
+        }));
+
+        // 4. Null-side and crossed bbo frames fail parsing cleanly.
+        let null_bbo = json!({
+            "channel": "bbo",
+            "data": {"coin": "ETH", "time": 1000, "bbo": [null, {"px": "100.0", "sz": "1.0"}]}
+        })
+        .to_string();
+        assert!(parse_hl_bbo_ws_frame(&null_bbo).is_none());
     }
 }

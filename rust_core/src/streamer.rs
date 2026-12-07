@@ -266,6 +266,7 @@ pub struct MultiChainPushStreamer {
     pub solana_ws_endpoints: Vec<String>,
     pub active_solana_ws_url: RwLock<String>,
     pub l2_updates_received: AtomicU64,
+    last_hl_held_sync_ms: AtomicU64,
     pub solana_slot_events: AtomicU64,
     pub latest_solana_slot: AtomicU64,
     pub last_cabal_slot: AtomicU64,
@@ -351,6 +352,7 @@ impl MultiChainPushStreamer {
             solana_ws_endpoints,
             active_solana_ws_url: RwLock::new(primary_sol_ws),
             l2_updates_received: AtomicU64::new(0),
+            last_hl_held_sync_ms: AtomicU64::new(0),
             solana_slot_events: AtomicU64::new(0),
             latest_solana_slot: AtomicU64::new(0),
             last_cabal_slot: AtomicU64::new(0),
@@ -399,13 +401,54 @@ impl MultiChainPushStreamer {
         }
     }
 
-    /// Processes a Hyperliquid `l2Book` frame for `SOL`, updates `sol_perp_l2_obi` and
-    /// `sol_perp_3s_impulse_pct` via `evaluate_sol_l2_sensor`, and triggers `sync_portfolio_on_tick`.
+    /// Trigger immediate portfolio tick evaluation (`<= 20 Hz`, `50 ms` min spacing) whenever a
+    /// fresh `l2Book` or `8 Hz` `bbo` quote arrives for an actively held `HL:<COIN>` position.
+    fn maybe_sync_held_hl_position(&self, coin_name: &str, now_epoch: f64) {
+        let tok_key = crate::hl_perp::hl_token_key(coin_name);
+        let is_held = self
+            .engine
+            .state
+            .read()
+            .ok()
+            .is_some_and(|st| st.hft_positions.contains_key(&tok_key));
+        if !is_held {
+            return;
+        }
+        let now_ms = (now_epoch.max(0.0) * 1_000.0).round() as u64;
+        let prev_ms = self.last_hl_held_sync_ms.load(Ordering::Relaxed);
+        if prev_ms == 0 || now_ms < prev_ms || now_ms >= prev_ms + 50 {
+            self.last_hl_held_sync_ms.store(now_ms, Ordering::Relaxed);
+            self.refresh_ws_telemetry(now_epoch);
+            self.engine.sync_portfolio_on_tick(now_epoch);
+        }
+    }
+
+    /// Processes a Hyperliquid `l2Book` or `bbo` frame, keeps `HlPerpStore` books live at `~8 Hz`,
+    /// updates `sol_perp_l2_obi` and `sol_perp_3s_impulse_pct` on `SOL` `l2Book` frames, and
+    /// triggers `sync_portfolio_on_tick` on held perpetual positions.
     fn handle_hyperliquid_l2_msg(&self, raw_json: &str, now_epoch: f64) -> bool {
         let Ok(msg) = serde_json::from_str::<Value>(raw_json) else {
             return false;
         };
-        if msg.get("channel").and_then(Value::as_str) != Some("l2Book") {
+        let channel = msg.get("channel").and_then(Value::as_str);
+        if channel == Some("bbo") {
+            let Some(bbo) = crate::hl_perp::parse_hl_bbo_ws_frame(raw_json) else {
+                return false;
+            };
+            if !(-0.5..=crate::hl_perp::HL_MAX_BOOK_STALENESS_SECONDS)
+                .contains(&(now_epoch - bbo.updated_at_epoch))
+            {
+                return false;
+            }
+            let coin_name = bbo.coin.clone();
+            if self.engine.hl_perp.update_bbo(bbo) {
+                self.l2_updates_received.fetch_add(1, Ordering::Relaxed);
+                self.maybe_sync_held_hl_position(&coin_name, now_epoch);
+                return true;
+            }
+            return false;
+        }
+        if channel != Some("l2Book") {
             return false;
         }
         let Some(data) = msg.get("data") else {
@@ -418,18 +461,8 @@ impl MultiChainPushStreamer {
                 let coin_name = hl_snap.coin.clone();
                 self.engine.hl_perp.update_book(hl_snap);
                 if coin_name != "SOL" {
-                    let cnt = self.l2_updates_received.fetch_add(1, Ordering::Relaxed) + 1;
-                    let tok_key = crate::hl_perp::hl_token_key(&coin_name);
-                    let is_held = self
-                        .engine
-                        .state
-                        .read()
-                        .ok()
-                        .is_some_and(|st| st.hft_positions.contains_key(&tok_key));
-                    if is_held && cnt.is_multiple_of(4) {
-                        self.refresh_ws_telemetry(now_epoch);
-                        self.engine.sync_portfolio_on_tick(now_epoch);
-                    }
+                    self.l2_updates_received.fetch_add(1, Ordering::Relaxed);
+                    self.maybe_sync_held_hl_position(&coin_name, now_epoch);
                     return true;
                 }
             }
@@ -515,7 +548,7 @@ impl MultiChainPushStreamer {
             }
         }
 
-        let cnt = self.l2_updates_received.fetch_add(1, Ordering::Relaxed) + 1;
+        let _cnt = self.l2_updates_received.fetch_add(1, Ordering::Relaxed) + 1;
         // Mirror `/dev/shm/q5_live_l2_books.json` only when Solana CPMM mode is active
         if self.engine.solana_cpmm_entries_enabled() && std::path::Path::new("/dev/shm").is_dir() {
             let shm_payload = json!({
@@ -593,15 +626,7 @@ impl MultiChainPushStreamer {
         if self.engine.solana_cpmm_entries_enabled() {
             self.engine.sync_portfolio_on_tick(now_epoch);
         } else {
-            let has_open = self
-                .engine
-                .state
-                .read()
-                .ok()
-                .is_some_and(|st| st.hft_positions.contains_key("HL:SOL"));
-            if has_open && cnt.is_multiple_of(4) {
-                self.engine.sync_portfolio_on_tick(now_epoch);
-            }
+            self.maybe_sync_held_hl_position("SOL", now_epoch);
         }
         true
     }
@@ -1549,22 +1574,26 @@ impl MultiChainPushStreamer {
             if let Ok((mut ws, _)) = connect(self.hl_ws_url.as_str()) {
                 Self::set_tcp_nodelay(&mut ws);
                 if self.hl_ws_url == DEFAULT_HL_WS_URL {
-                    // Subscribe full 20-level L2 books across SOL + all 18 Hyperliquid perps
-                    let sub_sol = json!({
-                        "method": "subscribe",
-                        "subscription": { "type": "l2Book", "coin": "SOL" }
-                    });
-                    let _ = ws.send(Message::Text(sub_sol.to_string()));
+                    // Subscribe full 20-level `l2Book` + real-time `~8 Hz` `bbo` across all 18 Hyperliquid perps
+                    for sub_type in ["l2Book", "bbo"] {
+                        let sub_sol = json!({
+                            "method": "subscribe",
+                            "subscription": { "type": sub_type, "coin": "SOL" }
+                        });
+                        let _ = ws.send(Message::Text(sub_sol.to_string()));
+                    }
                     for &coin in crate::hl_perp::HL_PERP_UNIVERSE {
                         if coin == "SOL" || self.stop_flag.load(Ordering::Relaxed) {
                             continue;
                         }
                         std::thread::sleep(Duration::from_millis(5));
-                        let sub_c = json!({
-                            "method": "subscribe",
-                            "subscription": { "type": "l2Book", "coin": coin }
-                        });
-                        let _ = ws.send(Message::Text(sub_c.to_string()));
+                        for sub_type in ["l2Book", "bbo"] {
+                            let sub_c = json!({
+                                "method": "subscribe",
+                                "subscription": { "type": sub_type, "coin": coin }
+                            });
+                            let _ = ws.send(Message::Text(sub_c.to_string()));
+                        }
                     }
                 } else {
                     let sub = json!({
@@ -2780,6 +2809,126 @@ mod tests {
             321_654_987
         );
 
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn bbo_ws_frame_immediately_triggers_held_hl_maker_tp_without_modulo_delay() {
+        let tmp_dir =
+            std::env::temp_dir().join(format!("hl-bbo-maker-tp-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let engine = Arc::new(HftExecutionEngine::new_with_mirror(
+            tmp_dir.join("state.json"),
+            tmp_dir.join("mirror.json"),
+        ));
+        engine.set_solana_cpmm_entries_enabled(false);
+        let streamer = MultiChainPushStreamer::new(Arc::clone(&engine));
+
+        let t0 = 1_796_662_100.0;
+        engine.hl_perp.update_coin_ctx(crate::hl_perp::HlCoinCtx {
+            coin: "ETH".into(),
+            sz_decimals: 3,
+            max_leverage: 10,
+            is_delisted: false,
+            funding_1h: 0.0,
+            open_interest_usd: 50_000_000.0,
+            day_ntl_vlm: 200_000_000.0,
+            oracle_px: 2_000.0,
+            mark_px: 2_000.0,
+            premium_bps: 0.0,
+            updated_at_epoch: t0,
+        });
+        let l2_t0 = json!({
+            "channel": "l2Book",
+            "data": {
+                "coin": "ETH",
+                "time": 1_796_662_100_000u64,
+                "levels": [
+                    [
+                        {"px": "1999.90", "sz": "25.0"},
+                        {"px": "1999.80", "sz": "30.0"},
+                        {"px": "1999.70", "sz": "40.0"},
+                        {"px": "1999.60", "sz": "50.0"},
+                        {"px": "1999.50", "sz": "60.0"}
+                    ],
+                    [
+                        {"px": "2000.10", "sz": "25.0"},
+                        {"px": "2000.20", "sz": "30.0"},
+                        {"px": "2000.30", "sz": "40.0"},
+                        {"px": "2000.40", "sz": "50.0"},
+                        {"px": "2000.50", "sz": "60.0"}
+                    ]
+                ]
+            }
+        })
+        .to_string();
+        assert!(streamer.handle_hyperliquid_l2_msg(&l2_t0, t0));
+
+        // Open a live 1.0x HL:ETH Long with resting Maker-TP armed at $2,050.00
+        let pos = crate::schema::HftPosition {
+            token_address: "HL:ETH".into(),
+            symbol: "ETH".into(),
+            pool_address: "HL_PERP:ETH".into(),
+            chain: "hyperliquid".into(),
+            side: Some("LONG".into()),
+            size_coins: Some(0.900),
+            strategy_id: crate::hl_perp::STRATEGY_SLEEVE_B.into(),
+            entry_px_usd: 2_000.10,
+            current_px_usd: 1_999.90,
+            initial_cost_usd: 1_800.09,
+            remaining_cost_usd: 1_800.09,
+            current_value_usd: 1_799.10,
+            unrealized_pnl_usd: -0.99,
+            gain_pct: -0.01,
+            peak_gain_pct: 0.0,
+            peak_px_usd: 2_000.10,
+            stop_loss_px_usd: 1_956.00,
+            target_wave_tp_px_usd: 2_050.00,
+            resting_tp_px_usd: Some(2_050.00),
+            dynamic_band_px_usd: Some(1_990.00),
+            oracle_px_usd: Some(2_000.00),
+            last_funding_hour: Some((t0 as i64) / 3600),
+            cum_funding_pnl_usd: Some(0.0),
+            max_hold_seconds: 86_400.0,
+            opened_at_epoch: t0,
+            hold_seconds: 0.0,
+            fees_paid_usd: 0.81,
+            liquidity_usd: 100_000.0,
+            quote_stale: false,
+            quote_age_seconds: Some(0.0),
+            ..Default::default()
+        };
+        {
+            let mut st = engine.state.write().unwrap();
+            st.balances.hft_cash_usd -= 1_800.90;
+            st.balances.hft_invested_usd = 1_800.09;
+            st.hft_positions.insert("HL:ETH".into(), pos);
+        }
+
+        // Send a single 125ms `bbo` frame (`cnt = 2`, NOT a multiple of 4!) crossing Maker-TP
+        let bbo_wick = json!({
+            "channel": "bbo",
+            "data": {
+                "coin": "ETH",
+                "time": 1_796_662_100_125u64,
+                "bbo": [
+                    {"px": "2050.30", "sz": "12.0", "n": 8},
+                    {"px": "2050.50", "sz": "10.0", "n": 6}
+                ]
+            }
+        })
+        .to_string();
+        assert!(streamer.handle_hyperliquid_l2_msg(&bbo_wick, t0 + 0.125));
+        assert_ne!(
+            streamer.l2_updates_received.load(Ordering::Relaxed) % 4,
+            0,
+            "fill must not depend on cnt % 4 == 0"
+        );
+        let st = engine.state.read().unwrap();
+        assert!(
+            !st.hft_positions.contains_key("HL:ETH"),
+            "125ms bbo wick must immediately trigger resting Maker-TP exit"
+        );
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }
