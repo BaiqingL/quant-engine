@@ -1119,9 +1119,10 @@ impl HlPerpStore {
         pos.stop_loss_px_usd = new_sl;
 
         // 1. Check resting Maker-TP (`1.5 bps` when BBO crosses TP by >= half_spread).
-        //    For Sleeve B during `23:44:00..23:44:59 UTC` (60s before `23:45 UTC` mandatory Taker
-        //    EOD flatten), pre-quote passively at BBO (`best_ask` Long / `best_bid` Short) to
-        //    capture `1.5 bps` Maker + half-spread on calendar EOD exits while keeping SL active.
+        //    For Sleeve B during `23:44:00..23:44:59 UTC` (`60s` before `23:45 UTC` mandatory Taker
+        //    EOD flatten) and Sleeve A during `[max_hold - 60s, max_hold)` (`60s` before exogenous
+        //    `9,000s` clock time-stop), pre-quote passively at BBO (`best_ask` Long / `best_bid`
+        //    Short) to capture `1.5 bps` Maker + half-spread while keeping SL active.
         let best_bid = book.bids[0].0;
         let best_ask = book.asks[0].0;
         let is_eod_prequote = if pos.strategy_id == STRATEGY_SLEEVE_B && hold_secs >= 60.0 {
@@ -1130,14 +1131,24 @@ impl HlPerpStore {
         } else {
             false
         };
+        let is_horizon_prequote = pos.strategy_id == STRATEGY_SLEEVE_A
+            && pos.max_hold_seconds >= 120.0
+            && (pos.max_hold_seconds - 60.0..pos.max_hold_seconds).contains(&hold_secs);
+        let is_prequote = is_eod_prequote || is_horizon_prequote;
         if let Some(prev_rest) = pos.resting_tp_px_usd {
             let maker_filled_prev = match side {
                 PerpSide::Long => best_bid >= prev_rest + book.half_spread_px,
                 PerpSide::Short => best_ask <= prev_rest - book.half_spread_px,
             };
             if maker_filled_prev {
-                let reason = if is_eod_prequote && (prev_rest - tp_px).abs() > 1e-9 {
-                    "UTC EOD maker flat exit"
+                let reason = if (prev_rest - tp_px).abs() > 1e-9 {
+                    if is_eod_prequote {
+                        "UTC EOD maker flat exit"
+                    } else if is_horizon_prequote {
+                        "Horizon maker pre-quote exit"
+                    } else {
+                        "Maker limit take-profit"
+                    }
                 } else {
                     "Maker limit take-profit"
                 };
@@ -1155,13 +1166,13 @@ impl HlPerpStore {
                     &ctx,
                 ));
             }
-            if is_eod_prequote {
+            if is_prequote {
                 pos.resting_tp_px_usd = Some(match side {
                     PerpSide::Long => prev_rest.min(best_ask),
                     PerpSide::Short => prev_rest.max(best_bid),
                 });
             }
-        } else if is_eod_prequote {
+        } else if is_prequote {
             pos.resting_tp_px_usd = Some(match side {
                 PerpSide::Long => best_ask,
                 PerpSide::Short => best_bid,
@@ -2809,5 +2820,84 @@ mod tests {
         })
         .to_string();
         assert!(parse_hl_bbo_ws_frame(&null_bbo).is_none());
+    }
+
+    #[test]
+    fn sleeve_a_8940s_passive_maker_prequote_and_9000s_taker_fallback() {
+        let store = HlPerpStore::new();
+        let t_open = 1_796_660_000.0;
+        let t_pre1 = t_open + 8_945.0;
+        let t_pre2 = t_open + 8_970.0;
+        let t_exp = t_open + 9_001.0;
+
+        store.update_coin_ctx(HlCoinCtx {
+            coin: "HYPE".into(),
+            sz_decimals: 2,
+            max_leverage: 10,
+            is_delisted: false,
+            funding_1h: 0.0,
+            open_interest_usd: 50_000_000.0,
+            day_ntl_vlm: 250_000_000.0,
+            oracle_px: 60.00,
+            mark_px: 60.00,
+            premium_bps: 0.0,
+            updated_at_epoch: t_pre1,
+        });
+
+        let mut pos = HftPosition {
+            execution_mode: "PAPER".into(),
+            execution_endpoint: HL_TRADE_ENDPOINT.into(),
+            strategy_id: STRATEGY_SLEEVE_A.into(),
+            chain: "hyperliquid".into(),
+            symbol: "HYPE".into(),
+            token_address: hl_token_key("HYPE"),
+            pool_address: hl_pool_key("HYPE"),
+            side: Some("SHORT".into()),
+            size_coins: Some(40.00),
+            sz_decimals: Some(2),
+            oracle_px_usd: Some(60.00),
+            entry_px_usd: 60.00,
+            current_px_usd: 59.80,
+            peak_px_usd: 59.80,
+            initial_cost_usd: 2_400.0,
+            remaining_cost_usd: 2_400.0,
+            current_value_usd: 2_408.0,
+            fees_paid_usd: 1.08,
+            realized_pnl_usd: Some(-1.08),
+            trade_fee_bps: Some(HL_TAKER_FEE_BPS),
+            target_wave_tp_px_usd: 58.20,
+            resting_tp_px_usd: Some(58.20),
+            stop_loss_px_usd: 61.20,
+            max_hold_seconds: 9_000.0,
+            opened_at_epoch: t_open,
+            opened_at: "2026-12-07T12:00:00Z".into(),
+            ..Default::default()
+        };
+
+        // 1. At +8,945s (`60s` before `9,000s` horizon), SHORT pegs passive bid at `best_bid`
+        let bk1 = sample_book("HYPE", 59.80, t_pre1);
+        let pegged_bid = bk1.bids[0].0;
+        store.update_book(bk1);
+        let d1 = store.evaluate_open_position(&mut pos, t_pre1).unwrap();
+        assert!(!d1.should_exit);
+        assert!((pos.resting_tp_px_usd.unwrap() - pegged_bid).abs() < 1e-9);
+
+        // 2. At +8,970s, ask drops across `pegged_bid - half_spread` -> fills at `1.5 bps` Maker!
+        let mut pos_filled = pos.clone();
+        store.update_book(sample_book("HYPE", 59.70, t_pre2));
+        let d2 = store
+            .evaluate_open_position(&mut pos_filled, t_pre2)
+            .unwrap();
+        assert!(d2.should_exit);
+        assert_eq!(d2.reason, "Horizon maker pre-quote exit");
+        assert!((d2.fee_bps - HL_MAKER_FEE_BPS).abs() < 1e-9);
+        assert!((d2.exit_px_usd - pegged_bid).abs() < 1e-9);
+
+        // 3. If uncrossed until +9,001s, guaranteed Taker fallback executes at `4.5 bps`
+        store.update_book(sample_book("HYPE", 59.90, t_exp));
+        let d3 = store.evaluate_open_position(&mut pos, t_exp).unwrap();
+        assert!(d3.should_exit);
+        assert_eq!(d3.reason, "Horizon time-stop exit");
+        assert!((d3.fee_bps - HL_TAKER_FEE_BPS).abs() < 1e-9);
     }
 }

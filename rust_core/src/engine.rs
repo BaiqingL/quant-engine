@@ -816,9 +816,12 @@ impl HftExecutionEngine {
                 } else {
                     crate::hl_perp::HL_COOLDOWN_SECONDS
                 };
+                let exit_cd_exp = now_epoch + exit_cd;
                 state
                     .hft_token_cooldowns
-                    .insert(t_addr.clone(), now_epoch + exit_cd);
+                    .entry(t_addr.clone())
+                    .and_modify(|exp| *exp = exp.max(exit_cd_exp))
+                    .or_insert(exit_cd_exp);
                 let diagnostics = TradeDiagnostics {
                     decision_epoch: now_epoch,
                     mark_px_usd: dec.exit_px_usd,
@@ -1320,9 +1323,12 @@ impl HftExecutionEngine {
                 } else {
                     crate::hl_perp::HL_COOLDOWN_SECONDS
                 };
+                let open_cd_exp = now_epoch + open_cd;
                 state
                     .hft_token_cooldowns
-                    .insert(tok_key.clone(), now_epoch + open_cd);
+                    .entry(tok_key.clone())
+                    .and_modify(|exp| *exp = exp.max(open_cd_exp))
+                    .or_insert(open_cd_exp);
                 state.hft_positions.insert(tok_key.clone(), pos);
                 state.balances.hft_cash_usd =
                     round2(state.balances.hft_cash_usd - fill.margin_usd - fill.entry_fee_usd);
