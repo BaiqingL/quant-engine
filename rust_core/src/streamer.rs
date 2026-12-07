@@ -1842,15 +1842,21 @@ impl MultiChainPushStreamer {
                     fetched
                 }));
             }
-            let mut ok_count = 0usize;
+            let mut all_rows: Vec<(&str, Vec<crate::hl_perp::HlCandleBar>)> =
+                Vec::with_capacity(universe.len());
             for h in handles {
                 if let Ok(rows) = h.join() {
-                    for (coin, closed) in rows {
-                        self.engine.hl_perp.upsert_candles(coin, is_15m, &closed);
-                        ok_count += 1;
-                    }
+                    all_rows.extend(rows);
                 }
             }
+            let ok_count = all_rows.len();
+            let batch_refs: Vec<(&str, &[crate::hl_perp::HlCandleBar])> = all_rows
+                .iter()
+                .map(|(coin, bars)| (*coin, bars.as_slice()))
+                .collect();
+            self.engine
+                .hl_perp
+                .upsert_candles_batch(is_15m, &batch_refs);
             ok_count
         })
     }

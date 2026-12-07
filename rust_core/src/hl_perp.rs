@@ -214,6 +214,7 @@ pub struct HlExitDecision {
 
 pub struct HlPerpStore {
     pub books: RwLock<HashMap<String, HlBookSnapshot>>,
+    book_ewma: RwLock<HashMap<String, (f64, f64, f64)>>,
     pub ctxs: RwLock<HashMap<String, HlCoinCtx>>,
     pub bars_5m: RwLock<HashMap<String, VecDeque<HlCandleBar>>>,
     pub bars_15m: RwLock<HashMap<String, VecDeque<HlCandleBar>>>,
@@ -232,6 +233,7 @@ impl HlPerpStore {
     pub fn new() -> Self {
         Self {
             books: RwLock::new(HashMap::new()),
+            book_ewma: RwLock::new(HashMap::new()),
             ctxs: RwLock::new(HashMap::new()),
             bars_5m: RwLock::new(HashMap::new()),
             bars_15m: RwLock::new(HashMap::new()),
@@ -274,6 +276,24 @@ impl HlPerpStore {
         if snap.coin.is_empty() || snap.mid_px <= 0.0 || !snap.mid_px.is_finite() {
             return;
         }
+        if snap.spread_bps.is_finite() && snap.spread_bps > 0.0 && snap.obi_5.is_finite() {
+            if let Ok(mut ewma_map) = self.book_ewma.write() {
+                let next = match ewma_map.get(&snap.coin).copied() {
+                    Some((prev_spr, prev_obi, prev_t))
+                        if (0.0..=HL_MAX_BOOK_STALENESS_SECONDS)
+                            .contains(&(snap.updated_at_epoch - prev_t)) =>
+                    {
+                        (
+                            0.20 * snap.spread_bps + 0.80 * prev_spr,
+                            0.25 * snap.obi_5 + 0.75 * prev_obi,
+                            snap.updated_at_epoch,
+                        )
+                    }
+                    _ => (snap.spread_bps, snap.obi_5, snap.updated_at_epoch),
+                };
+                ewma_map.insert(snap.coin.clone(), next);
+            }
+        }
         if let Ok(mut map) = self.books.write() {
             map.insert(snap.coin.clone(), snap);
         }
@@ -304,6 +324,16 @@ impl HlPerpStore {
         if coin.is_empty() || incoming.is_empty() {
             return;
         }
+        self.upsert_candles_batch(is_15m, &[(coin, incoming)]);
+    }
+
+    /// Atomically commit closed candle batches for multiple coins under a single write lock so
+    /// concurrent WS/heartbeat ticks can never observe leader bars (`BTC`/`SOL`) at `bar_t`
+    /// before follower/altcoin bars at `bar_t` are visible.
+    pub fn upsert_candles_batch(&self, is_15m: bool, batch: &[(&str, &[HlCandleBar])]) {
+        if batch.is_empty() {
+            return;
+        }
         let lock = if is_15m {
             &self.bars_15m
         } else {
@@ -313,35 +343,40 @@ impl HlPerpStore {
         let Ok(mut map) = lock.write() else {
             return;
         };
-        let dq = map.entry(coin.to_string()).or_default();
-        for &bar in incoming {
-            if bar.open_sec <= 0
-                || !bar.open.is_finite()
-                || !bar.high.is_finite()
-                || !bar.low.is_finite()
-                || !bar.close.is_finite()
-                || bar.open <= 0.0
-                || bar.low <= 0.0
-                || bar.high < bar.low
-            {
+        for &(coin, incoming) in batch {
+            if coin.is_empty() || incoming.is_empty() {
                 continue;
             }
-            if let Some(back) = dq.back_mut() {
-                if back.open_sec == bar.open_sec {
-                    *back = bar;
+            let dq = map.entry(coin.to_string()).or_default();
+            for &bar in incoming {
+                if bar.open_sec <= 0
+                    || !bar.open.is_finite()
+                    || !bar.high.is_finite()
+                    || !bar.low.is_finite()
+                    || !bar.close.is_finite()
+                    || bar.open <= 0.0
+                    || bar.low <= 0.0
+                    || bar.high < bar.low
+                {
                     continue;
                 }
-                if bar.open_sec < back.open_sec {
-                    if let Ok(idx) = dq.binary_search_by_key(&bar.open_sec, |b| b.open_sec) {
-                        dq[idx] = bar;
+                if let Some(back) = dq.back_mut() {
+                    if back.open_sec == bar.open_sec {
+                        *back = bar;
+                        continue;
                     }
-                    continue;
+                    if bar.open_sec < back.open_sec {
+                        if let Ok(idx) = dq.binary_search_by_key(&bar.open_sec, |b| b.open_sec) {
+                            dq[idx] = bar;
+                        }
+                        continue;
+                    }
                 }
+                dq.push_back(bar);
             }
-            dq.push_back(bar);
-        }
-        while dq.len() > cap {
-            dq.pop_front();
+            while dq.len() > cap {
+                dq.pop_front();
+            }
         }
     }
 
@@ -421,6 +456,7 @@ impl HlPerpStore {
             .collect();
 
         let books = self.books.read().expect("hl books lock");
+        let book_ewma = self.book_ewma.read().expect("hl book ewma lock");
         let ctxs = self.ctxs.read().expect("hl ctxs lock");
         let fresh_books = books.values().filter(|b| b.is_fresh_at(now_epoch)).count();
         let min_fresh_for_latch = if now_sec.rem_euclid(300) < 20 {
@@ -431,6 +467,14 @@ impl HlPerpStore {
         if fresh_books < min_fresh_for_latch {
             return out;
         }
+        let eff_book_metrics = |coin: &str, bk: &HlBookSnapshot| -> (f64, f64) {
+            book_ewma
+                .get(coin)
+                .filter(|&&(_, _, ts)| {
+                    (0.0..=HL_MAX_BOOK_STALENESS_SECONDS).contains(&(now_epoch - ts))
+                })
+                .map_or((bk.spread_bps, bk.obi_5), |&(spr, obi, _)| (spr, obi))
+        };
         let bars5 = self.bars_5m.read().expect("hl 5m lock");
         let bars15 = self.bars_15m.read().expect("hl 15m lock");
         let mut wm = self.watermarks.lock().expect("hl watermark lock");
@@ -444,10 +488,28 @@ impl HlPerpStore {
             let sol_cl = closed_prefix(sol_b, closed_5m_open);
             if let (Some(last_btc), Some(last_sol)) = (btc_cl.last(), sol_cl.last()) {
                 let latest_common = last_btc.open_sec.min(last_sol.open_sec);
+                let warm_5m = bars5.values().filter(|dq| dq.len() >= 292).count();
+                let synced_5m = bars5
+                    .values()
+                    .filter(|dq| {
+                        dq.len() >= 292
+                            && dq
+                                .iter()
+                                .rev()
+                                .find(|b| b.open_sec <= latest_common)
+                                .is_some_and(|b| b.open_sec == latest_common)
+                    })
+                    .count();
+                let quorum_5m_ok = if now_sec - (latest_common + 300) < 20 {
+                    synced_5m >= ((warm_5m * 3) / 4).max(2)
+                } else {
+                    synced_5m >= 2
+                };
                 if latest_common > wm.last_sleeve_a_bar_open
                     && closed_5m_open - latest_common <= 300
                     && btc_cl.len() >= 292
                     && sol_cl.len() >= 292
+                    && quorum_5m_ok
                 {
                     wm.last_sleeve_a_bar_open = latest_common;
                     if let Some((lead_dir, r_lead_15m, z_lead, passes_g1, r_hist_lead)) =
@@ -476,9 +538,11 @@ impl HlPerpStore {
                                 let Some(book) = books.get(coin) else {
                                     continue;
                                 };
+                                let (eff_spr, eff_obi) = eff_book_metrics(coin, book);
                                 if !book.is_fresh_at(now_epoch)
-                                    || book.spread_bps > 12.0
-                                    || side.sign() * book.obi_5 < -0.65
+                                    || eff_spr > 12.0
+                                    || book.spread_bps > 18.0
+                                    || side.sign() * eff_obi < -0.65
                                 {
                                     continue;
                                 }
@@ -590,9 +654,27 @@ impl HlPerpStore {
                 let bar_t = last_btc_15.open_sec;
                 let bar_close_sec = bar_t + 900;
                 let min_of_day = ((bar_close_sec.rem_euclid(86_400)) / 60) as u32;
+                let warm_15m = bars15.values().filter(|dq| dq.len() >= 672).count();
+                let synced_15m = bars15
+                    .values()
+                    .filter(|dq| {
+                        dq.len() >= 672
+                            && dq
+                                .iter()
+                                .rev()
+                                .find(|b| b.open_sec <= bar_t)
+                                .is_some_and(|b| b.open_sec == bar_t)
+                    })
+                    .count();
+                let quorum_15m_ok = if now_sec - bar_close_sec < 25 {
+                    synced_15m >= ((warm_15m * 3) / 4).max(1)
+                } else {
+                    synced_15m >= 1
+                };
                 if bar_t > wm.last_sleeve_b_bar_open
                     && closed_15m_open - bar_t <= 900
                     && btc_15.len() >= 300
+                    && quorum_15m_ok
                 {
                     wm.last_sleeve_b_bar_open = bar_t;
                     // Skip 00:00-00:30 UTC anchor formation and >=23:15 UTC pre-EOD window
@@ -611,9 +693,14 @@ impl HlPerpStore {
                             let Some(book) = books.get(coin) else {
                                 continue;
                             };
-                            // Require <=3.0 bps institutional CLOB spread on 15m Zarattini breakouts
-                            // so tick-constrained >3 bps meme books never churn 15m band whipsaws.
-                            if !book.is_fresh_at(now_epoch) || book.spread_bps > 3.0 {
+                            let (eff_spr, _) = eff_book_metrics(coin, book);
+                            // Require <=3.0 bps structural EWMA CLOB spread (and <=6.0 bps instantaneous
+                            // BBO) on 15m Zarattini breakouts so tick-constrained >3 bps meme books
+                            // never churn 15m band whipsaws while 1-frame WS spread flickers survive.
+                            if !book.is_fresh_at(now_epoch)
+                                || eff_spr > 3.0
+                                || book.spread_bps > 6.0
+                            {
                                 continue;
                             }
                             let Some(ctx) = ctxs.get(coin) else {
@@ -2376,5 +2463,105 @@ mod tests {
         assert!(d3.should_exit);
         assert_eq!(d3.fee_bps, HL_TAKER_FEE_BPS);
         assert_eq!(d3.reason, "UTC EOD flat exit");
+    }
+
+    #[test]
+    fn quorum_latch_and_ewma_spread_prevent_partial_sync_race_and_1tick_flicker_drop() {
+        let store = HlPerpStore::new();
+        let day0 = 1_760_054_400_i64;
+        let start_15m = day0 - 8 * 86_400;
+        let last_open = day0 + 7 * 900;
+        let eval_epoch = (last_open + 904) as f64;
+
+        let build_series = |base_px: f64, atr_half: f64, break_mult: f64| -> Vec<HlCandleBar> {
+            let mut out = Vec::new();
+            let mut t = start_15m;
+            let mut k = 0i64;
+            while t <= last_open {
+                let trend = base_px * (1.0 + 0.000_04 * (k as f64));
+                let c = if t == last_open {
+                    let d0_open = base_px * (1.0 + 0.000_04 * ((day0 - start_15m) / 900) as f64);
+                    d0_open * break_mult
+                } else {
+                    trend
+                };
+                out.push(HlCandleBar {
+                    open_sec: t,
+                    open: c,
+                    high: c * (1.0 + atr_half),
+                    low: c * (1.0 - atr_half),
+                    close: c,
+                    volume_usd: 2_000_000.0,
+                });
+                t += 900;
+                k += 1;
+            }
+            out
+        };
+
+        let btc_bars = build_series(60_000.0, 0.0015, 1.0020);
+        let eth_bars = build_series(3_000.0, 0.0010, 1.0085);
+        let sol_bars = build_series(150.0, 0.0015, 1.0015);
+        let pump_bars = build_series(0.003, 0.0015, 1.0120);
+
+        // Simulate prior state at `last_open - 900`, plus ONLY BTC receiving `last_open` first!
+        store.upsert_candles_batch(
+            true,
+            &[
+                ("BTC", &btc_bars[..]),
+                ("ETH", &eth_bars[..eth_bars.len() - 1]),
+                ("SOL", &sol_bars[..sol_bars.len() - 1]),
+                ("PUMP", &pump_bars[..pump_bars.len() - 1]),
+            ],
+        );
+
+        for (c, bars, base_sprd) in [
+            ("BTC", &btc_bars, 0.5),
+            ("ETH", &eth_bars, 1.0),
+            ("SOL", &sol_bars, 0.6),
+            ("PUMP", &pump_bars, 4.2),
+        ] {
+            let mid = bars.last().unwrap().close;
+            let mut bk = sample_book(c, mid, eval_epoch - 1.0);
+            bk.spread_bps = base_sprd;
+            store.update_book(bk);
+            store.update_coin_ctx(HlCoinCtx {
+                coin: c.into(),
+                sz_decimals: 2,
+                max_leverage: 10,
+                is_delisted: false,
+                funding_1h: 0.000_01,
+                open_interest_usd: 25_000_000.0,
+                day_ntl_vlm: 30_000_000.0,
+                oracle_px: mid,
+                mark_px: mid,
+                premium_bps: 1.0,
+                updated_at_epoch: eval_epoch,
+            });
+        }
+        // Inject a 1-frame 3.4 bps WS spread flicker on ETH (`ewma = 0.2*3.4 + 0.8*1.0 = 1.48 <= 3.0`)
+        let eth_mid = eth_bars.last().unwrap().close;
+        let mut eth_flicker = sample_book("ETH", eth_mid, eval_epoch);
+        eth_flicker.spread_bps = 3.4;
+        store.update_book(eth_flicker);
+
+        // 1. With only 1/4 warm coins synced at `last_open`, quorum blocks premature latch!
+        assert!(store
+            .evaluate_entry_signals(eval_epoch, &BTreeMap::new(), &BTreeMap::new())
+            .is_empty());
+
+        // 2. Atomic batch commit brings remaining 3/4 coins to `last_open` -> ETH fires cleanly!
+        store.upsert_candles_batch(
+            true,
+            &[
+                ("ETH", &eth_bars[eth_bars.len() - 1..]),
+                ("SOL", &sol_bars[sol_bars.len() - 1..]),
+                ("PUMP", &pump_bars[pump_bars.len() - 1..]),
+            ],
+        );
+        let sigs =
+            store.evaluate_entry_signals(eval_epoch + 0.2, &BTreeMap::new(), &BTreeMap::new());
+        assert_eq!(sigs.len(), 1);
+        assert_eq!(sigs[0].coin, "ETH");
     }
 }
