@@ -267,6 +267,7 @@ pub struct MultiChainPushStreamer {
     pub active_solana_ws_url: RwLock<String>,
     pub l2_updates_received: AtomicU64,
     last_hl_held_sync_ms: AtomicU64,
+    last_ws_telemetry_ms: AtomicU64,
     pub solana_slot_events: AtomicU64,
     pub latest_solana_slot: AtomicU64,
     pub last_cabal_slot: AtomicU64,
@@ -353,6 +354,7 @@ impl MultiChainPushStreamer {
             active_solana_ws_url: RwLock::new(primary_sol_ws),
             l2_updates_received: AtomicU64::new(0),
             last_hl_held_sync_ms: AtomicU64::new(0),
+            last_ws_telemetry_ms: AtomicU64::new(0),
             solana_slot_events: AtomicU64::new(0),
             latest_solana_slot: AtomicU64::new(0),
             last_cabal_slot: AtomicU64::new(0),
@@ -423,9 +425,124 @@ impl MultiChainPushStreamer {
         }
     }
 
+    fn maybe_refresh_ws_telemetry(&self, now_epoch: f64) {
+        let now_ms = (now_epoch.max(0.0) * 1_000.0).round() as u64;
+        let prev_ms = self.last_ws_telemetry_ms.load(Ordering::Relaxed);
+        if prev_ms == 0 || now_ms < prev_ms || now_ms >= prev_ms + 250 {
+            self.last_ws_telemetry_ms.store(now_ms, Ordering::Relaxed);
+            self.refresh_ws_telemetry(now_epoch);
+        }
+    }
+
+    fn record_sol_sensor_observation(
+        &self,
+        mid: f64,
+        obi_5: f64,
+        observed_epoch: f64,
+        now_epoch: f64,
+    ) -> bool {
+        if !mid.is_finite()
+            || mid <= 0.0
+            || !obi_5.is_finite()
+            || !observed_epoch.is_finite()
+            || observed_epoch <= 0.0
+            || !(-0.5..=crate::config::MAX_TAPE_STALENESS_SECONDS)
+                .contains(&(now_epoch - observed_epoch))
+        {
+            return false;
+        }
+        let mut impulse_3s = 0.0;
+        let mut impulse_window_seconds = None;
+        {
+            let mut hist = self.sol_px_history.lock().expect("sol_px_history lock");
+            if hist.last().is_some_and(|x| observed_epoch < x.0) {
+                return false;
+            }
+            if hist.last().map(|x| observed_epoch > x.0).unwrap_or(true) {
+                hist.push((observed_epoch, mid));
+            }
+            hist.retain(|x| observed_epoch - x.0 <= 8.0);
+            // The fast feed supplies five levels at subsecond cadence. Require
+            // an actual reference 3–4 seconds old; a reconnect/gap is unknown,
+            // not evidence of a flat three-second return.
+            if let Some(prior) = hist
+                .iter()
+                .rev()
+                .find(|x| (3.0..=4.0).contains(&(observed_epoch - x.0)))
+            {
+                if prior.1 > 0.0 {
+                    impulse_3s = ((mid / prior.1 - 1.0) * 100.0 * 1000.0).round() / 1000.0;
+                    impulse_window_seconds = Some(observed_epoch - prior.0);
+                }
+            }
+        }
+
+        let (mut sol_15m_chg_pct, mut sol_1h_chg_pct, mut sol_drawdown_6h_pct) = (None, None, None);
+        if let Ok(mut macro_hist) = self.sol_macro_history.lock() {
+            macro_hist.retain(|x| (0.0..=21_600.0).contains(&(observed_epoch - x.0)));
+            if let Some(last) = macro_hist.last_mut() {
+                if observed_epoch >= last.0 && observed_epoch - last.0 < 10.0 {
+                    last.1 = mid;
+                    last.2 = last.2.max(mid);
+                } else if observed_epoch > last.0 {
+                    macro_hist.push((observed_epoch, mid, mid));
+                }
+            } else {
+                macro_hist.push((observed_epoch, mid, mid));
+            }
+            let span = macro_hist
+                .first()
+                .map(|first| (observed_epoch - first.0).max(0.0))
+                .unwrap_or(0.0);
+            if span >= 600.0 {
+                if let Some(&(_, ref_px, _)) = macro_hist
+                    .iter()
+                    .rev()
+                    .find(|(t, _, _)| observed_epoch - *t >= 870.0)
+                    .or_else(|| macro_hist.first())
+                {
+                    if ref_px > 0.0 {
+                        sol_15m_chg_pct = Some((mid / ref_px - 1.0) * 100.0);
+                    }
+                }
+            }
+            if span >= 1_800.0 {
+                if let Some(&(_, ref_1h, _)) = macro_hist
+                    .iter()
+                    .rev()
+                    .find(|(t, _, _)| observed_epoch - *t >= 3_540.0)
+                    .or_else(|| macro_hist.first())
+                {
+                    if ref_1h > 0.0 {
+                        sol_1h_chg_pct = Some((mid / ref_1h - 1.0) * 100.0);
+                    }
+                }
+                let peak_6h = macro_hist
+                    .iter()
+                    .map(|(_, _, hi)| *hi)
+                    .fold(mid, f64::max);
+                if peak_6h > 0.0 {
+                    sol_drawdown_6h_pct = Some((mid / peak_6h - 1.0) * 100.0);
+                }
+            }
+        }
+
+        self.engine.update_cross_chain_sensor_with_macro(
+            impulse_3s,
+            obi_5,
+            mid,
+            observed_epoch,
+            impulse_window_seconds,
+            sol_15m_chg_pct,
+            sol_1h_chg_pct,
+            sol_drawdown_6h_pct,
+        );
+        true
+    }
+
     /// Processes a Hyperliquid `l2Book` or `bbo` frame, keeps `HlPerpStore` books live at `~8 Hz`,
-    /// updates `sol_perp_l2_obi` and `sol_perp_3s_impulse_pct` on `SOL` `l2Book` frames, and
-    /// triggers `sync_portfolio_on_tick` on held perpetual positions.
+    /// updates `sol_perp_l2_obi` and `sol_perp_3s_impulse_pct` on both `SOL` `l2Book` and `SOL`
+    /// `bbo` frames, and triggers `sync_portfolio_on_tick` on held perpetual positions.
     fn handle_hyperliquid_l2_msg(&self, raw_json: &str, now_epoch: f64) -> bool {
         let Ok(msg) = serde_json::from_str::<Value>(raw_json) else {
             return false;
@@ -441,8 +558,22 @@ impl MultiChainPushStreamer {
                 return false;
             }
             let coin_name = bbo.coin.clone();
+            let bbo_ts = bbo.updated_at_epoch;
             if self.engine.hl_perp.update_bbo(bbo) {
                 self.l2_updates_received.fetch_add(1, Ordering::Relaxed);
+                if coin_name == "SOL" {
+                    let sol_obs = self
+                        .engine
+                        .hl_perp
+                        .books
+                        .read()
+                        .ok()
+                        .and_then(|m| m.get("SOL").map(|bk| (bk.mid_px, bk.obi_5)));
+                    if let Some((mid, obi)) = sol_obs {
+                        let _ = self.record_sol_sensor_observation(mid, obi, bbo_ts, now_epoch);
+                    }
+                }
+                self.maybe_refresh_ws_telemetry(now_epoch);
                 self.maybe_sync_held_hl_position(&coin_name, now_epoch);
                 return true;
             }
@@ -462,6 +593,7 @@ impl MultiChainPushStreamer {
                 self.engine.hl_perp.update_book(hl_snap);
                 if coin_name != "SOL" {
                     self.l2_updates_received.fetch_add(1, Ordering::Relaxed);
+                    self.maybe_refresh_ws_telemetry(now_epoch);
                     self.maybe_sync_held_hl_position(&coin_name, now_epoch);
                     return true;
                 }
@@ -518,34 +650,15 @@ impl MultiChainPushStreamer {
             return false;
         }
         let sensor = crate::hft_engine::evaluate_sol_l2_sensor(&bp, &bs, &ap, &az);
-        if sensor.mid <= 0.0 {
-            return false;
-        }
-
-        let mut impulse_3s = 0.0;
-        let mut impulse_window_seconds = None;
+        if sensor.mid <= 0.0
+            || !self.record_sol_sensor_observation(
+                sensor.mid,
+                sensor.obi_5,
+                observed_epoch,
+                now_epoch,
+            )
         {
-            let mut hist = self.sol_px_history.lock().expect("sol_px_history lock");
-            if hist.last().is_some_and(|x| observed_epoch < x.0) {
-                return false;
-            }
-            if hist.last().map(|x| observed_epoch > x.0).unwrap_or(true) {
-                hist.push((observed_epoch, sensor.mid));
-            }
-            hist.retain(|x| observed_epoch - x.0 <= 8.0);
-            // The fast feed supplies five levels at subsecond cadence. Require
-            // an actual reference 3–4 seconds old; a reconnect/gap is unknown,
-            // not evidence of a flat three-second return.
-            if let Some(prior) = hist
-                .iter()
-                .rev()
-                .find(|x| (3.0..=4.0).contains(&(observed_epoch - x.0)))
-            {
-                if prior.1 > 0.0 {
-                    impulse_3s = ((sensor.mid / prior.1 - 1.0) * 100.0 * 1000.0).round() / 1000.0;
-                    impulse_window_seconds = Some(observed_epoch - prior.0);
-                }
-            }
+            return false;
         }
 
         let _cnt = self.l2_updates_received.fetch_add(1, Ordering::Relaxed) + 1;
@@ -562,66 +675,6 @@ impl MultiChainPushStreamer {
             }
         }
 
-        let (mut sol_15m_chg_pct, mut sol_1h_chg_pct, mut sol_drawdown_6h_pct) = (None, None, None);
-        if let Ok(mut macro_hist) = self.sol_macro_history.lock() {
-            macro_hist.retain(|x| (0.0..=21_600.0).contains(&(observed_epoch - x.0)));
-            if let Some(last) = macro_hist.last_mut() {
-                if observed_epoch >= last.0 && observed_epoch - last.0 < 10.0 {
-                    last.1 = sensor.mid;
-                    last.2 = last.2.max(sensor.mid);
-                } else if observed_epoch > last.0 {
-                    macro_hist.push((observed_epoch, sensor.mid, sensor.mid));
-                }
-            } else {
-                macro_hist.push((observed_epoch, sensor.mid, sensor.mid));
-            }
-            let span = macro_hist
-                .first()
-                .map(|first| (observed_epoch - first.0).max(0.0))
-                .unwrap_or(0.0);
-            if span >= 600.0 {
-                if let Some(&(_, ref_px, _)) = macro_hist
-                    .iter()
-                    .rev()
-                    .find(|(t, _, _)| observed_epoch - *t >= 870.0)
-                    .or_else(|| macro_hist.first())
-                {
-                    if ref_px > 0.0 {
-                        sol_15m_chg_pct = Some((sensor.mid / ref_px - 1.0) * 100.0);
-                    }
-                }
-            }
-            if span >= 1_800.0 {
-                if let Some(&(_, ref_1h, _)) = macro_hist
-                    .iter()
-                    .rev()
-                    .find(|(t, _, _)| observed_epoch - *t >= 3_540.0)
-                    .or_else(|| macro_hist.first())
-                {
-                    if ref_1h > 0.0 {
-                        sol_1h_chg_pct = Some((sensor.mid / ref_1h - 1.0) * 100.0);
-                    }
-                }
-                let peak_6h = macro_hist
-                    .iter()
-                    .map(|(_, _, hi)| *hi)
-                    .fold(sensor.mid, f64::max);
-                if peak_6h > 0.0 {
-                    sol_drawdown_6h_pct = Some((sensor.mid / peak_6h - 1.0) * 100.0);
-                }
-            }
-        }
-
-        self.engine.update_cross_chain_sensor_with_macro(
-            impulse_3s,
-            sensor.obi_5,
-            sensor.mid,
-            observed_epoch,
-            impulse_window_seconds,
-            sol_15m_chg_pct,
-            sol_1h_chg_pct,
-            sol_drawdown_6h_pct,
-        );
         self.refresh_ws_telemetry(now_epoch);
         if self.engine.solana_cpmm_entries_enabled() {
             self.engine.sync_portfolio_on_tick(now_epoch);
@@ -2929,6 +2982,62 @@ mod tests {
             !st.hft_positions.contains_key("HL:ETH"),
             "125ms bbo wick must immediately trigger resting Maker-TP exit"
         );
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn sol_bbo_frames_keep_sensor_and_dashboard_telemetry_fresh_between_disk_flushes() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "q5_sol_bbo_sensor_{}_{}",
+            std::process::id(),
+            now_epoch_seconds().to_bits()
+        ));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let engine = Arc::new(HftExecutionEngine::new_with_mirror(
+            tmp_dir.join("portfolio_state.json"),
+            tmp_dir.join("mirror.json"),
+        ));
+        engine.set_solana_cpmm_entries_enabled(false);
+        let streamer = MultiChainPushStreamer::new(Arc::clone(&engine));
+        let t0 = crate::util::now_epoch_seconds() - 3.5;
+        let t0_ms = (t0 * 1_000.0).round() as u64;
+        let l2_sol = json!({
+            "channel": "l2Book",
+            "data": {
+                "coin": "SOL",
+                "time": t0_ms,
+                "levels": [
+                    [{"px": "60.00", "sz": "100.0"}, {"px": "59.99", "sz": "200.0"}],
+                    [{"px": "60.02", "sz": "100.0"}, {"px": "60.03", "sz": "200.0"}]
+                ]
+            }
+        })
+        .to_string();
+        assert!(streamer.handle_hyperliquid_l2_msg(&l2_sol, t0));
+
+        // 3.5s later, ONLY a SOL `bbo` frame arrives (no `l2Book`, no disk flush!)
+        let t1 = t0 + 3.5;
+        let t1_ms = (t1 * 1_000.0).round() as u64;
+        let bbo_sol = json!({
+            "channel": "bbo",
+            "data": {
+                "coin": "SOL",
+                "time": t1_ms,
+                "bbo": [
+                    {"px": "60.30", "sz": "150.0", "n": 5},
+                    {"px": "60.32", "sz": "100.0", "n": 4}
+                ]
+            }
+        })
+        .to_string();
+        assert!(streamer.handle_hyperliquid_l2_msg(&bbo_sol, t1));
+
+        let summary = engine.get_portfolio_summary();
+        assert!((summary.cross_chain_sensor.updated_at_epoch - (t1_ms as f64 / 1000.0)).abs() < 1e-3);
+        assert!(summary.cross_chain_sensor.impulse_window_seconds.is_some());
+        let hl_tel = summary.hl_telemetry.expect("hl_telemetry populated");
+        assert_eq!(hl_tel.total_universe_count, 18);
+        assert!(hl_tel.fresh_books_count >= 1);
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

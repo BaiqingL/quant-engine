@@ -821,6 +821,103 @@ pub struct QuantScorecard {
     pub ema_tick_latency_us: f64,
 }
 
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct HlCoinTelemetry {
+    pub coin: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mid_px: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spread_bps: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eff_spread_bps: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub obi_5: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub top5_depth_usd: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub book_age_sec: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub day_ntl_vlm_usd: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open_interest_usd: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub funding_1h_bps: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub premium_bps: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub z_prem_72h: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ema24_15m: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ema72_15m: Option<f64>,
+    pub trend_15m: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zarattini_upper: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zarattini_lower: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vwap_00z: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub atr15_pct: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dist_upper_bps: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dist_lower_bps: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub z_ema24: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub beta_lead: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub r2_lead: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lag_15m_bps: Option<f64>,
+    pub sleeve_a_eligible: bool,
+    pub sleeve_b_eligible: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held_side: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held_strategy: Option<String>,
+    pub cooldown_rem_sec: u64,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct HlDashboardTelemetry {
+    pub warmup_ready: bool,
+    pub fresh_books_count: usize,
+    pub total_universe_count: usize,
+    pub warm_5m_count: usize,
+    pub warm_15m_count: usize,
+    pub next_5m_close_in_sec: u32,
+    pub next_15m_close_in_sec: u32,
+    pub utc_session_phase: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub btc_mid_px: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub btc_ema24: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub btc_ema72: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub btc_ema_spread_bps: Option<f64>,
+    pub macro_regime: String,
+    pub sleeve_a_open_slots: usize,
+    pub sleeve_a_max_slots: usize,
+    pub sleeve_a_slot_usd: f64,
+    pub sleeve_a_risk_usd: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lead_15m_ret_pct: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lead_z_score: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lead_vol_ratio: Option<f64>,
+    pub lead_synced: bool,
+    pub lead_g1_pass: bool,
+    pub sleeve_b_open_slots: usize,
+    pub sleeve_b_max_slots: usize,
+    pub sleeve_b_slot_usd: f64,
+    pub sleeve_b_risk_usd: f64,
+    pub coins: Vec<HlCoinTelemetry>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct PortfolioSummary {
     pub quant_scorecard: QuantScorecard,
@@ -848,6 +945,8 @@ pub struct PortfolioSummary {
     pub cross_chain_sensor: CrossChainSensor,
     pub ws_stream_telemetry: WsStreamTelemetry,
     pub trade_log: Vec<TradeEvent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hl_telemetry: Option<HlDashboardTelemetry>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub execution_blocked_reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

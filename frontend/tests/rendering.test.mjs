@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { escapeHtml } from '../dist/html.js';
 import { renderChart, handleChartPointer, setChartContext } from '../dist/chart.js';
-import { applySnapshot } from '../dist/app.js';
+import { applySnapshot, setScannerFilter } from '../dist/app.js';
 
 test('trading headlines retain losses while modeled accrual and reported totals are separate', () => {
   const ids = ['kpi-equity', 'kpi-alpha', 'kpi-pnl', 'kpi-benchmark', 'kpi-trading-fees',
@@ -248,4 +248,86 @@ test('sensor readiness distinguishes a measured horizon from warmup and stale da
     applySnapshot({ cross_chain_sensor: { ...sensor, impulse_window_seconds: 3.2, updated_at_epoch: now - 20 } });
     assert.match(badge.textContent, /stale/);
   } finally { delete globalThis.document; }
+});
+
+test('hyperliquid perp telemetry renders live books badge, macro regime, and 18-perp scanner without false SOL block', () => {
+  const ids = [
+    'sensor-status-badge', 'macro-regime-badge', 'macro-btc-px', 'macro-ema-spread',
+    'sleeve-a-badge', 'sa-zlead-val', 'sleeve-b-badge', 'sb-elig-count',
+    'sb-closest-watch', 'hl-scanner-tbody', 'tab-scanner-cnt'
+  ];
+  const elements = new Map(ids.map(id => [id, { textContent: '', innerHTML: '', className: '', style: {} }]));
+  globalThis.document = {
+    getElementById(id) { return elements.get(id) ?? null; },
+    querySelectorAll() { return []; },
+  };
+  try {
+    applySnapshot({
+      version: '10.2.8',
+      architecture: 'Hyperliquid Perp CLOB Multi-Alpha ($10k 1x L/S; Sleeve A Lead-Lag + Sleeve B Zarattini)',
+      cross_chain_sensor: { updated_at_epoch: Date.now() / 1000 - 12, sol_mid_px_usd: 60.05, sol_perp_l2_obi: -0.52 },
+      hl_telemetry: {
+        warmup_ready: true,
+        fresh_books_count: 18,
+        total_universe_count: 18,
+        warm_5m_count: 18,
+        warm_15m_count: 18,
+        next_5m_close_in_sec: 120,
+        next_15m_close_in_sec: 420,
+        utc_session_phase: 'ACTIVE (00:30-23:15 UTC)',
+        btc_mid_px: 47520.0,
+        btc_ema24: 47215.0,
+        btc_ema72: 47314.0,
+        btc_ema_spread_bps: -20.9,
+        macro_regime: 'COIL_TRANSITION',
+        sleeve_a_open_slots: 0,
+        sleeve_a_max_slots: 2,
+        sleeve_a_slot_usd: 2400,
+        sleeve_a_risk_usd: 48,
+        lead_15m_ret_pct: 0.24,
+        lead_z_score: 0.85,
+        lead_vol_ratio: 1.32,
+        lead_synced: true,
+        lead_g1_pass: false,
+        sleeve_b_open_slots: 0,
+        sleeve_b_max_slots: 2,
+        sleeve_b_slot_usd: 1800,
+        sleeve_b_risk_usd: 33.5,
+        coins: [
+          {
+            coin: 'BTC', mid_px: 47520, spread_bps: 0.21, eff_spread_bps: 0.21, obi_5: 0.15,
+            top5_depth_usd: 4200000, day_ntl_vlm_usd: 2100000000, open_interest_usd: 850000000,
+            funding_1h_bps: 0.125, premium_bps: -1.1, trend_15m: 'COIL',
+            zarattini_upper: 47900, zarattini_lower: 46800, vwap_00z: 47300,
+            dist_upper_bps: -79, dist_lower_bps: -153, z_ema24: 0.18,
+            sleeve_a_eligible: false, sleeve_b_eligible: true, cooldown_rem_sec: 0,
+          },
+          {
+            coin: 'HYPE', mid_px: 62.5, spread_bps: 0.17, eff_spread_bps: 0.17, obi_5: 0.34,
+            top5_depth_usd: 620000, day_ntl_vlm_usd: 510000000, open_interest_usd: 190000000,
+            funding_1h_bps: 0.125, premium_bps: 1.4, trend_15m: 'BULL',
+            zarattini_upper: 62.65, zarattini_lower: 60.1, vwap_00z: 61.4,
+            dist_upper_bps: -24, dist_lower_bps: -399, z_ema24: 0.32,
+            beta_lead: 1.24, r2_lead: 0.63, lag_15m_bps: 35,
+            sleeve_a_eligible: true, sleeve_b_eligible: true, cooldown_rem_sec: 0,
+          },
+        ],
+      },
+    });
+    assert.equal(elements.get('sensor-status-badge').textContent, '18/18 Books Live · BTC $47520.0 · SOL $60.05');
+    assert(!elements.get('sensor-status-badge').textContent.includes('blocked'));
+    assert.match(elements.get('macro-regime-badge').textContent, /COIL TRANSITION/);
+    assert.match(elements.get('sb-closest-watch').textContent, /HYPE \(-24bp to Upper\)/);
+    assert(elements.get('hl-scanner-tbody').innerHTML.includes('A + B READY'));
+    assert(elements.get('hl-scanner-tbody').innerHTML.includes('openTickerModal'));
+
+    setScannerFilter('SLEEVE_A');
+    assert.equal(elements.get('tab-scanner-cnt').textContent, '1');
+    assert(elements.get('hl-scanner-tbody').innerHTML.includes('HYPE'));
+    assert(!elements.get('hl-scanner-tbody').innerHTML.includes('LEADER'));
+    setScannerFilter('ALL');
+  } finally {
+    setScannerFilter('ALL');
+    delete globalThis.document;
+  }
 });

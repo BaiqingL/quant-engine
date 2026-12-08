@@ -1293,8 +1293,10 @@ impl DashboardServer {
         )
         .unwrap_or_else(|_| self.engine.get_portfolio_summary());
         // Invalid in-memory state is deliberately not persisted. Keep durable
-        // balances visible while surfacing the current trading block.
-        let (blocked, persistence_error) = {
+        // balances visible while surfacing the current trading block and live
+        // ephemeral market/stream telemetry (`cross_chain_sensor`, `ws_stream_telemetry`,
+        // and `hl_telemetry` which stream at `8 Hz` in RAM between 15s disk flushes).
+        let (blocked, persistence_error, live_sensor, live_ws, live_pos, live_cd) = {
             let state = self.engine.state.read().expect("state lock poisoned");
             (
                 state
@@ -1302,6 +1304,10 @@ impl DashboardServer {
                     .err()
                     .or_else(|| state.execution_blocked_reason.clone()),
                 state.persistence_error.clone(),
+                state.cross_chain_sensor.clone(),
+                state.ws_stream_telemetry.clone(),
+                state.hft_positions.clone(),
+                state.hft_token_cooldowns.clone(),
             )
         };
         if blocked.is_some() || persistence_error.is_some() {
@@ -1309,6 +1315,34 @@ impl DashboardServer {
             // failed. Use the confirmed snapshot cache while durability is
             // uncertain, rather than treating a readable file as committed.
             summary = self.engine.get_portfolio_summary();
+        } else {
+            if live_sensor.updated_at_epoch >= summary.cross_chain_sensor.updated_at_epoch {
+                summary.cross_chain_sensor = live_sensor;
+            }
+            if live_ws.l2_book_updates_received >= summary.ws_stream_telemetry.l2_book_updates_received
+            {
+                summary.ws_stream_telemetry.status = live_ws.status;
+                summary.ws_stream_telemetry.endpoints = live_ws.endpoints;
+                summary.ws_stream_telemetry.mids_ticks_received = live_ws.mids_ticks_received;
+                summary.ws_stream_telemetry.l2_book_updates_received =
+                    live_ws.l2_book_updates_received;
+                summary.ws_stream_telemetry.events_per_second = live_ws.events_per_second;
+                summary.ws_stream_telemetry.last_tick_utc = live_ws.last_tick_utc;
+            }
+            if !self.engine.solana_cpmm_entries_enabled()
+                || !self
+                    .engine
+                    .hl_perp
+                    .books
+                    .read()
+                    .map_or(true, |books| books.is_empty())
+            {
+                summary.hl_telemetry = Some(self.engine.hl_perp.build_dashboard_telemetry(
+                    crate::util::now_epoch_seconds(),
+                    &live_pos,
+                    &live_cd,
+                ));
+            }
         }
         summary.execution_blocked_reason = blocked;
         summary.persistence_error = persistence_error;

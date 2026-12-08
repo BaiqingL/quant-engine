@@ -3,165 +3,272 @@
 <head>
 <meta charset="utf-8"/>
 <meta name="viewport" content="width=device-width, initial-scale=1"/>
-<title>Solana DEX + Jito Frankfurt HFT</title>
+<title>Hyperliquid Perp CLOB — Multi-Alpha Quant Terminal</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
-<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&display=swap" rel="stylesheet">
 <style>
   :root {
-    --bg: #09090b;
-    --card: #0c0c0f;
-    --border: #27272a;
-    --border-subtle: #18181b;
-    --fg: #fafafa;
-    --muted: #a1a1aa;
-    --muted-dim: #71717a;
-    --muted-bg: #18181b;
+    --bg: #07090e;
+    --bg-elev: #0b0e15;
+    --card: #0e121b;
+    --card-alt: #121723;
+    --border: #1e2636;
+    --border-subtle: #161c28;
+    --fg: #f8fafc;
+    --muted: #94a3b8;
+    --muted-dim: #64748b;
+    --muted-bg: #151b27;
     --green: #10b981;
+    --green-soft: rgba(16, 185, 129, 0.12);
     --red: #f43f5e;
+    --red-soft: rgba(244, 63, 94, 0.12);
     --amber: #f59e0b;
-    --blue: #3b82f6;
+    --amber-soft: rgba(245, 158, 11, 0.12);
+    --blue: #38bdf8;
+    --blue-soft: rgba(56, 189, 248, 0.12);
   }
   * { box-sizing: border-box; }
   body {
     margin: 0;
-    background: var(--bg);
+    background: radial-gradient(circle at 18% 0%, rgba(56, 189, 248, 0.05), transparent 38%),
+                radial-gradient(circle at 85% 0%, rgba(16, 185, 129, 0.04), transparent 36%),
+                var(--bg);
     color: var(--fg);
     font-family: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
-    font-size: 13.5px;
+    font-size: 13px;
     line-height: 1.5;
     -webkit-font-smoothing: antialiased;
   }
   .mono { font-family: 'JetBrains Mono', monospace; font-variant-numeric: tabular-nums; }
 
+  /* Sticky Top Command Bar */
   .nav {
-    height: 56px;
+    min-height: 58px;
     border-bottom: 1px solid var(--border);
-    padding: 0 24px;
+    padding: 8px 28px;
     display: flex;
     align-items: center;
     justify-content: space-between;
-    background: rgba(9, 9, 11, 0.88);
-    backdrop-filter: blur(8px);
+    gap: 14px;
+    flex-wrap: wrap;
+    background: rgba(7, 9, 14, 0.9);
+    backdrop-filter: blur(10px);
     position: sticky;
     top: 0;
-    z-index: 30;
+    z-index: 40;
   }
   .nav-title {
     font-weight: 600;
-    font-size: 15px;
+    font-size: 14.5px;
     display: flex;
     align-items: center;
-    gap: 10px;
+    gap: 9px;
+    flex-wrap: wrap;
+    letter-spacing: -0.01em;
+  }
+  .brand-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 999px;
+    background: var(--green);
+    box-shadow: 0 0 10px rgba(16, 185, 129, 0.85);
+    display: inline-block;
   }
   .badge {
     font-size: 11px;
-    font-weight: 500;
-    padding: 2px 8px;
+    font-weight: 600;
+    padding: 2.5px 9px;
     border-radius: 999px;
     border: 1px solid var(--border);
     background: var(--muted-bg);
     color: var(--muted);
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    white-space: nowrap;
   }
   .badge-green {
     color: var(--green);
-    border-color: rgba(16, 185, 129, 0.3);
-    background: rgba(16, 185, 129, 0.1);
+    border-color: rgba(16, 185, 129, 0.34);
+    background: var(--green-soft);
   }
   .badge-red {
     color: var(--red);
-    border-color: rgba(244, 63, 94, 0.3);
-    background: rgba(244, 63, 94, 0.1);
+    border-color: rgba(244, 63, 94, 0.34);
+    background: var(--red-soft);
   }
   .badge-blue {
     color: var(--blue);
-    border-color: rgba(59, 130, 246, 0.3);
-    background: rgba(59, 130, 246, 0.1);
+    border-color: rgba(56, 189, 248, 0.34);
+    background: var(--blue-soft);
   }
-  .nav-links { display: flex; gap: 8px; align-items: center; }
+  .badge-amber {
+    color: var(--amber);
+    border-color: rgba(245, 158, 11, 0.34);
+    background: var(--amber-soft);
+  }
+  .nav-links { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
   .btn {
     padding: 6px 12px;
-    border-radius: 6px;
+    border-radius: 7px;
     border: 1px solid var(--border);
     background: var(--card);
     color: var(--fg);
     text-decoration: none;
-    font-size: 12.5px;
+    font-size: 12px;
     font-weight: 500;
     cursor: pointer;
-    transition: background 0.15s ease;
+    transition: background 0.15s ease, border-color 0.15s ease;
   }
-  .btn:hover { background: var(--muted-bg); }
+  .btn:hover { background: var(--muted-bg); border-color: #2f3b52; }
 
-  .wrap { max-width: 1440px; margin: 0 auto; padding: 28px 32px; }
+  .wrap { max-width: 1540px; margin: 0 auto; padding: 22px 28px 36px; }
 
-  .scorecard-grid {
-    display: grid;
-    grid-template-columns: repeat(3, minmax(0, 1fr));
-    gap: 14px 20px;
-  }
-  .scorecard-grid > div {
-    padding: 14px 16px;
-    background: rgba(24, 24, 27, 0.45);
-    border: 1px solid var(--border-subtle);
-    border-radius: 8px;
-  }
-  .scorecard-value {
-    margin-top: 8px;
-    font-size: 16px;
-    font-weight: 600;
-    letter-spacing: 0.01em;
-    line-height: 1.4;
-  }
-  @media (max-width: 960px) { .scorecard-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
-  @media (max-width: 560px) { .scorecard-grid { grid-template-columns: 1fr; } }
-  .kpi-grid {
-    display: grid;
-    grid-template-columns: repeat(4, 1fr);
-    gap: 18px;
-    margin-bottom: 22px;
-  }
-  @media (max-width: 960px) { .kpi-grid { grid-template-columns: repeat(2, 1fr); } }
-  @media (max-width: 560px) { .kpi-grid { grid-template-columns: 1fr; } }
-
+  /* Card Base */
   .card {
     background: var(--card);
     border: 1px solid var(--border);
-    border-radius: 10px;
-    padding: 20px 24px;
+    border-radius: 12px;
+    padding: 18px 22px;
+    box-shadow: 0 4px 20px rgba(0, 0, 0, 0.22);
   }
+  .card-accent-green { border-top: 2px solid rgba(16, 185, 129, 0.55); }
+  .card-accent-blue { border-top: 2px solid rgba(56, 189, 248, 0.55); }
+  .card-accent-amber { border-top: 2px solid rgba(245, 158, 11, 0.5); }
+
+  /* Row 1: Top 4 Primary KPIs */
+  .kpi-grid {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 16px;
+    margin-bottom: 16px;
+  }
+  @media (max-width: 1080px) { .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+  @media (max-width: 580px) { .kpi-grid { grid-template-columns: 1fr; } }
+
   .kpi-label {
     color: var(--muted);
-    font-size: 12.5px;
-    font-weight: 500;
-    margin-bottom: 8px;
-    letter-spacing: 0.01em;
+    font-size: 11.5px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    margin-bottom: 6px;
   }
   .kpi-val {
-    font-size: 24px;
-    font-weight: 600;
-    letter-spacing: -0.01em;
-    line-height: 1.3;
+    font-size: 26px;
+    font-weight: 700;
+    letter-spacing: -0.02em;
+    line-height: 1.22;
   }
   .kpi-sub {
-    margin-top: 8px;
-    font-size: 12.5px;
-    line-height: 1.45;
+    margin-top: 6px;
+    font-size: 12px;
+    line-height: 1.42;
     color: var(--muted);
+  }
+  .kpi-sub-dim {
+    margin-top: 3px;
+    font-size: 11px;
+    color: var(--muted-dim);
+  }
+
+  /* Row 2: Live Alpha & Macro Readiness Strip */
+  .regime-grid {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 16px;
+    margin-bottom: 16px;
+  }
+  @media (max-width: 1100px) { .regime-grid { grid-template-columns: 1fr; } }
+
+  .regime-card-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-bottom: 12px;
+  }
+  .regime-card-title {
+    font-size: 12.5px;
+    font-weight: 600;
+    color: var(--fg);
+    letter-spacing: 0.01em;
+  }
+  .metric-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 5px 0;
+    border-bottom: 1px dashed var(--border-subtle);
+    font-size: 12px;
+  }
+  .metric-row:last-child { border-bottom: none; }
+  .metric-k { color: var(--muted); }
+  .metric-v { font-weight: 600; color: var(--fg); }
+
+  .meter-wrap { margin-top: 8px; }
+  .meter-head {
+    display: flex;
+    justify-content: space-between;
+    font-size: 11.5px;
+    margin-bottom: 4px;
+    color: var(--muted);
+  }
+  .meter-track {
+    width: 100%;
+    height: 6px;
+    background: var(--bg-elev);
+    border-radius: 999px;
+    overflow: hidden;
+    border: 1px solid var(--border-subtle);
+  }
+  .meter-fill {
+    height: 100%;
+    border-radius: 999px;
+    transition: width 0.25s ease;
+  }
+
+  /* Row 3: Two-Column Equity Chart + Quant Scorecard */
+  .analytics-grid {
+    display: grid;
+    grid-template-columns: minmax(0, 1.85fr) minmax(0, 1fr);
+    gap: 16px;
+    margin-bottom: 16px;
+  }
+  @media (max-width: 1120px) { .analytics-grid { grid-template-columns: 1fr; } }
+
+  .scorecard-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 11px;
+  }
+  @media (max-width: 520px) { .scorecard-grid { grid-template-columns: 1fr; } }
+  .scorecard-grid > div {
+    padding: 13px 14px;
+    background: var(--card-alt);
+    border: 1px solid var(--border-subtle);
+    border-radius: 9px;
+  }
+  .scorecard-value {
+    margin-top: 5px;
+    font-size: 15px;
+    font-weight: 600;
+    line-height: 1.35;
   }
 
   .chart-header {
     display: flex;
-    align-items: center;
+    align-items: flex-start;
     justify-content: space-between;
     flex-wrap: wrap;
     gap: 12px;
-    margin-bottom: 14px;
+    margin-bottom: 12px;
   }
   .chart-title-wrap {
     display: flex;
-    align-items: center;
-    gap: 16px;
-    flex-wrap: wrap;
+    flex-direction: column;
+    gap: 5px;
   }
   .chart-legend {
     display: flex;
@@ -169,32 +276,21 @@
     gap: 14px;
     font-size: 12px;
     color: var(--muted);
+    flex-wrap: wrap;
   }
-  .legend-item {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-  }
-  .legend-dot {
-    width: 8px;
-    height: 8px;
-    border-radius: 999px;
-    display: inline-block;
-  }
-  .legend-dash {
-    width: 12px;
-    height: 0;
-    border-top: 2px dashed var(--muted-dim);
-    display: inline-block;
-  }
+  .legend-item { display: inline-flex; align-items: center; gap: 6px; }
+  .legend-dot { width: 8px; height: 8px; border-radius: 999px; display: inline-block; }
+  .legend-dash { width: 12px; height: 0; border-top: 2px dashed var(--muted-dim); display: inline-block; }
+
   .range-pills {
     display: inline-flex;
     align-items: center;
-    background: var(--bg);
+    background: var(--bg-elev);
     border: 1px solid var(--border);
-    border-radius: 7px;
+    border-radius: 8px;
     padding: 2px;
     gap: 2px;
+    flex-wrap: wrap;
   }
   .range-pill {
     border: none;
@@ -203,21 +299,22 @@
     font-size: 11.5px;
     font-weight: 500;
     padding: 4px 10px;
-    border-radius: 5px;
+    border-radius: 6px;
     cursor: pointer;
     font-family: 'JetBrains Mono', monospace;
     transition: all 0.12s ease;
   }
   .range-pill:hover { color: var(--fg); }
   .range-pill.active {
-    background: var(--muted-bg);
+    background: #1d2638;
     color: var(--fg);
-    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.4);
+    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.45);
   }
+
   #chart-box {
     position: relative;
     width: 100%;
-    height: 270px;
+    height: 265px;
     user-select: none;
   }
   .chart-tooltip {
@@ -225,13 +322,13 @@
     top: 10px;
     left: 0;
     pointer-events: none;
-    background: rgba(9, 9, 11, 0.94);
+    background: rgba(11, 14, 21, 0.96);
     backdrop-filter: blur(8px);
     border: 1px solid var(--border);
-    border-radius: 8px;
+    border-radius: 9px;
     padding: 10px 12px;
     min-width: 225px;
-    box-shadow: 0 10px 25px -5px rgba(0, 0, 0, 0.65);
+    box-shadow: 0 12px 28px -5px rgba(0, 0, 0, 0.72);
     z-index: 20;
     opacity: 0;
     transition: opacity 0.08s ease;
@@ -252,73 +349,150 @@
     gap: 12px;
     padding: 2.5px 0;
   }
-  .tt-label {
-    color: var(--muted);
+  .tt-label { color: var(--muted); display: inline-flex; align-items: center; gap: 6px; }
+  .tt-divider { height: 1px; background: var(--border-subtle); margin: 5px 0; }
+
+  .section-title {
+    font-size: 14px;
+    font-weight: 600;
+    margin: 0 0 12px 0;
+    letter-spacing: -0.01em;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+  .section-title-left {
     display: inline-flex;
     align-items: center;
-    gap: 6px;
+    gap: 9px;
+    flex-wrap: wrap;
   }
-  .tt-divider {
-    height: 1px;
-    background: var(--border-subtle);
-    margin: 5px 0;
-  }
-
   .tab-cnt {
     font-family: 'JetBrains Mono', monospace;
-    font-size: 11.5px;
+    font-size: 11px;
+    font-weight: 600;
     padding: 2px 8px;
     border-radius: 999px;
-    background: rgba(255, 255, 255, 0.06);
+    background: var(--muted-bg);
+    border: 1px solid var(--border);
     color: var(--fg);
   }
 
-  table { width: 100%; border-collapse: collapse; font-size: 13.5px; }
+  /* Tables */
+  .table-scroll {
+    overflow-x: auto;
+    border: 1px solid var(--border-subtle);
+    border-radius: 9px;
+    background: rgba(11, 14, 21, 0.55);
+  }
+  table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
   th {
     text-align: left;
-    padding: 12px 16px;
+    padding: 10px 14px;
     color: var(--muted);
-    font-weight: 500;
+    font-weight: 600;
+    font-size: 11px;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
     border-bottom: 1px solid var(--border);
-    font-size: 12.5px;
-    letter-spacing: 0.02em;
+    background: var(--card-alt);
     white-space: nowrap;
   }
   td {
-    padding: 13px 16px;
+    padding: 11px 14px;
     border-bottom: 1px solid var(--border-subtle);
     vertical-align: middle;
-    line-height: 1.45;
+    line-height: 1.4;
     white-space: nowrap;
   }
-  tbody tr:hover { background: rgba(24, 24, 27, 0.45); }
+  tbody tr:last-child td { border-bottom: none; }
+  tbody tr:hover { background: rgba(30, 38, 54, 0.36); }
   .pos { color: var(--green); }
   .neg { color: var(--red); }
+  .amber { color: var(--amber); }
+
+  /* OBI & Band Mini Bars in Scanner */
+  .obi-bar-wrap {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    min-width: 105px;
+  }
+  .obi-track {
+    width: 52px;
+    height: 6px;
+    background: var(--bg-elev);
+    border-radius: 999px;
+    position: relative;
+    overflow: hidden;
+    border: 1px solid var(--border-subtle);
+  }
+  .obi-fill-pos {
+    position: absolute;
+    left: 50%;
+    top: 0;
+    bottom: 0;
+    background: var(--green);
+    border-radius: 0 999px 999px 0;
+  }
+  .obi-fill-neg {
+    position: absolute;
+    right: 50%;
+    top: 0;
+    bottom: 0;
+    background: var(--red);
+    border-radius: 999px 0 0 999px;
+  }
+
+  .band-cell {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    min-width: 155px;
+  }
+  .band-track {
+    width: 100%;
+    height: 5px;
+    background: var(--bg-elev);
+    border-radius: 999px;
+    position: relative;
+    border: 1px solid var(--border-subtle);
+  }
+  .band-dot {
+    position: absolute;
+    top: -2px;
+    width: 7px;
+    height: 7px;
+    border-radius: 999px;
+    transform: translateX(-50%);
+  }
+
   .token-link {
     color: var(--fg);
     text-decoration: none;
     display: inline-flex;
     align-items: center;
-    gap: 6px;
+    gap: 5px;
     padding: 2px 6px;
     margin: -2px -6px;
     border-radius: 5px;
-    border-bottom: 1px dashed rgba(255, 255, 255, 0.3);
+    border-bottom: 1px dashed rgba(255, 255, 255, 0.28);
     transition: color 0.12s ease, border-color 0.12s ease, background 0.12s ease;
   }
   .token-link:hover {
-    color: #60a5fa;
-    border-bottom-color: #60a5fa;
-    background: rgba(59, 130, 246, 0.1);
+    color: var(--blue);
+    border-bottom-color: var(--blue);
+    background: var(--blue-soft);
   }
-  .token-link-arrow {
-    font-size: 11px;
-    color: var(--muted);
-  }
+  .token-link-arrow { font-size: 10.5px; color: var(--muted); }
+
+  /* Ticker Candlestick Modal */
   .modal-backdrop {
     position: fixed;
     inset: 0;
-    background: rgba(0, 0, 0, 0.78);
+    background: rgba(0, 0, 0, 0.8);
     backdrop-filter: blur(6px);
     z-index: 100;
     display: none;
@@ -326,41 +500,31 @@
     justify-content: center;
     padding: 24px;
   }
-  .modal-backdrop.open {
-    display: flex;
-  }
+  .modal-backdrop.open { display: flex; }
   .modal-card {
     width: 100%;
-    max-width: 1100px;
+    max-width: 1140px;
     background: var(--card);
     border: 1px solid var(--border);
     border-radius: 12px;
     overflow: hidden;
-    box-shadow: 0 25px 50px -12px rgba(0, 0, 0, 0.85);
+    box-shadow: 0 25px 50px -12px rgba(0, 0, 0, 0.88);
     display: flex;
     flex-direction: column;
     max-height: 92vh;
   }
   .modal-header {
-    padding: 16px 22px;
+    padding: 15px 22px;
     border-bottom: 1px solid var(--border);
     display: flex;
     align-items: center;
     justify-content: space-between;
     gap: 14px;
     flex-wrap: wrap;
-    background: #101014;
+    background: var(--card-alt);
   }
-  .modal-levels {
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    flex-wrap: wrap;
-  }
-  .modal-levels .badge {
-    font-size: 12px;
-    padding: 4px 10px;
-  }
+  .modal-levels { display: flex; align-items: center; gap: 9px; flex-wrap: wrap; }
+  .modal-levels .badge { font-size: 11.5px; padding: 4px 10px; }
   .modal-body {
     padding: 18px 22px;
     overflow-y: auto;
@@ -371,142 +535,207 @@
   .entry-chart-box {
     width: 100%;
     height: 500px;
-    background: #09090b;
+    background: var(--bg);
     border: 1px solid var(--border-subtle);
     border-radius: 8px;
     overflow: hidden;
     position: relative;
-  }
-  .section-title {
-    font-size: 14px;
-    font-weight: 600;
-    margin: 0 0 12px 0;
-    letter-spacing: -0.01em;
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 10px;
-  }
-  .prog-cell {
-    display: flex;
-    flex-direction: column;
-    gap: 4px;
-    min-width: 115px;
-  }
-  .prog-track {
-    width: 100%;
-    height: 5px;
-    background: var(--muted-bg);
-    border-radius: 999px;
-    overflow: hidden;
-    border: 1px solid rgba(255, 255, 255, 0.04);
-  }
-  .prog-fill {
-    height: 100%;
-    border-radius: 999px;
-    transition: width 0.25s ease;
   }
 </style>
 </head>
 <body>
   <header class="nav">
     <div class="nav-title">
-      <span>Hyperliquid Perp CLOB Multi-Alpha</span>
-      <span class="badge badge-green" id="mode-badge">PAPER</span>
-      <span class="badge" id="sensor-status-badge">Connecting...</span>
+      <span class="brand-dot" aria-hidden="true"></span>
+      <span>Hyperliquid Perp CLOB Terminal</span>
+      <span class="badge mono" id="version-badge">v10.2.8</span>
+      <span class="badge badge-green mono" id="mode-badge">PAPER</span>
+      <span class="badge badge-blue mono" id="sensor-status-badge">Connecting...</span>
       <span id="ws-status" role="status" class="badge badge-green">Live</span>
     </div>
     <div class="nav-links">
-      <span id="hft-refresh-status" role="status" style="font-size:12px;color:var(--muted);margin-right:4px;">Syncing...</span>
-      <a class="btn" href="https://grafana.autolycus.media/d/web3-quant-v6-cmd/" target="_blank">Grafana</a>
+      <span class="badge mono" id="utc-bar-clock" title="UTC clock and next 5m / 15m candle close countdown">--:--:-- UTC</span>
+      <span id="hft-refresh-status" role="status" style="font-size:11.5px;color:var(--muted);margin:0 4px;">Syncing...</span>
+      <a class="btn" href="https://grafana.autolycus.media/d/web3-quant-v6-cmd/" target="_blank" rel="noopener noreferrer">Grafana ↗</a>
       <button class="btn" onclick="logout()">Sign Out</button>
     </div>
   </header>
 
   <main class="wrap">
-    <div id="execution-status" role="alert" class="card" hidden style="color:var(--red);margin-bottom:16px;"></div>
-    <!-- Top 4 KPI Cards -->
+    <div id="execution-status" role="alert" class="card" hidden style="color:var(--red);border-color:rgba(244,63,94,0.45);margin-bottom:16px;"></div>
+
+    <!-- Row 1: Primary Portfolio & Execution KPIs -->
     <div class="kpi-grid">
-      <div class="card">
-        <div class="kpi-label">Trading Equity</div>
+      <div class="card card-accent-green">
+        <div class="kpi-label">Trading Equity (1.0x Cash)</div>
         <div class="kpi-val mono" id="kpi-equity">—</div>
         <div class="kpi-sub mono" id="kpi-pnl">Cash — · Reserved —</div>
-        <div class="kpi-sub mono" id="kpi-reported-total">Reported total — · includes modeled sweep</div>
-        <div class="kpi-sub mono" id="kpi-modeled-accrual">Modeled carry accrual —</div>
+        <div class="kpi-sub-dim mono" id="kpi-reported-total">Reported total — · includes modeled sweep</div>
+        <div class="kpi-sub-dim mono" id="kpi-modeled-accrual">Modeled carry accrual —</div>
       </div>
-      <div class="card">
-        <div class="kpi-label">Trading Net PnL</div>
+
+      <div class="card card-accent-green">
+        <div class="kpi-label">Trading Net PnL ($10k Base)</div>
         <div class="kpi-val mono" id="kpi-alpha">—</div>
         <div class="kpi-sub mono" id="kpi-benchmark">Realized — · Open —</div>
         <div class="kpi-sub mono" id="kpi-trading-fees">Retained fees —</div>
       </div>
-      <div class="card">
-        <div class="kpi-label">Active Deployment</div>
+
+      <div class="card card-accent-blue">
+        <div class="kpi-label">Active Capital &amp; Slots</div>
         <div class="kpi-val mono" id="kpi-hft-eq">0 Open ($0.00)</div>
         <div class="kpi-sub mono" id="kpi-hft-sub">Open uPnL: +$0.00 · Cap: 100% (No Reserve)</div>
+        <div class="kpi-sub-dim mono" id="kpi-slots-sub">Sleeve A: 0/2 ($2,400) · Sleeve B: 0/2 ($1,800)</div>
       </div>
-      <div class="card">
-        <div class="kpi-label">Stream &amp; Tick Latency</div>
+
+      <div class="card card-accent-blue">
+        <div class="kpi-label">CLOB Feed &amp; Engine Speed</div>
         <div class="kpi-val mono" id="kpi-sweep-eq">0.0 ticks/s</div>
         <div class="kpi-sub mono" id="kpi-spot-sub">Awaiting telemetry</div>
+        <div class="kpi-sub-dim mono" id="kpi-books-sub">36 WS Streams (18 L2 + 18 8Hz BBO)</div>
       </div>
     </div>
 
-    <section class="card" aria-labelledby="scorecard-title" style="margin-bottom: 20px;">
-      <div class="section-title" id="scorecard-title">Quant Algorithm Scorecard</div>
-      <div class="scorecard-grid">
-        <div><div class="kpi-label">Net Profit Factor</div><div class="scorecard-value mono" id="sc-pf">—</div></div>
-        <div><div class="kpi-label">Win Rate (Exits)</div><div class="scorecard-value mono" id="sc-wr">—</div></div>
-        <div><div class="kpi-label">Avg Win / Avg Loss</div><div class="scorecard-value mono" id="sc-payoff">—</div></div>
-        <div><div class="kpi-label">Wave TP Hit Rate</div><div class="scorecard-value mono" id="sc-wavetp">—</div></div>
-        <div><div class="kpi-label" title="Retained fees divided by reported gross PnL, including modeled sweep">Reported Friction Drag</div><div class="scorecard-value mono" id="sc-feedrag">—</div></div>
-        <div><div class="kpi-label" title="Drawdown uses recorded equity history and the current total, including modeled sweep. Legacy accounting basis is unreconstructed.">Recorded DD &amp; Compute</div><div class="scorecard-value mono" id="sc-dd">—</div></div>
+    <!-- Row 2: Live Dual-Sleeve & Macro Regime Readiness -->
+    <section class="regime-grid" aria-label="Live Strategy and Macro Regime Readiness">
+      <!-- Card 1: Macro BTC Filter (MAC-0) -->
+      <div class="card">
+        <div class="regime-card-head">
+          <span class="regime-card-title">Macro BTC Filter (MAC-0 · 15m)</span>
+          <span class="badge mono" id="macro-regime-badge">Syncing...</span>
+        </div>
+        <div class="metric-row">
+          <span class="metric-k">BTC Perp Mid</span>
+          <span class="metric-v mono" id="macro-btc-px">—</span>
+        </div>
+        <div class="metric-row">
+          <span class="metric-k">EMA 24h vs EMA 72h</span>
+          <span class="metric-v mono" id="macro-btc-emas">—</span>
+        </div>
+        <div class="meter-wrap">
+          <div class="meter-head">
+            <span>EMA24 − EMA72 Spread</span>
+            <span class="mono" id="macro-ema-spread">—</span>
+          </div>
+          <div class="meter-track">
+            <div class="meter-fill" id="macro-ema-bar" style="width:50%;background:var(--blue);"></div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Card 2: Sleeve A (5m BTC+SOL Lead-Lag) -->
+      <div class="card">
+        <div class="regime-card-head">
+          <span class="regime-card-title">Sleeve A · 5m Lead-Lag ($2.4k / $48)</span>
+          <span class="badge mono" id="sleeve-a-badge">0/2 Slots</span>
+        </div>
+        <div class="metric-row">
+          <span class="metric-k">0.5·(BTC+SOL) 15m Impulse</span>
+          <span class="metric-v mono" id="sa-lead-ret">—</span>
+        </div>
+        <div class="meter-wrap">
+          <div class="meter-head">
+            <span>|z_lead| Trigger (&ge; 2.20&sigma;)</span>
+            <span class="mono" id="sa-zlead-val">— / 2.20&sigma;</span>
+          </div>
+          <div class="meter-track">
+            <div class="meter-fill" id="sa-zlead-bar" style="width:0%;background:var(--blue);"></div>
+          </div>
+        </div>
+        <div class="meter-wrap">
+          <div class="meter-head">
+            <span>15m Vol Surge (&ge; 1.80x) &amp; Followers</span>
+            <span class="mono" id="sa-vol-val">— / 1.80x</span>
+          </div>
+          <div class="meter-track">
+            <div class="meter-fill" id="sa-vol-bar" style="width:0%;background:var(--green);"></div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Card 3: Sleeve B (15m Zarattini 00:00Z Breakout) -->
+      <div class="card">
+        <div class="regime-card-head">
+          <span class="regime-card-title">Sleeve B · 15m Zarattini 00Z ($1.8k / $33.5)</span>
+          <span class="badge mono" id="sleeve-b-badge">0/2 Slots</span>
+        </div>
+        <div class="metric-row">
+          <span class="metric-k">UTC Session Window</span>
+          <span class="metric-v mono" id="sb-session-phase">—</span>
+        </div>
+        <div class="metric-row">
+          <span class="metric-k">Spread-Eligible Perps (&le; 3.0 bp &amp; $5M)</span>
+          <span class="metric-v mono" id="sb-elig-count">— / 18</span>
+        </div>
+        <div class="metric-row">
+          <span class="metric-k">Closest 00Z Band Watch</span>
+          <span class="metric-v mono" id="sb-closest-watch">Scanning...</span>
+        </div>
       </div>
     </section>
 
-    <!-- Interactive Equity Curve Chart -->
-    <div class="card" style="margin-bottom: 20px;">
-      <div class="chart-header">
-        <div class="chart-title-wrap">
-          <div class="section-title" style="margin:0;">Recorded Equity vs. $10,000 Benchmark</div>
-          <div class="kpi-sub">Current reporting includes modeled sweep. Legacy history is shown as recorded with its accounting basis unreconstructed.</div>
-          <div class="chart-legend">
-            <span class="legend-item">
-              <span class="legend-dot" style="background:var(--green);"></span>
-              <span>Recorded equity (<span class="mono" id="leg-eq">$10,000.00</span>)</span>
-            </span>
-            <span class="legend-item">
-              <span class="legend-dash"></span>
-              <span>Benchmark (<span class="mono" id="leg-benchmark">$10,000.00</span>)</span>
-            </span>
+    <!-- Row 3: Two-Column Equity Curve + Quant Scorecard -->
+    <div class="analytics-grid">
+      <div class="card">
+        <div class="chart-header">
+          <div class="chart-title-wrap">
+            <div class="section-title" style="margin:0;">Recorded Equity vs. $10,000 Benchmark</div>
+            <div class="chart-legend">
+              <span class="legend-item">
+                <span class="legend-dot" style="background:var(--green);"></span>
+                <span>Recorded equity (<span class="mono" id="leg-eq">$10,000.00</span>)</span>
+              </span>
+              <span class="legend-item">
+                <span class="legend-dash"></span>
+                <span>Benchmark (<span class="mono" id="leg-benchmark">$10,000.00</span>)</span>
+              </span>
+            </div>
+          </div>
+          <div class="range-pills" role="group" aria-label="Chart Time Range">
+            <button class="range-pill" onclick="setChartRange('15M', this)">15M</button>
+            <button class="range-pill" onclick="setChartRange('1H', this)">1H</button>
+            <button class="range-pill" onclick="setChartRange('6H', this)">6H</button>
+            <button class="range-pill active" onclick="setChartRange('ALL', this)">ALL</button>
           </div>
         </div>
-        <div class="range-pills" role="group" aria-label="Chart Time Range">
-          <button class="range-pill" onclick="setChartRange('15M', this)">15M</button>
-          <button class="range-pill" onclick="setChartRange('1H', this)">1H</button>
-          <button class="range-pill" onclick="setChartRange('6H', this)">6H</button>
-          <button class="range-pill active" onclick="setChartRange('ALL', this)">ALL</button>
-        </div>
+        <div id="chart-box"></div>
       </div>
-      <div id="chart-box"></div>
+
+      <section class="card" aria-labelledby="scorecard-title">
+        <div class="section-title" id="scorecard-title">
+          <span>Quant Performance Scorecard</span>
+          <span class="badge mono">1.5bp Maker / 4.5bp Taker</span>
+        </div>
+        <div class="scorecard-grid">
+          <div><div class="kpi-label">Net Profit Factor</div><div class="scorecard-value mono" id="sc-pf">—</div></div>
+          <div><div class="kpi-label">Win Rate (Exits)</div><div class="scorecard-value mono" id="sc-wr">—</div></div>
+          <div><div class="kpi-label">Avg Win / Avg Loss</div><div class="scorecard-value mono" id="sc-payoff">—</div></div>
+          <div><div class="kpi-label">Wave TP Hit Rate</div><div class="scorecard-value mono" id="sc-wavetp">—</div></div>
+          <div><div class="kpi-label" title="Retained fees divided by reported gross PnL, including modeled sweep">Reported Friction Drag</div><div class="scorecard-value mono" id="sc-feedrag">—</div></div>
+          <div><div class="kpi-label" title="Drawdown uses recorded equity history and the current total, including modeled sweep.">Max DD &amp; Tick Compute</div><div class="scorecard-value mono" id="sc-dd">—</div></div>
+        </div>
+      </section>
     </div>
 
-    <!-- Open Positions -->
+    <!-- Row 4: Open Positions -->
     <div class="card" style="margin-bottom:16px;">
       <div class="section-title">
-        <span>Open Positions</span>
-        <span class="tab-cnt mono" id="tab-hft-cnt">0</span>
+        <div class="section-title-left">
+          <span>Open Perpetual Positions</span>
+          <span class="tab-cnt mono" id="tab-hft-cnt">0</span>
+        </div>
+        <span style="font-size:11.5px;color:var(--muted);" class="mono">Click any ticker to inspect live candlesticks, TP/SL barriers &amp; fill markers</span>
       </div>
-      <div style="overflow-x:auto;">
+      <div class="table-scroll">
         <table>
           <thead>
             <tr>
-              <th>Symbol</th>
-              <th>Size</th>
+              <th>Asset / Sleeve</th>
+              <th>Margin (1x)</th>
               <th>Entry Price</th>
-              <th>Current Price</th>
-              <th>Wave TP</th>
-              <th>Stop Loss</th>
+              <th>Mark Price</th>
+              <th>Wave TP (Maker)</th>
+              <th>Stop / Ratchet</th>
               <th>Gain (Peak)</th>
               <th>Hold Time</th>
               <th>Score</th>
@@ -518,20 +747,60 @@
       </div>
     </div>
 
-    <!-- Trade History -->
+    <!-- Row 5: Live 18-Coin Hyperliquid Perp Market & Breakout Scanner -->
+    <div class="card" style="margin-bottom:16px;">
+      <div class="section-title">
+        <div class="section-title-left">
+          <span>Live 18-Perp Market &amp; Breakout Scanner</span>
+          <span class="tab-cnt mono" id="tab-scanner-cnt">18</span>
+        </div>
+        <div class="range-pills" role="group" aria-label="Scanner Filter">
+          <button class="range-pill active" onclick="setScannerFilter('ALL', this)">All 18</button>
+          <button class="range-pill" onclick="setScannerFilter('NEAR_BAND', this)">Closest to Band</button>
+          <button class="range-pill" onclick="setScannerFilter('SLEEVE_B', this)">Sleeve B (&le;3bp)</button>
+          <button class="range-pill" onclick="setScannerFilter('SLEEVE_A', this)">Sleeve A (&beta;&ge;1.08)</button>
+        </div>
+      </div>
+      <div class="table-scroll">
+        <table>
+          <thead>
+            <tr>
+              <th>Perp</th>
+              <th>Mid Price</th>
+              <th>15m Trend</th>
+              <th>Spread · Top-5 L2</th>
+              <th>5-Lvl Book OBI</th>
+              <th>24h Vol · OI</th>
+              <th>Funding (1h) · Basis</th>
+              <th>00:00Z Zarattini Band Distance</th>
+              <th>Crabel Coil (z/0.75)</th>
+              <th>Lead &beta; · R&sup2; (Lag)</th>
+              <th>Gate Status</th>
+            </tr>
+          </thead>
+          <tbody id="hl-scanner-tbody">
+            <tr><td colspan="11" style="color:var(--muted);text-align:center;">Loading 18 live Hyperliquid Perpetual L2 books...</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+
+    <!-- Row 6: Trade History -->
     <div class="card">
       <div class="section-title">
-        <span>Trade History</span>
-        <span class="tab-cnt mono" id="tab-trade-cnt">0</span>
+        <div class="section-title-left">
+          <span>Execution Ledger &amp; Trade History</span>
+          <span class="tab-cnt mono" id="tab-trade-cnt">0</span>
+        </div>
       </div>
-      <div style="overflow-x:auto;">
+      <div class="table-scroll">
         <table>
           <thead>
             <tr>
               <th>Time (UTC)</th>
               <th>Symbol</th>
               <th>Action</th>
-              <th>Details</th>
+              <th>Execution Details &amp; Diagnostics</th>
               <th>Hold Time</th>
               <th>Fee</th>
               <th>Net PnL</th>
@@ -568,7 +837,7 @@
             <button class="range-pill" onclick="setModalTimeframe('15m', this)">15m</button>
             <button class="range-pill" onclick="setModalTimeframe('1h', this)">1h</button>
           </div>
-          <a class="btn" id="modal-dex-ext" href="https://dexscreener.com/solana" target="_blank" rel="noopener noreferrer">DexScreener ↗</a>
+          <a class="btn" id="modal-dex-ext" href="https://app.hyperliquid.xyz/trade/BTC" target="_blank" rel="noopener noreferrer">Hyperliquid ↗</a>
           <button class="btn" onclick="closeTickerModal()">Close ✕</button>
         </div>
       </div>

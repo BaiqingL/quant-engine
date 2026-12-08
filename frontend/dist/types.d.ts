@@ -201,6 +201,68 @@ export interface QuantScorecard {
     max_drawdown_pct: number;
     ema_tick_latency_us: number;
 }
+export interface HlCoinTelemetry {
+    coin: string;
+    mid_px?: number | null;
+    spread_bps?: number | null;
+    eff_spread_bps?: number | null;
+    obi_5?: number | null;
+    top5_depth_usd?: number | null;
+    book_age_sec?: number | null;
+    day_ntl_vlm_usd?: number | null;
+    open_interest_usd?: number | null;
+    funding_1h_bps?: number | null;
+    premium_bps?: number | null;
+    z_prem_72h?: number | null;
+    ema24_15m?: number | null;
+    ema72_15m?: number | null;
+    trend_15m: string;
+    zarattini_upper?: number | null;
+    zarattini_lower?: number | null;
+    vwap_00z?: number | null;
+    atr15_pct?: number | null;
+    dist_upper_bps?: number | null;
+    dist_lower_bps?: number | null;
+    z_ema24?: number | null;
+    beta_lead?: number | null;
+    r2_lead?: number | null;
+    lag_15m_bps?: number | null;
+    sleeve_a_eligible: boolean;
+    sleeve_b_eligible: boolean;
+    held_side?: string | null;
+    held_strategy?: string | null;
+    cooldown_rem_sec: number;
+}
+export interface HlDashboardTelemetry {
+    warmup_ready: boolean;
+    fresh_books_count: number;
+    total_universe_count: number;
+    warm_5m_count: number;
+    warm_15m_count: number;
+    next_5m_close_in_sec: number;
+    next_15m_close_in_sec: number;
+    utc_session_phase: string;
+    btc_mid_px?: number | null;
+    btc_ema24?: number | null;
+    btc_ema72?: number | null;
+    btc_ema_spread_bps?: number | null;
+    macro_regime: string;
+    sleeve_a_open_slots: number;
+    sleeve_a_max_slots: number;
+    sleeve_a_slot_usd: number;
+    sleeve_a_risk_usd: number;
+    lead_15m_ret_pct?: number | null;
+    lead_z_score?: number | null;
+    lead_vol_ratio?: number | null;
+    lead_synced: boolean;
+    lead_g1_pass: boolean;
+    sleeve_b_open_slots: number;
+    sleeve_b_max_slots: number;
+    sleeve_b_slot_usd: number;
+    sleeve_b_risk_usd: number;
+    coins: HlCoinTelemetry[];
+}
+export type ScannerFilter = 'ALL' | 'SLEEVE_B' | 'SLEEVE_A' | 'NEAR_BAND';
 export interface PortfolioSummary {
     execution_blocked_reason?: string | null;
     persistence_error?: string | null;
@@ -225,6 +287,7 @@ export interface PortfolioSummary {
     cross_chain_sensor: CrossChainSensor;
     ws_stream_telemetry: WsStreamTelemetry;
     trade_log: TradeEvent[];
+    hl_telemetry?: HlDashboardTelemetry | null;
     error?: string;
 }
 export interface ChartPoint {
@@ -241,6 +304,7 @@ export interface ChartGeometry {
 declare global {
     interface Window {
         setChartRange: (range: ChartRange, btn?: HTMLElement | null) => void;
+        setScannerFilter: (filter: ScannerFilter, btn?: HTMLElement | null) => void;
         logout: () => Promise<void>;
         doLogin: (e: Event) => Promise<void>;
         openTickerModal: (dataset: DOMStringMap) => void;

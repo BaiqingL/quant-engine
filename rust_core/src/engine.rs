@@ -2737,8 +2737,23 @@ impl HftExecutionEngine {
             .read()
             .expect("equity history lock poisoned")
             .clone();
-        st.refresh_position_marks(now_epoch_seconds());
-        build_portfolio_summary(&st, hist)
+        let now = now_epoch_seconds();
+        st.refresh_position_marks(now);
+        let mut summary = build_portfolio_summary(&st, hist);
+        if !self.solana_cpmm_entries_enabled()
+            || !self
+                .hl_perp
+                .books
+                .read()
+                .map_or(true, |books| books.is_empty())
+        {
+            summary.hl_telemetry = Some(self.hl_perp.build_dashboard_telemetry(
+                now,
+                &st.hft_positions,
+                &st.hft_token_cooldowns,
+            ));
+        }
+        summary
     }
 
     pub fn read_portfolio_summary_from_disk(
@@ -3004,6 +3019,7 @@ fn build_portfolio_summary(
         cross_chain_sensor: state.cross_chain_sensor.clone(),
         ws_stream_telemetry: telemetry,
         trade_log: state.trade_log.clone(),
+        hl_telemetry: None,
         execution_blocked_reason: state.execution_blocked_reason.clone(),
         persistence_error: state.persistence_error.clone(),
     }

@@ -1,4 +1,5 @@
-import type { PortfolioSummary } from './types.js';
+import type { PortfolioSummary, ScannerFilter } from './types.js';
+export declare function setScannerFilter(filter: ScannerFilter, btn?: HTMLElement | null): void;
 interface ExecutionMarker {
     epochSec: number;
     price: number;

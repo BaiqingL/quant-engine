@@ -7,6 +7,37 @@ let refreshInFlight = false;
 let lastChartSnapshot = null;
 let lastMeasuredRttMs = null;
 let latestEnrichedTrades = [];
+let latestHlTelemetry = null;
+let currentScannerFilter = 'ALL';
+function fmtCompactUsd(val) {
+    const n = Number(val ?? 0);
+    if (!Number.isFinite(n) || n <= 0)
+        return '—';
+    if (n >= 1_000_000_000)
+        return `$${(n / 1_000_000_000).toFixed(2)}B`;
+    if (n >= 1_000_000)
+        return `$${(n / 1_000_000).toFixed(1)}M`;
+    if (n >= 1_000)
+        return `$${(n / 1_000).toFixed(1)}K`;
+    return `$${n.toFixed(0)}`;
+}
+function fmtCountdownSec(sec) {
+    const s = Math.max(0, Math.floor(Number(sec ?? 0)));
+    const m = Math.floor(s / 60);
+    const r = s % 60;
+    return `${m}:${r < 10 ? '0' : ''}${r}`;
+}
+export function setScannerFilter(filter, btn) {
+    currentScannerFilter = filter;
+    if (btn && btn.parentElement) {
+        const siblings = btn.parentElement.querySelectorAll('.range-pill');
+        siblings.forEach((el) => el.classList.remove('active'));
+        btn.classList.add('active');
+    }
+    if (latestHlTelemetry) {
+        renderHlScannerRows(latestHlTelemetry);
+    }
+}
 function formatActionLabel(action, pnl, side) {
     const a = String(action || '').toUpperCase();
     if (a === 'HL_PERP_LONG_OPEN')
@@ -544,6 +575,7 @@ export async function openTickerModal(dataset) {
     const target = pool || token;
     const extLink = document.getElementById('modal-dex-ext');
     if (extLink) {
+        extLink.textContent = isHlModal ? 'Hyperliquid ↗' : 'DexScreener ↗';
         extLink.href = isHlModal
             ? `https://app.hyperliquid.xyz/trade/${encodeURIComponent(sym)}`
             : target
@@ -651,6 +683,248 @@ export function closeTickerModal() {
     if (modal)
         modal.classList.remove('open');
 }
+function closestBandGapBps(c) {
+    const du = typeof c.dist_upper_bps === 'number' && Number.isFinite(c.dist_upper_bps) ? Math.abs(c.dist_upper_bps) : 99999;
+    const dl = typeof c.dist_lower_bps === 'number' && Number.isFinite(c.dist_lower_bps) ? Math.abs(c.dist_lower_bps) : 99999;
+    return Math.min(du, dl);
+}
+function renderHlScannerRows(hl) {
+    const tbody = document.getElementById('hl-scanner-tbody');
+    if (!tbody)
+        return;
+    let list = (hl.coins || []).slice();
+    if (currentScannerFilter === 'SLEEVE_B') {
+        list = list.filter((c) => c.sleeve_b_eligible);
+    }
+    else if (currentScannerFilter === 'SLEEVE_A') {
+        list = list.filter((c) => c.sleeve_a_eligible);
+    }
+    else if (currentScannerFilter === 'NEAR_BAND') {
+        list = list
+            .filter((c) => c.zarattini_upper != null || c.zarattini_lower != null)
+            .sort((a, b) => closestBandGapBps(a) - closestBandGapBps(b));
+    }
+    setText('tab-scanner-cnt', String(list.length));
+    if (!list.length) {
+        tbody.innerHTML =
+            '<tr><td colspan="11" style="color:var(--muted);text-align:center;">No perpetuals match the selected filter</td></tr>';
+        return;
+    }
+    tbody.innerHTML = list
+        .map((c) => {
+        const symHtml = renderTokenLink({
+            symbol: c.coin,
+            chain: 'hyperliquid',
+            side: c.held_side || undefined,
+            poolAddress: `HL_PERP:${c.coin}`,
+            tokenAddress: `HL:${c.coin}`,
+            entryPx: c.vwap_00z ?? undefined,
+            currentPx: c.mid_px ?? undefined,
+            tpPx: c.zarattini_upper ?? undefined,
+            slPx: c.zarattini_lower ?? undefined,
+        });
+        const trendBadge = c.trend_15m === 'BULL'
+            ? '<span class="badge badge-green mono">BULL</span>'
+            : c.trend_15m === 'BEAR'
+                ? '<span class="badge badge-red mono">BEAR</span>'
+                : c.trend_15m === 'COIL'
+                    ? '<span class="badge badge-blue mono">COIL</span>'
+                    : '<span class="badge mono">WARM</span>';
+        const effSpr = finiteNumber(c.eff_spread_bps) ?? finiteNumber(c.spread_bps);
+        const sprColor = effSpr !== null && effSpr > 3.0 ? 'amber' : '';
+        const sprText = effSpr !== null ? `${effSpr.toFixed(2)} bp` : '—';
+        const depthText = fmtCompactUsd(c.top5_depth_usd);
+        const obi = finiteNumber(c.obi_5);
+        const obiPct = obi !== null ? Math.min(50, Math.abs(obi) * 50) : 0;
+        const obiHtml = obi !== null
+            ? `<div class="obi-bar-wrap"><div class="obi-track">${obi >= 0
+                ? `<div class="obi-fill-pos" style="width:${obiPct.toFixed(1)}%;"></div>`
+                : `<div class="obi-fill-neg" style="width:${obiPct.toFixed(1)}%;"></div>`}</div><span class="${obi >= 0.15 ? 'pos' : obi <= -0.15 ? 'neg' : ''}">${obi >= 0 ? '+' : ''}${obi.toFixed(2)}</span></div>`
+            : '—';
+        const volText = `${fmtCompactUsd(c.day_ntl_vlm_usd)} · ${fmtCompactUsd(c.open_interest_usd)}`;
+        const fund = finiteNumber(c.funding_1h_bps);
+        const prem = finiteNumber(c.premium_bps);
+        const fundHtml = fund !== null && prem !== null
+            ? `<span class="${fund > 0.2 ? 'amber' : fund < -0.05 ? 'neg' : ''}">${fund >= 0 ? '+' : ''}${fund.toFixed(2)}/h</span> · <span>${prem >= 0 ? '+' : ''}${prem.toFixed(1)}bp</span>`
+            : '—';
+        let bandHtml = '<span style="color:var(--muted);">Warming 15m...</span>';
+        if (c.zarattini_upper != null &&
+            c.zarattini_lower != null &&
+            c.mid_px != null &&
+            c.zarattini_upper > c.zarattini_lower) {
+            const u = c.zarattini_upper;
+            const l = c.zarattini_lower;
+            const m = c.mid_px;
+            const posPct = Math.max(0, Math.min(100, ((m - l) / (u - l)) * 100));
+            const du = finiteNumber(c.dist_upper_bps) ?? 0;
+            const dl = finiteNumber(c.dist_lower_bps) ?? 0;
+            const dotColor = du >= 0 ? 'var(--green)' : dl >= 0 ? 'var(--red)' : 'var(--blue)';
+            const nearText = du >= 0
+                ? `<span class="pos">+${du.toFixed(0)}bp ABOVE U</span>`
+                : dl >= 0
+                    ? `<span class="neg">+${dl.toFixed(0)}bp BELOW L</span>`
+                    : `<span>U ${du.toFixed(0)}bp · L ${dl.toFixed(0)}bp</span>`;
+            bandHtml = `<div class="band-cell"><div style="display:flex;justify-content:space-between;font-size:11px;">${nearText}<span style="color:var(--muted-dim);">VWAP ${escapeHtml(fmtPx(c.vwap_00z))}</span></div><div class="band-track"><div class="band-dot" style="left:${posPct.toFixed(1)}%;background:${dotColor};"></div></div></div>`;
+        }
+        const zEma = finiteNumber(c.z_ema24);
+        const zPct = zEma !== null ? Math.min(100, (zEma / 0.75) * 100) : 0;
+        const zHtml = zEma !== null
+            ? `<div style="min-width:88px;"><div style="font-size:11px;" class="${zEma <= 0.75 ? '' : 'amber'}">${zEma.toFixed(2)} / 0.75</div><div class="meter-track" style="height:4px;margin-top:3px;"><div class="meter-fill" style="width:${zPct.toFixed(0)}%;background:${zEma <= 0.75 ? 'var(--green)' : 'var(--amber)'};"></div></div></div>`
+            : '—';
+        const beta = finiteNumber(c.beta_lead);
+        const r2 = finiteNumber(c.r2_lead);
+        const lag = finiteNumber(c.lag_15m_bps);
+        const betaHtml = c.coin === 'BTC' || c.coin === 'SOL'
+            ? '<span class="badge badge-blue mono">LEADER</span>'
+            : beta !== null && r2 !== null
+                ? `<span class="${c.sleeve_a_eligible ? 'pos' : ''}">${beta.toFixed(2)}&beta; · ${r2.toFixed(2)}</span>${lag !== null ? ` <span style="color:var(--muted);">(${lag >= 0 ? '+' : ''}${lag.toFixed(0)}bp)</span>` : ''}`
+                : '—';
+        let gateBadge = '<span class="badge mono">SCANNING</span>';
+        if (c.held_side) {
+            const cls = c.held_side === 'SHORT' ? 'badge-red' : 'badge-green';
+            gateBadge = `<span class="badge ${cls} mono">HELD ${escapeHtml(c.held_side)}</span>`;
+        }
+        else if (c.cooldown_rem_sec > 0) {
+            gateBadge = `<span class="badge badge-amber mono">CD ${fmtDuration(c.cooldown_rem_sec)}</span>`;
+        }
+        else if (c.day_ntl_vlm_usd != null && c.day_ntl_vlm_usd < 5_000_000) {
+            gateBadge = '<span class="badge mono">VOL &lt; $5M</span>';
+        }
+        else if (!c.sleeve_b_eligible && !c.sleeve_a_eligible) {
+            gateBadge = '<span class="badge badge-amber mono">SPR &gt; 3bp</span>';
+        }
+        else if (c.sleeve_b_eligible &&
+            ((c.dist_upper_bps != null && c.dist_upper_bps >= 10 && c.dist_upper_bps <= 120 && c.trend_15m === 'BULL') ||
+                (c.dist_lower_bps != null && c.dist_lower_bps >= 10 && c.dist_lower_bps <= 120 && c.trend_15m === 'BEAR'))) {
+            gateBadge = '<span class="badge badge-green mono">BAND PIERCE</span>';
+        }
+        else if (c.sleeve_a_eligible && c.sleeve_b_eligible) {
+            gateBadge = '<span class="badge badge-green mono">A + B READY</span>';
+        }
+        else if (c.sleeve_b_eligible) {
+            gateBadge = '<span class="badge badge-blue mono">B READY</span>';
+        }
+        else if (c.sleeve_a_eligible) {
+            gateBadge = '<span class="badge badge-blue mono">A READY</span>';
+        }
+        return `<tr>
+        <td class="mono">${symHtml}</td>
+        <td class="mono">${escapeHtml(fmtPx(c.mid_px))}</td>
+        <td>${trendBadge}</td>
+        <td class="mono ${sprColor}">${escapeHtml(sprText)} · <span style="color:var(--muted);">${escapeHtml(depthText)}</span></td>
+        <td class="mono">${obiHtml}</td>
+        <td class="mono" style="color:var(--muted);">${escapeHtml(volText)}</td>
+        <td class="mono">${fundHtml}</td>
+        <td class="mono">${bandHtml}</td>
+        <td class="mono">${zHtml}</td>
+        <td class="mono">${betaHtml}</td>
+        <td>${gateBadge}</td>
+      </tr>`;
+    })
+        .join('');
+}
+function renderHlStrategyPanels(hl) {
+    const nowIso = new Date().toISOString().slice(11, 19);
+    setText('utc-bar-clock', `${nowIso} UTC · 5m ${fmtCountdownSec(hl.next_5m_close_in_sec)} · 15m ${fmtCountdownSec(hl.next_15m_close_in_sec)}`);
+    setText('kpi-slots-sub', `Sleeve A: ${hl.sleeve_a_open_slots}/${hl.sleeve_a_max_slots} ($${hl.sleeve_a_slot_usd.toFixed(0)}) · Sleeve B: ${hl.sleeve_b_open_slots}/${hl.sleeve_b_max_slots} ($${hl.sleeve_b_slot_usd.toFixed(0)})`);
+    setText('kpi-books-sub', `Books ${hl.fresh_books_count}/${hl.total_universe_count} Live · Warm 5m ${hl.warm_5m_count}/${hl.total_universe_count} · 15m ${hl.warm_15m_count}/${hl.total_universe_count}`);
+    // Macro BTC card
+    const macroBadge = document.getElementById('macro-regime-badge');
+    if (macroBadge) {
+        if (hl.macro_regime === 'BULL_ARMED') {
+            macroBadge.textContent = 'BULL ARMED (Longs Unlocked)';
+            macroBadge.className = 'badge badge-green mono';
+        }
+        else if (hl.macro_regime === 'BEAR_ARMED') {
+            macroBadge.textContent = 'BEAR ARMED (Shorts Unlocked)';
+            macroBadge.className = 'badge badge-red mono';
+        }
+        else if (hl.macro_regime === 'COIL_TRANSITION') {
+            macroBadge.textContent = 'COIL TRANSITION (Neutral)';
+            macroBadge.className = 'badge badge-blue mono';
+        }
+        else {
+            macroBadge.textContent = 'WARMING CANDLES';
+            macroBadge.className = 'badge mono';
+        }
+    }
+    setText('macro-btc-px', hl.btc_mid_px ? `$${hl.btc_mid_px.toLocaleString('en-US', { minimumFractionDigits: 1, maximumFractionDigits: 1 })}` : '—');
+    setText('macro-btc-emas', hl.btc_ema24 && hl.btc_ema72
+        ? `$${hl.btc_ema24.toFixed(0)} vs $${hl.btc_ema72.toFixed(0)}`
+        : '—');
+    const sprBps = finiteNumber(hl.btc_ema_spread_bps);
+    setText('macro-ema-spread', sprBps !== null ? `${sprBps >= 0 ? '+' : ''}${sprBps.toFixed(1)} bps` : '—');
+    const macroBar = document.getElementById('macro-ema-bar');
+    if (macroBar && sprBps !== null) {
+        const pct = Math.max(5, Math.min(95, 50 + (sprBps / 150) * 50));
+        macroBar.style.width = `${pct.toFixed(1)}%`;
+        macroBar.style.background =
+            hl.macro_regime === 'BULL_ARMED'
+                ? 'var(--green)'
+                : hl.macro_regime === 'BEAR_ARMED'
+                    ? 'var(--red)'
+                    : 'var(--blue)';
+    }
+    // Sleeve A card
+    const saBadge = document.getElementById('sleeve-a-badge');
+    const zLead = finiteNumber(hl.lead_z_score);
+    const volRatio = finiteNumber(hl.lead_vol_ratio);
+    const eligA = (hl.coins || []).filter((c) => c.sleeve_a_eligible).length;
+    if (saBadge) {
+        if (hl.lead_g1_pass && zLead !== null && Math.abs(zLead) >= 2.2) {
+            saBadge.textContent = `IMPULSE ACTIVE · ${hl.sleeve_a_open_slots}/${hl.sleeve_a_max_slots}`;
+            saBadge.className = 'badge badge-green mono';
+        }
+        else {
+            saBadge.textContent = `${hl.warmup_ready ? 'ARMED' : 'WARMING'} · ${hl.sleeve_a_open_slots}/${hl.sleeve_a_max_slots} Slots`;
+            saBadge.className = `badge ${hl.warmup_ready ? 'badge-blue' : ''} mono`;
+        }
+    }
+    const leadRet = finiteNumber(hl.lead_15m_ret_pct);
+    setText('sa-lead-ret', leadRet !== null
+        ? `${leadRet >= 0 ? '+' : ''}${leadRet.toFixed(2)}% (${hl.lead_synced ? 'BTC+SOL Synced' : 'Divergent'})`
+        : '—');
+    setText('sa-zlead-val', zLead !== null ? `${Math.abs(zLead).toFixed(2)}σ / 2.20σ (${zLead >= 0 ? '+' : '−'})` : '— / 2.20σ');
+    const zBar = document.getElementById('sa-zlead-bar');
+    if (zBar && zLead !== null) {
+        const zPct = Math.min(100, (Math.abs(zLead) / 2.2) * 100);
+        zBar.style.width = `${zPct.toFixed(1)}%`;
+        zBar.style.background = Math.abs(zLead) >= 2.2 ? 'var(--green)' : 'var(--blue)';
+    }
+    setText('sa-vol-val', volRatio !== null ? `${volRatio.toFixed(2)}x / 1.80x · ${eligA} Followers` : '— / 1.80x');
+    const vBar = document.getElementById('sa-vol-bar');
+    if (vBar && volRatio !== null) {
+        const vPct = Math.min(100, (volRatio / 1.8) * 100);
+        vBar.style.width = `${vPct.toFixed(1)}%`;
+        vBar.style.background = volRatio >= 1.8 ? 'var(--green)' : 'var(--blue)';
+    }
+    // Sleeve B card
+    const sbBadge = document.getElementById('sleeve-b-badge');
+    const isBActive = hl.utc_session_phase.startsWith('ACTIVE');
+    if (sbBadge) {
+        sbBadge.textContent = `${isBActive && hl.warmup_ready ? 'ARMED' : 'STANDBY'} · ${hl.sleeve_b_open_slots}/${hl.sleeve_b_max_slots} Slots`;
+        sbBadge.className = `badge ${isBActive && hl.warmup_ready ? 'badge-green' : 'badge-amber'} mono`;
+    }
+    setText('sb-session-phase', hl.utc_session_phase);
+    const eligB = (hl.coins || []).filter((c) => c.sleeve_b_eligible).length;
+    setText('sb-elig-count', `${eligB} / ${hl.total_universe_count} Perps`);
+    const nearCandidates = (hl.coins || [])
+        .filter((c) => c.sleeve_b_eligible && (c.dist_upper_bps != null || c.dist_lower_bps != null))
+        .sort((a, b) => closestBandGapBps(a) - closestBandGapBps(b));
+    if (nearCandidates.length > 0) {
+        const top = nearCandidates[0];
+        const du = finiteNumber(top.dist_upper_bps) ?? -9999;
+        const dl = finiteNumber(top.dist_lower_bps) ?? -9999;
+        const isUpperCloser = Math.abs(du) <= Math.abs(dl);
+        const gap = isUpperCloser ? du : dl;
+        const sideLbl = isUpperCloser ? 'Upper' : 'Lower';
+        setText('sb-closest-watch', `${top.coin} (${gap >= 0 ? `+${gap.toFixed(0)}bp past` : `${gap.toFixed(0)}bp to`} ${sideLbl})`);
+    }
+    else {
+        setText('sb-closest-watch', 'Warming bands...');
+    }
+    renderHlScannerRows(hl);
+}
 function renderHftPositions(hfts) {
     return hfts.length
         ? hfts
@@ -673,6 +947,14 @@ function renderHftPositions(hfts) {
                 slPx: h.stop_loss_px_usd,
                 timestamp: h.opened_at,
             });
+            const stratTag = h.strategy_id === 'HL_SLEEVE_A_LEAD_LAG'
+                ? ' <span class="badge badge-blue mono" style="font-size:10px;padding:1px 6px;">SLEEVE A · 5m</span>'
+                : h.strategy_id === 'HL_SLEEVE_B_ZARATTINI'
+                    ? ' <span class="badge badge-blue mono" style="font-size:10px;padding:1px 6px;">SLEEVE B · 15m</span>'
+                    : '';
+            const sizeCoins = typeof h.size_coins === 'number' && Number.isFinite(h.size_coins) && h.size_coins > 0
+                ? `<br><small style="color:var(--muted);">${h.size_coins} ${escapeHtml(h.symbol)}</small>`
+                : '';
             const quoteAge = h.quote_age_seconds;
             const quoteAgeText = typeof quoteAge === 'number' && Number.isFinite(quoteAge) && quoteAge >= 0
                 ? ` · ${quoteAge.toFixed(1)}s old` : '';
@@ -685,8 +967,8 @@ function renderHftPositions(hfts) {
             const blockedWarning = h.execution_blocked_reason
                 ? `<br><span class="badge badge-red" title="${escapeHtml(h.execution_blocked_reason)}">Execution blocked</span>` : '';
             return `<tr>
-      <td class="mono">${symHtml}</td>
-      <td class="mono">${fmtUsd(h.remaining_cost_usd)}</td>
+      <td class="mono">${symHtml}${stratTag}</td>
+      <td class="mono">${fmtUsd(h.remaining_cost_usd)}${sizeCoins}</td>
       <td class="mono" title="$${escapeHtml(h.entry_px_usd)}">${escapeHtml(fmtPx(h.entry_px_usd))}</td>
       <td class="mono" title="$${escapeHtml(h.current_px_usd)}">${escapeHtml(fmtPx(h.current_px_usd))}${quoteWarning}${securityWarning}${macroWarning}${blockedWarning}</td>
       <td class="mono pos" title="$${escapeHtml(h.target_wave_tp_px_usd)}">${escapeHtml(fmtPx(h.target_wave_tp_px_usd))}</td>
@@ -698,7 +980,7 @@ function renderHftPositions(hfts) {
     </tr>`;
         })
             .join('')
-        : '<tr><td colspan="10" style="color:#a1a1aa;text-align:center;">No open positions — scanning 18 live Hyperliquid Perp L2 books</td></tr>';
+        : '<tr><td colspan="10" style="color:var(--muted);text-align:center;">No open positions — scanning 18 live Hyperliquid Perp L2 books</td></tr>';
 }
 export function applySnapshot(d) {
     if (!d || typeof d !== 'object' || d.error) {
@@ -725,6 +1007,9 @@ export function applySnapshot(d) {
         tradingEquity = finiteNumber(cashUsd + invested + combUpnl + reserve);
     }
     setChartContext({ initialCapital });
+    if (d.version) {
+        setText('version-badge', `v${String(d.version)}`);
+    }
     if (d.mode) {
         setText('mode-badge', String(d.mode));
     }
@@ -773,29 +1058,64 @@ export function applySnapshot(d) {
     const solImp = Number(sensor.sol_perp_3s_impulse_pct || 0);
     const solObi = Number(sensor.sol_perp_l2_obi || 0);
     const solMid = Number(sensor.sol_mid_px_usd || 0);
+    const hl = d.hl_telemetry || null;
+    const isHlPerpMode = hl !== null || String(d.architecture || '').includes('Hyperliquid Perp CLOB');
+    if (hl) {
+        latestHlTelemetry = hl;
+        renderHlStrategyPanels(hl);
+    }
     const regBadge = document.getElementById('sensor-status-badge');
     if (regBadge) {
-        const age = Date.now() / 1000 - Number(sensor.updated_at_epoch);
-        const window = sensor.impulse_window_seconds;
-        if (!Number.isFinite(age) || age < -0.5 || age > 3.5) {
-            regBadge.textContent = 'SOL sensor stale — entries blocked';
-            regBadge.className = 'badge badge-red';
+        if (isHlPerpMode && hl) {
+            const btcStr = hl.btc_mid_px ? `BTC $${hl.btc_mid_px.toFixed(1)}` : 'BTC —';
+            const solStr = solMid > 0 ? `SOL $${solMid.toFixed(2)}` : 'SOL —';
+            if (!hl.warmup_ready) {
+                regBadge.textContent = `Warming Candles (${hl.warm_5m_count}/${hl.total_universe_count}) · ${btcStr}`;
+                regBadge.className = 'badge badge-blue mono';
+            }
+            else if (hl.fresh_books_count < 3) {
+                regBadge.textContent = `HL L2 Feed Stale (${hl.fresh_books_count}/${hl.total_universe_count} fresh)`;
+                regBadge.className = 'badge badge-red mono';
+            }
+            else {
+                regBadge.textContent = `${hl.fresh_books_count}/${hl.total_universe_count} Books Live · ${btcStr} · ${solStr}`;
+                regBadge.className = 'badge badge-green mono';
+            }
         }
-        else if (typeof window !== 'number' || !Number.isFinite(window) || window < 3 || window > 4) {
-            regBadge.textContent = 'SOL sensor warming up — entries blocked';
-            regBadge.className = 'badge badge-blue';
-        }
-        else if (solImp <= -0.6 || solObi < -0.45) {
-            regBadge.textContent = `SOL Veto (${solImp.toFixed(2)}% · OBI ${solObi.toFixed(2)})`;
-            regBadge.className = 'badge badge-red';
-        }
-        else if (solImp <= -0.35 || solObi < -0.10) {
-            regBadge.textContent = `SOL alignment — entries blocked (${solImp.toFixed(2)}% · OBI ${solObi.toFixed(2)})`;
-            regBadge.className = 'badge badge-blue';
+        else if (isHlPerpMode) {
+            const age = Date.now() / 1000 - Number(sensor.updated_at_epoch);
+            if (!Number.isFinite(age) || age < -5.0 || age > 25.0) {
+                regBadge.textContent = 'HL Perp feed connecting...';
+                regBadge.className = 'badge badge-blue mono';
+            }
+            else {
+                regBadge.textContent = `HL Perp Live · SOL $${solMid > 0 ? solMid.toFixed(2) : '—'} · OBI ${solObi >= 0 ? '+' : ''}${solObi.toFixed(2)}`;
+                regBadge.className = 'badge badge-green mono';
+            }
         }
         else {
-            regBadge.textContent = `SOL $${solMid > 0 ? solMid.toFixed(2) : '—'} · OBI ${solObi >= 0 ? '+' : ''}${solObi.toFixed(2)}`;
-            regBadge.className = 'badge badge-green';
+            const age = Date.now() / 1000 - Number(sensor.updated_at_epoch);
+            const window = sensor.impulse_window_seconds;
+            if (!Number.isFinite(age) || age < -0.5 || age > 3.5) {
+                regBadge.textContent = 'SOL sensor stale — entries blocked';
+                regBadge.className = 'badge badge-red';
+            }
+            else if (typeof window !== 'number' || !Number.isFinite(window) || window < 3 || window > 4) {
+                regBadge.textContent = 'SOL sensor warming up — entries blocked';
+                regBadge.className = 'badge badge-blue';
+            }
+            else if (solImp <= -0.6 || solObi < -0.45) {
+                regBadge.textContent = `SOL Veto (${solImp.toFixed(2)}% · OBI ${solObi.toFixed(2)})`;
+                regBadge.className = 'badge badge-red';
+            }
+            else if (solImp <= -0.35 || solObi < -0.10) {
+                regBadge.textContent = `SOL alignment — entries blocked (${solImp.toFixed(2)}% · OBI ${solObi.toFixed(2)})`;
+                regBadge.className = 'badge badge-blue';
+            }
+            else {
+                regBadge.textContent = `SOL $${solMid > 0 ? solMid.toFixed(2) : '—'} · OBI ${solObi >= 0 ? '+' : ''}${solObi.toFixed(2)}`;
+                regBadge.className = 'badge badge-green';
+            }
         }
     }
     const investedUsd = Number(b.hft_invested_usd || 0);
@@ -1044,6 +1364,7 @@ async function doLogin(e) {
 function initDashboard() {
     if (typeof window !== 'undefined') {
         window.setChartRange = setChartRange;
+        window.setScannerFilter = setScannerFilter;
         window.logout = logout;
         window.doLogin = doLogin;
         window.openTickerModal = openTickerModal;

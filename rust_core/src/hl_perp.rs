@@ -1329,6 +1329,314 @@ impl HlPerpStore {
             premium_bps: ctx.premium_bps,
         })
     }
+
+    /// Build a live, read-only 18-coin Hyperliquid Perpetual CLOB telemetry snapshot for the
+    /// dashboard UI (`/api/v5/status` & `/ws`) without mutating watermarks or trading state.
+    pub fn build_dashboard_telemetry(
+        &self,
+        now_epoch: f64,
+        open_positions: &std::collections::BTreeMap<String, HftPosition>,
+        cooldowns: &std::collections::BTreeMap<String, f64>,
+    ) -> crate::schema::HlDashboardTelemetry {
+        let now_sec = now_epoch.floor().max(0.0) as i64;
+        let next_5m_close_in_sec = (300 - now_sec.rem_euclid(300)) as u32;
+        let next_15m_close_in_sec = (900 - now_sec.rem_euclid(900)) as u32;
+        let utc_min = ((now_sec.rem_euclid(86_400)) / 60) as u32;
+        let utc_session_phase = if utc_min < 30 {
+            "ANCHOR (00:00-00:30 UTC)"
+        } else if utc_min < 1_395 {
+            "ACTIVE (00:30-23:15 UTC)"
+        } else if utc_min < 1_424 {
+            "PRE-EOD HOLD (23:15-23:44 UTC)"
+        } else if utc_min == 1_424 {
+            "MAKER EOD PRE-QUOTE (23:44 UTC)"
+        } else {
+            "EOD FLAT (23:45-00:00 UTC)"
+        }
+        .to_string();
+
+        let sleeve_a_open_slots = open_positions
+            .values()
+            .filter(|p| p.strategy_id == STRATEGY_SLEEVE_A)
+            .count();
+        let sleeve_b_open_slots = open_positions
+            .values()
+            .filter(|p| p.strategy_id == STRATEGY_SLEEVE_B)
+            .count();
+
+        let books = self.books.read().expect("hl books lock");
+        let book_ewma = self.book_ewma.read().expect("hl book ewma lock");
+        let ctxs = self.ctxs.read().expect("hl ctxs lock");
+        let bars5 = self.bars_5m.read().expect("hl 5m lock");
+        let bars15 = self.bars_15m.read().expect("hl 15m lock");
+
+        let fresh_books_count = books.values().filter(|b| b.is_fresh_at(now_epoch)).count();
+        let warm_5m_count = bars5.values().filter(|dq| dq.len() >= 292).count();
+        let warm_15m_count = bars15.values().filter(|dq| dq.len() >= 672).count();
+
+        let closed_5m_open = ((now_sec / 300) - 1) * 300;
+        let closed_15m_open = ((now_sec / 900) - 1) * 900;
+
+        // 1. Continuous Sleeve A leader diagnostics (even below 2.20 sigma trigger)
+        let mut lead_15m_ret_pct = None;
+        let mut lead_z_score = None;
+        let mut lead_vol_ratio = None;
+        let mut lead_synced = false;
+        let mut lead_g1_pass = false;
+        let mut r_lead_15m_val = 0.0;
+        let mut r_lead_hist: Vec<(i64, f64)> = Vec::new();
+        if let (Some(btc_b), Some(sol_b)) = (bars5.get("BTC"), bars5.get("SOL")) {
+            let btc_cl = closed_prefix(btc_b, closed_5m_open);
+            let sol_cl = closed_prefix(sol_b, closed_5m_open);
+            let nb = btc_cl.len();
+            let ns = sol_cl.len();
+            if nb >= 292 && ns >= 292 {
+                let r_btc_15m = btc_cl[nb - 1].close / btc_cl[nb - 4].close - 1.0;
+                let r_sol_15m = sol_cl[ns - 1].close / sol_cl[ns - 4].close - 1.0;
+                lead_synced = (r_btc_15m > 0.0) == (r_sol_15m > 0.0) && r_btc_15m != 0.0;
+                r_lead_15m_val = 0.5 * (r_btc_15m + r_sol_15m);
+                lead_15m_ret_pct = Some(r_lead_15m_val * 100.0);
+                let mut lead_5m = Vec::with_capacity(288);
+                let mut vol_btc_sum = 0.0;
+                let mut vol_sol_sum = 0.0;
+                for k in 0..288 {
+                    let ib = nb - 291 + k;
+                    let is_ = ns - 291 + k;
+                    let rb = btc_cl[ib].close / btc_cl[ib - 1].close - 1.0;
+                    let rs = sol_cl[is_].close / sol_cl[is_ - 1].close - 1.0;
+                    if btc_cl[ib].open_sec == sol_cl[is_].open_sec {
+                        let rl = 0.5 * (rb + rs);
+                        lead_5m.push(rl);
+                        r_lead_hist.push((btc_cl[ib].open_sec, rl));
+                    }
+                    vol_btc_sum += btc_cl[ib].volume_usd;
+                    vol_sol_sum += sol_cl[is_].volume_usd;
+                }
+                if lead_5m.len() >= 200 {
+                    let sd_lead_15m = (std_dev(&lead_5m) * 3.0_f64.sqrt()).max(1e-6);
+                    lead_z_score = Some(r_lead_15m_val / sd_lead_15m);
+                    let cur_v_b = btc_cl[nb - 3..nb].iter().map(|b| b.volume_usd).sum::<f64>();
+                    let cur_v_s = sol_cl[ns - 3..ns].iter().map(|b| b.volume_usd).sum::<f64>();
+                    let vr = 0.5
+                        * (cur_v_b / ((vol_btc_sum / 288.0) * 3.0).max(1.0)
+                            + cur_v_s / ((vol_sol_sum / 288.0) * 3.0).max(1.0));
+                    lead_vol_ratio = Some(vr);
+                    let common = btc_cl[nb - 1].open_sec.min(sol_cl[ns - 1].open_sec);
+                    if let Some((_, _, _, g1, _)) =
+                        compute_leader_impulse(&btc_cl, &sol_cl, common)
+                    {
+                        lead_g1_pass = g1;
+                    }
+                }
+            }
+        }
+
+        // 2. Macro BTC (MAC-0) 15m state
+        let btc_mid_px = books.get("BTC").map(|b| b.mid_px).filter(|&v| v > 0.0);
+        let (mut btc_ema24, mut btc_ema72, mut btc_ema_spread_bps) = (None, None, None);
+        let mut macro_regime = "WARMING".to_string();
+        if let Some(btc_15_dq) = bars15.get("BTC") {
+            let btc_15 = closed_prefix(btc_15_dq, closed_15m_open);
+            if btc_15.len() >= 100 {
+                let (e24, e72) = ema_pair_15m(&btc_15);
+                let ref_px = btc_mid_px.unwrap_or_else(|| btc_15.last().map_or(e24, |b| b.close));
+                btc_ema24 = Some(e24);
+                btc_ema72 = Some(e72);
+                if e72 > 0.0 {
+                    btc_ema_spread_bps = Some((e24 / e72 - 1.0) * 10_000.0);
+                }
+                macro_regime = if ref_px > e24 && e24 > e72 {
+                    "BULL_ARMED".to_string()
+                } else if ref_px < e24 && e24 < e72 {
+                    "BEAR_ARMED".to_string()
+                } else {
+                    "COIL_TRANSITION".to_string()
+                };
+            }
+        }
+
+        // 3. Per-coin 18-perp telemetry matrix
+        let mut coins = Vec::with_capacity(HL_PERP_UNIVERSE.len());
+        let lead_side = if r_lead_15m_val >= 0.0 {
+            PerpSide::Long
+        } else {
+            PerpSide::Short
+        };
+        for &coin in HL_PERP_UNIVERSE {
+            let tok_key = hl_token_key(coin);
+            let held = open_positions.get(&tok_key);
+            let cooldown_rem_sec = cooldowns
+                .get(&tok_key)
+                .map(|&exp| (exp - now_epoch).ceil().max(0.0) as u64)
+                .unwrap_or(0);
+
+            let bk = books.get(coin);
+            let mid_px = bk.map(|b| b.mid_px).filter(|&v| v > 0.0);
+            let spread_bps = bk.map(|b| b.spread_bps);
+            let eff_spread_bps = bk.map(|b| {
+                book_ewma
+                    .get(coin)
+                    .filter(|&&(_, _, ts)| {
+                        (0.0..=HL_MAX_BOOK_STALENESS_SECONDS).contains(&(now_epoch - ts))
+                    })
+                    .map_or(b.spread_bps, |&(spr, _, _)| spr)
+            });
+            let obi_5 = bk.map(|b| b.obi_5);
+            let top5_depth_usd = bk.map(|b| b.top5_depth_usd);
+            let book_age_sec = bk.map(|b| (now_epoch - b.updated_at_epoch).max(0.0));
+
+            let ctx = ctxs.get(coin);
+            let day_ntl_vlm_usd = ctx.map(|c| c.day_ntl_vlm);
+            let open_interest_usd = ctx.map(|c| c.open_interest_usd);
+            let funding_1h_bps = ctx.map(|c| c.funding_1h * 10_000.0);
+            let premium_bps = ctx.map(|c| c.premium_bps);
+            let z_prem_72h = ctx.map(|c| self.premium_zscore(coin, c.premium_bps));
+
+            let (
+                mut ema24_15m,
+                mut ema72_15m,
+                mut zarattini_upper,
+                mut zarattini_lower,
+                mut vwap_00z,
+                mut atr15_pct,
+                mut dist_upper_bps,
+                mut dist_lower_bps,
+                mut z_ema24,
+            ) = (None, None, None, None, None, None, None, None, None);
+            let mut trend_15m = "WARMING".to_string();
+
+            if let Some(c_dq) = bars15.get(coin) {
+                let c_15 = closed_prefix(c_dq, closed_15m_open);
+                if c_15.len() >= 100 {
+                    let (e24, e72) = ema_pair_15m(&c_15);
+                    let ref_px = mid_px.unwrap_or_else(|| c_15.last().map_or(e24, |b| b.close));
+                    ema24_15m = Some(e24);
+                    ema72_15m = Some(e72);
+                    trend_15m = if ref_px > e24 && e24 > e72 {
+                        "BULL".to_string()
+                    } else if ref_px < e24 && e24 < e72 {
+                        "BEAR".to_string()
+                    } else {
+                        "COIL".to_string()
+                    };
+                    if c_15.len() >= 300 {
+                        if let Some(last_b) = c_15.last() {
+                            if let Some((u, l, vw, atr)) =
+                                compute_zarattini_bands(&c_15, last_b.open_sec)
+                            {
+                                zarattini_upper = Some(u);
+                                zarattini_lower = Some(l);
+                                vwap_00z = Some(vw);
+                                atr15_pct = Some(atr);
+                                let outer_u = u.max(vw);
+                                let outer_l = l.min(vw);
+                                if outer_u > 0.0 && ref_px > 0.0 {
+                                    dist_upper_bps = Some((ref_px / outer_u - 1.0) * 10_000.0);
+                                }
+                                if outer_l > 0.0 && ref_px > 0.0 {
+                                    dist_lower_bps = Some((1.0 - ref_px / outer_l) * 10_000.0);
+                                }
+                                let daily_diff_sigma = (atr * 96.0_f64.sqrt()).max(1e-6);
+                                if e24 > 0.0 && ref_px > 0.0 {
+                                    z_ema24 = Some((ref_px / e24 - 1.0).abs() / daily_diff_sigma);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            let (mut beta_lead, mut r2_lead, mut lag_15m_bps) = (None, None, None);
+            if !matches!(coin, "BTC" | "SOL") && !r_lead_hist.is_empty() {
+                if let Some(f_dq) = bars5.get(coin) {
+                    let f_cl = closed_prefix(f_dq, closed_5m_open);
+                    if let Some((b_trim, r2, _, _, rf15, _, _)) =
+                        compute_follower_stats(&f_cl, &r_lead_hist, lead_side)
+                    {
+                        beta_lead = Some(b_trim);
+                        r2_lead = Some(r2);
+                        lag_15m_bps = Some(lead_side.sign() * (b_trim * r_lead_15m_val - rf15) * 10_000.0);
+                    }
+                }
+            }
+
+            let vol_ok = ctx.is_some_and(|c| !c.is_delisted && c.day_ntl_vlm >= HL_MIN_24H_VOLUME_USD);
+            let book_fresh = bk.is_some_and(|b| b.is_fresh_at(now_epoch));
+            let sleeve_b_eligible = vol_ok
+                && book_fresh
+                && eff_spread_bps.is_some_and(|s| s <= 3.0)
+                && spread_bps.is_some_and(|s| s <= 6.0);
+            let sleeve_a_eligible = vol_ok
+                && book_fresh
+                && !matches!(coin, "BTC" | "SOL")
+                && eff_spread_bps.is_some_and(|s| s <= 12.0)
+                && beta_lead.is_some_and(|b| b >= 1.08)
+                && r2_lead.is_some_and(|r| r >= 0.55);
+
+            coins.push(crate::schema::HlCoinTelemetry {
+                coin: coin.to_string(),
+                mid_px,
+                spread_bps,
+                eff_spread_bps,
+                obi_5,
+                top5_depth_usd,
+                book_age_sec,
+                day_ntl_vlm_usd,
+                open_interest_usd,
+                funding_1h_bps,
+                premium_bps,
+                z_prem_72h,
+                ema24_15m,
+                ema72_15m,
+                trend_15m,
+                zarattini_upper,
+                zarattini_lower,
+                vwap_00z,
+                atr15_pct,
+                dist_upper_bps,
+                dist_lower_bps,
+                z_ema24,
+                beta_lead,
+                r2_lead,
+                lag_15m_bps,
+                sleeve_a_eligible,
+                sleeve_b_eligible,
+                held_side: held.and_then(|p| p.side.clone()),
+                held_strategy: held.map(|p| p.strategy_id.clone()),
+                cooldown_rem_sec,
+            });
+        }
+
+        crate::schema::HlDashboardTelemetry {
+            warmup_ready: self.is_warmup_ready(),
+            fresh_books_count,
+            total_universe_count: HL_PERP_UNIVERSE.len(),
+            warm_5m_count,
+            warm_15m_count,
+            next_5m_close_in_sec,
+            next_15m_close_in_sec,
+            utc_session_phase,
+            btc_mid_px,
+            btc_ema24,
+            btc_ema72,
+            btc_ema_spread_bps,
+            macro_regime,
+            sleeve_a_open_slots,
+            sleeve_a_max_slots: 2,
+            sleeve_a_slot_usd: 2_400.0,
+            sleeve_a_risk_usd: 48.0,
+            lead_15m_ret_pct,
+            lead_z_score,
+            lead_vol_ratio,
+            lead_synced,
+            lead_g1_pass,
+            sleeve_b_open_slots,
+            sleeve_b_max_slots: 2,
+            sleeve_b_slot_usd: 1_800.0,
+            sleeve_b_risk_usd: 33.50,
+            coins,
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
