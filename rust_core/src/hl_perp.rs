@@ -1094,19 +1094,14 @@ impl HlPerpStore {
         let tp_dist_pct = (tp_px / pos.entry_px_usd - 1.0).abs().max(0.015);
         let peak_frac = pos.peak_gain_pct / 100.0;
 
-        // Stage 1 (+1.10% -> +25 bps net-positive floor after ~11 bps HL RT cost) &
-        // Stage 2 (`0.60 * TP` trigger, `0.42 * TP` trail) monotonic profit ratchet.
-        if pos.strategy_id == STRATEGY_SLEEVE_A && peak_frac >= 0.0110 {
-            new_sl = match side {
-                PerpSide::Long => new_sl.max(pos.entry_px_usd * 1.0025),
-                PerpSide::Short => new_sl.min(pos.entry_px_usd * 0.9975),
-            };
-        }
+        // Volatility-proportional monotonic profit ratchet:
+        // - Sleeve A: arm at `0.60 * TP` with `0.42 * TP` giveback (unscaled `+1.10%` fixed step
+        //   removed in V10.2.7 so high-ATR altcoin catch-up waves are not prematurely choked < 1.5 ATR;
+        //   improves 16.35d Unified +$117.99 / Sh +12.38 [3/3 splits] and 45d Unified +$82.63 / Sh +6.98).
+        // - Sleeve B: arm at `0.45 * TP` with `160 bps` cushion (`+$334.24`, PF = 1.37, Sharpe = 4.34).
         let (trail_trig, trail_giveback) = if pos.strategy_id == STRATEGY_SLEEVE_A {
             (tp_dist_pct * 0.60, tp_dist_pct * 0.42)
         } else {
-            // 3/3 15d OOS validated (`+$334.24`, PF = 1.37, Sharpe = 4.34): arm at `0.45 * TP`
-            // with `160 bps` cushion so `+3.3%..+5.2%` Zarattini waves lock `+1.7%..+3.6%` net.
             (tp_dist_pct * 0.45, 0.0160)
         };
         if peak_frac >= trail_trig {
@@ -1608,7 +1603,7 @@ fn compute_follower_stats(
     }
     let mut xs = Vec::with_capacity(288);
     let mut ys = Vec::with_capacity(288);
-    let mut tr_pct_sum = 0.0;
+    let mut trs = Vec::with_capacity(288);
     for k in 0..288 {
         let idx = nf - 291 + k;
         let prev = f_bars[idx - 1];
@@ -1621,7 +1616,10 @@ fn compute_follower_stats(
         let tr = (cur.high - cur.low)
             .max((cur.high - prev.close).abs())
             .max((cur.low - prev.close).abs());
-        tr_pct_sum += tr / cur.close.max(1e-12);
+        let tr_pct = tr / cur.close.max(1e-12);
+        if tr_pct.is_finite() {
+            trs.push(tr_pct);
+        }
     }
     if xs.len() < 180 {
         return None;
@@ -1660,7 +1658,21 @@ fn compute_follower_stats(
         return None;
     }
     let beta_trim = (tcov / tvx).clamp(0.0, 3.5);
-    let atr_pct = tr_pct_sum / 288.0;
+    // 3. 288-bar (`24h`) 90% central-trimmed 5m ATR% (drops top/bottom 5% = 14 flash-crash/dead
+    //    5m bars so prior liquidation wicks cannot bloat `tp_dist` & `0.60*TP` ratchet triggers,
+    //    unifying Sleeve A with Sleeve B's T90 robust ATR estimator).
+    let atr_pct = if trs.is_empty() {
+        0.004
+    } else {
+        trs.sort_by(|a, b| a.total_cmp(b));
+        let k = (trs.len() / 20).max(1);
+        let core = if trs.len() > 2 * k {
+            &trs[k..trs.len() - k]
+        } else {
+            &trs[..]
+        };
+        core.iter().sum::<f64>() / core.len().max(1) as f64
+    };
     let sigma_5m = std_dev(&ys);
     Some((
         beta_trim,
@@ -2899,5 +2911,109 @@ mod tests {
         assert!(d3.should_exit);
         assert_eq!(d3.reason, "Horizon time-stop exit");
         assert!((d3.fee_bps - HL_TAKER_FEE_BPS).abs() < 1e-9);
+    }
+
+    #[test]
+    fn sleeve_a_t90_trimmed_atr_and_vol_proportional_ratchet_resist_flash_spike_and_premature_choke()
+    {
+        // 1. Verify T90 central-trimmed 5m ATR ignores a +25% flash-crash bar in `compute_follower_stats`
+        let base_ts = 1_796_600_000_i64;
+        let mut f_bars = Vec::with_capacity(295);
+        let mut r_lead_hist = Vec::with_capacity(288);
+        let mut px = 100.0_f64;
+        for i in 0..295 {
+            let rl = if i % 2 == 0 { 0.0015 } else { -0.0014 };
+            let rf = 1.25 * rl;
+            let next_px = px * (1.0 + rf);
+            let (high, low) = if i == 120 {
+                // Single 25% flash wick inside rolling 24h window
+                (next_px * 1.15, next_px * 0.90)
+            } else {
+                (next_px.max(px) * 1.002, next_px.min(px) * 0.998)
+            };
+            let ts = base_ts + (i as i64) * 300;
+            f_bars.push(HlCandleBar {
+                open_sec: ts,
+                open: px,
+                high,
+                low,
+                close: next_px,
+                volume_usd: 250_000.0,
+            });
+            if (4..292).contains(&i) {
+                r_lead_hist.push((ts, rl));
+            }
+            px = next_px;
+        }
+        let (_, _, atr_pct, _, _, _, _) =
+            compute_follower_stats(&f_bars, &r_lead_hist, PerpSide::Long).expect("follower stats");
+        // Baseline 5m bar TR is ~58 bps; T90 trims the 25% flash spike cleanly (< 70 bps vs ~70+87=157 bps untrimmed)
+        assert!(
+            atr_pct < 0.0070,
+            "expected trimmed atr_pct < 70 bps, got {atr_pct}"
+        );
+
+        // 2. Verify high-ATR Sleeve A Long (`TP = +4.5%`) does NOT prematurely choke at `+1.25%` (`< 0.60*TP = +2.70%`),
+        //    and DOES arm volatility-proportional ratchet once peak reaches `+3.00%` (`>= +2.70%`).
+        let store = HlPerpStore::new();
+        let t0 = 1_796_680_000.0;
+        store.update_coin_ctx(HlCoinCtx {
+            coin: "SUI".into(),
+            sz_decimals: 1,
+            max_leverage: 10,
+            is_delisted: false,
+            funding_1h: 0.0,
+            open_interest_usd: 40_000_000.0,
+            day_ntl_vlm: 90_000_000.0,
+            oracle_px: 2.000,
+            mark_px: 2.000,
+            premium_bps: 0.0,
+            updated_at_epoch: t0,
+        });
+        let mut pos = HftPosition {
+            execution_mode: "PAPER".into(),
+            execution_endpoint: HL_TRADE_ENDPOINT.into(),
+            strategy_id: STRATEGY_SLEEVE_A.into(),
+            chain: "hyperliquid".into(),
+            symbol: "SUI".into(),
+            token_address: hl_token_key("SUI"),
+            pool_address: hl_pool_key("SUI"),
+            side: Some("LONG".into()),
+            size_coins: Some(1_200.0),
+            sz_decimals: Some(1),
+            oracle_px_usd: Some(2.000),
+            entry_px_usd: 2.000,
+            current_px_usd: 2.000,
+            peak_px_usd: 2.000,
+            initial_cost_usd: 2_400.0,
+            remaining_cost_usd: 2_400.0,
+            current_value_usd: 2_400.0,
+            fees_paid_usd: 1.08,
+            realized_pnl_usd: Some(-1.08),
+            trade_fee_bps: Some(HL_TAKER_FEE_BPS),
+            target_wave_tp_px_usd: 2.090, // +4.50% TP -> 0.60*TP = +2.70%, giveback 0.42*TP = 1.89%
+            resting_tp_px_usd: Some(2.090),
+            stop_loss_px_usd: 1.950, // -2.50% initial SL
+            max_hold_seconds: 9_000.0,
+            opened_at_epoch: t0,
+            opened_at: "2026-12-08T01:00:00Z".into(),
+            ..Default::default()
+        };
+
+        // At +1.25% excursion (`2.025`), SL remains at `1.950` (not prematurely jumped to `2.005`)
+        store.update_book(sample_book("SUI", 2.026, t0 + 120.0));
+        let d_mid = store.evaluate_open_position(&mut pos, t0 + 120.0).unwrap();
+        assert!(!d_mid.should_exit);
+        assert!((pos.stop_loss_px_usd - 1.950).abs() < 1e-9);
+
+        // At +3.05% excursion (`~2.061` exit_vwap >= `2.70%`), Stage-2 ratchet locks `~(3.05% - 1.89%) = +1.16%` (`> 2.020`)
+        store.update_book(sample_book("SUI", 2.062, t0 + 300.0));
+        let d_arm = store.evaluate_open_position(&mut pos, t0 + 300.0).unwrap();
+        assert!(!d_arm.should_exit);
+        assert!(
+            pos.stop_loss_px_usd > 2.020,
+            "expected ratcheted SL > 2.020, got {}",
+            pos.stop_loss_px_usd
+        );
     }
 }

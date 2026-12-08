@@ -81,7 +81,7 @@ fn main() {
     // remains active from t=0s).
     engine.hl_perp.set_warmup_ready(false);
     if let Ok(mut st) = engine.state.write() {
-        st.version = "10.2.6".to_string();
+        st.version = "10.2.7".to_string();
         st.architecture =
             "Hyperliquid Perp CLOB Multi-Alpha ($10k 1x L/S; Sleeve A Lead-Lag + Sleeve B Zarattini)"
                 .to_string();
