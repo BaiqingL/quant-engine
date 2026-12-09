@@ -902,6 +902,8 @@ pub struct HlDashboardTelemetry {
     pub sleeve_a_open_slots: usize,
     pub sleeve_a_max_slots: usize,
     pub sleeve_a_slot_usd: f64,
+    #[serde(default)]
+    pub sleeve_a_margin_usd: f64,
     pub sleeve_a_risk_usd: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lead_15m_ret_pct: Option<f64>,
@@ -914,7 +916,13 @@ pub struct HlDashboardTelemetry {
     pub sleeve_b_open_slots: usize,
     pub sleeve_b_max_slots: usize,
     pub sleeve_b_slot_usd: f64,
+    #[serde(default)]
+    pub sleeve_b_margin_usd: f64,
     pub sleeve_b_risk_usd: f64,
+    #[serde(default)]
+    pub iso_margin_leverage: f64,
+    #[serde(default)]
+    pub dd_guard_active: bool,
     pub coins: Vec<HlCoinTelemetry>,
 }
 

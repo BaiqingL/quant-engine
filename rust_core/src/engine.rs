@@ -1251,8 +1251,24 @@ impl HftExecutionEngine {
                     || pos.pending_cross_chain_exit.is_some()
             })
         {
-            let hl_signals = self.hl_perp.evaluate_entry_signals(
+            let initial_cap = effective_initial_capital_usd(&state);
+            let open_upnl = round2(
+                state
+                    .hft_positions
+                    .values()
+                    .map(|p| p.unrealized_pnl_usd)
+                    .sum::<f64>(),
+            );
+            let trading_equity_usd = round2(
+                state.balances.hft_cash_usd
+                    + state.balances.hft_invested_usd
+                    + open_upnl
+                    + state.balances.profit_reserve_usd,
+            );
+            let hl_signals = self.hl_perp.evaluate_entry_signals_scaled(
                 now_epoch,
+                trading_equity_usd,
+                initial_cap,
                 &state.hft_positions,
                 &state.hft_token_cooldowns,
             );
@@ -1339,12 +1355,12 @@ impl HftExecutionEngine {
                 opened.push(tok_key.clone());
 
                 let econ = crate::hft_engine::CostAwareEntryPlan {
-                    notional_usd: fill.margin_usd,
+                    notional_usd: fill.notional_usd,
                     entry_fee_usd: fill.entry_fee_usd,
                     effective_entry_px_usd: fill.fill_vwap_px,
                     effective_stop_px_usd: fill.stop_px_usd,
                     modeled_stop_loss_usd: fill.modeled_stop_loss_usd,
-                    modeled_profit_floor_pnl_usd: round2(fill.margin_usd * 0.0020),
+                    modeled_profit_floor_pnl_usd: round2(fill.notional_usd * 0.0020),
                     modeled_target_pnl_usd: fill.modeled_target_pnl_usd,
                 };
                 pending_events.push(TradeEvent {
@@ -2597,7 +2613,8 @@ impl HftExecutionEngine {
                     + st.balances.sweep_cash_usd
                     + st.balances.profit_reserve_usd,
             );
-            (eq, round2(eq - DEFAULT_INITIAL_CAPITAL_USD))
+            let init_cap = effective_initial_capital_usd(&st);
+            (eq, round2(eq - init_cap))
         };
 
         let mut hist = self
@@ -2630,6 +2647,25 @@ impl HftExecutionEngine {
         if let Err(err) = publish() {
             eprintln!("equity history publication failed: {err}");
         }
+    }
+
+    pub fn configure_startup_metadata(
+        &self,
+        fresh_state_init: bool,
+        base_capital_usd: f64,
+        version: &str,
+        architecture: &str,
+    ) {
+        if let Ok(mut st) = self.state.write() {
+            if fresh_state_init && base_capital_usd.is_finite() && base_capital_usd >= 10_000.0 {
+                st.balances.hft_cash_usd = round2(base_capital_usd);
+                st.balances.last_ratchet_watermark_usd = round2(base_capital_usd);
+                st.yield_sweep_state.total_idle_cash_swept_usd = round2(base_capital_usd);
+            }
+            st.version = version.to_string();
+            st.architecture = architecture.to_string();
+        }
+        let _ = self.save_state();
     }
 
     fn save_state(&self) -> Result<u64, String> {
@@ -2747,8 +2783,13 @@ impl HftExecutionEngine {
                 .read()
                 .map_or(true, |books| books.is_empty())
         {
+            let tr_eq = summary
+                .trading_equity_usd
+                .unwrap_or(summary.initial_capital_usd);
             summary.hl_telemetry = Some(self.hl_perp.build_dashboard_telemetry(
                 now,
+                tr_eq,
+                summary.initial_capital_usd,
                 &st.hft_positions,
                 &st.hft_token_cooldowns,
             ));
@@ -2908,10 +2949,28 @@ fn completed_hft_trades(log: &[TradeEvent]) -> Vec<CompletedHftTrade> {
     completed
 }
 
+pub fn effective_initial_capital_usd(state: &PortfolioState) -> f64 {
+    let b = &state.balances;
+    let skim_steps = if WATERMARK_SKIM_USD > 0.0 {
+        (b.profit_reserve_usd / WATERMARK_SKIM_USD + 1e-9)
+            .floor()
+            .max(0.0)
+    } else {
+        0.0
+    };
+    let base_from_wm = round2(b.last_ratchet_watermark_usd - skim_steps * WATERMARK_STEP_USD);
+    if base_from_wm.is_finite() && base_from_wm >= DEFAULT_INITIAL_CAPITAL_USD {
+        base_from_wm
+    } else {
+        DEFAULT_INITIAL_CAPITAL_USD
+    }
+}
+
 fn build_portfolio_summary(
     state: &PortfolioState,
     equity_history: Vec<EquityPoint>,
 ) -> PortfolioSummary {
+    let initial_capital = effective_initial_capital_usd(state);
     let positions: Vec<HftPosition> = state.hft_positions.values().cloned().collect();
     let upnl = round2(positions.iter().map(|p| p.unrealized_pnl_usd).sum());
     let b = &state.balances;
@@ -2926,7 +2985,7 @@ fn build_portfolio_summary(
         .map(|pod| round2(pod.current_equity_usd + b.profit_reserve_usd))
         .filter(|v| v.is_finite());
     let total_fees = round2(pods.iter().map(|p| p.fees_paid_usd).sum());
-    let net_pnl = round2(total_equity - DEFAULT_INITIAL_CAPITAL_USD);
+    let net_pnl = round2(total_equity - initial_capital);
 
     let mut telemetry = state.ws_stream_telemetry.clone();
     if telemetry.last_tick_processing_ns.is_none() {
@@ -2982,7 +3041,7 @@ fn build_portfolio_summary(
     if gross_pnl_before_fees > 0.0 {
         scorecard.fee_drag_pct = Some((total_fees / gross_pnl_before_fees * 100.0).round());
     }
-    let mut peak = DEFAULT_INITIAL_CAPITAL_USD;
+    let mut peak = initial_capital;
     for equity in equity_history
         .iter()
         .map(|p| p.total_equity_usd)
@@ -3008,7 +3067,7 @@ fn build_portfolio_summary(
         trading_net_pnl_usd: trading_net_pnl,
         total_fees_paid_usd: total_fees,
         gross_pnl_before_fees_usd: gross_pnl_before_fees,
-        initial_capital_usd: DEFAULT_INITIAL_CAPITAL_USD,
+        initial_capital_usd: initial_capital,
         strategy_pods: pods,
         balances: b.clone(),
         equity_history,
@@ -3052,12 +3111,13 @@ fn compute_all_pod_metrics(
     } else {
         0.0
     };
+    let initial_capital = effective_initial_capital_usd(state);
     pods.push(PodMetrics {
         pod_id: "HFT_ENGINE".to_string(),
         short_name: "Solana DEX HFT Engine".to_string(),
         engine_tag: "HFT".to_string(),
         market: "Solana DEX Pools + Jito Frankfurt".to_string(),
-        allocated_capital_usd: DEFAULT_INITIAL_CAPITAL_USD,
+        allocated_capital_usd: initial_capital,
         target_weight_pct: 100.0,
         status: "ACTIVE".to_string(),
         fees_paid_usd: hft_fees,
@@ -3071,7 +3131,7 @@ fn compute_all_pod_metrics(
         winning_positions: hft_wins,
         losing_positions: hft_losses,
         win_rate_pct: hft_win_rate,
-        roi_pct: round2(hft_net / DEFAULT_INITIAL_CAPITAL_USD * 100.0),
+        roi_pct: round2(hft_net / initial_capital.max(1.0) * 100.0),
     });
 
     // Pod 2: CASH_SWEEP_OVERLAY

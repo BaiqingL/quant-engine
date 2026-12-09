@@ -950,9 +950,19 @@ function renderHlStrategyPanels(hl: HlDashboardTelemetry): void {
     'utc-bar-clock',
     `${nowIso} UTC · 5m ${fmtCountdownSec(hl.next_5m_close_in_sec)} · 15m ${fmtCountdownSec(hl.next_15m_close_in_sec)}`
   );
+  const lev = finiteNumber(hl.iso_margin_leverage) ?? 1.0;
+  const ddTag = hl.dd_guard_active ? ' · DD Guard 0.75x' : '';
   setText(
     'kpi-slots-sub',
-    `Sleeve A: ${hl.sleeve_a_open_slots}/${hl.sleeve_a_max_slots} ($${hl.sleeve_a_slot_usd.toFixed(0)}) · Sleeve B: ${hl.sleeve_b_open_slots}/${hl.sleeve_b_max_slots} ($${hl.sleeve_b_slot_usd.toFixed(0)})`
+    `A: ${hl.sleeve_a_open_slots}/${hl.sleeve_a_max_slots} (${fmtCompactUsd(hl.sleeve_a_slot_usd)} Ntl) · B: ${hl.sleeve_b_open_slots}/${hl.sleeve_b_max_slots} (${fmtCompactUsd(hl.sleeve_b_slot_usd)} Ntl) · ${lev.toFixed(2)}x Iso${ddTag}`
+  );
+  setText(
+    'sa-card-title',
+    `Sleeve A · 5m Lead-Lag (${fmtCompactUsd(hl.sleeve_a_slot_usd)} Ntl / $${hl.sleeve_a_risk_usd.toFixed(0)} Risk)`
+  );
+  setText(
+    'sb-card-title',
+    `Sleeve B · 15m Zarattini 00Z (${fmtCompactUsd(hl.sleeve_b_slot_usd)} Ntl / $${hl.sleeve_b_risk_usd.toFixed(0)} Risk)`
   );
   setText(
     'kpi-books-sub',
@@ -1099,6 +1109,17 @@ function renderHftPositions(hfts: HftPosition[]): string {
               : h.strategy_id === 'HL_SLEEVE_B_ZARATTINI'
                 ? ' <span class="badge badge-blue mono" style="font-size:10px;padding:1px 6px;">SLEEVE B · 15m</span>'
                 : '';
+          const rawNtl =
+            typeof h.size_coins === 'number' &&
+            Number.isFinite(h.size_coins) &&
+            h.size_coins > 0 &&
+            h.entry_px_usd > 0
+              ? h.size_coins * h.entry_px_usd
+              : h.remaining_cost_usd;
+          const ntlTag =
+            rawNtl > h.remaining_cost_usd * 1.05
+              ? ` <span style="color:var(--muted);">(${fmtUsd(rawNtl)} Ntl)</span>`
+              : '';
           const sizeCoins =
             typeof h.size_coins === 'number' && Number.isFinite(h.size_coins) && h.size_coins > 0
               ? `<br><small style="color:var(--muted);">${h.size_coins} ${escapeHtml(h.symbol)}</small>`
@@ -1116,7 +1137,7 @@ function renderHftPositions(hfts: HftPosition[]): string {
             ? `<br><span class="badge badge-red" title="${escapeHtml(h.execution_blocked_reason)}">Execution blocked</span>` : '';
           return `<tr>
       <td class="mono">${symHtml}${stratTag}</td>
-      <td class="mono">${fmtUsd(h.remaining_cost_usd)}${sizeCoins}</td>
+      <td class="mono">${fmtUsd(h.remaining_cost_usd)}${ntlTag}${sizeCoins}</td>
       <td class="mono" title="$${escapeHtml(h.entry_px_usd)}">${escapeHtml(fmtPx(h.entry_px_usd))}</td>
       <td class="mono" title="$${escapeHtml(h.current_px_usd)}">${escapeHtml(fmtPx(h.current_px_usd))}${quoteWarning}${securityWarning}${macroWarning}${blockedWarning}</td>
       <td class="mono pos" title="$${escapeHtml(h.target_wave_tp_px_usd)}">${escapeHtml(fmtPx(h.target_wave_tp_px_usd))}</td>
@@ -1157,6 +1178,15 @@ export function applySnapshot(d: PortfolioSummary): void {
   }
 
   setChartContext({ initialCapital });
+  const capFmt = `$${Math.round(initialCapital).toLocaleString('en-US')}`;
+  const capShort = initialCapital >= 1000 ? `$${(initialCapital / 1000).toFixed(0)}k` : capFmt;
+  const levLbl =
+    d.hl_telemetry?.iso_margin_leverage && d.hl_telemetry.iso_margin_leverage > 1.05
+      ? `${d.hl_telemetry.iso_margin_leverage.toFixed(2)}x Iso`
+      : '1.0x Cash';
+  setText('equity-card-label', `Trading Equity (${capShort} Base · ${levLbl})`);
+  setText('pnl-base-label', `Trading Net PnL (${capShort} Base · 1%/d Goal)`);
+  setText('chart-benchmark-title', `Recorded Equity vs. ${capFmt} Benchmark`);
 
   if (d.version) {
     setText('version-badge', `v${String(d.version)}`);

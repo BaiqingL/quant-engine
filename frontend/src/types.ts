@@ -265,6 +265,7 @@ export interface HlDashboardTelemetry {
   sleeve_a_open_slots: number;
   sleeve_a_max_slots: number;
   sleeve_a_slot_usd: number;
+  sleeve_a_margin_usd?: number;
   sleeve_a_risk_usd: number;
   lead_15m_ret_pct?: number | null;
   lead_z_score?: number | null;
@@ -274,7 +275,10 @@ export interface HlDashboardTelemetry {
   sleeve_b_open_slots: number;
   sleeve_b_max_slots: number;
   sleeve_b_slot_usd: number;
+  sleeve_b_margin_usd?: number;
   sleeve_b_risk_usd: number;
+  iso_margin_leverage?: number;
+  dd_guard_active?: boolean;
   coins: HlCoinTelemetry[];
 }
 

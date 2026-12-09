@@ -548,7 +548,7 @@
     <div class="nav-title">
       <span class="brand-dot" aria-hidden="true"></span>
       <span>Hyperliquid Perp CLOB Terminal</span>
-      <span class="badge mono" id="version-badge">v10.2.8</span>
+      <span class="badge mono" id="version-badge">v10.3.0</span>
       <span class="badge badge-green mono" id="mode-badge">PAPER</span>
       <span class="badge badge-blue mono" id="sensor-status-badge">Connecting...</span>
       <span id="ws-status" role="status" class="badge badge-green">Live</span>
@@ -567,7 +567,7 @@
     <!-- Row 1: Primary Portfolio & Execution KPIs -->
     <div class="kpi-grid">
       <div class="card card-accent-green">
-        <div class="kpi-label">Trading Equity (1.0x Cash)</div>
+        <div class="kpi-label" id="equity-card-label">Trading Equity ($50k Base · 2.5x Iso)</div>
         <div class="kpi-val mono" id="kpi-equity">—</div>
         <div class="kpi-sub mono" id="kpi-pnl">Cash — · Reserved —</div>
         <div class="kpi-sub-dim mono" id="kpi-reported-total">Reported total — · includes modeled sweep</div>
@@ -575,7 +575,7 @@
       </div>
 
       <div class="card card-accent-green">
-        <div class="kpi-label">Trading Net PnL ($10k Base)</div>
+        <div class="kpi-label" id="pnl-base-label">Trading Net PnL (1%/Day Target)</div>
         <div class="kpi-val mono" id="kpi-alpha">—</div>
         <div class="kpi-sub mono" id="kpi-benchmark">Realized — · Open —</div>
         <div class="kpi-sub mono" id="kpi-trading-fees">Retained fees —</div>
@@ -626,7 +626,7 @@
       <!-- Card 2: Sleeve A (5m BTC+SOL Lead-Lag) -->
       <div class="card">
         <div class="regime-card-head">
-          <span class="regime-card-title">Sleeve A · 5m Lead-Lag ($2.4k / $48)</span>
+          <span class="regime-card-title" id="sa-card-title">Sleeve A · 5m Lead-Lag ($30k Ntl / $600 Risk)</span>
           <span class="badge mono" id="sleeve-a-badge">0/2 Slots</span>
         </div>
         <div class="metric-row">
@@ -656,7 +656,7 @@
       <!-- Card 3: Sleeve B (15m Zarattini 00:00Z Breakout) -->
       <div class="card">
         <div class="regime-card-head">
-          <span class="regime-card-title">Sleeve B · 15m Zarattini 00Z ($1.8k / $33.5)</span>
+          <span class="regime-card-title" id="sb-card-title">Sleeve B · 15m Zarattini 00Z ($22.5k Ntl / $419 Risk)</span>
           <span class="badge mono" id="sleeve-b-badge">0/2 Slots</span>
         </div>
         <div class="metric-row">
@@ -679,15 +679,15 @@
       <div class="card">
         <div class="chart-header">
           <div class="chart-title-wrap">
-            <div class="section-title" style="margin:0;">Recorded Equity vs. $10,000 Benchmark</div>
+            <div class="section-title" id="chart-benchmark-title" style="margin:0;">Recorded Equity vs. $50,000 Benchmark</div>
             <div class="chart-legend">
               <span class="legend-item">
                 <span class="legend-dot" style="background:var(--green);"></span>
-                <span>Recorded equity (<span class="mono" id="leg-eq">$10,000.00</span>)</span>
+                <span>Recorded equity (<span class="mono" id="leg-eq">$50,000.00</span>)</span>
               </span>
               <span class="legend-item">
                 <span class="legend-dash"></span>
-                <span>Benchmark (<span class="mono" id="leg-benchmark">$10,000.00</span>)</span>
+                <span>Benchmark (<span class="mono" id="leg-benchmark">$50,000.00</span>)</span>
               </span>
             </div>
           </div>
@@ -731,7 +731,7 @@
           <thead>
             <tr>
               <th>Asset / Sleeve</th>
-              <th>Margin (1x)</th>
+              <th>Margin (Notional)</th>
               <th>Entry Price</th>
               <th>Mark Price</th>
               <th>Wave TP (Maker)</th>

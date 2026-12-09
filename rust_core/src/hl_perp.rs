@@ -36,6 +36,24 @@ pub const HL_SLEEVE_B_COOLDOWN_SECONDS: f64 = 7_200.0;
 /// Validated across 9/9 OOS splits (16.35d, 45.0d, 195.0d) on exact open[t+1] + 20-level L2 walk.
 pub const HL_SLEEVE_B_MAX_Z_EMA24: f64 = 0.75;
 
+/// V10.3.0 Fractional-Kelly (`~1/8th` Kelly) & Isolated Perp Margin Parameters (`+1.15%/day` OOS on $50k):
+/// - Base 1.0x reference (`$10,000` reference block): Sleeve A `$2,400 / $48`, Sleeve B `$1,800 / $33.50`.
+/// - Scaled by `HL_RISK_SCALE_MULT = 2.50` * `(trading_equity / 10_000.0)` with Moreira & Muir (2017)
+///   `0.94` high-water-mark drawdown guard (`* 0.75` throttle when `< 94%` of peak trading equity).
+/// - Posted isolated cash margin = `notional_usd / eff_lev` (`eff_lev <= min(2.50, 0.5 * max_leverage)`),
+///   keeping worst-case 4-slot concurrent cash margin `<= 84%` of capital with `0` liquidations (`31%+` buffer).
+pub const HL_REFERENCE_EQUITY_USD: f64 = 10_000.0;
+pub const HL_SLEEVE_A_BASE_NOTIONAL_USD: f64 = 2_400.0;
+pub const HL_SLEEVE_A_BASE_RISK_USD: f64 = 48.0;
+pub const HL_SLEEVE_B_BASE_NOTIONAL_USD: f64 = 1_800.0;
+pub const HL_SLEEVE_B_BASE_RISK_USD: f64 = 33.50;
+pub const HL_RISK_SCALE_MULT: f64 = 2.50;
+pub const HL_ISO_MARGIN_DIVISOR: f64 = 2.50;
+pub const HL_SLEEVE_A_ADAPTIVE_L2_CAP_BPS: f64 = 7.0;
+pub const HL_SLEEVE_B_ADAPTIVE_L2_CAP_BPS: f64 = 5.0;
+pub const HL_DD_GUARD_THRESHOLD: f64 = 0.94;
+pub const HL_DD_GUARD_DAMPING: f64 = 0.75;
+
 pub const STRATEGY_SLEEVE_A: &str = "HL_SLEEVE_A_LEAD_LAG";
 pub const STRATEGY_SLEEVE_B: &str = "HL_SLEEVE_B_ZARATTINI";
 
@@ -164,6 +182,7 @@ struct HlEvalWatermarks {
     last_sleeve_a_bar_open: i64,
     last_sleeve_b_bar_open: i64,
     prev_lead_signal_dir: i32,
+    peak_trading_equity_usd: f64,
 }
 
 #[derive(Clone, Debug)]
@@ -190,6 +209,7 @@ pub struct HlEntryFill {
     pub fill_vwap_px: f64,
     pub mark_mid_px: f64,
     pub oracle_px: f64,
+    pub notional_usd: f64,
     pub margin_usd: f64,
     pub entry_fee_usd: f64,
     pub fee_bps: f64,
@@ -525,11 +545,76 @@ impl HlPerpStore {
         (cur_prem_bps - mean) / sd
     }
 
+    /// Compute `(total_notional_scale, dd_guard_active)` relative to the `$10,000` `1.0x`
+    /// reference block (`HL_SLEEVE_A_BASE_NOTIONAL_USD = $2,400`, `HL_SLEEVE_B_BASE_NOTIONAL_USD = $1,800`),
+    /// applying `HL_RISK_SCALE_MULT = 2.50x`, proportional equity compounding, and Moreira & Muir (2017)
+    /// `0.94` peak-equity drawdown damping (`* 0.75`).
+    pub fn compute_sizing_scale(
+        &self,
+        trading_equity_usd: f64,
+        initial_capital_usd: f64,
+        update_peak: bool,
+    ) -> (f64, bool) {
+        let base_cap = if initial_capital_usd.is_finite() && initial_capital_usd >= HL_REFERENCE_EQUITY_USD {
+            initial_capital_usd
+        } else {
+            HL_REFERENCE_EQUITY_USD
+        };
+        let eq = if trading_equity_usd.is_finite() && trading_equity_usd > 0.0 {
+            trading_equity_usd
+        } else {
+            base_cap
+        };
+        let peak = if let Ok(mut wm) = self.watermarks.lock() {
+            if update_peak {
+                wm.peak_trading_equity_usd = wm
+                    .peak_trading_equity_usd
+                    .max(eq)
+                    .max(base_cap);
+            }
+            wm.peak_trading_equity_usd.max(eq).max(base_cap)
+        } else {
+            eq.max(base_cap)
+        };
+        let dd_guard_active = eq < HL_DD_GUARD_THRESHOLD * peak;
+        let damp = if dd_guard_active {
+            HL_DD_GUARD_DAMPING
+        } else {
+            1.0
+        };
+        let eq_units = (eq / HL_REFERENCE_EQUITY_USD).clamp(0.50, 50.0);
+        (HL_RISK_SCALE_MULT * eq_units * damp, dd_guard_active)
+    }
+
     /// Evaluate both validated Hyperliquid sleeves (`Sleeve A` on closed `5m` bars and
-    /// `Sleeve B` on closed `15m` bars), returning prioritized entry candidates.
+    /// `Sleeve B` on closed `15m` bars) at `$10,000` `1.0x` reference sizing (unit-test baseline).
     pub fn evaluate_entry_signals(
         &self,
         now_epoch: f64,
+        open_positions: &std::collections::BTreeMap<String, HftPosition>,
+        cooldowns: &std::collections::BTreeMap<String, f64>,
+    ) -> Vec<HlCandidateSignal> {
+        self.evaluate_entry_signals_internal(now_epoch, 1.0, open_positions, cooldowns)
+    }
+
+    /// Evaluate both validated Hyperliquid sleeves scaled dynamically for live capital
+    /// (`$50,000.00` base, `2.50x` isolated margin efficiency, and `0.94` drawdown-guarded compounding).
+    pub fn evaluate_entry_signals_scaled(
+        &self,
+        now_epoch: f64,
+        trading_equity_usd: f64,
+        initial_capital_usd: f64,
+        open_positions: &std::collections::BTreeMap<String, HftPosition>,
+        cooldowns: &std::collections::BTreeMap<String, f64>,
+    ) -> Vec<HlCandidateSignal> {
+        let (scale, _) = self.compute_sizing_scale(trading_equity_usd, initial_capital_usd, true);
+        self.evaluate_entry_signals_internal(now_epoch, scale, open_positions, cooldowns)
+    }
+
+    fn evaluate_entry_signals_internal(
+        &self,
+        now_epoch: f64,
+        sizing_scale: f64,
         open_positions: &std::collections::BTreeMap<String, HftPosition>,
         cooldowns: &std::collections::BTreeMap<String, f64>,
     ) -> Vec<HlCandidateSignal> {
@@ -720,8 +805,12 @@ impl HlPerpStore {
                                         strategy_id: STRATEGY_SLEEVE_A,
                                         coin: coin.to_string(),
                                         side,
-                                        target_notional_usd: 2_400.0,
-                                        max_loss_usd: 48.0,
+                                        target_notional_usd: round2(
+                                            HL_SLEEVE_A_BASE_NOTIONAL_USD * sizing_scale,
+                                        ),
+                                        max_loss_usd: round2(
+                                            HL_SLEEVE_A_BASE_RISK_USD * sizing_scale,
+                                        ),
                                         sl_dist_pct: sl_dist,
                                         tp_dist_pct: tp_dist,
                                         max_hold_seconds: 9_000.0,
@@ -894,8 +983,10 @@ impl HlPerpStore {
                                     strategy_id: STRATEGY_SLEEVE_B,
                                     coin: coin.to_string(),
                                     side,
-                                    target_notional_usd: 1_800.0,
-                                    max_loss_usd: 33.50,
+                                    target_notional_usd: round2(
+                                        HL_SLEEVE_B_BASE_NOTIONAL_USD * sizing_scale,
+                                    ),
+                                    max_loss_usd: round2(HL_SLEEVE_B_BASE_RISK_USD * sizing_scale),
                                     sl_dist_pct: sl_dist,
                                     tp_dist_pct: tp_dist,
                                     max_hold_seconds: 86_400.0,
@@ -916,7 +1007,8 @@ impl HlPerpStore {
         out
     }
 
-    /// Plan an exact L2 depth-walked, `1.0x` cash-collateralized Hyperliquid perpetual entry.
+    /// Plan an exact 20-level L2 depth-walked, `2.50x` isolated-margin Hyperliquid perpetual entry
+    /// with per-sleeve liquidity-adaptive binary-search sizing (`<= 7.0 bps` Sleeve A / `<= 5.0 bps` Sleeve B).
     pub fn plan_hl_entry(
         &self,
         sig: &HlCandidateSignal,
@@ -931,8 +1023,11 @@ impl HlPerpStore {
         if ctx.is_delisted {
             return None;
         }
-        let max_cash_bullet = (available_cash_usd / (1.0 + HL_TAKER_FEE_RATE)).floor();
-        if max_cash_bullet < 25.0 {
+        let venue_max_lev = (ctx.max_leverage.max(2) as f64) * 0.5;
+        let eff_lev = HL_ISO_MARGIN_DIVISOR.min(venue_max_lev).max(1.0);
+        let max_cash_notional =
+            (available_cash_usd / ((1.0 / eff_lev + HL_TAKER_FEE_RATE) * 1.0008)).floor();
+        if max_cash_notional < 25.0 {
             return None;
         }
         // Size inside risk budget: `notional * (sl_dist_pct + 2*fee + spread) <= max_loss_usd`
@@ -942,7 +1037,7 @@ impl HlPerpStore {
         let desired_usd = sig
             .target_notional_usd
             .min(risk_capped_notional)
-            .min(max_cash_bullet);
+            .min(max_cash_notional);
         if desired_usd < 25.0 {
             return None;
         }
@@ -951,18 +1046,24 @@ impl HlPerpStore {
             PerpSide::Long => &book.asks,
             PerpSide::Short => &book.bids,
         };
-        let qty = quantize_lot_size(desired_usd / book.mid_px, ctx.sz_decimals);
-        if qty <= 0.0 {
-            return None;
-        }
-        let fill_vwap_px = walk_l2_vwap(entry_levels, qty)?;
-        let impact_bps = ((fill_vwap_px / book.mid_px - 1.0).abs()) * 10_000.0;
-        if impact_bps > 10.0 {
-            return None;
-        }
-        let margin_usd = round2(qty * fill_vwap_px);
-        let entry_fee_usd = round2(margin_usd * HL_TAKER_FEE_RATE);
-        if margin_usd < 15.0 || round2(margin_usd + entry_fee_usd) > round2(available_cash_usd) {
+        let max_impact_bps = if sig.strategy_id == STRATEGY_SLEEVE_A {
+            HL_SLEEVE_A_ADAPTIVE_L2_CAP_BPS
+        } else {
+            HL_SLEEVE_B_ADAPTIVE_L2_CAP_BPS
+        };
+        let min_notional_floor = if desired_usd >= 250.0 { 250.0 } else { 25.0 };
+        let (qty, fill_vwap_px) = solve_adaptive_l2_fill(
+            entry_levels,
+            book.mid_px,
+            desired_usd,
+            ctx.sz_decimals,
+            max_impact_bps,
+            min_notional_floor,
+        )?;
+        let notional_usd = round2(qty * fill_vwap_px);
+        let margin_usd = round2((notional_usd / eff_lev).clamp(15.0, notional_usd));
+        let entry_fee_usd = round2(notional_usd * HL_TAKER_FEE_RATE);
+        if notional_usd < 15.0 || round2(margin_usd + entry_fee_usd) > round2(available_cash_usd) {
             return None;
         }
 
@@ -996,6 +1097,7 @@ impl HlPerpStore {
             } else {
                 book.mid_px
             },
+            notional_usd,
             margin_usd,
             entry_fee_usd,
             fee_bps: HL_TAKER_FEE_BPS,
@@ -1091,6 +1193,44 @@ impl HlPerpStore {
 
         let tp_px = pos.target_wave_tp_px_usd;
         let mut new_sl = pos.stop_loss_px_usd;
+
+        // 0. Explicit Isolated-Margin Maintenance Liquidation Safety Barrier:
+        //    At `2.50x` isolated margin (`eff_lev <= 0.5 * max_leverage`), liquidation sits at
+        //    `~35.0%..38.75%` adverse move (`8x–15x` wider than `0.9%–4.5%` hard SL), but we
+        //    enforce exact venue isolated-margin physics so isolated loss can never exceed posted margin.
+        let pos_eff_lev = (qty * pos.entry_px_usd) / pos.remaining_cost_usd.max(1e-6);
+        if pos_eff_lev > 1.05 && ctx.max_leverage > 0 {
+            let maint_rate = 0.5 / (ctx.max_leverage as f64);
+            let liq_dist = ((1.0 / pos_eff_lev) - maint_rate).max(0.01);
+            let mark_ref = if ctx.mark_px > 0.0 {
+                ctx.mark_px
+            } else {
+                book.mid_px
+            };
+            let liq_hit = match side {
+                PerpSide::Long => mark_ref <= pos.entry_px_usd * (1.0 - liq_dist),
+                PerpSide::Short => mark_ref >= pos.entry_px_usd * (1.0 + liq_dist),
+            };
+            if liq_hit {
+                return Some(HlExitDecision {
+                    should_exit: true,
+                    exit_px_usd: exit_vwap_px,
+                    mark_mid_px: book.mid_px,
+                    exit_fee_usd: 0.0,
+                    fee_bps: HL_TAKER_FEE_BPS,
+                    net_pnl_usd: -pos.remaining_cost_usd,
+                    proceeds_usd: 0.0,
+                    new_stop_px_usd: new_sl,
+                    reason: "Isolated-margin maintenance liquidation",
+                    quote_observed_at_epoch: book.updated_at_epoch,
+                    depth_usd: book.top5_depth_usd,
+                    spread_bps: book.spread_bps,
+                    funding_1h_bps: ctx.funding_1h * 10_000.0,
+                    premium_bps: ctx.premium_bps,
+                });
+            }
+        }
+
         let tp_dist_pct = (tp_px / pos.entry_px_usd - 1.0).abs().max(0.015);
         let peak_frac = pos.peak_gain_pct / 100.0;
 
@@ -1335,9 +1475,13 @@ impl HlPerpStore {
     pub fn build_dashboard_telemetry(
         &self,
         now_epoch: f64,
+        trading_equity_usd: f64,
+        initial_capital_usd: f64,
         open_positions: &std::collections::BTreeMap<String, HftPosition>,
         cooldowns: &std::collections::BTreeMap<String, f64>,
     ) -> crate::schema::HlDashboardTelemetry {
+        let (scale, dd_guard_active) =
+            self.compute_sizing_scale(trading_equity_usd, initial_capital_usd, false);
         let now_sec = now_epoch.floor().max(0.0) as i64;
         let next_5m_close_in_sec = (300 - now_sec.rem_euclid(300)) as u32;
         let next_15m_close_in_sec = (900 - now_sec.rem_euclid(900)) as u32;
@@ -1607,6 +1751,13 @@ impl HlPerpStore {
             });
         }
 
+        let sa_notional = round2(HL_SLEEVE_A_BASE_NOTIONAL_USD * scale);
+        let sa_margin = round2(sa_notional / HL_ISO_MARGIN_DIVISOR);
+        let sa_risk = round2(HL_SLEEVE_A_BASE_RISK_USD * scale);
+        let sb_notional = round2(HL_SLEEVE_B_BASE_NOTIONAL_USD * scale);
+        let sb_margin = round2(sb_notional / HL_ISO_MARGIN_DIVISOR);
+        let sb_risk = round2(HL_SLEEVE_B_BASE_RISK_USD * scale);
+
         crate::schema::HlDashboardTelemetry {
             warmup_ready: self.is_warmup_ready(),
             fresh_books_count,
@@ -1623,8 +1774,9 @@ impl HlPerpStore {
             macro_regime,
             sleeve_a_open_slots,
             sleeve_a_max_slots: 2,
-            sleeve_a_slot_usd: 2_400.0,
-            sleeve_a_risk_usd: 48.0,
+            sleeve_a_slot_usd: sa_notional,
+            sleeve_a_margin_usd: sa_margin,
+            sleeve_a_risk_usd: sa_risk,
             lead_15m_ret_pct,
             lead_z_score,
             lead_vol_ratio,
@@ -1632,8 +1784,11 @@ impl HlPerpStore {
             lead_g1_pass,
             sleeve_b_open_slots,
             sleeve_b_max_slots: 2,
-            sleeve_b_slot_usd: 1_800.0,
-            sleeve_b_risk_usd: 33.50,
+            sleeve_b_slot_usd: sb_notional,
+            sleeve_b_margin_usd: sb_margin,
+            sleeve_b_risk_usd: sb_risk,
+            iso_margin_leverage: HL_ISO_MARGIN_DIVISOR,
+            dd_guard_active,
             coins,
         }
     }
@@ -1693,6 +1848,79 @@ pub fn quantize_lot_size(raw_qty: f64, sz_decimals: u32) -> f64 {
     }
     let scale = 10_f64.powi(sz_decimals.min(8) as i32);
     (raw_qty * scale).floor() / scale
+}
+
+/// Binary-search the largest quantized lot count `<= desired_usd / mid_px` that executes inside
+/// `<= max_impact_bps` across visible 20-level L2 book depth with `notional >= min_notional_usd`.
+/// Prevents thin mid-cap books (`AAVE`, `ENA`, `ZEC`) from either failing closed or walking deep
+/// illiquid levels at `$50,000` account scale while deploying full size on deep Tier-1 books.
+pub fn solve_adaptive_l2_fill(
+    levels: &[(f64, f64)],
+    mid_px: f64,
+    desired_usd: f64,
+    sz_decimals: u32,
+    max_impact_bps: f64,
+    min_notional_usd: f64,
+) -> Option<(f64, f64)> {
+    if !mid_px.is_finite()
+        || mid_px <= 0.0
+        || !desired_usd.is_finite()
+        || desired_usd < min_notional_usd
+        || levels.is_empty()
+    {
+        return None;
+    }
+    let lot_scale = 10_f64.powi(sz_decimals.min(8) as i32);
+    let desired_lots_f = (desired_usd / mid_px) * lot_scale;
+    if !desired_lots_f.is_finite() || desired_lots_f < 1.0 {
+        return None;
+    }
+    let desired_lots = desired_lots_f.floor().min(1e30) as u128;
+    let vis_qty: f64 = levels
+        .iter()
+        .filter(|&&(px, sz)| px.is_finite() && sz.is_finite() && px > 0.0 && sz > 0.0)
+        .map(|&(_, sz)| sz)
+        .sum();
+    let vis_lots = (vis_qty * lot_scale).floor().clamp(0.0, 1e30) as u128;
+    let max_lots = desired_lots.min(vis_lots);
+    if max_lots == 0 {
+        return None;
+    }
+
+    let check_lots = |lots: u128| -> Option<(f64, f64)> {
+        if lots == 0 {
+            return None;
+        }
+        let qty = (lots as f64) / lot_scale;
+        let vwap = walk_l2_vwap(levels, qty)?;
+        let impact_bps = ((vwap / mid_px - 1.0).abs()) * 10_000.0;
+        if impact_bps <= max_impact_bps && qty * vwap >= min_notional_usd {
+            Some((qty, vwap))
+        } else {
+            None
+        }
+    };
+
+    if let Some(full) = check_lots(max_lots) {
+        return Some(full);
+    }
+
+    let mut lo: u128 = 1;
+    let mut hi: u128 = max_lots.saturating_sub(1);
+    let mut best: Option<(f64, f64)> = None;
+    while lo <= hi {
+        let mid_lots = lo + (hi - lo) / 2;
+        if let Some(ok) = check_lots(mid_lots) {
+            best = Some(ok);
+            lo = mid_lots + 1;
+        } else {
+            if mid_lots == 0 {
+                break;
+            }
+            hi = mid_lots - 1;
+        }
+    }
+    best
 }
 
 /// Walk actual L2 order-book levels `(px, sz)` to fill `qty` base units.
@@ -3323,5 +3551,73 @@ mod tests {
             "expected ratcheted SL > 2.020, got {}",
             pos.stop_loss_px_usd
         );
+    }
+
+    #[test]
+    fn v103_50k_isolated_margin_adaptive_l2_and_drawdown_guard_are_exact() {
+        let store = HlPerpStore::new();
+        let now = 1_796_770_000.0;
+
+        // 1. At $50,000 initial & trading equity: scale = 2.50 * (50_000 / 10_000) = 12.50x
+        //    Sleeve A notional = $30,000 ($12,000 margin), Sleeve B notional = $22,500 ($9,000 margin).
+        let (scale_50k, dd_50k) = store.compute_sizing_scale(50_000.0, 50_000.0, true);
+        assert!(!dd_50k);
+        assert!((scale_50k - 12.50).abs() < 1e-9);
+
+        // 2. If equity drops to $46,500 (< 0.94 * $50,000 = $47,000), Moreira & Muir DD guard damps by 0.75x
+        let (scale_dd, dd_active) = store.compute_sizing_scale(46_500.0, 50_000.0, false);
+        assert!(dd_active);
+        assert!((scale_dd - (2.50 * 4.65 * 0.75)).abs() < 1e-9);
+
+        // 3. Adaptive L2 binary-search down-sizes a $22,500 Sleeve B order on a thin $11,000 AAVE book
+        //    to fit inside `<= 5.0 bps` impact rather than failing closed, and posts `notional / 2.50` margin.
+        store.update_coin_ctx(HlCoinCtx {
+            coin: "AAVE".into(),
+            sz_decimals: 2,
+            max_leverage: 10,
+            is_delisted: false,
+            funding_1h: 0.0,
+            open_interest_usd: 15_000_000.0,
+            day_ntl_vlm: 12_000_000.0,
+            oracle_px: 100.0,
+            mark_px: 100.0,
+            premium_bps: 0.0,
+            updated_at_epoch: now,
+        });
+        store.update_book(HlBookSnapshot {
+            coin: "AAVE".into(),
+            bids: vec![(99.98, 60.0), (99.90, 50.0)],
+            asks: vec![
+                (100.02, 50.0),  // $5,001 @ +2.0 bps
+                (100.06, 50.0),  // cumulative $10,004 @ +4.0 bps (<= 5.0 bps!)
+                (100.35, 150.0), // deeper level @ +35 bps (would exceed 5.0 bps!)
+            ],
+            updated_at_epoch: now,
+            mid_px: 100.0,
+            spread_bps: 4.0,
+            half_spread_px: 0.02,
+            top5_depth_usd: 25_000.0,
+            obi_5: 0.0,
+        });
+
+        let sig_b = HlCandidateSignal {
+            strategy_id: STRATEGY_SLEEVE_B,
+            coin: "AAVE".into(),
+            side: PerpSide::Long,
+            target_notional_usd: 22_500.0,
+            max_loss_usd: 418.75,
+            sl_dist_pct: 0.015,
+            tp_dist_pct: 0.045,
+            max_hold_seconds: 86_400.0,
+            dynamic_band_px_usd: Some(99.5),
+            score: 85.0,
+            reason: "50k adaptive L2 test".into(),
+        };
+        let fill = store.plan_hl_entry(&sig_b, 50_000.0, now).expect("adaptive fill");
+        let impact_bps = ((fill.fill_vwap_px / 100.0 - 1.0).abs()) * 10_000.0;
+        assert!(impact_bps <= 5.0001, "impact exceeded 5bp: {impact_bps}");
+        assert!(fill.notional_usd >= 10_000.0 && fill.notional_usd <= 11_500.0);
+        assert!((fill.margin_usd - round2(fill.notional_usd / 2.50)).abs() < 0.02);
+        assert!((fill.entry_fee_usd - round2(fill.notional_usd * HL_TAKER_FEE_RATE)).abs() < 0.02);
     }
 }

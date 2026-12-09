@@ -1337,8 +1337,13 @@ impl DashboardServer {
                     .read()
                     .map_or(true, |books| books.is_empty())
             {
+                let tr_eq = summary
+                    .trading_equity_usd
+                    .unwrap_or(summary.initial_capital_usd);
                 summary.hl_telemetry = Some(self.engine.hl_perp.build_dashboard_telemetry(
                     crate::util::now_epoch_seconds(),
+                    tr_eq,
+                    summary.initial_capital_usd,
                     &live_pos,
                     &live_cd,
                 ));

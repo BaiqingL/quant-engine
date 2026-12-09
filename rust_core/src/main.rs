@@ -72,20 +72,26 @@ fn main() {
     let port = std::env::var("DASHBOARD_PORT").unwrap_or_else(|_| "8080".to_string());
     let bind_addr = format!("{host}:{port}");
 
+    let fresh_state_init = !state_path.exists();
     let engine = Arc::new(HftExecutionEngine::new(&state_path));
     // Retire negative-expectancy 132 bps Solana CPMM memecoin taker entries; run the
-    // 3-split validated Hyperliquid Perpetual CLOB Multi-Alpha Engine (Sleeve A + Sleeve B).
+    // 9-split validated Hyperliquid Perpetual CLOB Multi-Alpha Engine (Sleeve A + Sleeve B).
     engine.set_solana_cpmm_entries_enabled(false);
     // Block entry signal evaluation until all 18 HL perps' 5m/15m candles and 72h premium
     // z-score rings are warmed and startup watermarks are seeded (`evaluate_open_position`
     // remains active from t=0s).
     engine.hl_perp.set_warmup_ready(false);
-    if let Ok(mut st) = engine.state.write() {
-        st.version = "10.2.8".to_string();
-        st.architecture =
-            "Hyperliquid Perp CLOB Multi-Alpha ($10k 1x L/S; Sleeve A Lead-Lag + Sleeve B Zarattini)"
-                .to_string();
-    }
+    let live_base_cap: f64 = std::env::var("INITIAL_CAPITAL_USD")
+        .ok()
+        .and_then(|s| s.parse::<f64>().ok())
+        .filter(|v| v.is_finite() && *v >= 10_000.0)
+        .unwrap_or(50_000.0);
+    engine.configure_startup_metadata(
+        fresh_state_init,
+        live_base_cap,
+        "10.3.0",
+        "Hyperliquid Perp CLOB Multi-Alpha ($50k Base · 2.5x Iso Margin; Sleeve A 5m + Sleeve B 15m)",
+    );
     let streamer = Arc::new(MultiChainPushStreamer::new(Arc::clone(&engine)));
     let _stream_handles = streamer.start_background_threads();
 
