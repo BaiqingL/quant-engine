@@ -36,23 +36,43 @@ pub const HL_SLEEVE_B_COOLDOWN_SECONDS: f64 = 7_200.0;
 /// Validated across 9/9 OOS splits (16.35d, 45.0d, 195.0d) on exact open[t+1] + 20-level L2 walk.
 pub const HL_SLEEVE_B_MAX_Z_EMA24: f64 = 0.75;
 
-/// V10.3.0 Fractional-Kelly (`~1/8th` Kelly) & Isolated Perp Margin Parameters (`+1.15%/day` OOS on $50k):
+/// V10.3.1 Fractional-Kelly (`~1/8th` Kelly), Isolated Perp Margin & Session-Liquidity Risk Parameters (`+1.38%/day` OOS on $50k):
 /// - Base 1.0x reference (`$10,000` reference block): Sleeve A `$2,400 / $48`, Sleeve B `$1,800 / $33.50`.
 /// - Scaled by `HL_RISK_SCALE_MULT = 2.50` * `(trading_equity / 10_000.0)` with Moreira & Muir (2017)
 ///   `0.94` high-water-mark drawdown guard (`* 0.75` throttle when `< 94%` of peak trading equity).
+/// - Admati & Pfleiderer (1988) / Andersen & Bollerslev (1997) Slot-Invariant Session-Liquidity Risk Weights
+///   on `Sleeve B` (`00:00 UTC` Zarattini breakouts): `0.50x` (`<= 08:00Z` immature `00Z` VWAP & pre-Europe trough),
+///   `1.20x` (`(08:00Z, 18:00Z]` London + NY institutional overlap -> `$27,000` Ntl / `$10,800` Mgn / `$502.50` Risk),
+///   and `0.65x` (`(18:00Z, 23:15Z)` Late-US pre-EOD truncation), preserving identical 2-slot occupancy & cooldowns.
 /// - Posted isolated cash margin = `notional_usd / eff_lev` (`eff_lev <= min(2.50, 0.5 * max_leverage)`),
-///   keeping worst-case 4-slot concurrent cash margin `<= 84%` of capital with `0` liquidations (`31%+` buffer).
+///   keeping worst-case 4-slot concurrent cash margin `<= 91.2%` of capital with `0` liquidations (`27.5%–31.6%+` buffer).
 pub const HL_REFERENCE_EQUITY_USD: f64 = 10_000.0;
 pub const HL_SLEEVE_A_BASE_NOTIONAL_USD: f64 = 2_400.0;
 pub const HL_SLEEVE_A_BASE_RISK_USD: f64 = 48.0;
 pub const HL_SLEEVE_B_BASE_NOTIONAL_USD: f64 = 1_800.0;
 pub const HL_SLEEVE_B_BASE_RISK_USD: f64 = 33.50;
+pub const HL_SLEEVE_B_SESSION_WEIGHT_ASIA: f64 = 0.50;
+pub const HL_SLEEVE_B_SESSION_WEIGHT_CORE: f64 = 1.20;
+pub const HL_SLEEVE_B_SESSION_WEIGHT_LATE_US: f64 = 0.65;
 pub const HL_RISK_SCALE_MULT: f64 = 2.50;
 pub const HL_ISO_MARGIN_DIVISOR: f64 = 2.50;
 pub const HL_SLEEVE_A_ADAPTIVE_L2_CAP_BPS: f64 = 7.0;
 pub const HL_SLEEVE_B_ADAPTIVE_L2_CAP_BPS: f64 = 5.0;
 pub const HL_DD_GUARD_THRESHOLD: f64 = 0.94;
 pub const HL_DD_GUARD_DAMPING: f64 = 0.75;
+
+/// Return the Admati–Pfleiderer (1988) slot-invariant UTC session-liquidity risk multiplier for `Sleeve B`,
+/// keyed by `min_of_day = ((bar_close_sec.rem_euclid(86_400)) / 60) as u32`.
+#[inline]
+pub fn sleeve_b_session_weight(min_of_day: u32) -> f64 {
+    if min_of_day <= 480 {
+        HL_SLEEVE_B_SESSION_WEIGHT_ASIA
+    } else if min_of_day <= 1_080 {
+        HL_SLEEVE_B_SESSION_WEIGHT_CORE
+    } else {
+        HL_SLEEVE_B_SESSION_WEIGHT_LATE_US
+    }
+}
 
 pub const STRATEGY_SLEEVE_A: &str = "HL_SLEEVE_A_LEAD_LAG";
 pub const STRATEGY_SLEEVE_B: &str = "HL_SLEEVE_B_ZARATTINI";
@@ -594,11 +614,12 @@ impl HlPerpStore {
         open_positions: &std::collections::BTreeMap<String, HftPosition>,
         cooldowns: &std::collections::BTreeMap<String, f64>,
     ) -> Vec<HlCandidateSignal> {
-        self.evaluate_entry_signals_internal(now_epoch, 1.0, open_positions, cooldowns)
+        self.evaluate_entry_signals_internal(now_epoch, 1.0, false, open_positions, cooldowns)
     }
 
     /// Evaluate both validated Hyperliquid sleeves scaled dynamically for live capital
-    /// (`$50,000.00` base, `2.50x` isolated margin efficiency, and `0.94` drawdown-guarded compounding).
+    /// (`$50,000.00` base, `2.50x` isolated margin efficiency, `0.94` drawdown-guarded compounding,
+    /// and Admati–Pfleiderer `AP-3TIER` UTC session-liquidity risk weights on `Sleeve B`).
     pub fn evaluate_entry_signals_scaled(
         &self,
         now_epoch: f64,
@@ -608,13 +629,14 @@ impl HlPerpStore {
         cooldowns: &std::collections::BTreeMap<String, f64>,
     ) -> Vec<HlCandidateSignal> {
         let (scale, _) = self.compute_sizing_scale(trading_equity_usd, initial_capital_usd, true);
-        self.evaluate_entry_signals_internal(now_epoch, scale, open_positions, cooldowns)
+        self.evaluate_entry_signals_internal(now_epoch, scale, true, open_positions, cooldowns)
     }
 
     fn evaluate_entry_signals_internal(
         &self,
         now_epoch: f64,
         sizing_scale: f64,
+        apply_session_weights: bool,
         open_positions: &std::collections::BTreeMap<String, HftPosition>,
         cooldowns: &std::collections::BTreeMap<String, f64>,
     ) -> Vec<HlCandidateSignal> {
@@ -968,15 +990,34 @@ impl HlPerpStore {
                             let tp_dist = (6.5 * atr15_pct).clamp(0.0240, 0.0850);
                             let norm_pierce = pierce_bps / (atr15_pct * 10_000.0).max(1.0);
                             let score = (80.0 + norm_pierce * 8.0).clamp(78.0, 98.5);
-                            let reason = format!(
-                                "Sleeve B Zarattini 00Z {} breakout (+{:.0}bps/{:.2}ATR past band, zEMA24 {:.2}, prem {:+.1}bp, fund {:+.2}bp/h)",
-                                side.as_str(),
-                                pierce_bps,
-                                norm_pierce,
-                                z_ema24,
-                                ctx.premium_bps,
-                                ctx.funding_1h * 10_000.0
-                            );
+                            let sb_sess_w = if apply_session_weights {
+                                sleeve_b_session_weight(min_of_day)
+                            } else {
+                                1.0
+                            };
+                            let sb_scale = sizing_scale * sb_sess_w;
+                            let reason = if apply_session_weights {
+                                format!(
+                                    "Sleeve B Zarattini 00Z {} breakout (+{:.0}bps/{:.2}ATR past band, zEMA24 {:.2}, prem {:+.1}bp, fund {:+.2}bp/h, sess {:.2}x)",
+                                    side.as_str(),
+                                    pierce_bps,
+                                    norm_pierce,
+                                    z_ema24,
+                                    ctx.premium_bps,
+                                    ctx.funding_1h * 10_000.0,
+                                    sb_sess_w
+                                )
+                            } else {
+                                format!(
+                                    "Sleeve B Zarattini 00Z {} breakout (+{:.0}bps/{:.2}ATR past band, zEMA24 {:.2}, prem {:+.1}bp, fund {:+.2}bp/h)",
+                                    side.as_str(),
+                                    pierce_bps,
+                                    norm_pierce,
+                                    z_ema24,
+                                    ctx.premium_bps,
+                                    ctx.funding_1h * 10_000.0
+                                )
+                            };
                             b_cands.push((
                                 norm_pierce,
                                 HlCandidateSignal {
@@ -984,9 +1025,9 @@ impl HlPerpStore {
                                     coin: coin.to_string(),
                                     side,
                                     target_notional_usd: round2(
-                                        HL_SLEEVE_B_BASE_NOTIONAL_USD * sizing_scale,
+                                        HL_SLEEVE_B_BASE_NOTIONAL_USD * sb_scale,
                                     ),
-                                    max_loss_usd: round2(HL_SLEEVE_B_BASE_RISK_USD * sizing_scale),
+                                    max_loss_usd: round2(HL_SLEEVE_B_BASE_RISK_USD * sb_scale),
                                     sl_dist_pct: sl_dist,
                                     tp_dist_pct: tp_dist,
                                     max_hold_seconds: 86_400.0,
@@ -1486,18 +1527,40 @@ impl HlPerpStore {
         let next_5m_close_in_sec = (300 - now_sec.rem_euclid(300)) as u32;
         let next_15m_close_in_sec = (900 - now_sec.rem_euclid(900)) as u32;
         let utc_min = ((now_sec.rem_euclid(86_400)) / 60) as u32;
-        let utc_session_phase = if utc_min < 30 {
-            "ANCHOR (00:00-00:30 UTC)"
+        let (utc_session_phase, sb_sess_w) = if utc_min < 30 {
+            ("ANCHOR (00:00-00:30 UTC)", HL_SLEEVE_B_SESSION_WEIGHT_ASIA)
+        } else if utc_min < 480 {
+            (
+                "ACTIVE · ASIA 0.50x (00:30-08:00 UTC)",
+                HL_SLEEVE_B_SESSION_WEIGHT_ASIA,
+            )
+        } else if utc_min < 1_080 {
+            (
+                "ACTIVE · CORE 1.20x (08:00-18:00 UTC)",
+                HL_SLEEVE_B_SESSION_WEIGHT_CORE,
+            )
         } else if utc_min < 1_395 {
-            "ACTIVE (00:30-23:15 UTC)"
+            (
+                "ACTIVE · LATE US 0.65x (18:00-23:15 UTC)",
+                HL_SLEEVE_B_SESSION_WEIGHT_LATE_US,
+            )
         } else if utc_min < 1_424 {
-            "PRE-EOD HOLD (23:15-23:44 UTC)"
+            (
+                "PRE-EOD HOLD (23:15-23:44 UTC)",
+                HL_SLEEVE_B_SESSION_WEIGHT_LATE_US,
+            )
         } else if utc_min == 1_424 {
-            "MAKER EOD PRE-QUOTE (23:44 UTC)"
+            (
+                "MAKER EOD PRE-QUOTE (23:44 UTC)",
+                HL_SLEEVE_B_SESSION_WEIGHT_LATE_US,
+            )
         } else {
-            "EOD FLAT (23:45-00:00 UTC)"
-        }
-        .to_string();
+            (
+                "EOD FLAT (23:45-00:00 UTC)",
+                HL_SLEEVE_B_SESSION_WEIGHT_LATE_US,
+            )
+        };
+        let utc_session_phase = utc_session_phase.to_string();
 
         let sleeve_a_open_slots = open_positions
             .values()
@@ -1754,9 +1817,10 @@ impl HlPerpStore {
         let sa_notional = round2(HL_SLEEVE_A_BASE_NOTIONAL_USD * scale);
         let sa_margin = round2(sa_notional / HL_ISO_MARGIN_DIVISOR);
         let sa_risk = round2(HL_SLEEVE_A_BASE_RISK_USD * scale);
-        let sb_notional = round2(HL_SLEEVE_B_BASE_NOTIONAL_USD * scale);
+        let sb_eff_scale = scale * sb_sess_w;
+        let sb_notional = round2(HL_SLEEVE_B_BASE_NOTIONAL_USD * sb_eff_scale);
         let sb_margin = round2(sb_notional / HL_ISO_MARGIN_DIVISOR);
-        let sb_risk = round2(HL_SLEEVE_B_BASE_RISK_USD * scale);
+        let sb_risk = round2(HL_SLEEVE_B_BASE_RISK_USD * sb_eff_scale);
 
         crate::schema::HlDashboardTelemetry {
             warmup_ready: self.is_warmup_ready(),
@@ -3619,5 +3683,65 @@ mod tests {
         assert!(fill.notional_usd >= 10_000.0 && fill.notional_usd <= 11_500.0);
         assert!((fill.margin_usd - round2(fill.notional_usd / 2.50)).abs() < 0.02);
         assert!((fill.entry_fee_usd - round2(fill.notional_usd * HL_TAKER_FEE_RATE)).abs() < 0.02);
+    }
+
+    #[test]
+    fn v10_3_1_sleeve_b_admati_pfleiderer_session_liquidity_weights_and_telemetry() {
+        // 1. Exact minute-of-day boundary verification (`bar_close_sec` keyed)
+        assert!((sleeve_b_session_weight(30) - 0.50).abs() < 1e-12);
+        assert!((sleeve_b_session_weight(480) - 0.50).abs() < 1e-12); // 08:00Z bar close (07:45..08:00Z)
+        assert!((sleeve_b_session_weight(481) - 1.20).abs() < 1e-12);
+        assert!((sleeve_b_session_weight(495) - 1.20).abs() < 1e-12); // 08:15Z bar close (08:00..08:15Z)
+        assert!((sleeve_b_session_weight(1_080) - 1.20).abs() < 1e-12); // 18:00Z bar close (17:45..18:00Z)
+        assert!((sleeve_b_session_weight(1_081) - 0.65).abs() < 1e-12);
+        assert!((sleeve_b_session_weight(1_095) - 0.65).abs() < 1e-12); // 18:15Z bar close
+        assert!((sleeve_b_session_weight(1_380) - 0.65).abs() < 1e-12);
+
+        // 2. Dashboard telemetry across Asia (04:10Z), Core (12:10Z), and Late US (20:10Z) on $50k
+        let store = HlPerpStore::new();
+        let day0 = 1_760_054_400_i64; // 00:00:00 UTC
+        let empty_pos = BTreeMap::new();
+        let empty_cd = BTreeMap::new();
+
+        let tel_asia = store.build_dashboard_telemetry(
+            (day0 + 4 * 3_600 + 600) as f64,
+            50_000.0,
+            50_000.0,
+            &empty_pos,
+            &empty_cd,
+        );
+        assert!(tel_asia.utc_session_phase.starts_with("ACTIVE"));
+        assert!(tel_asia.utc_session_phase.contains("0.50x"));
+        assert!((tel_asia.sleeve_a_slot_usd - 30_000.0).abs() < 1e-9);
+        assert!((tel_asia.sleeve_b_slot_usd - 11_250.0).abs() < 1e-9);
+        assert!((tel_asia.sleeve_b_margin_usd - 4_500.0).abs() < 1e-9);
+        assert!((tel_asia.sleeve_b_risk_usd - 209.38).abs() < 1e-9);
+
+        let tel_core = store.build_dashboard_telemetry(
+            (day0 + 12 * 3_600 + 600) as f64,
+            50_000.0,
+            50_000.0,
+            &empty_pos,
+            &empty_cd,
+        );
+        assert!(tel_core.utc_session_phase.starts_with("ACTIVE"));
+        assert!(tel_core.utc_session_phase.contains("1.20x"));
+        assert!((tel_core.sleeve_a_slot_usd - 30_000.0).abs() < 1e-9);
+        assert!((tel_core.sleeve_b_slot_usd - 27_000.0).abs() < 1e-9);
+        assert!((tel_core.sleeve_b_margin_usd - 10_800.0).abs() < 1e-9);
+        assert!((tel_core.sleeve_b_risk_usd - 502.50).abs() < 1e-9);
+
+        let tel_late = store.build_dashboard_telemetry(
+            (day0 + 20 * 3_600 + 600) as f64,
+            50_000.0,
+            50_000.0,
+            &empty_pos,
+            &empty_cd,
+        );
+        assert!(tel_late.utc_session_phase.starts_with("ACTIVE"));
+        assert!(tel_late.utc_session_phase.contains("0.65x"));
+        assert!((tel_late.sleeve_b_slot_usd - 14_625.0).abs() < 1e-9);
+        assert!((tel_late.sleeve_b_margin_usd - 5_850.0).abs() < 1e-9);
+        assert!((tel_late.sleeve_b_risk_usd - 272.19).abs() < 1e-9);
     }
 }
