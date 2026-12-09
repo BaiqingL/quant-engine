@@ -888,9 +888,10 @@ function renderHlScannerRows(hl: HlDashboardTelemetry): void {
 
       const zEma = finiteNumber(c.z_ema24);
       const zPct = zEma !== null ? Math.min(100, (zEma / 0.75) * 100) : 0;
+      const cFadeTag = c.sleeve_c_eligible && zEma !== null && zEma >= 0.85 ? ' · C≥0.85' : '';
       const zHtml =
         zEma !== null
-          ? `<div style="min-width:88px;"><div style="font-size:11px;" class="${zEma <= 0.75 ? '' : 'amber'}">${zEma.toFixed(2)} / 0.75</div><div class="meter-track" style="height:4px;margin-top:3px;"><div class="meter-fill" style="width:${zPct.toFixed(0)}%;background:${zEma <= 0.75 ? 'var(--green)' : 'var(--amber)'};"></div></div></div>`
+          ? `<div style="min-width:88px;"><div style="font-size:11px;" class="${zEma <= 0.75 ? '' : 'amber'}">${zEma.toFixed(2)} / 0.75${cFadeTag}</div><div class="meter-track" style="height:4px;margin-top:3px;"><div class="meter-fill" style="width:${zPct.toFixed(0)}%;background:${zEma <= 0.75 ? 'var(--green)' : 'var(--amber)'};"></div></div></div>`
           : '—';
 
       const beta = finiteNumber(c.beta_lead);
@@ -952,9 +953,13 @@ function renderHlStrategyPanels(hl: HlDashboardTelemetry): void {
   );
   const lev = finiteNumber(hl.iso_margin_leverage) ?? 1.0;
   const ddTag = hl.dd_guard_active ? ' · DD Guard 0.75x' : '';
+  const scTag =
+    typeof hl.sleeve_c_max_slots === 'number' && hl.sleeve_c_max_slots > 0
+      ? ` · C: ${hl.sleeve_c_open_slots ?? 0}/${hl.sleeve_c_max_slots} (${fmtCompactUsd(hl.sleeve_c_slot_usd ?? 0)} Ntl)`
+      : '';
   setText(
     'kpi-slots-sub',
-    `A: ${hl.sleeve_a_open_slots}/${hl.sleeve_a_max_slots} (${fmtCompactUsd(hl.sleeve_a_slot_usd)} Ntl) · B: ${hl.sleeve_b_open_slots}/${hl.sleeve_b_max_slots} (${fmtCompactUsd(hl.sleeve_b_slot_usd)} Ntl) · ${lev.toFixed(2)}x Iso${ddTag}`
+    `A: ${hl.sleeve_a_open_slots}/${hl.sleeve_a_max_slots} (${fmtCompactUsd(hl.sleeve_a_slot_usd)} Ntl) · B: ${hl.sleeve_b_open_slots}/${hl.sleeve_b_max_slots} (${fmtCompactUsd(hl.sleeve_b_slot_usd)} Ntl)${scTag} · ${lev.toFixed(2)}x Iso${ddTag}`
   );
   setText(
     'sa-card-title',
@@ -1108,7 +1113,9 @@ function renderHftPositions(hfts: HftPosition[]): string {
               ? ' <span class="badge badge-blue mono" style="font-size:10px;padding:1px 6px;">SLEEVE A · 5m</span>'
               : h.strategy_id === 'HL_SLEEVE_B_ZARATTINI'
                 ? ' <span class="badge badge-blue mono" style="font-size:10px;padding:1px 6px;">SLEEVE B · 15m</span>'
-                : '';
+                : h.strategy_id === 'HL_SLEEVE_C_SHOOTING_STAR'
+                  ? ' <span class="badge badge-red mono" style="font-size:10px;padding:1px 6px;">SLEEVE C · 15m FADE</span>'
+                  : '';
           const rawNtl =
             typeof h.size_coins === 'number' &&
             Number.isFinite(h.size_coins) &&

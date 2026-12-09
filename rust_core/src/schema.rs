@@ -873,11 +873,15 @@ pub struct HlCoinTelemetry {
     pub lag_15m_bps: Option<f64>,
     pub sleeve_a_eligible: bool,
     pub sleeve_b_eligible: bool,
+    #[serde(default)]
+    pub sleeve_c_eligible: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub held_side: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub held_strategy: Option<String>,
     pub cooldown_rem_sec: u64,
+    #[serde(default)]
+    pub sleeve_c_cooldown_rem_sec: u64,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
@@ -919,6 +923,16 @@ pub struct HlDashboardTelemetry {
     #[serde(default)]
     pub sleeve_b_margin_usd: f64,
     pub sleeve_b_risk_usd: f64,
+    #[serde(default)]
+    pub sleeve_c_open_slots: usize,
+    #[serde(default)]
+    pub sleeve_c_max_slots: usize,
+    #[serde(default)]
+    pub sleeve_c_slot_usd: f64,
+    #[serde(default)]
+    pub sleeve_c_margin_usd: f64,
+    #[serde(default)]
+    pub sleeve_c_risk_usd: f64,
     #[serde(default)]
     pub iso_margin_leverage: f64,
     #[serde(default)]

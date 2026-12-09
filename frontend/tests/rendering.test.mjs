@@ -331,3 +331,89 @@ test('hyperliquid perp telemetry renders live books badge, macro regime, and 18-
     delete globalThis.document;
   }
 });
+
+test('v10.3.2 renders Sleeve C shooting-star slot summary, C>=0.85 overextension indicator, and SLEEVE C position badge', () => {
+  const ids = [
+    'kpi-slots-sub', 'hl-scanner-tbody', 'overview-hft-tbody', 'tab-scanner-cnt'
+  ];
+  const elements = new Map(ids.map(id => [id, { textContent: '', innerHTML: '', className: '', style: {} }]));
+  globalThis.document = {
+    getElementById(id) { return elements.get(id) ?? null; },
+    querySelectorAll() { return []; },
+  };
+  try {
+    applySnapshot({
+      version: '10.3.2',
+      open_hft_positions_count: 1,
+      hft_positions: [
+        {
+          strategy_id: 'HL_SLEEVE_C_SHOOTING_STAR',
+          chain: 'hyperliquid',
+          symbol: 'HYPE',
+          token_address: 'HL:HYPE',
+          pool_address: 'HL_PERP:HYPE',
+          side: 'SHORT',
+          size_coins: 190.0,
+          entry_px_usd: 53.30,
+          current_px_usd: 52.10,
+          peak_px_usd: 52.00,
+          initial_cost_usd: 4050.80,
+          remaining_cost_usd: 4050.80,
+          current_value_usd: 4274.24,
+          fees_paid_usd: 4.56,
+          unrealized_pnl_usd: 223.44,
+          gain_pct: 2.25,
+          peak_gain_pct: 2.44,
+          liquidity_usd: 620000,
+          target_wave_tp_px_usd: 50.10,
+          stop_loss_px_usd: 56.40,
+          impulse_score: 91.2,
+          max_hold_seconds: 28800,
+          hold_seconds: 600,
+        },
+      ],
+      hl_telemetry: {
+        warmup_ready: true,
+        fresh_books_count: 18,
+        total_universe_count: 18,
+        warm_5m_count: 18,
+        warm_15m_count: 18,
+        next_5m_close_in_sec: 120,
+        next_15m_close_in_sec: 420,
+        utc_session_phase: 'ACTIVE · LATE US 0.65x (18:00-23:15 UTC)',
+        macro_regime: 'BULL_ARMED',
+        sleeve_a_open_slots: 0,
+        sleeve_a_max_slots: 2,
+        sleeve_a_slot_usd: 30000,
+        sleeve_a_risk_usd: 600,
+        lead_synced: true,
+        lead_g1_pass: false,
+        sleeve_b_open_slots: 0,
+        sleeve_b_max_slots: 2,
+        sleeve_b_slot_usd: 14625,
+        sleeve_b_risk_usd: 272.19,
+        sleeve_c_open_slots: 1,
+        sleeve_c_max_slots: 1,
+        sleeve_c_slot_usd: 10125,
+        sleeve_c_margin_usd: 4050,
+        sleeve_c_risk_usd: 188.44,
+        iso_margin_leverage: 2.5,
+        coins: [
+          {
+            coin: 'XRP', mid_px: 2.45, spread_bps: 0.41, eff_spread_bps: 0.41, obi_5: -0.22,
+            top5_depth_usd: 950000, day_ntl_vlm_usd: 380000000, open_interest_usd: 140000000,
+            funding_1h_bps: 0.15, premium_bps: 2.1, trend_15m: 'BULL',
+            zarattini_upper: 2.40, zarattini_lower: 2.28, vwap_00z: 2.35,
+            dist_upper_bps: 208, dist_lower_bps: 745, z_ema24: 1.12,
+            sleeve_a_eligible: true, sleeve_b_eligible: true, sleeve_c_eligible: true, cooldown_rem_sec: 0,
+          },
+        ],
+      },
+    });
+    assert.match(elements.get('kpi-slots-sub').textContent, /C: 1\/1 \(\$10\.1K Ntl\)/);
+    assert(elements.get('hl-scanner-tbody').innerHTML.includes('C≥0.85'));
+    assert(elements.get('overview-hft-tbody').innerHTML.includes('SLEEVE C · 15m FADE'));
+  } finally {
+    delete globalThis.document;
+  }
+});

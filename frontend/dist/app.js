@@ -768,8 +768,9 @@ function renderHlScannerRows(hl) {
         }
         const zEma = finiteNumber(c.z_ema24);
         const zPct = zEma !== null ? Math.min(100, (zEma / 0.75) * 100) : 0;
+        const cFadeTag = c.sleeve_c_eligible && zEma !== null && zEma >= 0.85 ? ' · C≥0.85' : '';
         const zHtml = zEma !== null
-            ? `<div style="min-width:88px;"><div style="font-size:11px;" class="${zEma <= 0.75 ? '' : 'amber'}">${zEma.toFixed(2)} / 0.75</div><div class="meter-track" style="height:4px;margin-top:3px;"><div class="meter-fill" style="width:${zPct.toFixed(0)}%;background:${zEma <= 0.75 ? 'var(--green)' : 'var(--amber)'};"></div></div></div>`
+            ? `<div style="min-width:88px;"><div style="font-size:11px;" class="${zEma <= 0.75 ? '' : 'amber'}">${zEma.toFixed(2)} / 0.75${cFadeTag}</div><div class="meter-track" style="height:4px;margin-top:3px;"><div class="meter-fill" style="width:${zPct.toFixed(0)}%;background:${zEma <= 0.75 ? 'var(--green)' : 'var(--amber)'};"></div></div></div>`
             : '—';
         const beta = finiteNumber(c.beta_lead);
         const r2 = finiteNumber(c.r2_lead);
@@ -828,7 +829,10 @@ function renderHlStrategyPanels(hl) {
     setText('utc-bar-clock', `${nowIso} UTC · 5m ${fmtCountdownSec(hl.next_5m_close_in_sec)} · 15m ${fmtCountdownSec(hl.next_15m_close_in_sec)}`);
     const lev = finiteNumber(hl.iso_margin_leverage) ?? 1.0;
     const ddTag = hl.dd_guard_active ? ' · DD Guard 0.75x' : '';
-    setText('kpi-slots-sub', `A: ${hl.sleeve_a_open_slots}/${hl.sleeve_a_max_slots} (${fmtCompactUsd(hl.sleeve_a_slot_usd)} Ntl) · B: ${hl.sleeve_b_open_slots}/${hl.sleeve_b_max_slots} (${fmtCompactUsd(hl.sleeve_b_slot_usd)} Ntl) · ${lev.toFixed(2)}x Iso${ddTag}`);
+    const scTag = typeof hl.sleeve_c_max_slots === 'number' && hl.sleeve_c_max_slots > 0
+        ? ` · C: ${hl.sleeve_c_open_slots ?? 0}/${hl.sleeve_c_max_slots} (${fmtCompactUsd(hl.sleeve_c_slot_usd ?? 0)} Ntl)`
+        : '';
+    setText('kpi-slots-sub', `A: ${hl.sleeve_a_open_slots}/${hl.sleeve_a_max_slots} (${fmtCompactUsd(hl.sleeve_a_slot_usd)} Ntl) · B: ${hl.sleeve_b_open_slots}/${hl.sleeve_b_max_slots} (${fmtCompactUsd(hl.sleeve_b_slot_usd)} Ntl)${scTag} · ${lev.toFixed(2)}x Iso${ddTag}`);
     setText('sa-card-title', `Sleeve A · 5m Lead-Lag (${fmtCompactUsd(hl.sleeve_a_slot_usd)} Ntl / $${hl.sleeve_a_risk_usd.toFixed(0)} Risk)`);
     setText('sb-card-title', `Sleeve B · 15m Zarattini 00Z (${fmtCompactUsd(hl.sleeve_b_slot_usd)} Ntl / $${hl.sleeve_b_risk_usd.toFixed(0)} Risk)`);
     setText('kpi-books-sub', `Books ${hl.fresh_books_count}/${hl.total_universe_count} Live · Warm 5m ${hl.warm_5m_count}/${hl.total_universe_count} · 15m ${hl.warm_15m_count}/${hl.total_universe_count}`);
@@ -955,7 +959,9 @@ function renderHftPositions(hfts) {
                 ? ' <span class="badge badge-blue mono" style="font-size:10px;padding:1px 6px;">SLEEVE A · 5m</span>'
                 : h.strategy_id === 'HL_SLEEVE_B_ZARATTINI'
                     ? ' <span class="badge badge-blue mono" style="font-size:10px;padding:1px 6px;">SLEEVE B · 15m</span>'
-                    : '';
+                    : h.strategy_id === 'HL_SLEEVE_C_SHOOTING_STAR'
+                        ? ' <span class="badge badge-red mono" style="font-size:10px;padding:1px 6px;">SLEEVE C · 15m FADE</span>'
+                        : '';
             const rawNtl = typeof h.size_coins === 'number' &&
                 Number.isFinite(h.size_coins) &&
                 h.size_coins > 0 &&

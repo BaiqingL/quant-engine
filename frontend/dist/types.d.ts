@@ -229,9 +229,11 @@ export interface HlCoinTelemetry {
     lag_15m_bps?: number | null;
     sleeve_a_eligible: boolean;
     sleeve_b_eligible: boolean;
+    sleeve_c_eligible?: boolean;
     held_side?: string | null;
     held_strategy?: string | null;
     cooldown_rem_sec: number;
+    sleeve_c_cooldown_rem_sec?: number;
 }
 export interface HlDashboardTelemetry {
     warmup_ready: boolean;
@@ -262,6 +264,11 @@ export interface HlDashboardTelemetry {
     sleeve_b_slot_usd: number;
     sleeve_b_margin_usd?: number;
     sleeve_b_risk_usd: number;
+    sleeve_c_open_slots?: number;
+    sleeve_c_max_slots?: number;
+    sleeve_c_slot_usd?: number;
+    sleeve_c_margin_usd?: number;
+    sleeve_c_risk_usd?: number;
     iso_margin_leverage?: number;
     dd_guard_active?: boolean;
     coins: HlCoinTelemetry[];

@@ -811,15 +811,24 @@ impl HftExecutionEngine {
                 state.balances.hft_invested_usd =
                     round2((state.balances.hft_invested_usd - cost_sold).max(0.0));
                 state.balances.realized_pnl_usd = round2(state.balances.realized_pnl_usd + pnl);
-                let exit_cd = if closed_pos.strategy_id == crate::hl_perp::STRATEGY_SLEEVE_B {
-                    crate::hl_perp::HL_SLEEVE_B_COOLDOWN_SECONDS
-                } else {
-                    crate::hl_perp::HL_COOLDOWN_SECONDS
-                };
+                let (exit_cd_key, exit_cd) =
+                    if closed_pos.strategy_id == crate::hl_perp::STRATEGY_SLEEVE_C {
+                        (
+                            crate::hl_perp::hl_sleeve_c_cooldown_key(&closed_pos.symbol),
+                            crate::hl_perp::HL_SLEEVE_C_COOLDOWN_SECONDS,
+                        )
+                    } else if closed_pos.strategy_id == crate::hl_perp::STRATEGY_SLEEVE_B {
+                        (
+                            t_addr.clone(),
+                            crate::hl_perp::HL_SLEEVE_B_COOLDOWN_SECONDS,
+                        )
+                    } else {
+                        (t_addr.clone(), crate::hl_perp::HL_COOLDOWN_SECONDS)
+                    };
                 let exit_cd_exp = now_epoch + exit_cd;
                 state
                     .hft_token_cooldowns
-                    .entry(t_addr.clone())
+                    .entry(exit_cd_key)
                     .and_modify(|exp| *exp = exp.max(exit_cd_exp))
                     .or_insert(exit_cd_exp);
                 let diagnostics = TradeDiagnostics {
@@ -1334,15 +1343,24 @@ impl HftExecutionEngine {
                 pos.current_value_usd = val0;
                 pos.unrealized_pnl_usd = upnl0;
 
-                let open_cd = if sig.strategy_id == crate::hl_perp::STRATEGY_SLEEVE_B {
-                    crate::hl_perp::HL_SLEEVE_B_COOLDOWN_SECONDS
-                } else {
-                    crate::hl_perp::HL_COOLDOWN_SECONDS
-                };
+                let (open_cd_key, open_cd) =
+                    if sig.strategy_id == crate::hl_perp::STRATEGY_SLEEVE_C {
+                        (
+                            crate::hl_perp::hl_sleeve_c_cooldown_key(&sig.coin),
+                            crate::hl_perp::HL_SLEEVE_C_COOLDOWN_SECONDS,
+                        )
+                    } else if sig.strategy_id == crate::hl_perp::STRATEGY_SLEEVE_B {
+                        (
+                            tok_key.clone(),
+                            crate::hl_perp::HL_SLEEVE_B_COOLDOWN_SECONDS,
+                        )
+                    } else {
+                        (tok_key.clone(), crate::hl_perp::HL_COOLDOWN_SECONDS)
+                    };
                 let open_cd_exp = now_epoch + open_cd;
                 state
                     .hft_token_cooldowns
-                    .entry(tok_key.clone())
+                    .entry(open_cd_key)
                     .and_modify(|exp| *exp = exp.max(open_cd_exp))
                     .or_insert(open_cd_exp);
                 state.hft_positions.insert(tok_key.clone(), pos);
@@ -8266,6 +8284,129 @@ mod tests {
             last_ev.diagnostics.as_ref().unwrap().trade_fee_bps,
             Some(HL_MAKER_FEE_BPS)
         );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn v10_3_2_engine_persists_isolated_sleeve_c_cooldown_without_blocking_sleeve_ab() {
+        use crate::hl_perp::{
+            hl_sleeve_c_cooldown_key, hl_token_key, HlBookSnapshot, HlCandleBar, HlCoinCtx,
+            HL_SLEEVE_C_COOLDOWN_SECONDS, STRATEGY_SLEEVE_C,
+        };
+        let (engine, dir) = execution_test_engine("hl-perp-sleeve-c-isolated-cd");
+        engine.set_solana_cpmm_entries_enabled(false);
+        engine.configure_startup_metadata(true, 50_000.0, "10.3.2", "test");
+
+        let day0 = 1_760_054_400_i64;
+        let start_15m = day0 - 8 * 86_400;
+        let last_open = day0 + 40 * 900;
+        let eval_t = (last_open + 905) as f64;
+
+        let mut btc_bars = Vec::new();
+        let mut hype_bars = Vec::new();
+        let mut t = start_15m;
+        while t <= last_open {
+            btc_bars.push(HlCandleBar {
+                open_sec: t,
+                open: 50_000.0,
+                high: 50_100.0,
+                low: 49_900.0,
+                close: 50_000.0,
+                volume_usd: 5_000_000.0,
+            });
+            if t < last_open {
+                let bars_to_end = (last_open - t) / 900;
+                let base = if bars_to_end <= 14 {
+                    50.0 + (15 - bars_to_end) as f64 * 0.20
+                } else {
+                    50.0
+                };
+                hype_bars.push(HlCandleBar {
+                    open_sec: t,
+                    open: base,
+                    high: base * 1.0025,
+                    low: base * 0.9975,
+                    close: base,
+                    volume_usd: 300_000.0,
+                });
+            } else {
+                hype_bars.push(HlCandleBar {
+                    open_sec: t,
+                    open: 53.20,
+                    high: 56.20,
+                    low: 52.80,
+                    close: 53.30,
+                    volume_usd: 1_500_000.0,
+                });
+            }
+            t += 900;
+        }
+        engine.hl_perp.upsert_candles("BTC", true, &btc_bars);
+        engine.hl_perp.upsert_candles("HYPE", true, &hype_bars);
+
+        let mk_book = |coin: &str, px: f64, ts: f64| HlBookSnapshot {
+            coin: coin.into(),
+            bids: vec![(px * 0.9999, 5_000.0)],
+            asks: vec![(px * 1.0001, 5_000.0)],
+            updated_at_epoch: ts,
+            mid_px: px,
+            spread_bps: 2.0,
+            half_spread_px: px * 0.0001,
+            top5_depth_usd: 250_000.0,
+            obi_5: 0.0,
+        };
+        for (coin, px) in [("BTC", 50_000.0), ("SOL", 62.0), ("HYPE", 53.30)] {
+            engine.hl_perp.update_coin_ctx(HlCoinCtx {
+                coin: coin.into(),
+                sz_decimals: 2,
+                max_leverage: 10,
+                is_delisted: false,
+                funding_1h: 0.000_015,
+                open_interest_usd: 80_000_000.0,
+                day_ntl_vlm: 120_000_000.0,
+                oracle_px: px,
+                mark_px: px,
+                premium_bps: 1.0,
+                updated_at_epoch: eval_t,
+            });
+            engine.hl_perp.update_book(mk_book(coin, px, eval_t));
+        }
+
+        // 1. Opens Sleeve C SHORT on HYPE, recording `"HL_C:HYPE"` cooldown while leaving `"HL:HYPE"` untouched!
+        let out_open = engine.sync_portfolio_on_tick(eval_t);
+        assert_eq!(out_open.opened, vec!["HL:HYPE".to_string()]);
+        let tp_px = {
+            let st = engine.state.read().unwrap();
+            let pos = &st.hft_positions["HL:HYPE"];
+            assert_eq!(pos.strategy_id, STRATEGY_SLEEVE_C);
+            assert_eq!(pos.side.as_deref(), Some("SHORT"));
+            assert!(!st.hft_token_cooldowns.contains_key(&hl_token_key("HYPE")));
+            assert_eq!(
+                st.hft_token_cooldowns.get(&hl_sleeve_c_cooldown_key("HYPE")).copied(),
+                Some(eval_t + HL_SLEEVE_C_COOLDOWN_SECONDS)
+            );
+            pos.target_wave_tp_px_usd
+        };
+
+        // 2. Arm resting TP then fill Maker-TP -> exit refreshes `"HL_C:HYPE"` without writing `"HL:HYPE"`!
+        let t_arm = eval_t + 2.0;
+        engine.hl_perp.update_book(mk_book("HYPE", 53.30, t_arm));
+        engine.sync_portfolio_on_tick(t_arm);
+
+        let t_tp = eval_t + 900.0;
+        engine
+            .hl_perp
+            .update_book(mk_book("HYPE", tp_px * 0.995, t_tp));
+        let out_close = engine.sync_portfolio_on_tick(t_tp);
+        assert_eq!(out_close.closed_or_trimmed, vec!["HL:HYPE".to_string()]);
+        {
+            let st = engine.state.read().unwrap();
+            assert!(!st.hft_token_cooldowns.contains_key(&hl_token_key("HYPE")));
+            assert_eq!(
+                st.hft_token_cooldowns.get(&hl_sleeve_c_cooldown_key("HYPE")).copied(),
+                Some(t_tp + HL_SLEEVE_C_COOLDOWN_SECONDS)
+            );
+        }
         let _ = std::fs::remove_dir_all(dir);
     }
 }

@@ -89,8 +89,8 @@ fn main() {
     engine.configure_startup_metadata(
         fresh_state_init,
         live_base_cap,
-        "10.3.1",
-        "Hyperliquid Perp CLOB Multi-Alpha ($50k Base · 2.5x Iso Margin · AP-3TIER Session Liquidity)",
+        "10.3.2",
+        "Hyperliquid Perp CLOB Tri-Alpha ($50k Base · 2.5x Iso Margin · AP-3TIER + Shooting-Star Fade)",
     );
     let streamer = Arc::new(MultiChainPushStreamer::new(Arc::clone(&engine)));
     let _stream_handles = streamer.start_background_threads();
