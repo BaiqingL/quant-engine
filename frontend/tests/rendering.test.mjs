@@ -402,7 +402,7 @@ test('v10.3.2 renders Sleeve C shooting-star slot summary, C>=0.85 overextension
           {
             coin: 'XRP', mid_px: 2.45, spread_bps: 0.41, eff_spread_bps: 0.41, obi_5: -0.22,
             top5_depth_usd: 950000, day_ntl_vlm_usd: 380000000, open_interest_usd: 140000000,
-            funding_1h_bps: 0.15, premium_bps: 2.1, trend_15m: 'BULL',
+            funding_1h_bps: 0.15, premium_bps: 2.1, ema_acc_10h_bps: -52.4, trend_15m: 'BULL',
             zarattini_upper: 2.40, zarattini_lower: 2.28, vwap_00z: 2.35,
             dist_upper_bps: 208, dist_lower_bps: 745, z_ema24: 1.12,
             sleeve_a_eligible: true, sleeve_b_eligible: true, sleeve_c_eligible: true, cooldown_rem_sec: 0,
@@ -412,6 +412,7 @@ test('v10.3.2 renders Sleeve C shooting-star slot summary, C>=0.85 overextension
     });
     assert.match(elements.get('kpi-slots-sub').textContent, /C: 1\/1 \(\$10\.1K Ntl\)/);
     assert(elements.get('hl-scanner-tbody').innerHTML.includes('C≥0.85'));
+    assert(elements.get('hl-scanner-tbody').innerHTML.includes('R0.4x'));
     assert(elements.get('overview-hft-tbody').innerHTML.includes('SLEEVE C · 15m FADE'));
   } finally {
     delete globalThis.document;

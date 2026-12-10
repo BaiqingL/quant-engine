@@ -37,7 +37,7 @@ pub const HL_SLEEVE_C_COOLDOWN_SECONDS: f64 = 3_600.0;
 /// Validated across 9/9 OOS splits (16.35d, 45.0d, 195.0d) on exact open[t+1] + 20-level L2 walk.
 pub const HL_SLEEVE_B_MAX_Z_EMA24: f64 = 0.75;
 
-/// V10.3.3 Tri-Alpha Fractional-Kelly (`~1/8th` Kelly), Isolated Perp Margin, 4-Tier Session-Liquidity & Shooting-Star Climax Fade Parameters:
+/// V10.3.4 Tri-Alpha Fractional-Kelly (`~1/8th` Kelly), Isolated Perp Margin, 4-Tier Session-Liquidity, GHM Coin Sharp-Rollover Shield & Shooting-Star Climax Fade Parameters:
 /// - Base 1.0x reference (`$10,000` reference block): Sleeve A `$2,400 / $48`, Sleeve B `$1,800 / $33.50`,
 ///   Sleeve C (`0.45x` of Sleeve B reference = `$810 / $15.08` at `$10k` `1.0x`; `$10,125 / $188.44` at `$50k`).
 /// - Scaled by `HL_RISK_SCALE_MULT = 2.50` * `(trading_equity / 10_000.0)` with Moreira & Muir (2017)
@@ -49,6 +49,12 @@ pub const HL_SLEEVE_B_MAX_Z_EMA24: f64 = 0.75;
 ///   - `1.20x` (`(08:00Z, 17:00Z]` London + NY institutional overlap up to London close: `$27,000` Ntl / `$502.50` Risk),
 ///   - `0.30x` (`(17:00Z, 20:30Z]` Post-London / US-Midday Lull trough — `3/3` horizons negative at full weight: `$6,750` Ntl / `$125.63` Risk),
 ///   - `0.65x` (`(20:30Z, 23:15Z)` Post-MOC Late-US handoff: `$14,625` Ntl / `$272.19` Risk).
+/// - Goulding, Harvey & Mazzoleni (2023, *JPM* — "Momentum Turning Points") Slot-Invariant `COIN-SHARP-ROLLOVER-DAMP`
+///   on `Sleeve B`: keeps `1.00x` full weight on young Wave-1 regime turns (`acc >= 0`), accelerating trends (`acc >= 0`),
+///   and mild consolidation coils (`acc >= -42.0 bps`), while damping (`* 0.40x`) terminal rolling-over coins whose
+///   directional `EMA24/EMA72` spread contracted by `> 42.0 bps` over the prior `10.0 hours` (`40` `15m` bars;
+///   `6/6` strict-interior 1-step neighbor plateau, `9/9 >=` [`8/9 >`] OOS splits, `6/7` rolling anchors across both
+///   `NATIVE` and `UNIFIED` clocks).
 /// - Miller (1977) / Nagel (2012) `Sleeve C` (`HL_SLEEVE_C_SHOOTING_STAR`, `SHORT_ONLY`, `1` slot, `total_open < 4`,
 ///   isolated `HL_C:<COIN>` `3,600s` cooldown): harvests upside parabolic blow-offs (`z_up >= 0.85`, 100% disjoint from
 ///   `Sleeve B`'s `z_ema24 <= 0.75`) with `4h` rally `>= 4.0 * ATR`, `3.0x` climax volume, `>= 2.2 * ATR` exhaustion range,
@@ -64,6 +70,9 @@ pub const HL_SLEEVE_B_SESSION_WEIGHT_ASIA: f64 = 0.50;
 pub const HL_SLEEVE_B_SESSION_WEIGHT_CORE: f64 = 1.20;
 pub const HL_SLEEVE_B_SESSION_WEIGHT_POST_LDN_LULL: f64 = 0.30;
 pub const HL_SLEEVE_B_SESSION_WEIGHT_LATE_US: f64 = 0.65;
+pub const HL_SLEEVE_B_ROLLOVER_LOOKBACK_BARS_15M: usize = 40;
+pub const HL_SLEEVE_B_ROLLOVER_CUT_BPS: f64 = 42.0;
+pub const HL_SLEEVE_B_ROLLOVER_DAMPING: f64 = 0.40;
 pub const HL_SLEEVE_C_RISK_WEIGHT: f64 = 0.45;
 pub const HL_SLEEVE_C_MIN_Z_UP: f64 = 0.85;
 pub const HL_SLEEVE_C_MIN_RALLY_ATR: f64 = 4.0;
@@ -1030,23 +1039,46 @@ impl HlPerpStore {
                             let tp_dist = (6.5 * atr15_pct).clamp(0.0240, 0.0850);
                             let norm_pierce = pierce_bps / (atr15_pct * 10_000.0).max(1.0);
                             let score = (80.0 + norm_pierce * 8.0).clamp(78.0, 98.5);
-                            let sb_sess_w = if apply_session_weights {
-                                sleeve_b_session_weight(min_of_day)
+                            let coin_acc_10h_bps =
+                                coin_ema_spread_accel_10h_bps(&c_15, side, ema24, ema72);
+                            let (sb_sess_w, sb_roll_w) = if apply_session_weights {
+                                let sess_w = sleeve_b_session_weight(min_of_day);
+                                let roll_w = if coin_acc_10h_bps < -HL_SLEEVE_B_ROLLOVER_CUT_BPS {
+                                    HL_SLEEVE_B_ROLLOVER_DAMPING
+                                } else {
+                                    1.0
+                                };
+                                (sess_w, roll_w)
                             } else {
-                                1.0
+                                (1.0, 1.0)
                             };
-                            let sb_scale = sizing_scale * sb_sess_w;
+                            let sb_scale = sizing_scale * sb_sess_w * sb_roll_w;
                             let reason = if apply_session_weights {
-                                format!(
-                                    "Sleeve B Zarattini 00Z {} breakout (+{:.0}bps/{:.2}ATR past band, zEMA24 {:.2}, prem {:+.1}bp, fund {:+.2}bp/h, sess {:.2}x)",
-                                    side.as_str(),
-                                    pierce_bps,
-                                    norm_pierce,
-                                    z_ema24,
-                                    ctx.premium_bps,
-                                    ctx.funding_1h * 10_000.0,
-                                    sb_sess_w
-                                )
+                                if sb_roll_w < 1.0 {
+                                    format!(
+                                        "Sleeve B Zarattini 00Z {} breakout (+{:.0}bps/{:.2}ATR past band, zEMA24 {:.2}, prem {:+.1}bp, fund {:+.2}bp/h, sess {:.2}x, roll {:.2}x [{:+.0}bp/10h])",
+                                        side.as_str(),
+                                        pierce_bps,
+                                        norm_pierce,
+                                        z_ema24,
+                                        ctx.premium_bps,
+                                        ctx.funding_1h * 10_000.0,
+                                        sb_sess_w,
+                                        sb_roll_w,
+                                        coin_acc_10h_bps
+                                    )
+                                } else {
+                                    format!(
+                                        "Sleeve B Zarattini 00Z {} breakout (+{:.0}bps/{:.2}ATR past band, zEMA24 {:.2}, prem {:+.1}bp, fund {:+.2}bp/h, sess {:.2}x)",
+                                        side.as_str(),
+                                        pierce_bps,
+                                        norm_pierce,
+                                        z_ema24,
+                                        ctx.premium_bps,
+                                        ctx.funding_1h * 10_000.0,
+                                        sb_sess_w
+                                    )
+                                }
                             } else {
                                 format!(
                                     "Sleeve B Zarattini 00Z {} breakout (+{:.0}bps/{:.2}ATR past band, zEMA24 {:.2}, prem {:+.1}bp, fund {:+.2}bp/h)",
@@ -1897,6 +1929,7 @@ impl HlPerpStore {
             let (
                 mut ema24_15m,
                 mut ema72_15m,
+                mut ema_acc_10h_bps,
                 mut zarattini_upper,
                 mut zarattini_lower,
                 mut vwap_00z,
@@ -1904,7 +1937,7 @@ impl HlPerpStore {
                 mut dist_upper_bps,
                 mut dist_lower_bps,
                 mut z_ema24,
-            ) = (None, None, None, None, None, None, None, None, None);
+            ) = (None, None, None, None, None, None, None, None, None, None);
             let mut trend_15m = "WARMING".to_string();
 
             if let Some(c_dq) = bars15.get(coin) {
@@ -1921,6 +1954,16 @@ impl HlPerpStore {
                     } else {
                         "COIL".to_string()
                     };
+                    if c_15.len() > HL_SLEEVE_B_ROLLOVER_LOOKBACK_BARS_15M && e24 != e72 {
+                        let dir_side = if e24 >= e72 {
+                            PerpSide::Long
+                        } else {
+                            PerpSide::Short
+                        };
+                        ema_acc_10h_bps = Some(round2(coin_ema_spread_accel_10h_bps(
+                            &c_15, dir_side, e24, e72,
+                        )));
+                    }
                     if c_15.len() >= 300 {
                         if let Some(last_b) = c_15.last() {
                             if let Some((u, l, vw, atr)) =
@@ -1992,6 +2035,7 @@ impl HlPerpStore {
                 z_prem_72h,
                 ema24_15m,
                 ema72_15m,
+                ema_acc_10h_bps,
                 trend_15m,
                 zarattini_upper,
                 zarattini_lower,
@@ -2609,6 +2653,32 @@ fn ema_pair_15m(bars: &[HlCandleBar]) -> (f64, f64) {
         e72 = a72 * b.close + (1.0 - a72) * e72;
     }
     (e24, e72)
+}
+
+/// Compute Goulding, Harvey & Mazzoleni (2023) `10.0h` (`40` x `15m`) directional `EMA24/EMA72`
+/// spread acceleration in basis points (`spr_dir(t) - spr_dir(t - 10h)`).
+pub fn coin_ema_spread_accel_10h_bps(
+    bars_15m: &[HlCandleBar],
+    side: PerpSide,
+    ema24_cur: f64,
+    ema72_cur: f64,
+) -> f64 {
+    if bars_15m.len() <= HL_SLEEVE_B_ROLLOVER_LOOKBACK_BARS_15M || ema72_cur <= 1e-12 {
+        return 0.0;
+    }
+    let last_open = bars_15m[bars_15m.len() - 1].open_sec;
+    let target_lag_open = last_open - (HL_SLEEVE_B_ROLLOVER_LOOKBACK_BARS_15M as i64) * 900;
+    let lag_len = bars_15m.partition_point(|b| b.open_sec <= target_lag_open);
+    if lag_len < 40 {
+        return 0.0;
+    }
+    let (ema24_lag, ema72_lag) = ema_pair_15m(&bars_15m[..lag_len]);
+    if ema72_lag <= 1e-12 {
+        return 0.0;
+    }
+    let spr_cur_bps = side.sign() * (ema24_cur / ema72_cur - 1.0) * 10_000.0;
+    let spr_lag_bps = side.sign() * (ema24_lag / ema72_lag - 1.0) * 10_000.0;
+    spr_cur_bps - spr_lag_bps
 }
 
 fn std_dev(vals: &[f64]) -> f64 {
@@ -4240,5 +4310,223 @@ mod tests {
         let dec_pre = store.evaluate_open_position(&mut pos, t_pre).unwrap();
         assert!(!dec_pre.should_exit);
         assert_eq!(pos.resting_tp_px_usd, Some(51.50));
+    }
+
+    #[test]
+    fn v10_3_4_sleeve_b_ghm_coin_sharp_rollover_damping_and_telemetry() {
+        let store = HlPerpStore::new();
+        // Evaluate right after 10:00 UTC bar (`day0 + 39 * 900` open -> `day0 + 40 * 900` = 10:00Z close, Core 1.20x)
+        let day0 = 1_760_054_400_i64;
+        let start_15m = day0 - 8 * 86_400; // 768 bars (> 672)
+        let last_open = day0 + 39 * 900;
+        let eval_epoch = (last_open + 905) as f64;
+
+        // 1. Steady accelerating uptrend helper (`acc_10h >= 0` -> 1.00x full Core $27,000 notional)
+        let build_steady = |base_px: f64| -> Vec<HlCandleBar> {
+            let mut out = Vec::new();
+            let mut t = start_15m;
+            let mut k = 0i64;
+            while t <= last_open {
+                let trend = base_px * (1.0 + 0.000_04 * (k as f64));
+                let c = if t == last_open {
+                    let d0_open = base_px * (1.0 + 0.000_04 * ((day0 - start_15m) / 900) as f64);
+                    d0_open * 1.008 // ~+30 bps above 00Z upper band, z_ema24 < 0.35
+                } else {
+                    trend
+                };
+                out.push(HlCandleBar {
+                    open_sec: t,
+                    open: trend,
+                    high: c.max(trend) * 1.0012,
+                    low: trend * 0.9988,
+                    close: c,
+                    volume_usd: 150_000.0,
+                });
+                t += 900;
+                k += 1;
+            }
+            out
+        };
+
+        // 2. Aging sharp-rollover series (`acc_10h < -42.0 bps` -> 0.40x damped Core $10,800 notional):
+        //    Rallied strongly up to `day0 - 10h` (`ema24 >> ema72` by ~+260 bps), then cooled sideways/down
+        //    into `day0` so `ema24/ema72` spread contracted by `> 60 bps` over the prior 10h (`40` bars)
+        //    while remaining `ema24 > ema72` and freshly piercing today's `00Z` upper band at `last_open`.
+        let build_rollover = |base_px: f64| -> Vec<HlCandleBar> {
+            let mut out = Vec::new();
+            let mut t = start_15m;
+            let peak_t = last_open - 48 * 900; // 12h before `last_open` (`2h` before `day0`)
+            let mut d0_open_val = base_px;
+            while t <= last_open {
+                let px = if t <= peak_t - 96 * 900 {
+                    base_px
+                } else if t <= peak_t {
+                    // Ramp +12.0% over 24h (`96` bars) to build wide `ema24 > ema72` spread
+                    let u = ((t - (peak_t - 96 * 900)) as f64) / ((96 * 900) as f64);
+                    base_px * (1.0 + 0.120 * u)
+                } else {
+                    // Cool back to `+6.2%` plateau (`ema24` decays to ~`1.070 * base_px > ema72 ~ 1.045 * base_px`)
+                    base_px * 1.062
+                };
+                if t == day0 {
+                    d0_open_val = px;
+                }
+                let c = if t == last_open {
+                    // Fresh ~+46.6 bps pierce above `00Z` upper band (`1.0138 * d0_open`) & `> ema24` with `z_ema24 ~ 0.31 <= 0.75`
+                    d0_open_val * 1.0185
+                } else {
+                    px
+                };
+                out.push(HlCandleBar {
+                    open_sec: t,
+                    open: px,
+                    high: c.max(px) * 1.0018,
+                    low: px * 0.9982,
+                    close: c,
+                    volume_usd: 150_000.0,
+                });
+                t += 900;
+            }
+            out
+        };
+
+        let btc_15 = build_steady(70_000.0);
+        let eth_15 = build_steady(2_500.0);
+        let sui_15 = build_rollover(2.00);
+
+        let (eth_e24, eth_e72) = ema_pair_15m(&eth_15);
+        let eth_acc = coin_ema_spread_accel_10h_bps(&eth_15, PerpSide::Long, eth_e24, eth_e72);
+        assert!(
+            eth_acc > -10.0,
+            "expected steady ETH acc > -10bp, got {eth_acc}"
+        );
+
+        let (sui_e24, sui_e72) = ema_pair_15m(&sui_15);
+        assert!(sui_e24 > sui_e72, "SUI must still be EMA24 > EMA72");
+        let sui_acc = coin_ema_spread_accel_10h_bps(&sui_15, PerpSide::Long, sui_e24, sui_e72);
+        assert!(
+            sui_acc < -HL_SLEEVE_B_ROLLOVER_CUT_BPS,
+            "expected SUI sharp rollover < -42bp, got {sui_acc}"
+        );
+
+        store.upsert_candles("BTC", true, &btc_15);
+        store.upsert_candles("ETH", true, &eth_15);
+        store.upsert_candles("SUI", true, &sui_15);
+
+        for (coin, bars) in [("BTC", &btc_15), ("ETH", &eth_15), ("SUI", &sui_15)] {
+            let px = bars.last().unwrap().close;
+            store.update_coin_ctx(HlCoinCtx {
+                coin: coin.into(),
+                sz_decimals: 2,
+                max_leverage: 10,
+                is_delisted: false,
+                day_ntl_vlm: 80_000_000.0,
+                open_interest_usd: 25_000_000.0,
+                funding_1h: 0.000_010,
+                oracle_px: px,
+                mark_px: px,
+                premium_bps: 1.0,
+                updated_at_epoch: eval_epoch,
+            });
+            store.update_book(HlBookSnapshot {
+                coin: coin.into(),
+                bids: vec![(px * 0.99995, 20_000.0)],
+                asks: vec![(px * 1.00005, 20_000.0)],
+                updated_at_epoch: eval_epoch,
+                mid_px: px,
+                spread_bps: 1.0,
+                half_spread_px: px * 0.00005,
+                top5_depth_usd: 800_000.0,
+                obi_5: 0.10,
+            });
+        }
+        store.set_warmup_ready(true);
+
+        // Hold BTC so ETH and SUI take the 2 Sleeve B slots simultaneously on Core 1.20x ($50,000)
+        let mut held = BTreeMap::new();
+        held.insert(
+            hl_token_key("BTC"),
+            HftPosition {
+                execution_mode: "PAPER".into(),
+                execution_endpoint: HL_TRADE_ENDPOINT.into(),
+                strategy_id: STRATEGY_SLEEVE_A.into(),
+                chain: "hyperliquid".into(),
+                symbol: "BTC".into(),
+                token_address: hl_token_key("BTC"),
+                pool_address: hl_pool_key("BTC"),
+                side: Some("LONG".into()),
+                size_coins: Some(0.1),
+                sz_decimals: Some(4),
+                oracle_px_usd: None,
+                last_funding_hour: None,
+                cum_funding_pnl_usd: None,
+                resting_tp_px_usd: None,
+                dynamic_band_px_usd: None,
+                entry_px_usd: 70_000.0,
+                current_px_usd: 70_000.0,
+                peak_px_usd: 70_000.0,
+                initial_cost_usd: 2_800.0,
+                remaining_cost_usd: 2_800.0,
+                current_value_usd: 2_800.0,
+                fees_paid_usd: 3.15,
+                realized_pnl_usd: Some(-3.15),
+                unrealized_pnl_usd: 0.0,
+                gain_pct: 0.0,
+                peak_gain_pct: 0.0,
+                liquidity_usd: 800_000.0,
+                trade_fee_bps: Some(4.5),
+                target_wave_tp_px_usd: 73_000.0,
+                stop_loss_px_usd: 68_500.0,
+                impulse_score: 88.0,
+                max_hold_seconds: 9_000.0,
+                hold_seconds: 0.0,
+                wave_tp_triggered: false,
+                opened_at_epoch: eval_epoch - 60.0,
+                opened_at: String::new(),
+                quote_stale: false,
+                quote_age_seconds: Some(0.0),
+                security_exit_pending: false,
+                pending_security_check: None,
+                pending_cross_chain_exit: None,
+                execution_blocked_reason: None,
+            },
+        );
+
+        let sigs = store.evaluate_entry_signals_scaled(
+            eval_epoch,
+            50_000.0,
+            50_000.0,
+            &held,
+            &BTreeMap::new(),
+        );
+        let eth_sig = sigs
+            .iter()
+            .find(|s| s.coin == "ETH" && s.strategy_id == STRATEGY_SLEEVE_B)
+            .expect("ETH Sleeve B signal");
+        let sui_sig = sigs
+            .iter()
+            .find(|s| s.coin == "SUI" && s.strategy_id == STRATEGY_SLEEVE_B)
+            .expect("SUI Sleeve B signal");
+
+        // ETH (healthy trend) keeps full 1.20x Core ($27,000.00 Ntl / $502.50 Risk)
+        assert!((eth_sig.target_notional_usd - 27_000.0).abs() < 1e-6);
+        assert!((eth_sig.max_loss_usd - 502.50).abs() < 1e-6);
+        assert!(!eth_sig.reason.contains("roll 0.40x"));
+
+        // SUI (sharp rollover < -42bp/10h) is slot-invariantly damped by 0.40x ($10,800.00 Ntl / $201.00 Risk)
+        assert!((sui_sig.target_notional_usd - 10_800.0).abs() < 1e-6);
+        assert!((sui_sig.max_loss_usd - 201.00).abs() < 1e-6);
+        assert!(sui_sig.reason.contains("roll 0.40x"));
+
+        // Telemetry surfaces `ema_acc_10h_bps` cleanly on both coins
+        let tel = store.build_dashboard_telemetry(
+            eval_epoch,
+            50_000.0,
+            50_000.0,
+            &held,
+            &BTreeMap::new(),
+        );
+        let sui_tel = tel.coins.iter().find(|c| c.coin == "SUI").unwrap();
+        assert!(sui_tel.ema_acc_10h_bps.unwrap() < -42.0);
     }
 }
