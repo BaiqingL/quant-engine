@@ -390,7 +390,57 @@ impl HftExecutionEngine {
         engine
             .save_state()
             .expect("initial portfolio publication failed");
+        engine.seed_hl_peak_equity_from_ledger();
         engine
+    }
+
+    /// Reconstruct historical trading-equity high-water mark from durable balances, completed
+    /// `trade_log` sequence, and `equity_history` (net of modeled sweep yield) so the `0.94`
+    /// drawdown circuit-breaker survives daemon restarts without schema changes.
+    fn seed_hl_peak_equity_from_ledger(&self) {
+        let mut peak_eq = 0.0_f64;
+        let mut sweep_yield = 0.0_f64;
+        if let Ok(st) = self.state.read() {
+            let base_cap = effective_initial_capital_usd(&st);
+            sweep_yield =
+                (st.balances.accrued_yield_usd + st.balances.sweep_cash_usd).max(0.0);
+            let open_upnl: f64 = st
+                .hft_positions
+                .values()
+                .map(|p| p.unrealized_pnl_usd)
+                .filter(|v| v.is_finite())
+                .sum();
+            let cur_trading_eq = st.balances.hft_cash_usd
+                + st.balances.hft_invested_usd
+                + open_upnl
+                + st.balances.profit_reserve_usd;
+            peak_eq = peak_eq.max(base_cap).max(cur_trading_eq);
+
+            let mut running = base_cap;
+            for ev in &st.trade_log {
+                if let Some(rpnl) = ev.realized_pnl_usd {
+                    if rpnl.is_finite() {
+                        running += rpnl;
+                        peak_eq = peak_eq.max(running);
+                    }
+                } else if matches!(
+                    ev.action.as_str(),
+                    crate::hl_perp::ACTION_HL_LONG_OPEN | crate::hl_perp::ACTION_HL_SHORT_OPEN
+                ) {
+                    if let Some(fee) = ev.fee_paid_usd.filter(|f| f.is_finite() && *f > 0.0) {
+                        running -= fee;
+                    }
+                }
+            }
+        }
+        if let Ok(hist) = self.equity_history.read() {
+            for pt in hist.iter() {
+                if pt.total_equity_usd.is_finite() {
+                    peak_eq = peak_eq.max(pt.total_equity_usd - sweep_yield);
+                }
+            }
+        }
+        self.hl_perp.seed_peak_trading_equity(round2(peak_eq));
     }
 
     pub fn set_solana_cpmm_entries_enabled(&self, enabled: bool) {
@@ -2683,6 +2733,7 @@ impl HftExecutionEngine {
             st.version = version.to_string();
             st.architecture = architecture.to_string();
         }
+        self.seed_hl_peak_equity_from_ledger();
         let _ = self.save_state();
     }
 
@@ -8407,6 +8458,42 @@ mod tests {
                 Some(t_tp + HL_SLEEVE_C_COOLDOWN_SECONDS)
             );
         }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn v10_3_3_engine_reconstructs_historical_trading_hwm_across_restart_for_dd_guard() {
+        let (engine, dir) = execution_test_engine("hl-perp-v10-3-3-restart-hwm");
+        engine.configure_startup_metadata(true, 50_000.0, "10.3.3", "test");
+        {
+            let mut st = engine.state.write().unwrap();
+            st.balances.hft_cash_usd = 55_000.0;
+            st.balances.realized_pnl_usd = 5_000.0;
+            st.trade_log.push(TradeEvent {
+                action: crate::hl_perp::ACTION_HL_EXIT.into(),
+                realized_pnl_usd: Some(10_000.0), // Reached $60,000 HWM
+                ..Default::default()
+            });
+            st.trade_log.push(TradeEvent {
+                action: crate::hl_perp::ACTION_HL_EXIT.into(),
+                realized_pnl_usd: Some(-5_000.0), // Pulled back to $55,000 (< 0.94 * $60,000 = $56,400)
+                ..Default::default()
+            });
+        }
+        engine.save_state().expect("persist $55k post-$60k-hwm ledger");
+
+        let reloaded = HftExecutionEngine::new_with_mirror(
+            engine.state_path.clone(),
+            engine.shm_state_path.clone(),
+        );
+        let (scale, dd_active) = reloaded
+            .hl_perp
+            .compute_sizing_scale(55_000.0, 50_000.0, false);
+        assert!(
+            dd_active,
+            "expected 0.94 DD guard to remain active after restart from $60k HWM -> $55k"
+        );
+        assert!((scale - (2.50 * 5.50 * 0.75)).abs() < 1e-9);
         let _ = std::fs::remove_dir_all(dir);
     }
 }

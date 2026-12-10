@@ -37,20 +37,22 @@ pub const HL_SLEEVE_C_COOLDOWN_SECONDS: f64 = 3_600.0;
 /// Validated across 9/9 OOS splits (16.35d, 45.0d, 195.0d) on exact open[t+1] + 20-level L2 walk.
 pub const HL_SLEEVE_B_MAX_Z_EMA24: f64 = 0.75;
 
-/// V10.3.2 Tri-Alpha Fractional-Kelly (`~1/8th` Kelly), Isolated Perp Margin, Session-Liquidity & Shooting-Star Climax Fade Parameters (`+1.39%/day` OOS on $50k):
+/// V10.3.3 Tri-Alpha Fractional-Kelly (`~1/8th` Kelly), Isolated Perp Margin, 4-Tier Session-Liquidity & Shooting-Star Climax Fade Parameters:
 /// - Base 1.0x reference (`$10,000` reference block): Sleeve A `$2,400 / $48`, Sleeve B `$1,800 / $33.50`,
 ///   Sleeve C (`0.45x` of Sleeve B reference = `$810 / $15.08` at `$10k` `1.0x`; `$10,125 / $188.44` at `$50k`).
 /// - Scaled by `HL_RISK_SCALE_MULT = 2.50` * `(trading_equity / 10_000.0)` with Moreira & Muir (2017)
-///   `0.94` high-water-mark drawdown guard (`* 0.75` throttle when `< 94%` of peak trading equity).
-/// - Admati & Pfleiderer (1988) / Andersen & Bollerslev (1997) Slot-Invariant Session-Liquidity Risk Weights
-///   on `Sleeve B` (`00:00 UTC` Zarattini breakouts): `0.50x` (`<= 08:00Z` immature `00Z` VWAP & pre-Europe trough),
-///   `1.20x` (`(08:00Z, 18:00Z]` London + NY institutional overlap -> `$27,000` Ntl / `$10,800` Mgn / `$502.50` Risk),
-///   and `0.65x` (`(18:00Z, 23:15Z)` Late-US pre-EOD truncation), preserving identical 2-slot occupancy & cooldowns.
+///   `0.94` high-water-mark drawdown guard (`* 0.75` throttle when `< 94%` of peak trading equity,
+///   with `peak_trading_equity_usd` seeded across restarts from persisted ledger & equity history).
+/// - Admati & Pfleiderer (1988) / Wood, McInish & Ord (1985) Slot-Invariant `AP-4TIER` UTC Session-Liquidity
+///   Risk Weights on `Sleeve B` (`00:00 UTC` Zarattini breakouts):
+///   - `0.50x` (`<= 08:00Z` Asia: `$11,250` Ntl / `$209.38` Risk at `$50k`),
+///   - `1.20x` (`(08:00Z, 17:00Z]` London + NY institutional overlap up to London close: `$27,000` Ntl / `$502.50` Risk),
+///   - `0.30x` (`(17:00Z, 20:30Z]` Post-London / US-Midday Lull trough — `3/3` horizons negative at full weight: `$6,750` Ntl / `$125.63` Risk),
+///   - `0.65x` (`(20:30Z, 23:15Z)` Post-MOC Late-US handoff: `$14,625` Ntl / `$272.19` Risk).
 /// - Miller (1977) / Nagel (2012) `Sleeve C` (`HL_SLEEVE_C_SHOOTING_STAR`, `SHORT_ONLY`, `1` slot, `total_open < 4`,
 ///   isolated `HL_C:<COIN>` `3,600s` cooldown): harvests upside parabolic blow-offs (`z_up >= 0.85`, 100% disjoint from
 ///   `Sleeve B`'s `z_ema24 <= 0.75`) with `4h` rally `>= 4.0 * ATR`, `3.0x` climax volume, `>= 2.2 * ATR` exhaustion range,
-///   `CLV_bear >= 0.62`, `>= 35%` upper rejection wick, and `funding_1h >= -0.10 bp/h` (`456/1,296` 3H-dominant contiguous
-///   plateau, `11/12` immediate 1-step neighbors dominant, `9/9` OOS splits beaten, `0` liquidations).
+///   `CLV_bear >= 0.62`, `>= 35%` upper rejection wick, and `funding_1h >= -0.10 bp/h`.
 /// - Posted isolated cash margin = `notional_usd / eff_lev` (`eff_lev <= min(2.50, 0.5 * max_leverage)`),
 ///   keeping worst-case 4-slot concurrent cash margin `<= 91.2%` of capital with `0` liquidations (`27.5%–31.6%+` buffer).
 pub const HL_REFERENCE_EQUITY_USD: f64 = 10_000.0;
@@ -60,6 +62,7 @@ pub const HL_SLEEVE_B_BASE_NOTIONAL_USD: f64 = 1_800.0;
 pub const HL_SLEEVE_B_BASE_RISK_USD: f64 = 33.50;
 pub const HL_SLEEVE_B_SESSION_WEIGHT_ASIA: f64 = 0.50;
 pub const HL_SLEEVE_B_SESSION_WEIGHT_CORE: f64 = 1.20;
+pub const HL_SLEEVE_B_SESSION_WEIGHT_POST_LDN_LULL: f64 = 0.30;
 pub const HL_SLEEVE_B_SESSION_WEIGHT_LATE_US: f64 = 0.65;
 pub const HL_SLEEVE_C_RISK_WEIGHT: f64 = 0.45;
 pub const HL_SLEEVE_C_MIN_Z_UP: f64 = 0.85;
@@ -79,14 +82,17 @@ pub const HL_SLEEVE_B_ADAPTIVE_L2_CAP_BPS: f64 = 5.0;
 pub const HL_DD_GUARD_THRESHOLD: f64 = 0.94;
 pub const HL_DD_GUARD_DAMPING: f64 = 0.75;
 
-/// Return the Admati–Pfleiderer (1988) slot-invariant UTC session-liquidity risk multiplier for `Sleeve B`,
-/// keyed by `min_of_day = ((bar_close_sec.rem_euclid(86_400)) / 60) as u32`.
+/// Return the Admati–Pfleiderer (1988) / Wood–McInish–Ord (1985) slot-invariant `AP-4TIER` UTC
+/// session-liquidity risk multiplier for `Sleeve B`, keyed by
+/// `min_of_day = ((bar_close_sec.rem_euclid(86_400)) / 60) as u32`.
 #[inline]
 pub fn sleeve_b_session_weight(min_of_day: u32) -> f64 {
     if min_of_day <= 480 {
         HL_SLEEVE_B_SESSION_WEIGHT_ASIA
-    } else if min_of_day <= 1_080 {
+    } else if min_of_day <= 1_020 {
         HL_SLEEVE_B_SESSION_WEIGHT_CORE
+    } else if min_of_day <= 1_230 {
+        HL_SLEEVE_B_SESSION_WEIGHT_POST_LDN_LULL
     } else {
         HL_SLEEVE_B_SESSION_WEIGHT_LATE_US
     }
@@ -582,6 +588,17 @@ impl HlPerpStore {
         let var = dq.iter().map(|(_, p)| (p - mean).powi(2)).sum::<f64>() / n;
         let sd = var.sqrt().max(0.75);
         (cur_prem_bps - mean) / sd
+    }
+
+    /// Seed `peak_trading_equity_usd` on startup from persisted ledger / equity history so the
+    /// `0.94` drawdown circuit-breaker remains invariant across daemon restarts.
+    pub fn seed_peak_trading_equity(&self, peak_usd: f64) {
+        if !peak_usd.is_finite() || peak_usd <= 0.0 {
+            return;
+        }
+        if let Ok(mut wm) = self.watermarks.lock() {
+            wm.peak_trading_equity_usd = wm.peak_trading_equity_usd.max(peak_usd);
+        }
     }
 
     /// Compute `(total_notional_scale, dd_guard_active)` relative to the `$10,000` `1.0x`
@@ -1699,14 +1716,19 @@ impl HlPerpStore {
                 "ACTIVE · ASIA 0.50x (00:30-08:00 UTC)",
                 HL_SLEEVE_B_SESSION_WEIGHT_ASIA,
             )
-        } else if utc_min < 1_080 {
+        } else if utc_min < 1_020 {
             (
-                "ACTIVE · CORE 1.20x (08:00-18:00 UTC)",
+                "ACTIVE · CORE 1.20x (08:00-17:00 UTC)",
                 HL_SLEEVE_B_SESSION_WEIGHT_CORE,
+            )
+        } else if utc_min < 1_230 {
+            (
+                "ACTIVE · POST-LDN LULL 0.30x (17:00-20:30 UTC)",
+                HL_SLEEVE_B_SESSION_WEIGHT_POST_LDN_LULL,
             )
         } else if utc_min < 1_395 {
             (
-                "ACTIVE · LATE US 0.65x (18:00-23:15 UTC)",
+                "ACTIVE · LATE US 0.65x (20:30-23:15 UTC)",
                 HL_SLEEVE_B_SESSION_WEIGHT_LATE_US,
             )
         } else if utc_min < 1_424 {
@@ -3886,17 +3908,20 @@ mod tests {
 
     #[test]
     fn v10_3_1_sleeve_b_admati_pfleiderer_session_liquidity_weights_and_telemetry() {
-        // 1. Exact minute-of-day boundary verification (`bar_close_sec` keyed)
+        // 1. Exact minute-of-day boundary verification (`bar_close_sec` keyed, V10.3.3 AP-4TIER)
         assert!((sleeve_b_session_weight(30) - 0.50).abs() < 1e-12);
         assert!((sleeve_b_session_weight(480) - 0.50).abs() < 1e-12); // 08:00Z bar close (07:45..08:00Z)
         assert!((sleeve_b_session_weight(481) - 1.20).abs() < 1e-12);
         assert!((sleeve_b_session_weight(495) - 1.20).abs() < 1e-12); // 08:15Z bar close (08:00..08:15Z)
-        assert!((sleeve_b_session_weight(1_080) - 1.20).abs() < 1e-12); // 18:00Z bar close (17:45..18:00Z)
-        assert!((sleeve_b_session_weight(1_081) - 0.65).abs() < 1e-12);
-        assert!((sleeve_b_session_weight(1_095) - 0.65).abs() < 1e-12); // 18:15Z bar close
+        assert!((sleeve_b_session_weight(1_020) - 1.20).abs() < 1e-12); // 17:00Z bar close (16:45..17:00Z)
+        assert!((sleeve_b_session_weight(1_021) - 0.30).abs() < 1e-12);
+        assert!((sleeve_b_session_weight(1_080) - 0.30).abs() < 1e-12); // 18:00Z bar close (Post-LDN Lull)
+        assert!((sleeve_b_session_weight(1_230) - 0.30).abs() < 1e-12); // 20:30Z bar close (20:15..20:30Z)
+        assert!((sleeve_b_session_weight(1_231) - 0.65).abs() < 1e-12);
+        assert!((sleeve_b_session_weight(1_245) - 0.65).abs() < 1e-12); // 20:45Z bar close (Post-MOC Late US)
         assert!((sleeve_b_session_weight(1_380) - 0.65).abs() < 1e-12);
 
-        // 2. Dashboard telemetry across Asia (04:10Z), Core (12:10Z), and Late US (20:10Z) on $50k
+        // 2. Dashboard telemetry across Asia (04:10Z), Core (12:10Z), Post-LDN Lull (18:10Z), and Late US (21:10Z) on $50k
         let store = HlPerpStore::new();
         let day0 = 1_760_054_400_i64; // 00:00:00 UTC
         let empty_pos = BTreeMap::new();
@@ -3930,8 +3955,21 @@ mod tests {
         assert!((tel_core.sleeve_b_margin_usd - 10_800.0).abs() < 1e-9);
         assert!((tel_core.sleeve_b_risk_usd - 502.50).abs() < 1e-9);
 
+        let tel_lull = store.build_dashboard_telemetry(
+            (day0 + 18 * 3_600 + 600) as f64,
+            50_000.0,
+            50_000.0,
+            &empty_pos,
+            &empty_cd,
+        );
+        assert!(tel_lull.utc_session_phase.starts_with("ACTIVE"));
+        assert!(tel_lull.utc_session_phase.contains("0.30x"));
+        assert!((tel_lull.sleeve_b_slot_usd - 6_750.0).abs() < 1e-9);
+        assert!((tel_lull.sleeve_b_margin_usd - 2_700.0).abs() < 1e-9);
+        assert!((tel_lull.sleeve_b_risk_usd - 125.63).abs() < 1e-9);
+
         let tel_late = store.build_dashboard_telemetry(
-            (day0 + 20 * 3_600 + 600) as f64,
+            (day0 + 21 * 3_600 + 600) as f64,
             50_000.0,
             50_000.0,
             &empty_pos,
@@ -3946,6 +3984,13 @@ mod tests {
         assert!((tel_late.sleeve_c_slot_usd - 10_125.0).abs() < 1e-9);
         assert!((tel_late.sleeve_c_margin_usd - 4_050.0).abs() < 1e-9);
         assert!((tel_late.sleeve_c_risk_usd - 188.44).abs() < 1e-9);
+
+        // 3. Seeded historical trading-equity HWM activates 0.94 DD guard across daemon restarts
+        store.seed_peak_trading_equity(60_000.0);
+        let (scale_post_restart, dd_post_restart) =
+            store.compute_sizing_scale(55_000.0, 50_000.0, false); // $55k < 0.94 * $60k ($56.4k)
+        assert!(dd_post_restart);
+        assert!((scale_post_restart - (2.50 * 5.50 * 0.75)).abs() < 1e-9);
     }
 
     #[test]
