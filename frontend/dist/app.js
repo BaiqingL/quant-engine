@@ -1,5 +1,6 @@
 import { escapeHtml } from './html.js';
 import { enrichTradeHistory, matchesMarket, exitMarkPrice } from './trades.js';
+import { computeDeskNumbers, computeTradeBlotterStats, isEntryEvent, renderFlatWatch, renderPositionRows, } from './positions.js';
 import { bindChartEvents, fmtUsd, renderChart, setChartContext, setChartRange, setRawEquityHistory, } from './chart.js';
 let dashboardSocket = null;
 let reconnectTimer = null;
@@ -9,6 +10,15 @@ let lastMeasuredRttMs = null;
 let latestEnrichedTrades = [];
 let latestHlTelemetry = null;
 let currentScannerFilter = 'ALL';
+let currentTradeFilter = 'ALL';
+export function setTradeFilter(filter, btn) {
+    currentTradeFilter = filter;
+    if (btn && btn.parentElement) {
+        btn.parentElement.querySelectorAll('.range-pill').forEach((el) => el.classList.remove('active'));
+        btn.classList.add('active');
+    }
+    renderTradeBlotterRows(latestEnrichedTrades.slice().reverse());
+}
 function fmtCompactUsd(val) {
     const n = Number(val ?? 0);
     if (!Number.isFinite(n) || n <= 0)
@@ -699,6 +709,11 @@ function renderHlScannerRows(hl) {
     else if (currentScannerFilter === 'SLEEVE_A') {
         list = list.filter((c) => c.sleeve_a_eligible);
     }
+    else if (currentScannerFilter === 'SLEEVE_C') {
+        list = list
+            .filter((c) => Boolean(c.sleeve_c_eligible) || (finiteNumber(c.z_ema24) ?? 0) >= 0.65)
+            .sort((a, b) => (finiteNumber(b.z_ema24) ?? -1) - (finiteNumber(a.z_ema24) ?? -1));
+    }
     else if (currentScannerFilter === 'NEAR_BAND') {
         list = list
             .filter((c) => c.zarattini_upper != null || c.zarattini_lower != null)
@@ -814,23 +829,28 @@ function renderHlScannerRows(hl) {
         }
         return `<tr>
         <td class="mono">${symHtml}</td>
-        <td class="mono">${escapeHtml(fmtPx(c.mid_px))}</td>
+        <td class="mono num">${escapeHtml(fmtPx(c.mid_px))}</td>
         <td>${trendBadge}</td>
-        <td class="mono ${sprColor}">${escapeHtml(sprText)} · <span style="color:var(--muted);">${escapeHtml(depthText)}</span></td>
-        <td class="mono">${obiHtml}</td>
-        <td class="mono" style="color:var(--muted);">${escapeHtml(volText)}</td>
-        <td class="mono">${fundHtml}</td>
+        <td class="mono num ${sprColor}">${escapeHtml(sprText)} · <span style="color:var(--muted);">${escapeHtml(depthText)}</span></td>
+        <td class="mono num">${obiHtml}</td>
+        <td class="mono num" style="color:var(--muted);">${escapeHtml(volText)}</td>
+        <td class="mono num">${fundHtml}</td>
         <td class="mono">${bandHtml}</td>
         <td class="mono">${zHtml}</td>
-        <td class="mono">${betaHtml}</td>
+        <td class="mono num">${betaHtml}</td>
         <td>${gateBadge}</td>
       </tr>`;
     })
         .join('');
 }
 function renderHlStrategyPanels(hl) {
-    const nowIso = new Date().toISOString().slice(11, 19);
-    setText('utc-bar-clock', `${nowIso} UTC · 5m ${fmtCountdownSec(hl.next_5m_close_in_sec)} · 15m ${fmtCountdownSec(hl.next_15m_close_in_sec)}`);
+    const nowDate = new Date();
+    const nowIso = nowDate.toISOString().slice(11, 19);
+    const secIntoDay = nowDate.getUTCHours() * 3600 + nowDate.getUTCMinutes() * 60 + nowDate.getUTCSeconds();
+    const rem00z = Math.max(0, 86400 - secIntoDay);
+    const h00 = Math.floor(rem00z / 3600);
+    const m00 = Math.floor((rem00z % 3600) / 60);
+    setText('utc-bar-clock', `${nowIso} UTC · 5m ${fmtCountdownSec(hl.next_5m_close_in_sec)} · 15m ${fmtCountdownSec(hl.next_15m_close_in_sec)} · 00Z ${h00}h${m00 < 10 ? '0' : ''}${m00}m`);
     const lev = finiteNumber(hl.iso_margin_leverage) ?? 1.0;
     const ddTag = hl.dd_guard_active ? ' · DD Guard 0.75x' : '';
     const scTag = typeof hl.sleeve_c_max_slots === 'number' && hl.sleeve_c_max_slots > 0
@@ -839,6 +859,9 @@ function renderHlStrategyPanels(hl) {
     setText('kpi-slots-sub', `A: ${hl.sleeve_a_open_slots}/${hl.sleeve_a_max_slots} (${fmtCompactUsd(hl.sleeve_a_slot_usd)} Ntl) · B: ${hl.sleeve_b_open_slots}/${hl.sleeve_b_max_slots} (${fmtCompactUsd(hl.sleeve_b_slot_usd)} Ntl)${scTag} · ${lev.toFixed(2)}x Iso${ddTag}`);
     setText('sa-card-title', `Sleeve A · 5m Lead-Lag (${fmtCompactUsd(hl.sleeve_a_slot_usd)} Ntl / $${hl.sleeve_a_risk_usd.toFixed(0)} Risk)`);
     setText('sb-card-title', `Sleeve B · 15m Zarattini 00Z (${fmtCompactUsd(hl.sleeve_b_slot_usd)} Ntl / $${hl.sleeve_b_risk_usd.toFixed(0)} Risk)`);
+    if (hl.sleeve_c_slot_usd && hl.sleeve_c_risk_usd != null) {
+        setText('sc-card-title', `Sleeve C · 15m Climax Fade (${fmtCompactUsd(hl.sleeve_c_slot_usd)} Ntl / $${hl.sleeve_c_risk_usd.toFixed(0)} Risk)`);
+    }
     setText('kpi-books-sub', `Books ${hl.fresh_books_count}/${hl.total_universe_count} Live · Warm 5m ${hl.warm_5m_count}/${hl.total_universe_count} · 15m ${hl.warm_15m_count}/${hl.total_universe_count}`);
     // Macro BTC card
     const macroBadge = document.getElementById('macro-regime-badge');
@@ -935,75 +958,152 @@ function renderHlStrategyPanels(hl) {
     else {
         setText('sb-closest-watch', 'Warming bands...');
     }
+    // Sleeve C card (15m Shooting-Star Climax Fade + R0.4x Rollover Count)
+    const scBadge = document.getElementById('sleeve-c-badge');
+    const maxC = hl.sleeve_c_max_slots ?? 1;
+    const openC = hl.sleeve_c_open_slots ?? 0;
+    const coins = hl.coins || [];
+    const eligC = coins.filter((c) => Boolean(c.sleeve_c_eligible));
+    const hotC = eligC.filter((c) => (finiteNumber(c.z_ema24) ?? 0) >= 0.85);
+    if (scBadge) {
+        if (openC > 0) {
+            scBadge.textContent = `SHORT ACTIVE · ${openC}/${maxC}`;
+            scBadge.className = 'badge badge-red mono';
+        }
+        else if (hotC.length > 0) {
+            scBadge.textContent = `${hotC.length} OVEREXT · ${openC}/${maxC}`;
+            scBadge.className = 'badge badge-amber mono';
+        }
+        else {
+            scBadge.textContent = `${hl.warmup_ready ? 'ARMED 24/7' : 'WARMING'} · ${openC}/${maxC} Slot`;
+            scBadge.className = `badge ${hl.warmup_ready ? 'badge-blue' : ''} mono`;
+        }
+    }
+    setText('sc-elig-count', `${eligC.length} Elig · ${hotC.length} ≥ 0.85σ`);
+    const topZCoin = eligC
+        .filter((c) => finiteNumber(c.z_ema24) !== null)
+        .sort((a, b) => (finiteNumber(b.z_ema24) ?? 0) - (finiteNumber(a.z_ema24) ?? 0))[0];
+    setText('sc-top-zup', topZCoin && finiteNumber(topZCoin.z_ema24) !== null
+        ? `${topZCoin.coin} (${Number(topZCoin.z_ema24).toFixed(2)} / 0.85)`
+        : '— / 0.85');
+    const rollDamped = coins.filter((c) => (c.trend_15m === 'BULL' || c.trend_15m === 'BEAR') &&
+        (finiteNumber(c.ema_acc_10h_bps) ?? 0) < -42.0);
+    setText('sc-roll-count', rollDamped.length > 0
+        ? `${rollDamped.length} Active (${rollDamped.slice(0, 2).map((c) => c.coin).join(', ')})`
+        : `0 / ${hl.total_universe_count} Damped`);
     renderHlScannerRows(hl);
 }
-function renderHftPositions(hfts) {
-    return hfts.length
-        ? hfts
-            .map((h) => {
-            const up = Number(h.unrealized_pnl_usd || 0);
-            const holdSec = Number(h.hold_seconds || 0);
-            const imp = Number(h.impulse_score ?? 0);
-            const impClass = imp >= 80 ? 'badge-green' : 'badge-blue';
-            const gain = Number(h.gain_pct || 0);
-            const peak = Number(h.peak_gain_pct || 0);
-            const symHtml = renderTokenLink({
-                symbol: h.symbol || h.coin,
-                chain: h.chain,
-                side: h.side,
-                poolAddress: h.pool_address,
-                tokenAddress: h.token_address,
-                entryPx: h.entry_px_usd,
-                currentPx: h.current_px_usd,
-                tpPx: h.target_wave_tp_px_usd,
-                slPx: h.stop_loss_px_usd,
-                timestamp: h.opened_at,
+function renderTradeBlotterRows(allReversedTrades) {
+    const filtered = currentTradeFilter === 'EXITS'
+        ? allReversedTrades.filter((t) => !isEntryEvent(t.action))
+        : currentTradeFilter === 'ENTRIES'
+            ? allReversedTrades.filter((t) => isEntryEvent(t.action))
+            : allReversedTrades;
+    setText('tab-trade-cnt', String(filtered.length));
+    const trades = filtered.slice(0, 40);
+    const tradesTbody = document.getElementById('trades-tbody');
+    if (!tradesTbody)
+        return;
+    tradesTbody.innerHTML = trades.length
+        ? trades
+            .map((t) => {
+            const isBuy = isHftEntry(t.action);
+            const pnlNum = finiteNumber(t.diagnostics?.position_realized_pnl_usd) ?? finiteNumber(t.realized_pnl_usd);
+            const actBadge = isBuy
+                ? 'badge-blue'
+                : (pnlNum ?? 0) >= 0
+                    ? 'badge-green'
+                    : 'badge-red';
+            const rp = isBuy
+                ? '—'
+                : t.realized_pnl_usd != null
+                    ? fmtUsd(t.realized_pnl_usd, true)
+                    : '-';
+            const rpClass = isBuy || t.realized_pnl_usd == null
+                ? ''
+                : Number(t.realized_pnl_usd) >= 0
+                    ? 'pos'
+                    : 'neg';
+            const netRoundTripSub = !isBuy &&
+                t.diagnostics?.position_realized_pnl_usd != null &&
+                t.realized_pnl_usd != null &&
+                Math.abs(Number(t.diagnostics.position_realized_pnl_usd) - Number(t.realized_pnl_usd)) >= 0.01
+                ? `<br><small class="${Number(t.diagnostics.position_realized_pnl_usd) >= 0 ? 'pos' : 'neg'}">Net ${fmtUsd(t.diagnostics.position_realized_pnl_usd, true)}</small>`
+                : '';
+            const fp = t.fee_paid_usd != null ? '-' + fmtUsd(t.fee_paid_usd) : '-';
+            const asset = t.symbol || t.coin || '-';
+            const tSide = t.side || t.diagnostics?.side;
+            const assetHtml = renderTokenLink({
+                symbol: asset,
+                chain: t.chain,
+                side: tSide,
+                poolAddress: t.pool_address,
+                tokenAddress: t.token_address,
+                entryPx: t.entry_px_usd,
+                timestamp: t.timestamp,
             });
-            const stratTag = h.strategy_id === 'HL_SLEEVE_A_LEAD_LAG'
-                ? ' <span class="badge badge-blue mono" style="font-size:10px;padding:1px 6px;">SLEEVE A · 5m</span>'
-                : h.strategy_id === 'HL_SLEEVE_B_ZARATTINI'
-                    ? ' <span class="badge badge-blue mono" style="font-size:10px;padding:1px 6px;">SLEEVE B · 15m</span>'
-                    : h.strategy_id === 'HL_SLEEVE_C_SHOOTING_STAR'
-                        ? ' <span class="badge badge-red mono" style="font-size:10px;padding:1px 6px;">SLEEVE C · 15m FADE</span>'
-                        : '';
-            const rawNtl = typeof h.size_coins === 'number' &&
-                Number.isFinite(h.size_coins) &&
-                h.size_coins > 0 &&
-                h.entry_px_usd > 0
-                ? h.size_coins * h.entry_px_usd
-                : h.remaining_cost_usd;
-            const ntlTag = rawNtl > h.remaining_cost_usd * 1.05
-                ? ` <span style="color:var(--muted);">(${fmtUsd(rawNtl)} Ntl)</span>`
+            const holdStr = t.hold_seconds != null ? fmtDuration(Number(t.hold_seconds)) : isBuy ? 'Entry' : '—';
+            const actLabel = formatActionLabel(t.action, t.realized_pnl_usd, tSide);
+            const entryTimeTag = t.entry_timestamp ? ` (${fmtShortUtc(t.entry_timestamp)})` : '';
+            const isShortT = tSide === 'SHORT' || t.action === 'HL_PERP_SHORT_OPEN';
+            const entryRef = !isBuy && t.entry_px_usd != null
+                ? `${isShortT ? 'Shorted' : 'Buy In'}: ${escapeHtml(fmtPx(t.entry_px_usd))}${escapeHtml(entryTimeTag)} → `
                 : '';
-            const sizeCoins = typeof h.size_coins === 'number' && Number.isFinite(h.size_coins) && h.size_coins > 0
-                ? `<br><small style="color:var(--muted);">${h.size_coins} ${escapeHtml(h.symbol)}</small>`
+            const detailStr = (isBuy
+                ? `${isShortT ? 'Shorted' : 'Bought'} ${fmtUsd(t.bullet_usd || 0)} @ ${escapeHtml(fmtPx(t.entry_px_usd))} · Score ${escapeHtml(t.impulse_score ?? '-')}`
+                : t.proceeds_usd != null
+                    ? `${entryRef}${isShortT ? 'Covered' : 'Sold'} for ${fmtUsd(t.proceeds_usd)} (${escapeHtml(fmtShortUtc(t.timestamp))})`
+                    : '') + (t.reason ? ` · ${escapeHtml(t.reason)}` : '');
+            const diagnosticParts = [];
+            const diagnostics = t.diagnostics;
+            if (diagnostics) {
+                const age = diagnostics.quote_age_seconds;
+                if (typeof age === 'number' && Number.isFinite(age) && age >= 0) {
+                    diagnosticParts.push(`Quote ${age.toFixed(2)}s old`);
+                }
+                const source = diagnostics.quote_source;
+                if (source) {
+                    diagnosticParts.push(source === 'YELLOWSTONE_TRANSACTION'
+                        ? 'Geyser transaction'
+                        : source === 'SOLANA_RPC_SNAPSHOT'
+                            ? 'Solana RPC'
+                            : source);
+                }
+                const slot = diagnostics.quote_slot;
+                if (Number.isSafeInteger(slot) && slot > 0)
+                    diagnosticParts.push(`slot ${slot}`);
+                const swapFee = diagnostics.trade_fee_bps;
+                if (typeof swapFee === 'number' &&
+                    Number.isFinite(swapFee) &&
+                    swapFee >= 0 &&
+                    swapFee < 10_000) {
+                    diagnosticParts.push(`Modeled swap fee ${swapFee.toFixed(2)} bps`);
+                }
+                const economics = diagnostics.entry_economics;
+                if (economics &&
+                    Number.isFinite(economics.modeled_stop_loss_usd) &&
+                    Number.isFinite(economics.modeled_profit_floor_pnl_usd)) {
+                    diagnosticParts.push(`Entry estimate: stop loss ${fmtUsd(economics.modeled_stop_loss_usd)}; net at +1.7% floor ${fmtUsd(economics.modeled_profit_floor_pnl_usd, true)} (before gaps)`);
+                }
+                if (diagnostics.security_check?.verdict) {
+                    diagnosticParts.push(`Security: ${diagnostics.security_check.verdict}`);
+                }
+            }
+            const diagnosticHtml = diagnosticParts.length
+                ? `<br><small style="color:var(--muted);">${escapeHtml(diagnosticParts.join(' · '))}</small>`
                 : '';
-            const quoteAge = h.quote_age_seconds;
-            const quoteAgeText = typeof quoteAge === 'number' && Number.isFinite(quoteAge) && quoteAge >= 0
-                ? ` · ${quoteAge.toFixed(1)}s old` : '';
-            const quoteWarning = h.quote_stale
-                ? `<br><span class="badge badge-red">Stale quote${quoteAgeText}</span>` : '';
-            const securityWarning = h.security_exit_pending
-                ? `<br><span class="badge badge-red" title="${escapeHtml(h.pending_security_check?.verdict || 'Awaiting a fresh quote to execute the security exit')}">Security exit pending</span>` : '';
-            const macroWarning = h.pending_cross_chain_exit
-                ? '<br><span class="badge badge-red">SOL crash exit pending</span>' : '';
-            const blockedWarning = h.execution_blocked_reason
-                ? `<br><span class="badge badge-red" title="${escapeHtml(h.execution_blocked_reason)}">Execution blocked</span>` : '';
             return `<tr>
-      <td class="mono">${symHtml}${stratTag}</td>
-      <td class="mono">${fmtUsd(h.remaining_cost_usd)}${ntlTag}${sizeCoins}</td>
-      <td class="mono" title="$${escapeHtml(h.entry_px_usd)}">${escapeHtml(fmtPx(h.entry_px_usd))}</td>
-      <td class="mono" title="$${escapeHtml(h.current_px_usd)}">${escapeHtml(fmtPx(h.current_px_usd))}${quoteWarning}${securityWarning}${macroWarning}${blockedWarning}</td>
-      <td class="mono pos" title="$${escapeHtml(h.target_wave_tp_px_usd)}">${escapeHtml(fmtPx(h.target_wave_tp_px_usd))}</td>
-      <td class="mono neg" title="$${escapeHtml(h.stop_loss_px_usd)}">${escapeHtml(fmtPx(h.stop_loss_px_usd))}</td>
-      <td class="mono ${gain >= 0 ? 'pos' : 'neg'}">${gain >= 0 ? '+' : ''}${escapeHtml(h.gain_pct)}% <span style="color:var(--muted);">(${peak >= 0 ? '+' : ''}${escapeHtml(h.peak_gain_pct)}%)</span></td>
-      <td class="mono">${fmtDuration(holdSec)}</td>
-      <td><span class="badge ${impClass} mono">${imp.toFixed(1)}</span></td>
-      <td class="mono ${up >= 0 ? 'pos' : 'neg'}"><b>${fmtUsd(up, true)}</b></td>
+      <td class="mono">${escapeHtml((t.timestamp || '').replace('T', ' ').replace('Z', ''))}</td>
+      <td class="mono">${assetHtml}</td>
+      <td><span class="badge ${actBadge} mono">${escapeHtml(actLabel)}</span></td>
+      <td class="mono">${detailStr}${diagnosticHtml}</td>
+      <td class="mono num">${holdStr}</td>
+      <td class="mono num neg">${fp}</td>
+      <td class="mono num ${rpClass}"><b>${rp}</b>${netRoundTripSub}</td>
     </tr>`;
         })
             .join('')
-        : '<tr><td colspan="10" style="color:var(--muted);text-align:center;">No open positions — scanning 18 live Hyperliquid Perp L2 books</td></tr>';
+        : '<tr><td colspan="7" class="empty-row">No execution events match the selected blotter filter</td></tr>';
 }
 export function applySnapshot(d) {
     if (!d || typeof d !== 'object' || d.error) {
@@ -1067,6 +1167,36 @@ export function applySnapshot(d) {
     setText('kpi-equity', knownUsd(tradingEquity));
     setText('kpi-pnl', `Cash ${knownUsd(cashUsd)} · Reserved ${knownUsd(reserve)}`);
     setText('kpi-reported-total', `Reported total ${knownUsd(finiteNumber(d.total_equity_usd))} · includes modeled sweep`);
+    const desk = computeDeskNumbers(d);
+    setText('kpi-buying-power', desk.buyingPowerUsd !== null
+        ? `Buying Power ${fmtUsd(desk.buyingPowerUsd)} (${desk.isoMaxLeverage.toFixed(2)}x) · Margin ${desk.marginUtilPct !== null ? `${desk.marginUtilPct.toFixed(1)}%` : '0.0%'}`
+        : 'Buying Power —');
+    // Card 3: Daily +1% Goal & 0.94x HWM Drawdown Guard Buffer
+    const dailyEl = document.getElementById('kpi-daily-val');
+    if (dailyEl) {
+        if (desk.todayUtcPnlUsd !== null && desk.dailyTargetUsd !== null) {
+            dailyEl.textContent = `${fmtUsd(desk.todayUtcPnlUsd, true)} / ${fmtUsd(desk.dailyTargetUsd, true)}`;
+            dailyEl.className = `kpi-val mono ${desk.todayUtcPnlUsd > 0 ? 'pos' : desk.todayUtcPnlUsd < 0 ? 'neg' : ''}`.trim();
+        }
+        else {
+            dailyEl.textContent = '—';
+            dailyEl.className = 'kpi-val mono';
+        }
+    }
+    const dailyBar = document.getElementById('kpi-daily-bar');
+    if (dailyBar) {
+        const prog = desk.dailyTargetProgressPct ?? 0;
+        dailyBar.style.width = `${Math.max(0, Math.min(100, prog)).toFixed(1)}%`;
+        dailyBar.style.background = prog >= 100 ? 'var(--green)' : prog < 0 ? 'var(--red)' : 'var(--blue)';
+    }
+    setText('kpi-24h-delta', desk.rolling24hDeltaUsd !== null
+        ? `Rolling 24h Δ ${fmtUsd(desk.rolling24hDeltaUsd, true)} · Goal ${desk.dailyTargetProgressPct !== null ? `${desk.dailyTargetProgressPct.toFixed(1)}%` : '0.0%'}`
+        : 'Rolling 24h Δ —');
+    setText('kpi-dd-buffer', d.hl_telemetry?.dd_guard_active
+        ? `0.94x DD GUARD ACTIVE (0.75x Throttle)${desk.peakTradingEquityUsd !== null ? ` · Est. Peak ${fmtUsd(desk.peakTradingEquityUsd)}` : ''}`
+        : desk.ddBufferUsd !== null && desk.peakTradingEquityUsd !== null
+            ? `Est. 0.94x Guard Buffer ${fmtUsd(desk.ddBufferUsd)} · Peak ${fmtUsd(desk.peakTradingEquityUsd)}`
+            : '0.94x Guard Buffer —');
     const alphaEl = document.getElementById('kpi-alpha');
     if (alphaEl) {
         const capital = finiteNumber(d.initial_capital_usd);
@@ -1152,6 +1282,28 @@ export function applySnapshot(d) {
     const investedUsd = Number(b.hft_invested_usd || 0);
     setText('kpi-hft-eq', `${hfts.length} Open (${fmtUsd(investedUsd)})`);
     setText('kpi-hft-sub', `Open uPnL: ${knownUsd(combUpnl, true)} · Cap: 100% (No Reserve)`);
+    setText('kpi-exposure-sub', `Gross ${fmtUsd(desk.grossNotionalUsd)} · Net Δ ${fmtUsd(desk.netDeltaUsd, true)} · Eff Lev ${desk.effectiveLeverage !== null ? `${desk.effectiveLeverage.toFixed(2)}x` : '0.00x'} / ${desk.isoMaxLeverage.toFixed(2)}x`);
+    // Populate 9-cell Open Positions Exposure & Risk Cockpit Strip
+    setText('risk-gross', fmtUsd(desk.grossNotionalUsd));
+    setText('risk-split', `${desk.longCount}L ${fmtCompactUsd(desk.longNotionalUsd) === '—' ? '$0' : fmtCompactUsd(desk.longNotionalUsd)} / ${desk.shortCount}S ${fmtCompactUsd(desk.shortNotionalUsd) === '—' ? '$0' : fmtCompactUsd(desk.shortNotionalUsd)}`);
+    const setColoredText = (id, text, signVal) => {
+        const el = document.getElementById(id);
+        if (!el)
+            return;
+        el.textContent = text;
+        el.className = `mono ${signVal === null || signVal === 0 ? '' : signVal > 0 ? 'pos' : 'neg'}`.trim();
+    };
+    setColoredText('risk-delta', fmtUsd(desk.netDeltaUsd, true), desk.netDeltaUsd);
+    setText('risk-margin', `${knownUsd(desk.investedMarginUsd ?? investedUsd)} (${desk.marginUtilPct !== null ? `${desk.marginUtilPct.toFixed(1)}%` : '0.0%'})`);
+    setColoredText('risk-stops', desk.totalRiskToStopUsd > 0 ? `-${fmtUsd(desk.totalRiskToStopUsd)}` : '$0.00', desk.totalRiskToStopUsd > 0 ? -1 : 0);
+    setColoredText('risk-locked', desk.totalLockedProfitUsd > 0 ? fmtUsd(desk.totalLockedProfitUsd, true) : '$0.00', desk.totalLockedProfitUsd);
+    setColoredText('risk-target', desk.totalRewardToTpUsd > 0 ? fmtUsd(desk.totalRewardToTpUsd, true) : '$0.00', desk.totalRewardToTpUsd);
+    setColoredText('risk-funding', fmtUsd(desk.cumFundingUsd, true), desk.cumFundingUsd);
+    setColoredText('risk-open', knownUsd(combUpnl ?? desk.openUpnl, true), combUpnl ?? desk.openUpnl);
+    const flatWatchEl = document.getElementById('positions-flat-watch');
+    if (flatWatchEl) {
+        flatWatchEl.innerHTML = renderFlatWatch(hl, hfts.length);
+    }
     const eps = Number(d.ws_stream_telemetry?.events_per_second || 0);
     const procUs = (Number(d.ws_stream_telemetry?.last_tick_processing_ns || 0) / 1000).toFixed(2);
     const rttMs = Number(d.ws_stream_telemetry?.http_keepalive_latency_ms ??
@@ -1164,7 +1316,25 @@ export function applySnapshot(d) {
     latestEnrichedTrades = enrichedTrades;
     const allTrades = enrichedTrades.slice().reverse();
     setText('tab-hft-cnt', String(hfts.length));
-    setText('tab-trade-cnt', String(allTrades.length));
+    const blotter = computeTradeBlotterStats(enrichedTrades);
+    const roundTrips = sc && Number.isFinite(sc.completed_round_trips) ? sc.completed_round_trips : blotter.completedExits;
+    setText('ledger-trips', `${roundTrips} Exits · ${blotter.entriesCount} Opens`);
+    setText('ledger-split', blotter.winRatePct !== null
+        ? `${blotter.wins}W / ${blotter.losses}L (${blotter.winRatePct.toFixed(1)}%)`
+        : sc && Number.isFinite(sc.win_rate_pct)
+            ? `${sc.winning_exits}W / ${sc.losing_exits}L (${sc.win_rate_pct.toFixed(1)}%)`
+            : '0W / 0L');
+    const realLedgerVal = combRpnl ?? blotter.netRealizedUsd;
+    const ledgerRealEl = document.getElementById('ledger-realized');
+    if (ledgerRealEl) {
+        ledgerRealEl.textContent = knownUsd(realLedgerVal, true);
+        ledgerRealEl.className = `mono ${realLedgerVal === null || realLedgerVal === 0 ? '' : realLedgerVal > 0 ? 'pos' : 'neg'}`.trim();
+    }
+    const avgExitVal = blotter.avgNetPnlUsd ??
+        (realLedgerVal !== null && roundTrips > 0 ? realLedgerVal / roundTrips : null);
+    setText('ledger-avg', knownUsd(avgExitVal, true));
+    setText('ledger-fees', knownUsd(finiteNumber(d.total_fees_paid_usd) ?? blotter.totalFeesUsd));
+    setText('ledger-hold', blotter.avgHoldSec !== null ? fmtDuration(blotter.avgHoldSec) : '—');
     const chartSnapshot = JSON.stringify(d.equity_history || []);
     if (chartSnapshot !== lastChartSnapshot) {
         const hist = d.equity_history || [];
@@ -1174,96 +1344,8 @@ export function applySnapshot(d) {
     }
     const posEl = document.getElementById('overview-hft-tbody');
     if (posEl)
-        posEl.innerHTML = renderHftPositions(hfts);
-    const trades = allTrades.slice(0, 30);
-    const tradesTbody = document.getElementById('trades-tbody');
-    if (tradesTbody) {
-        tradesTbody.innerHTML = trades.length
-            ? trades
-                .map((t) => {
-                const isBuy = isHftEntry(t.action);
-                const actBadge = isBuy
-                    ? 'badge-blue'
-                    : Number(t.realized_pnl_usd || 0) >= 0
-                        ? 'badge-green'
-                        : 'badge-red';
-                const rp = isBuy
-                    ? '—'
-                    : t.realized_pnl_usd != null
-                        ? fmtUsd(t.realized_pnl_usd, true)
-                        : '-';
-                const rpClass = isBuy || t.realized_pnl_usd == null
-                    ? ''
-                    : Number(t.realized_pnl_usd) >= 0
-                        ? 'pos'
-                        : 'neg';
-                const fp = t.fee_paid_usd != null ? '-' + fmtUsd(t.fee_paid_usd) : '-';
-                const asset = t.symbol || t.coin || '-';
-                const tSide = t.side || t.diagnostics?.side;
-                const assetHtml = renderTokenLink({
-                    symbol: asset,
-                    chain: t.chain,
-                    side: tSide,
-                    poolAddress: t.pool_address,
-                    tokenAddress: t.token_address,
-                    entryPx: t.entry_px_usd,
-                    timestamp: t.timestamp,
-                });
-                const holdStr = t.hold_seconds != null ? fmtDuration(Number(t.hold_seconds)) : isBuy ? 'Entry' : '—';
-                const actLabel = formatActionLabel(t.action, t.realized_pnl_usd, tSide);
-                const entryTimeTag = t.entry_timestamp ? ` (${fmtShortUtc(t.entry_timestamp)})` : '';
-                const isShortT = tSide === 'SHORT' || t.action === 'HL_PERP_SHORT_OPEN';
-                const entryRef = !isBuy && t.entry_px_usd != null
-                    ? `${isShortT ? 'Shorted' : 'Buy In'}: ${escapeHtml(fmtPx(t.entry_px_usd))}${escapeHtml(entryTimeTag)} → `
-                    : '';
-                const detailStr = (isBuy
-                    ? `${isShortT ? 'Shorted' : 'Bought'} ${fmtUsd(t.bullet_usd || 0)} @ ${escapeHtml(fmtPx(t.entry_px_usd))} · Score ${escapeHtml(t.impulse_score ?? '-')}`
-                    : t.proceeds_usd != null
-                        ? `${entryRef}${isShortT ? 'Covered' : 'Sold'} for ${fmtUsd(t.proceeds_usd)} (${escapeHtml(fmtShortUtc(t.timestamp))})`
-                        : '') + (t.reason ? ` · ${escapeHtml(t.reason)}` : '');
-                const diagnosticParts = [];
-                const diagnostics = t.diagnostics;
-                if (diagnostics) {
-                    const age = diagnostics.quote_age_seconds;
-                    if (typeof age === 'number' && Number.isFinite(age) && age >= 0) {
-                        diagnosticParts.push(`Quote ${age.toFixed(2)}s old`);
-                    }
-                    const source = diagnostics.quote_source;
-                    if (source) {
-                        diagnosticParts.push(source === 'YELLOWSTONE_TRANSACTION' ? 'Geyser transaction'
-                            : source === 'SOLANA_RPC_SNAPSHOT' ? 'Solana RPC' : source);
-                    }
-                    const slot = diagnostics.quote_slot;
-                    if (Number.isSafeInteger(slot) && slot > 0)
-                        diagnosticParts.push(`slot ${slot}`);
-                    const swapFee = diagnostics.trade_fee_bps;
-                    if (typeof swapFee === 'number' && Number.isFinite(swapFee) && swapFee >= 0 && swapFee < 10_000) {
-                        diagnosticParts.push(`Modeled swap fee ${swapFee.toFixed(2)} bps`);
-                    }
-                    const economics = diagnostics.entry_economics;
-                    if (economics && Number.isFinite(economics.modeled_stop_loss_usd)
-                        && Number.isFinite(economics.modeled_profit_floor_pnl_usd)) {
-                        diagnosticParts.push(`Entry estimate: stop loss ${fmtUsd(economics.modeled_stop_loss_usd)}; net at +1.7% floor ${fmtUsd(economics.modeled_profit_floor_pnl_usd, true)} (before gaps)`);
-                    }
-                    if (diagnostics.security_check?.verdict) {
-                        diagnosticParts.push(`Security: ${diagnostics.security_check.verdict}`);
-                    }
-                }
-                const diagnosticHtml = diagnosticParts.length
-                    ? `<br><small style="color:var(--muted);">${escapeHtml(diagnosticParts.join(' · '))}</small>` : '';
-                return `<tr>
-      <td class="mono">${escapeHtml((t.timestamp || '').replace('T', ' ').replace('Z', ''))}</td>
-      <td class="mono">${assetHtml}</td>
-      <td><span class="badge ${actBadge} mono">${escapeHtml(actLabel)}</span></td>
-      <td class="mono">${detailStr}${diagnosticHtml}</td>
-      <td class="mono">${holdStr}</td>
-      <td class="mono neg">${fp}</td>
-      <td class="mono ${rpClass}"><b>${rp}</b></td>
-    </tr>`;
-            })
-                .join('')
-            : '<tr><td colspan="7" style="color:#a1a1aa;text-align:center;">No trades executed yet in this session</td></tr>';
-    }
+        posEl.innerHTML = renderPositionRows(hfts, tradingEquity, renderTokenLink);
+    renderTradeBlotterRows(allTrades);
     setText('hft-refresh-status', `Updated ${new Date().toLocaleTimeString()}`);
 }
 function connectDashboard() {
@@ -1396,6 +1478,7 @@ function initDashboard() {
     if (typeof window !== 'undefined') {
         window.setChartRange = setChartRange;
         window.setScannerFilter = setScannerFilter;
+        window.setTradeFilter = setTradeFilter;
         window.logout = logout;
         window.doLogin = doLogin;
         window.openTickerModal = openTickerModal;

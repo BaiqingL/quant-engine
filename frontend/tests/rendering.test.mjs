@@ -2,7 +2,8 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { escapeHtml } from '../dist/html.js';
 import { renderChart, handleChartPointer, setChartContext } from '../dist/chart.js';
-import { applySnapshot, setScannerFilter } from '../dist/app.js';
+import { applySnapshot, setScannerFilter, setTradeFilter } from '../dist/app.js';
+import { computeDeskNumbers } from '../dist/positions.js';
 
 test('trading headlines retain losses while modeled accrual and reported totals are separate', () => {
   const ids = ['kpi-equity', 'kpi-alpha', 'kpi-pnl', 'kpi-benchmark', 'kpi-trading-fees',
@@ -415,6 +416,223 @@ test('v10.3.2 renders Sleeve C shooting-star slot summary, C>=0.85 overextension
     assert(elements.get('hl-scanner-tbody').innerHTML.includes('R0.4x'));
     assert(elements.get('overview-hft-tbody').innerHTML.includes('SLEEVE C · 15m FADE'));
   } finally {
+    delete globalThis.document;
+  }
+});
+
+test('trader-first cockpit renders exposure delta, locked ratchet, +1%/day goal, DD guard buffer, Sleeve C card, and blotter filters', () => {
+  const ids = [
+    'kpi-buying-power', 'kpi-daily-val', 'kpi-daily-bar', 'kpi-dd-buffer', 'kpi-exposure-sub',
+    'risk-gross', 'risk-split', 'risk-delta', 'risk-margin', 'risk-stops', 'risk-locked',
+    'risk-target', 'risk-funding', 'risk-open', 'positions-flat-watch', 'overview-hft-tbody',
+    'sleeve-c-badge', 'sc-elig-count', 'sc-top-zup', 'sc-roll-count',
+    'ledger-trips', 'ledger-split', 'ledger-realized', 'ledger-avg', 'ledger-fees', 'ledger-hold',
+    'trades-tbody', 'tab-trade-cnt', 'hl-scanner-tbody', 'tab-scanner-cnt',
+  ];
+  const elements = new Map(
+    ids.map((id) => [id, { textContent: '', innerHTML: '', className: '', style: {} }])
+  );
+  globalThis.document = {
+    getElementById(id) { return elements.get(id) ?? null; },
+    querySelectorAll() { return []; },
+  };
+  try {
+    const nowIso = new Date().toISOString();
+    const snap = {
+      version: '10.3.4',
+      initial_capital_usd: 50000,
+      trading_equity_usd: 50320,
+      trading_net_pnl_usd: 320,
+      total_equity_usd: 50350,
+      net_pnl_usd: 350,
+      total_fees_paid_usd: 18.5,
+      unrealized_hft_pnl_usd: 240,
+      balances: {
+        hft_cash_usd: 40080,
+        hft_invested_usd: 10000,
+        profit_reserve_usd: 0,
+        realized_pnl_usd: 80,
+        sweep_cash_usd: 30,
+        accrued_yield_usd: 30,
+      },
+      equity_history: [
+        { epoch: Math.floor(Date.now() / 1000) - 3600, total_equity_usd: 50110, net_pnl_usd: 110 },
+        { epoch: Math.floor(Date.now() / 1000), total_equity_usd: 50350, net_pnl_usd: 350 },
+      ],
+      hft_positions: [
+        {
+          strategy_id: 'HL_SLEEVE_B_ZARATTINI',
+          chain: 'hyperliquid',
+          symbol: 'SOL',
+          token_address: 'HL:SOL',
+          pool_address: 'HL_PERP:SOL',
+          side: 'LONG',
+          size_coins: 250,
+          entry_px_usd: 60.0,
+          current_px_usd: 61.0,
+          oracle_px_usd: 60.98,
+          remaining_cost_usd: 6000,
+          unrealized_pnl_usd: 250,
+          gain_pct: 1.67,
+          peak_gain_pct: 1.95,
+          target_wave_tp_px_usd: 63.0,
+          resting_tp_px_usd: 63.0,
+          stop_loss_px_usd: 60.4, // ratcheted above entry -> +$100 locked!
+          cum_funding_pnl_usd: -2.5,
+          fees_paid_usd: 6.75,
+          impulse_score: 88.4,
+          max_hold_seconds: 86400,
+          hold_seconds: 3600,
+        },
+        {
+          strategy_id: 'HL_SLEEVE_C_SHOOTING_STAR',
+          chain: 'hyperliquid',
+          symbol: 'XRP',
+          token_address: 'HL:XRP',
+          pool_address: 'HL_PERP:XRP',
+          side: 'SHORT',
+          size_coins: 10000,
+          entry_px_usd: 1.00,
+          current_px_usd: 1.001,
+          remaining_cost_usd: 4000,
+          unrealized_pnl_usd: -10,
+          gain_pct: -0.1,
+          peak_gain_pct: 0.2,
+          target_wave_tp_px_usd: 0.96,
+          stop_loss_px_usd: 1.02, // initial hard stop -> -$200 risk!
+          cum_funding_pnl_usd: 1.25,
+          fees_paid_usd: 4.5,
+          impulse_score: 91.0,
+          max_hold_seconds: 28800,
+          hold_seconds: 900,
+        },
+      ],
+      trade_log: [
+        {
+          engine: 'HFT_ENGINE',
+          action: 'HL_PERP_LONG_OPEN',
+          side: 'LONG',
+          chain: 'hyperliquid',
+          symbol: 'ETH',
+          token_address: 'HL:ETH',
+          pool_address: 'HL_PERP:ETH',
+          bullet_usd: 5850,
+          entry_px_usd: 1500,
+          fee_paid_usd: 6.5,
+          timestamp: nowIso,
+        },
+        {
+          engine: 'HFT_ENGINE',
+          action: 'HL_PERP_EXIT',
+          side: 'LONG',
+          chain: 'hyperliquid',
+          symbol: 'ETH',
+          token_address: 'HL:ETH',
+          pool_address: 'HL_PERP:ETH',
+          proceeds_usd: 5936.5,
+          fee_paid_usd: 2.2,
+          realized_pnl_usd: 86.5,
+          hold_seconds: 7200,
+          timestamp: nowIso,
+          diagnostics: {
+            decision_epoch: 1,
+            mark_px_usd: 1515,
+            quote_observed_at_epoch: 1,
+            quote_age_seconds: 0.2,
+            quote_slot: 0,
+            quote_source: 'HYPERLIQUID_L2_BOOK',
+            liquidity_usd: 3000000,
+            stop_before_px_usd: 1480,
+            stop_after_px_usd: 1480,
+            position_realized_pnl_usd: 80.0,
+          },
+        },
+      ],
+      hl_telemetry: {
+        warmup_ready: true,
+        fresh_books_count: 18,
+        total_universe_count: 18,
+        warm_5m_count: 18,
+        warm_15m_count: 18,
+        next_5m_close_in_sec: 90,
+        next_15m_close_in_sec: 390,
+        utc_session_phase: 'ACTIVE · CORE 1.20x (08:00-17:00 UTC)',
+        macro_regime: 'BEAR_ARMED',
+        sleeve_a_open_slots: 0,
+        sleeve_a_max_slots: 2,
+        sleeve_a_slot_usd: 30000,
+        sleeve_a_risk_usd: 600,
+        lead_synced: true,
+        lead_g1_pass: false,
+        sleeve_b_open_slots: 1,
+        sleeve_b_max_slots: 2,
+        sleeve_b_slot_usd: 27000,
+        sleeve_b_risk_usd: 502.5,
+        sleeve_c_open_slots: 1,
+        sleeve_c_max_slots: 1,
+        sleeve_c_slot_usd: 10125,
+        sleeve_c_risk_usd: 188.44,
+        iso_margin_leverage: 2.5,
+        coins: [
+          {
+            coin: 'ENA', mid_px: 0.42, spread_bps: 0.5, eff_spread_bps: 0.5, obi_5: -0.18,
+            top5_depth_usd: 420000, day_ntl_vlm_usd: 85000000, open_interest_usd: 32000000,
+            funding_1h_bps: 0.12, premium_bps: 1.5, ema_acc_10h_bps: -48.5, trend_15m: 'BEAR',
+            zarattini_upper: 0.44, zarattini_lower: 0.415, vwap_00z: 0.425,
+            dist_upper_bps: -454, dist_lower_bps: -120, z_ema24: 0.92,
+            sleeve_a_eligible: true, sleeve_b_eligible: true, sleeve_c_eligible: true, cooldown_rem_sec: 0,
+          },
+          {
+            coin: 'BTC', mid_px: 46750, spread_bps: 0.2, eff_spread_bps: 0.2, obi_5: 0.1,
+            top5_depth_usd: 4500000, day_ntl_vlm_usd: 2200000000, open_interest_usd: 900000000,
+            funding_1h_bps: 0.125, premium_bps: -0.5, ema_acc_10h_bps: 12.0, trend_15m: 'BEAR',
+            zarattini_upper: 47900, zarattini_lower: 46200, vwap_00z: 47000,
+            dist_upper_bps: -240, dist_lower_bps: -119, z_ema24: 0.12,
+            sleeve_a_eligible: false, sleeve_b_eligible: true, sleeve_c_eligible: false, cooldown_rem_sec: 0,
+          },
+        ],
+      },
+    };
+
+    const desk = computeDeskNumbers(snap);
+    assert.equal(desk.longNotionalUsd, 15250);
+    assert.equal(desk.shortNotionalUsd, 10010);
+    assert.equal(desk.grossNotionalUsd, 25260);
+    assert.equal(desk.netDeltaUsd, 5240);
+    assert.equal(desk.totalLockedProfitUsd, 100);
+    assert.equal(desk.totalRiskToStopUsd, 200);
+    assert.equal(desk.peakTradingEquityUsd, 50320); // strips $30 sweep offset cleanly
+    assert.equal(desk.ddBufferUsd, 3019.2); // 50320 - 0.94 * 50320
+
+    applySnapshot(snap);
+    assert.match(elements.get('kpi-buying-power').textContent, /Buying Power \$100,200\.00 \(2\.50x\)/);
+    assert.equal(elements.get('kpi-daily-val').textContent, '+$320.00 / +$500.00');
+    assert.match(elements.get('kpi-dd-buffer').textContent, /0\.94x Guard Buffer \$3,019\.20 · Peak \$50,320\.00/);
+    assert.equal(elements.get('risk-gross').textContent, '$25,260.00');
+    assert.equal(elements.get('risk-delta').textContent, '+$5,240.00');
+    assert.equal(elements.get('risk-stops').textContent, '-$200.00');
+    assert.equal(elements.get('risk-locked').textContent, '+$100.00');
+    assert(elements.get('overview-hft-tbody').innerHTML.includes('RAT. LOCKED +$100.00'));
+    assert(elements.get('overview-hft-tbody').innerHTML.includes('SL→TP'));
+    assert.equal(elements.get('sleeve-c-badge').textContent, 'SHORT ACTIVE · 1/1');
+    assert.match(elements.get('sc-roll-count').textContent, /1 Active \(ENA\)/);
+
+    setScannerFilter('SLEEVE_C');
+    assert.equal(elements.get('tab-scanner-cnt').textContent, '1');
+    assert(elements.get('hl-scanner-tbody').innerHTML.includes('ENA'));
+    setScannerFilter('ALL');
+
+    assert.equal(elements.get('tab-trade-cnt').textContent, '2');
+    setTradeFilter('EXITS');
+    assert.equal(elements.get('tab-trade-cnt').textContent, '1');
+    assert(elements.get('trades-tbody').innerHTML.includes('EXIT (PROFIT)'));
+    setTradeFilter('ENTRIES');
+    assert.equal(elements.get('tab-trade-cnt').textContent, '1');
+    assert(elements.get('trades-tbody').innerHTML.includes('LONG OPEN'));
+    setTradeFilter('ALL');
+  } finally {
+    setScannerFilter('ALL');
+    setTradeFilter('ALL');
     delete globalThis.document;
   }
 });

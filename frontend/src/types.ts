@@ -57,6 +57,7 @@ export interface HftPosition {
   oracle_px_usd?: number | null;
   cum_funding_pnl_usd?: number | null;
   resting_tp_px_usd?: number | null;
+  dynamic_band_px_usd?: number | null;
 }
 
 export interface TokenSecurityVerdict {
@@ -290,7 +291,8 @@ export interface HlDashboardTelemetry {
   coins: HlCoinTelemetry[];
 }
 
-export type ScannerFilter = 'ALL' | 'SLEEVE_B' | 'SLEEVE_A' | 'NEAR_BAND';
+export type ScannerFilter = 'ALL' | 'SLEEVE_B' | 'SLEEVE_A' | 'SLEEVE_C' | 'NEAR_BAND';
+export type TradeFilter = 'ALL' | 'EXITS' | 'ENTRIES';
 
 export interface PortfolioSummary {
   execution_blocked_reason?: string | null;
@@ -337,6 +339,7 @@ declare global {
   interface Window {
     setChartRange: (range: ChartRange, btn?: HTMLElement | null) => void;
     setScannerFilter: (filter: ScannerFilter, btn?: HTMLElement | null) => void;
+    setTradeFilter: (filter: TradeFilter, btn?: HTMLElement | null) => void;
     logout: () => Promise<void>;
     doLogin: (e: Event) => Promise<void>;
     openTickerModal: (dataset: DOMStringMap) => void;

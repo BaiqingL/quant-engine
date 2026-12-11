@@ -3,43 +3,132 @@
 <head>
 <meta charset="utf-8"/>
 <meta name="viewport" content="width=device-width, initial-scale=1"/>
-<title>Sign In</title>
-<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&display=swap" rel="stylesheet">
+<title>Sign In · Hyperliquid Perp Desk</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@500;600;700&family=JetBrains+Mono:wght@400;500;600;700&display=swap" rel="stylesheet">
 <style>
+  :root {
+    color-scheme: dark;
+    --bg: #06080d;
+    --panel: #0b0f17;
+    --head: #101622;
+    --border: #1c2536;
+    --fg: #eef2f8;
+    --muted: #98a6bc;
+    --green: #10b981;
+    --red: #f43f5e;
+  }
   * { box-sizing: border-box; }
   body {
-    margin: 0; min-height: 100vh; display: flex; align-items: center; justify-content: center;
-    background: #09090b; color: #fafafa; font-family: 'Inter', sans-serif; padding: 20px;
+    margin: 0;
+    min-height: 100svh;
+    display: grid;
+    place-items: center;
+    padding: 18px;
+    background:
+      radial-gradient(circle at 20% 0%, rgba(56, 189, 248, 0.05), transparent 40%),
+      radial-gradient(circle at 80% 0%, rgba(16, 185, 129, 0.045), transparent 40%),
+      var(--bg);
+    color: var(--fg);
+    font-family: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
   }
+  main { width: min(100%, 380px); }
   .login-card {
-    width: 100%; max-width: 380px; background: #0c0c0f; border: 1px solid #27272a;
-    border-radius: 10px; padding: 28px;
+    border: 1px solid var(--border);
+    background: var(--panel);
+    border-radius: 8px;
+    overflow: hidden;
+    box-shadow: 0 20px 45px rgba(0, 0, 0, 0.6);
   }
-  h1 { margin: 0 0 6px 0; font-size: 18px; font-weight: 600; }
-  p { margin: 0 0 20px 0; font-size: 13px; color: #a1a1aa; }
-  label { display: block; font-size: 12px; font-weight: 500; margin-bottom: 6px; color: #d4d4d8; }
+  .login-head {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 13px 20px;
+    background: var(--head);
+    border-bottom: 1px solid var(--border);
+    font-size: 13px;
+    font-weight: 700;
+    letter-spacing: -0.01em;
+  }
+  .brand-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 999px;
+    background: var(--green);
+    box-shadow: 0 0 10px rgba(16, 185, 129, 0.85);
+    display: inline-block;
+  }
+  .login-body { padding: 22px 20px 24px; }
+  h1 { margin: 0 0 6px; font-size: 20px; font-weight: 700; letter-spacing: -0.02em; }
+  p { margin: 0 0 18px; font-size: 12.5px; color: var(--muted); }
+  label {
+    display: block;
+    margin: 12px 0 5px;
+    color: var(--muted);
+    text-transform: uppercase;
+    font-family: 'JetBrains Mono', monospace;
+    font-size: 10px;
+    font-weight: 700;
+    letter-spacing: 0.06em;
+  }
   input {
-    width: 100%; height: 38px; padding: 0 12px; margin-bottom: 14px; border-radius: 6px;
-    border: 1px solid #27272a; background: #121215; color: #fafafa; font-size: 13px;
+    width: 100%;
+    height: 38px;
+    padding: 0 11px;
+    border-radius: 5px;
+    border: 1px solid var(--border);
+    background: var(--bg);
+    color: var(--fg);
+    font-family: 'JetBrains Mono', monospace;
+    font-size: 12.5px;
   }
+  input:focus { outline: 2px solid #38bdf8; outline-offset: 1px; border-color: transparent; }
   button {
-    width: 100%; height: 38px; border-radius: 6px; border: none; background: #fafafa;
-    color: #09090b; font-weight: 600; font-size: 13px; cursor: pointer;
+    width: 100%;
+    height: 38px;
+    margin-top: 18px;
+    border-radius: 5px;
+    border: none;
+    background: var(--green);
+    color: #04130d;
+    font-weight: 700;
+    font-size: 13px;
+    cursor: pointer;
+    transition: filter 0.12s ease;
   }
-  .err { display: none; color: #f43f5e; font-size: 12px; margin-bottom: 12px; }
+  button:hover { filter: brightness(1.1); }
+  .err {
+    display: none;
+    color: #fb7185;
+    background: rgba(244, 63, 94, 0.12);
+    border: 1px solid rgba(244, 63, 94, 0.35);
+    border-radius: 5px;
+    padding: 8px 10px;
+    font-size: 12px;
+    margin-bottom: 12px;
+  }
 </style>
 </head>
 <body>
-  <form class="login-card" onsubmit="doLogin(event)">
-    <h1>Sign In</h1>
-    <p>Enter your credentials to access the dashboard.</p>
-    <div id="err" class="err">Invalid username or password.</div>
-    <label for="u">Username</label>
-    <input id="u" type="text" value="admin" required autocomplete="username"/>
-    <label for="p">Password</label>
-    <input id="p" type="password" required autocomplete="current-password" autofocus/>
-    <button type="submit">Continue</button>
-  </form>
+  <main>
+    <form class="login-card" onsubmit="doLogin(event)">
+      <div class="login-head">
+        <span class="brand-dot" aria-hidden="true"></span>
+        <span>Hyperliquid Perp Desk · Quant Terminal</span>
+      </div>
+      <div class="login-body">
+        <h1>Desk Sign In</h1>
+        <p>Authenticate to access live positions, CLOB depth &amp; execution blotter.</p>
+        <div id="err" class="err" role="alert">Invalid username or password.</div>
+        <label for="u">Operator ID</label>
+        <input id="u" type="text" value="admin" required autocomplete="username"/>
+        <label for="p">Passkey</label>
+        <input id="p" type="password" required autocomplete="current-password" autofocus/>
+        <button type="submit">Open Terminal →</button>
+      </div>
+    </form>
+  </main>
   <script type="module" src="./dist/app.js"></script>
 </body>
 </html>

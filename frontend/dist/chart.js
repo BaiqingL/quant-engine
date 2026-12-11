@@ -72,9 +72,15 @@ function buildSmoothPath(pts) {
 }
 export function setChartRange(range, btn) {
     currentChartRange = range;
-    document.querySelectorAll('.range-pill').forEach((el) => el.classList.remove('active'));
-    if (btn)
+    if (btn && btn.parentElement) {
+        btn.parentElement.querySelectorAll('.range-pill').forEach((el) => el.classList.remove('active'));
         btn.classList.add('active');
+    }
+    else if (typeof document !== 'undefined') {
+        document.querySelectorAll('[aria-label="Chart Time Range"] .range-pill, [aria-label="Chart range"] .range-pill').forEach((el) => el.classList.remove('active'));
+        if (btn)
+            btn.classList.add('active');
+    }
     renderChart(rawEquityHistory);
 }
 export function renderChart(fullHist) {
@@ -267,7 +273,7 @@ export function handleChartPointer(clientX) {
       <span class="mono"><b>${fmtUsd(eqVal)}</b></span>
     </div>
     <div class="tt-row">
-      <span class="tt-label"><span class="legend-dot" style="background:#a1a1aa;"></span>Hold $10k Benchmark</span>
+      <span class="tt-label"><span class="legend-dot" style="background:#a1a1aa;"></span>Benchmark (${fmtUsd(initialCapital)})</span>
       <span class="mono">${fmtUsd(benchmarkVal)}</span>
     </div>
     <div class="tt-divider"></div>
