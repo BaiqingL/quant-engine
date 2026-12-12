@@ -439,7 +439,7 @@ test('trader-first cockpit renders exposure delta, locked ratchet, +1%/day goal,
   try {
     const nowIso = new Date().toISOString();
     const snap = {
-      version: '10.3.4',
+      version: '10.3.5',
       initial_capital_usd: 50000,
       trading_equity_usd: 50320,
       trading_net_pnl_usd: 320,
@@ -585,7 +585,7 @@ test('trader-first cockpit renders exposure delta, locked ratchet, +1%/day goal,
           {
             coin: 'BTC', mid_px: 46750, spread_bps: 0.2, eff_spread_bps: 0.2, obi_5: 0.1,
             top5_depth_usd: 4500000, day_ntl_vlm_usd: 2200000000, open_interest_usd: 900000000,
-            funding_1h_bps: 0.125, premium_bps: -0.5, ema_acc_10h_bps: 12.0, trend_15m: 'BEAR',
+            funding_1h_bps: 0.125, premium_bps: -0.5, ema_acc_10h_bps: 12.0, ps_gam_24h: -0.18, trend_15m: 'BEAR',
             zarattini_upper: 47900, zarattini_lower: 46200, vwap_00z: 47000,
             dist_upper_bps: -240, dist_lower_bps: -119, z_ema24: 0.12,
             sleeve_a_eligible: false, sleeve_b_eligible: true, sleeve_c_eligible: false, cooldown_rem_sec: 0,
@@ -616,6 +616,7 @@ test('trader-first cockpit renders exposure delta, locked ratchet, +1%/day goal,
     assert(elements.get('overview-hft-tbody').innerHTML.includes('SL→TP'));
     assert.equal(elements.get('sleeve-c-badge').textContent, 'SHORT ACTIVE · 1/1');
     assert.match(elements.get('sc-roll-count').textContent, /1 Active \(ENA\)/);
+    assert(elements.get('hl-scanner-tbody').innerHTML.includes('PS1.2x'));
 
     setScannerFilter('SLEEVE_C');
     assert.equal(elements.get('tab-scanner-cnt').textContent, '1');

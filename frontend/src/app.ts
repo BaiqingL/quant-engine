@@ -911,14 +911,23 @@ function renderHlScannerRows(hl: HlDashboardTelemetry): void {
       const zEma = finiteNumber(c.z_ema24);
       const zPct = zEma !== null ? Math.min(100, (zEma / 0.75) * 100) : 0;
       const acc10h = finiteNumber(c.ema_acc_10h_bps);
+      const psGam = finiteNumber(c.ps_gam_24h);
       const cFadeTag = c.sleeve_c_eligible && zEma !== null && zEma >= 0.85 ? ' · C≥0.85' : '';
       const rollDampTag =
         (c.trend_15m === 'BULL' || c.trend_15m === 'BEAR') && acc10h !== null && acc10h < -42.0
           ? ' · R0.4x'
           : '';
+      const psTiltTag =
+        rollDampTag === '' &&
+        (c.trend_15m === 'BULL' || c.trend_15m === 'BEAR') &&
+        psGam !== null
+          ? psGam < 0
+            ? ' · PS1.2x'
+            : ' · PS0.8x'
+          : '';
       const zHtml =
         zEma !== null
-          ? `<div style="min-width:88px;"><div style="font-size:11px;" class="${zEma <= 0.75 ? '' : 'amber'}">${zEma.toFixed(2)} / 0.75${cFadeTag}${rollDampTag}</div><div class="meter-track" style="height:4px;margin-top:3px;"><div class="meter-fill" style="width:${zPct.toFixed(0)}%;background:${zEma <= 0.75 ? 'var(--green)' : 'var(--amber)'};"></div></div></div>`
+          ? `<div style="min-width:88px;"><div style="font-size:11px;" class="${zEma <= 0.75 ? '' : 'amber'}">${zEma.toFixed(2)} / 0.75${cFadeTag}${rollDampTag}${psTiltTag}</div><div class="meter-track" style="height:4px;margin-top:3px;"><div class="meter-fill" style="width:${zPct.toFixed(0)}%;background:${zEma <= 0.75 ? 'var(--green)' : 'var(--amber)'};"></div></div></div>`
           : '—';
 
       const beta = finiteNumber(c.beta_lead);

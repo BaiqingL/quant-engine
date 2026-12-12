@@ -852,6 +852,8 @@ pub struct HlCoinTelemetry {
     pub ema72_15m: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ema_acc_10h_bps: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ps_gam_24h: Option<f64>,
     pub trend_15m: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub zarattini_upper: Option<f64>,
