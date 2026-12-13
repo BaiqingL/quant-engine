@@ -233,6 +233,7 @@ export interface HlCoinTelemetry {
   ema72_15m?: number | null;
   ema_acc_10h_bps?: number | null;
   ps_gam_24h?: number | null;
+  lmsw_c2_24h?: number | null;
   trend_15m: string;
   zarattini_upper?: number | null;
   zarattini_lower?: number | null;

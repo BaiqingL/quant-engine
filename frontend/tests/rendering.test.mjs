@@ -590,6 +590,22 @@ test('trader-first cockpit renders exposure delta, locked ratchet, +1%/day goal,
             dist_upper_bps: -240, dist_lower_bps: -119, z_ema24: 0.12,
             sleeve_a_eligible: false, sleeve_b_eligible: true, sleeve_c_eligible: false, cooldown_rem_sec: 0,
           },
+          {
+            coin: 'AVAX', mid_px: 21.5, spread_bps: 0.8, eff_spread_bps: 0.8, obi_5: 0.15,
+            top5_depth_usd: 900000, day_ntl_vlm_usd: 85000000, open_interest_usd: 40000000,
+            funding_1h_bps: 0.10, premium_bps: 0.5, ema_acc_10h_bps: 22.0, ps_gam_24h: -0.24, lmsw_c2_24h: -0.19, trend_15m: 'BULL',
+            zarattini_upper: 22.0, zarattini_lower: 20.8, vwap_00z: 21.4,
+            dist_upper_bps: -180, dist_lower_bps: -320, z_ema24: 0.18,
+            sleeve_a_eligible: true, sleeve_b_eligible: true, sleeve_c_eligible: false, cooldown_rem_sec: 0,
+          },
+          {
+            coin: 'PUMP', mid_px: 0.0052, spread_bps: 1.2, eff_spread_bps: 1.2, obi_5: -0.05,
+            top5_depth_usd: 650000, day_ntl_vlm_usd: 65000000, open_interest_usd: 25000000,
+            funding_1h_bps: 0.12, premium_bps: 1.2, ema_acc_10h_bps: 45.0, ps_gam_24h: 0.16, lmsw_c2_24h: 0.21, trend_15m: 'BULL',
+            zarattini_upper: 0.0054, zarattini_lower: 0.0049, vwap_00z: 0.0051,
+            dist_upper_bps: -210, dist_lower_bps: -410, z_ema24: 0.24,
+            sleeve_a_eligible: true, sleeve_b_eligible: true, sleeve_c_eligible: false, cooldown_rem_sec: 0,
+          },
         ],
       },
     };
@@ -617,6 +633,8 @@ test('trader-first cockpit renders exposure delta, locked ratchet, +1%/day goal,
     assert.equal(elements.get('sleeve-c-badge').textContent, 'SHORT ACTIVE · 1/1');
     assert.match(elements.get('sc-roll-count').textContent, /1 Active \(ENA\)/);
     assert(elements.get('hl-scanner-tbody').innerHTML.includes('PS1.2x'));
+    assert(elements.get('hl-scanner-tbody').innerHTML.includes('PS1.29x'));
+    assert(elements.get('hl-scanner-tbody').innerHTML.includes('PS0.65x'));
 
     setScannerFilter('SLEEVE_C');
     assert.equal(elements.get('tab-scanner-cnt').textContent, '1');

@@ -912,6 +912,7 @@ function renderHlScannerRows(hl: HlDashboardTelemetry): void {
       const zPct = zEma !== null ? Math.min(100, (zEma / 0.75) * 100) : 0;
       const acc10h = finiteNumber(c.ema_acc_10h_bps);
       const psGam = finiteNumber(c.ps_gam_24h);
+      const lmswC2 = finiteNumber(c.lmsw_c2_24h);
       const cFadeTag = c.sleeve_c_eligible && zEma !== null && zEma >= 0.85 ? ' · C≥0.85' : '';
       const rollDampTag =
         (c.trend_15m === 'BULL' || c.trend_15m === 'BEAR') && acc10h !== null && acc10h < -42.0
@@ -921,9 +922,17 @@ function renderHlScannerRows(hl: HlDashboardTelemetry): void {
         rollDampTag === '' &&
         (c.trend_15m === 'BULL' || c.trend_15m === 'BEAR') &&
         psGam !== null
-          ? psGam < 0
-            ? ' · PS1.2x'
-            : ' · PS0.8x'
+          ? lmswC2 !== null
+            ? psGam < 0
+              ? lmswC2 < 0
+                ? ' · PS1.29x'
+                : ' · PS1.02x'
+              : lmswC2 < 0
+                ? ' · PS0.80x'
+                : ' · PS0.65x'
+            : psGam < 0
+              ? ' · PS1.2x'
+              : ' · PS0.8x'
           : '';
       const zHtml =
         zEma !== null

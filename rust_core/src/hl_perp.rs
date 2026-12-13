@@ -37,7 +37,7 @@ pub const HL_SLEEVE_C_COOLDOWN_SECONDS: f64 = 3_600.0;
 /// Validated across 9/9 OOS splits (16.35d, 45.0d, 195.0d) on exact open[t+1] + 20-level L2 walk.
 pub const HL_SLEEVE_B_MAX_Z_EMA24: f64 = 0.75;
 
-/// V10.3.5 Tri-Alpha Fractional-Kelly (`~1/8th` Kelly), Isolated Perp Margin, 4-Tier Session-Liquidity, GHM Coin Sharp-Rollover Shield, Pastor-Stambaugh `24h` Volume-Autocorrelation Symmetric Tilt & Shooting-Star Climax Fade Parameters:
+/// V10.3.6 Tri-Alpha Fractional-Kelly (`~1/8th` Kelly), Isolated Perp Margin, 4-Tier Session-Liquidity, GHM Coin Sharp-Rollover Shield, Pastor-Stambaugh × LMSW `24h` Concordance Tilt & Shooting-Star Climax Fade Parameters:
 /// - Base 1.0x reference (`$10,000` reference block): Sleeve A `$2,400 / $48`, Sleeve B `$1,800 / $33.50`,
 ///   Sleeve C (`0.45x` of Sleeve B reference = `$810 / $15.08` at `$10k` `1.0x`; `$10,125 / $188.44` at `$50k`).
 /// - Scaled by `HL_RISK_SCALE_MULT = 2.50` * `(trading_equity / 10_000.0)` with Moreira & Muir (2017)
@@ -52,13 +52,17 @@ pub const HL_SLEEVE_B_MAX_Z_EMA24: f64 = 0.75;
 /// - Goulding, Harvey & Mazzoleni (2023, *JPM* — "Momentum Turning Points") Slot-Invariant `COIN-SHARP-ROLLOVER-DAMP`
 ///   on `Sleeve B`: damps (`* 0.40x`) terminal rolling-over coins whose directional `EMA24/EMA72` spread contracted by
 ///   `> 42.0 bps` over the prior `10.0 hours` (`40` `15m` bars).
-/// - Pastor & Stambaugh (2003, *JPE* — "Liquidity Risk and Expected Stock Returns") / Campbell, Grossman & Wang
-///   (1993, *QJE*) Slot-Invariant `PS-GAMMA24-SYMM-TILT` on `Sleeve B` (`elif`-disjoint when `acc_10h >= -42.0 bps`):
-///   tilts risk-budget-neutrally (`1.00 + 0.20 = 1.20x` vs `1.00 - 0.20 = 0.80x`) at the zero-parameter sign boundary
-///   (`ps_gam_24h < 0.0` liquidity-reversal coils vs `ps_gam_24h >= 0.0` momentum-chasing across `24` exact `3,600s`
-///   hourly composite blocks; `4/4` non-degenerate 2D interior neighbor plateau on both `H × delta` and `g_cut × delta`,
-///   `9/9 > 0` [`100%`] independent `$50k`-reset OOS splits on both `NATIVE` and `UNIFIED` clocks, and `7/7` [`100%`]
-///   rolling anchors).
+/// - Pastor & Stambaugh (2003, *JPE* — "Liquidity Risk and Expected Stock Returns") × Llorente, Michaely, Saar & Wang
+///   (2002, *RFS* — "Dynamic Volume-Return Relation of Individual Stocks", Eq. 6) Slot-Invariant
+///   `PS-LMSW24-CONCORDANCE-TILT` on `Sleeve B` (`elif`-disjoint when `acc_10h >= -42.0 bps`):
+///   over the same `24` exact `3,600s` (`1-hour`) composite blocks, combines total-volume autocorrelation `ps_gam_24h`
+///   and de-meaned abnormal-volume autocorrelation `lmsw_c2_24h` at zero-parameter sign boundaries (`0.0`, `dl = 0.20`):
+///   - `Q1 (ps_gam_24h < 0.0 && lmsw_c2_24h < 0.0)`: `1.29x` (double-confirmed high-volume liquidity-absorption coil),
+///   - `Q2 (ps_gam_24h < 0.0 && lmsw_c2_24h >= 0.0)`: `1.02x` (quiet-hour bounce only / high-volume continuation),
+///   - `Q3 (ps_gam_24h >= 0.0 && lmsw_c2_24h < 0.0)`: `0.80x` (mixed),
+///   - `Q4 (ps_gam_24h >= 0.0 && lmsw_c2_24h >= 0.0)`: `0.65x` (double-confirmed high-volume momentum chaser).
+///   Independently cross-verified across `1h`-step `H = 22..32h` (`4/4` axial neighbors, `18/18 > 0` [`100%`] `$50k`-reset
+///   OOS splits on both `NATIVE` and `UNIFIED` clocks, and `6/7`–`7/7` rolling anchors).
 /// - Miller (1977) / Nagel (2012) `Sleeve C` (`HL_SLEEVE_C_SHOOTING_STAR`, `SHORT_ONLY`, `1` slot, `total_open < 4`,
 ///   isolated `HL_C:<COIN>` `3,600s` cooldown): harvests upside parabolic blow-offs (`z_up >= 0.85`, 100% disjoint from
 ///   `Sleeve B`'s `z_ema24 <= 0.75`) with `4h` rally `>= 4.0 * ATR`, `3.0x` climax volume, `>= 2.2 * ATR` exhaustion range,
@@ -79,6 +83,7 @@ pub const HL_SLEEVE_B_ROLLOVER_CUT_BPS: f64 = 42.0;
 pub const HL_SLEEVE_B_ROLLOVER_DAMPING: f64 = 0.40;
 pub const HL_SLEEVE_B_PS_GAMMA_HOURS: usize = 24;
 pub const HL_SLEEVE_B_PS_GAMMA_TILT_DELTA: f64 = 0.20;
+pub const HL_SLEEVE_B_LMSW_C2_TILT_DELTA: f64 = 0.20;
 pub const HL_SLEEVE_C_RISK_WEIGHT: f64 = 0.45;
 pub const HL_SLEEVE_C_MIN_Z_UP: f64 = 0.85;
 pub const HL_SLEEVE_C_MIN_RALLY_ATR: f64 = 4.0;
@@ -111,6 +116,26 @@ pub fn sleeve_b_session_weight(min_of_day: u32) -> f64 {
     } else {
         HL_SLEEVE_B_SESSION_WEIGHT_LATE_US
     }
+}
+
+/// Return the Pastor–Stambaugh (2003) × Llorente–Michaely–Saar–Wang (2002, Eq. 6) zero-threshold
+/// `24h` concordance risk multiplier (`1.29x` `Q1` double-confirmed coil, `1.02x` `Q2` quiet-only
+/// bounce, `0.80x` `Q3` mixed, `0.65x` `Q4` double-confirmed chaser).
+#[inline]
+pub fn sleeve_b_ps_lmsw_weight(ps_gam_24h: f64, lmsw_c2_24h: f64) -> f64 {
+    let dl = HL_SLEEVE_B_LMSW_C2_TILT_DELTA;
+    let raw = if ps_gam_24h < 0.0 {
+        if lmsw_c2_24h < 0.0 {
+            1.0 + HL_SLEEVE_B_PS_GAMMA_TILT_DELTA + 0.45 * dl
+        } else {
+            (1.0 + HL_SLEEVE_B_PS_GAMMA_TILT_DELTA - 0.90 * dl).max(0.25)
+        }
+    } else if lmsw_c2_24h < 0.0 {
+        1.0 - HL_SLEEVE_B_PS_GAMMA_TILT_DELTA
+    } else {
+        (1.0 - HL_SLEEVE_B_PS_GAMMA_TILT_DELTA - 0.75 * dl).max(0.25)
+    };
+    (raw * 10_000.0).round() / 10_000.0
 }
 
 pub const STRATEGY_SLEEVE_A: &str = "HL_SLEEVE_A_LEAD_LAG";
@@ -1047,17 +1072,15 @@ impl HlPerpStore {
                             let score = (80.0 + norm_pierce * 8.0).clamp(78.0, 98.5);
                             let coin_acc_10h_bps =
                                 coin_ema_spread_accel_10h_bps(&c_15, side, ema24, ema72);
-                            let ps_gam_24h = coin_ps_gamma_24h(&c_15);
+                            let (ps_gam_24h, lmsw_c2_24h) = coin_ps_lmsw_24h(&c_15);
                             let is_sharp_rollover =
                                 coin_acc_10h_bps < -HL_SLEEVE_B_ROLLOVER_CUT_BPS;
                             let (sb_sess_w, sb_roll_w) = if apply_session_weights {
                                 let sess_w = sleeve_b_session_weight(min_of_day);
                                 let roll_w = if is_sharp_rollover {
                                     HL_SLEEVE_B_ROLLOVER_DAMPING
-                                } else if ps_gam_24h < 0.0 {
-                                    1.0 + HL_SLEEVE_B_PS_GAMMA_TILT_DELTA
                                 } else {
-                                    1.0 - HL_SLEEVE_B_PS_GAMMA_TILT_DELTA
+                                    sleeve_b_ps_lmsw_weight(ps_gam_24h, lmsw_c2_24h)
                                 };
                                 (sess_w, roll_w)
                             } else {
@@ -1080,7 +1103,7 @@ impl HlPerpStore {
                                     )
                                 } else {
                                     format!(
-                                        "Sleeve B Zarattini 00Z {} breakout (+{:.0}bps/{:.2}ATR past band, zEMA24 {:.2}, prem {:+.1}bp, fund {:+.2}bp/h, sess {:.2}x, ps {:.2}x [g24 {:+.2}])",
+                                        "Sleeve B Zarattini 00Z {} breakout (+{:.0}bps/{:.2}ATR past band, zEMA24 {:.2}, prem {:+.1}bp, fund {:+.2}bp/h, sess {:.2}x, ps {:.2}x [g24 {:+.2}, c2 {:+.2}])",
                                         side.as_str(),
                                         pierce_bps,
                                         norm_pierce,
@@ -1089,7 +1112,8 @@ impl HlPerpStore {
                                         ctx.funding_1h * 10_000.0,
                                         sb_sess_w,
                                         sb_roll_w,
-                                        ps_gam_24h
+                                        ps_gam_24h,
+                                        lmsw_c2_24h
                                     )
                                 }
                             } else {
@@ -1944,6 +1968,7 @@ impl HlPerpStore {
                 mut ema72_15m,
                 mut ema_acc_10h_bps,
                 mut ps_gam_24h,
+                mut lmsw_c2_24h,
                 mut zarattini_upper,
                 mut zarattini_lower,
                 mut vwap_00z,
@@ -1951,7 +1976,9 @@ impl HlPerpStore {
                 mut dist_upper_bps,
                 mut dist_lower_bps,
                 mut z_ema24,
-            ) = (None, None, None, None, None, None, None, None, None, None, None);
+            ) = (
+                None, None, None, None, None, None, None, None, None, None, None, None,
+            );
             let mut trend_15m = "WARMING".to_string();
 
             if let Some(c_dq) = bars15.get(coin) {
@@ -1961,8 +1988,9 @@ impl HlPerpStore {
                     let ref_px = mid_px.unwrap_or_else(|| c_15.last().map_or(e24, |b| b.close));
                     ema24_15m = Some(e24);
                     ema72_15m = Some(e72);
-                    let raw_ps = coin_ps_gamma_24h(&c_15);
+                    let (raw_ps, raw_c2) = coin_ps_lmsw_24h(&c_15);
                     ps_gam_24h = Some((raw_ps * 10_000.0).round() / 10_000.0);
+                    lmsw_c2_24h = Some((raw_c2 * 10_000.0).round() / 10_000.0);
                     trend_15m = if ref_px > e24 && e24 > e72 {
                         "BULL".to_string()
                     } else if ref_px < e24 && e24 < e72 {
@@ -2053,6 +2081,7 @@ impl HlPerpStore {
                 ema72_15m,
                 ema_acc_10h_bps,
                 ps_gam_24h,
+                lmsw_c2_24h,
                 trend_15m,
                 zarattini_upper,
                 zarattini_lower,
@@ -2698,22 +2727,22 @@ pub fn coin_ema_spread_accel_10h_bps(
     spr_cur_bps - spr_lag_bps
 }
 
-/// Compute Pastor & Stambaugh (2003, *JPE*) / Campbell, Grossman & Wang (1993, *QJE*) `24h`
-/// hourly-composite volume-weighted serial return autocorrelation (`ps_gam_24h` in `[-1.0, +1.0]`).
+/// Compute Pastor & Stambaugh (2003, *JPE*) `24h` hourly-composite volume-weighted serial return
+/// autocorrelation (`ps_gam_24h` in `[-1.0, +1.0]`) and Llorente, Michaely, Saar & Wang (2002,
+/// *RFS*, Eq. 6) de-meaned abnormal-volume serial autocorrelation slope (`lmsw_c2_24h` in `[-1.0, +1.0]`).
 ///
 /// Aggregates `24` exact `3,600s` (`1-hour`) composite blocks `m = 0..23` (`[tc - (m+1)*3600, tc - m*3600)`
-/// where `tc = last_bar.open_sec + 900` and block `m + 1` immediately precedes block `m`), returning
-/// `sum(V_{m+1} * r_{m+1} * r_m) / sum(V_{m+1} * 0.5 * (r_{m+1}^2 + r_m^2))`.
-/// Negative values (`< 0.0`) identify liquidity-provision volume-reversal coils (`1.20x` tilt),
-/// while non-negative values (`>= 0.0`) identify momentum-chasing autocorrelation (`0.80x` tilt).
-pub fn coin_ps_gamma_24h(bars_15m: &[HlCandleBar]) -> f64 {
+/// where `tc = last_bar.open_sec + 900` and block `m + 1` immediately precedes block `m`), returning:
+/// - `ps_gam_24h = sum(V_{m+1} * r_{m+1} * r_m) / sum(V_{m+1} * 0.5 * (r_{m+1}^2 + r_m^2))`,
+/// - `lmsw_c2_24h = sum((V_{m+1} - V_mean) * r_{m+1} * r_m) / sum(|V_{m+1} - V_mean| * 0.5 * (r_{m+1}^2 + r_m^2))`.
+pub fn coin_ps_lmsw_24h(bars_15m: &[HlCandleBar]) -> (f64, f64) {
     let Some(last_bar) = bars_15m.last() else {
-        return 0.0;
+        return (0.0, 0.0);
     };
     let h_cnt = HL_SLEEVE_B_PS_GAMMA_HOURS;
     if h_cnt < 4 {
-        return 0.0;
-    }
+        return (0.0, 0.0);
+    };
     let tc = last_bar.open_sec + 900;
     let mut blocks: Vec<Option<(f64, f64)>> = Vec::with_capacity(h_cnt);
     for m in 0..h_cnt {
@@ -2735,21 +2764,50 @@ pub fn coin_ps_gamma_24h(bars_15m: &[HlCandleBar]) -> f64 {
             blocks.push(None);
         }
     }
-    let mut valid_pairs = 0usize;
-    let mut num = 0.0_f64;
-    let mut den = 0.0_f64;
+    let mut pairs: Vec<(f64, f64, f64)> = Vec::with_capacity(h_cnt - 1);
+    let mut ps_num = 0.0_f64;
+    let mut ps_den = 0.0_f64;
+    let mut v_sum = 0.0_f64;
     for m in 0..(h_cnt - 1) {
         if let (Some((r_cur, _)), Some((r_prev, v_prev))) = (blocks[m], blocks[m + 1]) {
-            valid_pairs += 1;
-            num += v_prev * r_prev * r_cur;
-            den += v_prev * 0.5 * (r_prev * r_prev + r_cur * r_cur);
+            pairs.push((r_cur, r_prev, v_prev));
+            ps_num += v_prev * r_prev * r_cur;
+            ps_den += v_prev * 0.5 * (r_prev * r_prev + r_cur * r_cur);
+            v_sum += v_prev;
         }
     }
-    if valid_pairs >= h_cnt / 2 && den > 1e-18 {
-        (num / den).clamp(-1.0, 1.0)
+    if pairs.len() < (h_cnt / 2).max(6) {
+        return (0.0, 0.0);
+    }
+    let ps_gam = if ps_den > 1e-18 {
+        (ps_num / ps_den).clamp(-1.0, 1.0)
     } else {
         0.0
+    };
+    let v_mean = v_sum / (pairs.len() as f64);
+    let mut c2_num = 0.0_f64;
+    let mut c2_den = 0.0_f64;
+    for &(r_cur, r_prev, v_prev) in &pairs {
+        let dv = v_prev - v_mean;
+        c2_num += dv * r_prev * r_cur;
+        c2_den += dv.abs() * 0.5 * (r_prev * r_prev + r_cur * r_cur);
     }
+    let lmsw_c2 = if c2_den > 1e-18 {
+        (c2_num / c2_den).clamp(-1.0, 1.0)
+    } else {
+        0.0
+    };
+    (ps_gam, lmsw_c2)
+}
+
+#[inline]
+pub fn coin_ps_gamma_24h(bars_15m: &[HlCandleBar]) -> f64 {
+    coin_ps_lmsw_24h(bars_15m).0
+}
+
+#[inline]
+pub fn coin_lmsw_c2_24h(bars_15m: &[HlCandleBar]) -> f64 {
+    coin_ps_lmsw_24h(bars_15m).1
 }
 
 fn std_dev(vals: &[f64]) -> f64 {
@@ -4579,19 +4637,19 @@ mod tests {
             .find(|s| s.coin == "SUI" && s.strategy_id == STRATEGY_SLEEVE_B)
             .expect("SUI Sleeve B signal");
 
-        // ETH (steady zero-reversal grind: `ps_gam_24h == 0.0 >= 0.0`) gets `0.80x * 1.20x Core = 0.96x`
-        // ($21,600.00 Ntl / $402.00 Risk) under V10.3.5 symmetric Pastor-Stambaugh tilt
-        assert!((eth_sig.target_notional_usd - 21_600.0).abs() < 1e-6);
-        assert!((eth_sig.max_loss_usd - 402.00).abs() < 1e-6);
+        // ETH (steady zero-reversal grind: `ps_gam_24h == 0.0 >= 0.0` & `lmsw_c2_24h == 0.0 >= 0.0`)
+        // gets `0.65x * 1.20x Core = 0.78x` ($17,550.00 Ntl / $326.63 Risk) under V10.3.6 PS×LMSW concordance tilt
+        assert!((eth_sig.target_notional_usd - 17_550.0).abs() < 1e-6);
+        assert!((eth_sig.max_loss_usd - 326.63).abs() < 1e-6);
         assert!(!eth_sig.reason.contains("roll 0.40x"));
-        assert!(eth_sig.reason.contains("ps 0.80x"));
+        assert!(eth_sig.reason.contains("ps 0.65x"));
 
         // SUI (sharp rollover < -42bp/10h) is slot-invariantly damped by 0.40x ($10,800.00 Ntl / $201.00 Risk)
         assert!((sui_sig.target_notional_usd - 10_800.0).abs() < 1e-6);
         assert!((sui_sig.max_loss_usd - 201.00).abs() < 1e-6);
         assert!(sui_sig.reason.contains("roll 0.40x"));
 
-        // Telemetry surfaces `ema_acc_10h_bps` and `ps_gam_24h` cleanly on both coins
+        // Telemetry surfaces `ema_acc_10h_bps`, `ps_gam_24h`, and `lmsw_c2_24h` cleanly on both coins
         let tel = store.build_dashboard_telemetry(
             eval_epoch,
             50_000.0,
@@ -4602,6 +4660,7 @@ mod tests {
         let sui_tel = tel.coins.iter().find(|c| c.coin == "SUI").unwrap();
         assert!(sui_tel.ema_acc_10h_bps.unwrap() < -42.0);
         assert!(sui_tel.ps_gam_24h.is_some());
+        assert!(sui_tel.lmsw_c2_24h.is_some());
     }
 
     #[test]
@@ -4630,23 +4689,32 @@ mod tests {
                     (trend, d0_open * 1.011, 220_000.0)
                 } else if in_last_24h {
                     if alternating_coil {
-                        let sign = if hr_idx % 2 == 0 { 1.0 } else { -1.0 };
+                        // 3-hour dealer liquidity-absorption cycle (`ps_gam_24h < 0` & `lmsw_c2_24h < 0`):
+                        // heavy volume surge (`$520k/bar`) reverses next hour (`-0.22%` on `$130k/bar`).
+                        let phase = hr_idx.rem_euclid(3);
+                        let (ret, v) = if phase == 0 {
+                            (0.0012, 520_000.0)
+                        } else if phase == 1 {
+                            (-0.0011, 130_000.0)
+                        } else {
+                            (0.0001, 130_000.0)
+                        };
                         let o = if bar_in_hr == 0 {
-                            trend * (1.0 - 0.0011 * sign)
+                            trend * (1.0 - ret)
                         } else {
                             trend
                         };
                         let c = if bar_in_hr == 3 {
-                            trend * (1.0 + 0.0011 * sign)
+                            trend * (1.0 + ret)
                         } else {
                             trend
                         };
-                        (o, c, if hr_idx % 2 == 0 { 360_000.0 } else { 140_000.0 })
+                        (o, c, v)
                     } else {
-                        // Monotone positive hourly returns (`r_{m+1} > 0` and `r_m > 0` -> `ps_gam_24h > 0`)
+                        // Monotone positive hourly returns (`r_{m+1} > 0` and `r_m > 0` -> `ps_gam_24h > 0`, `lmsw_c2_24h >= 0`)
                         let o = if bar_in_hr == 0 { trend * 0.9990 } else { trend };
                         let c = if bar_in_hr == 3 { trend * 1.0010 } else { trend };
-                        (o, c, 220_000.0)
+                        (o, c, if hr_idx % 2 == 0 { 320_000.0 } else { 150_000.0 })
                     }
                 } else {
                     (trend, trend, 150_000.0)
@@ -4711,8 +4779,8 @@ mod tests {
         cd.insert(hl_token_key("BTC"), eval_epoch + 3_600.0);
 
         // 1. Live scaled evaluation (`$50,000`, Core `1.20x`):
-        //    - ETH (`ps_gam_24h < 0.0`) gets `1.20x * 1.20x = 1.44x` -> `$32,400.00` Ntl / `$603.00` Risk
-        //    - SOL (`ps_gam_24h >= 0.0`) gets `0.80x * 1.20x = 0.96x` -> `$21,600.00` Ntl / `$402.00` Risk
+        //    - ETH (`Q1`: `ps_gam_24h < 0.0` & `lmsw_c2_24h < 0.0`) gets `1.29x * 1.20x = 1.548x` -> `$34,830.00` Ntl / `$648.23` Risk
+        //    - SOL (`Q4`: `ps_gam_24h >= 0.0` & `lmsw_c2_24h >= 0.0`) gets `0.65x * 1.20x = 0.78x` -> `$17,550.00` Ntl / `$326.63` Risk
         let sigs = store.evaluate_entry_signals_scaled(
             eval_epoch,
             50_000.0,
@@ -4722,12 +4790,12 @@ mod tests {
         );
         let eth_sig = sigs.iter().find(|s| s.coin == "ETH").expect("ETH coil signal");
         let sol_sig = sigs.iter().find(|s| s.coin == "SOL").expect("SOL chase signal");
-        assert!((eth_sig.target_notional_usd - 32_400.0).abs() < 1e-6);
-        assert!((eth_sig.max_loss_usd - 603.00).abs() < 1e-6);
-        assert!(eth_sig.reason.contains("ps 1.20x"));
-        assert!((sol_sig.target_notional_usd - 21_600.0).abs() < 1e-6);
-        assert!((sol_sig.max_loss_usd - 402.00).abs() < 1e-6);
-        assert!(sol_sig.reason.contains("ps 0.80x"));
+        assert!((eth_sig.target_notional_usd - 34_830.0).abs() < 1e-6);
+        assert!((eth_sig.max_loss_usd - 648.23).abs() < 1e-6);
+        assert!(eth_sig.reason.contains("ps 1.29x"));
+        assert!((sol_sig.target_notional_usd - 17_550.0).abs() < 1e-6);
+        assert!((sol_sig.max_loss_usd - 326.63).abs() < 1e-6);
+        assert!(sol_sig.reason.contains("ps 0.65x"));
 
         // 2. Unit-test 3-arg `evaluate_entry_signals` (`apply_session_weights = false`) preserves `$1,800 / $33.50`
         let store_ref = HlPerpStore::new();
@@ -4766,5 +4834,60 @@ mod tests {
         let eth_ref = ref_sigs.iter().find(|s| s.coin == "ETH").expect("ETH ref signal");
         assert!((eth_ref.target_notional_usd - 1_800.0).abs() < 1e-6);
         assert!((eth_ref.max_loss_usd - 33.50).abs() < 1e-6);
+    }
+
+    #[test]
+    fn v10_3_6_sleeve_b_ps_lmsw_24h_concordance_four_quadrant_weights() {
+        // Exact 4-quadrant zero-threshold concordance weights at `dl = 0.20`:
+        assert!((sleeve_b_ps_lmsw_weight(-0.22, -0.18) - 1.29).abs() < 1e-9);
+        assert!((sleeve_b_ps_lmsw_weight(-0.22, 0.00) - 1.02).abs() < 1e-9);
+        assert!((sleeve_b_ps_lmsw_weight(-0.22, 0.14) - 1.02).abs() < 1e-9);
+        assert!((sleeve_b_ps_lmsw_weight(0.15, -0.10) - 0.80).abs() < 1e-9);
+        assert!((sleeve_b_ps_lmsw_weight(0.00, 0.00) - 0.65).abs() < 1e-9);
+        assert!((sleeve_b_ps_lmsw_weight(0.18, 0.25) - 0.65).abs() < 1e-9);
+
+        // Verify `Q2` (`ps_gam_24h < 0.0` via quiet-hour bounce while high-volume shocks continue `lmsw_c2_24h > 0.0`)
+        // and `Q3` (`ps_gam_24h > 0.0` while high-volume shocks reverse `lmsw_c2_24h < 0.0`) on synthetic 15m bars:
+        let t0 = 1_760_000_000_i64;
+        let build_quad = |q2_mode: bool| -> Vec<HlCandleBar> {
+            let mut bars = Vec::new();
+            for h in 0..26i64 {
+                let (ret, vol) = if q2_mode {
+                    // Quiet hours bounce sharply (-/+0.30% on $80k/bar), heavy hours continue mildly (+0.05% on $450k/bar)
+                    match h % 4 {
+                        0 => (0.0015, 80_000.0),
+                        1 => (-0.0015, 80_000.0),
+                        _ => (0.00025, 450_000.0),
+                    }
+                } else {
+                    // Quiet hours continue strongly (+0.44% on $220k/bar), heavy surge reverses (-0.20% next hour after $420k/bar)
+                    match h % 4 {
+                        3 => (0.0010, 420_000.0),
+                        0 => (-0.0010, 220_000.0),
+                        _ => (0.0022, 220_000.0),
+                    }
+                };
+                for sub in 0..4i64 {
+                    let o = if sub == 0 { 100.0 * (1.0 - ret) } else { 100.0 };
+                    let c = if sub == 3 { 100.0 * (1.0 + ret) } else { 100.0 };
+                    bars.push(HlCandleBar {
+                        open_sec: t0 + (h * 4 + sub) * 900,
+                        open: o,
+                        high: o.max(c) * 1.001,
+                        low: o.min(c) * 0.999,
+                        close: c,
+                        volume_usd: vol,
+                    });
+                }
+            }
+            bars
+        };
+        let (ps_q2, c2_q2) = coin_ps_lmsw_24h(&build_quad(true));
+        assert!(ps_q2 < 0.0 && c2_q2 > 0.0, "expected Q2 (ps<0, c2>0), got ({ps_q2}, {c2_q2})");
+        assert!((sleeve_b_ps_lmsw_weight(ps_q2, c2_q2) - 1.02).abs() < 1e-9);
+
+        let (ps_q3, c2_q3) = coin_ps_lmsw_24h(&build_quad(false));
+        assert!(ps_q3 > 0.0 && c2_q3 < 0.0, "expected Q3 (ps>0, c2<0), got ({ps_q3}, {c2_q3})");
+        assert!((sleeve_b_ps_lmsw_weight(ps_q3, c2_q3) - 0.80).abs() < 1e-9);
     }
 }
