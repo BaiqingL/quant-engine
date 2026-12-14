@@ -606,6 +606,22 @@ test('trader-first cockpit renders exposure delta, locked ratchet, +1%/day goal,
             dist_upper_bps: -210, dist_lower_bps: -410, z_ema24: 0.24,
             sleeve_a_eligible: true, sleeve_b_eligible: true, sleeve_c_eligible: false, cooldown_rem_sec: 0,
           },
+          {
+            coin: 'NEAR', mid_px: 4.85, spread_bps: 0.5, eff_spread_bps: 0.5, obi_5: 0.12,
+            top5_depth_usd: 1100000, day_ntl_vlm_usd: 95000000, open_interest_usd: 42000000,
+            funding_1h_bps: 0.08, premium_bps: 0.4, ema_acc_10h_bps: 18.0, ps_gam_24h: -0.31, lmsw_c2_24h: -0.22, jkl_nc2_24h: -0.14, trend_15m: 'BULL',
+            zarattini_upper: 5.00, zarattini_lower: 4.65, vwap_00z: 4.80,
+            dist_upper_bps: -140, dist_lower_bps: -280, z_ema24: 0.14,
+            sleeve_a_eligible: true, sleeve_b_eligible: true, sleeve_c_eligible: false, cooldown_rem_sec: 0,
+          },
+          {
+            coin: 'DOGE', mid_px: 0.145, spread_bps: 0.6, eff_spread_bps: 0.6, obi_5: -0.08,
+            top5_depth_usd: 1400000, day_ntl_vlm_usd: 120000000, open_interest_usd: 55000000,
+            funding_1h_bps: 0.14, premium_bps: 1.8, ema_acc_10h_bps: 31.0, ps_gam_24h: 0.19, lmsw_c2_24h: 0.25, jkl_nc2_24h: 0.18, trend_15m: 'BULL',
+            zarattini_upper: 0.150, zarattini_lower: 0.138, vwap_00z: 0.144,
+            dist_upper_bps: -195, dist_lower_bps: -380, z_ema24: 0.29,
+            sleeve_a_eligible: true, sleeve_b_eligible: true, sleeve_c_eligible: false, cooldown_rem_sec: 0,
+          },
         ],
       },
     };
@@ -635,6 +651,8 @@ test('trader-first cockpit renders exposure delta, locked ratchet, +1%/day goal,
     assert(elements.get('hl-scanner-tbody').innerHTML.includes('PS1.2x'));
     assert(elements.get('hl-scanner-tbody').innerHTML.includes('PS1.29x'));
     assert(elements.get('hl-scanner-tbody').innerHTML.includes('PS0.65x'));
+    assert(elements.get('hl-scanner-tbody').innerHTML.includes('PS1.35x'));
+    assert(elements.get('hl-scanner-tbody').innerHTML.includes('PS0.56x'));
 
     setScannerFilter('SLEEVE_C');
     assert.equal(elements.get('tab-scanner-cnt').textContent, '1');

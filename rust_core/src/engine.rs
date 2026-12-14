@@ -8249,6 +8249,7 @@ mod tests {
                     low: o.min(c) * 0.9992,
                     close: c,
                     volume_usd: 1_000_000.0 * v,
+                    num_trades: 0,
                 }
             };
             btc.push(mk(&mut p_btc, rb, vm));
@@ -8364,6 +8365,7 @@ mod tests {
                 low: 49_900.0,
                 close: 50_000.0,
                 volume_usd: 5_000_000.0,
+                num_trades: 0,
             });
             if t < last_open {
                 let bars_to_end = (last_open - t) / 900;
@@ -8379,6 +8381,7 @@ mod tests {
                     low: base * 0.9975,
                     close: base,
                     volume_usd: 300_000.0,
+                    num_trades: 0,
                 });
             } else {
                 hype_bars.push(HlCandleBar {
@@ -8388,6 +8391,7 @@ mod tests {
                     low: 52.80,
                     close: 53.30,
                     volume_usd: 1_500_000.0,
+                    num_trades: 0,
                 });
             }
             t += 900;

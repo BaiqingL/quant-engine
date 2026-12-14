@@ -786,25 +786,32 @@ function renderHlScannerRows(hl) {
         const acc10h = finiteNumber(c.ema_acc_10h_bps);
         const psGam = finiteNumber(c.ps_gam_24h);
         const lmswC2 = finiteNumber(c.lmsw_c2_24h);
+        const jklNc2 = finiteNumber(c.jkl_nc2_24h);
         const cFadeTag = c.sleeve_c_eligible && zEma !== null && zEma >= 0.85 ? ' · C≥0.85' : '';
         const rollDampTag = (c.trend_15m === 'BULL' || c.trend_15m === 'BEAR') && acc10h !== null && acc10h < -42.0
             ? ' · R0.4x'
             : '';
-        const psTiltTag = rollDampTag === '' &&
-            (c.trend_15m === 'BULL' || c.trend_15m === 'BEAR') &&
-            psGam !== null
-            ? lmswC2 !== null
-                ? psGam < 0
-                    ? lmswC2 < 0
-                        ? ' · PS1.29x'
-                        : ' · PS1.02x'
-                    : lmswC2 < 0
-                        ? ' · PS0.80x'
-                        : ' · PS0.65x'
-                : psGam < 0
-                    ? ' · PS1.2x'
-                    : ' · PS0.8x'
-            : '';
+        let psTiltTag = '';
+        if (rollDampTag === '' && (c.trend_15m === 'BULL' || c.trend_15m === 'BEAR') && psGam !== null) {
+            if (lmswC2 !== null) {
+                const baseW = psGam < 0 ? (lmswC2 < 0 ? 1.29 : 1.02) : lmswC2 < 0 ? 0.80 : 0.65;
+                if (jklNc2 !== null) {
+                    const rawJklW = jklNc2 < 0.03
+                        ? psGam < 0
+                            ? baseW * (1.0 + 0.28 * 0.18)
+                            : baseW
+                        : Math.max(0.25, baseW * (1.0 - 0.80 * 0.18));
+                    const jklW = Math.round(rawJklW * 10000) / 10000;
+                    psTiltTag = ` · PS${jklW.toFixed(2)}x`;
+                }
+                else {
+                    psTiltTag = ` · PS${baseW.toFixed(2)}x`;
+                }
+            }
+            else {
+                psTiltTag = psGam < 0 ? ' · PS1.2x' : ' · PS0.8x';
+            }
+        }
         const zHtml = zEma !== null
             ? `<div style="min-width:88px;"><div style="font-size:11px;" class="${zEma <= 0.75 ? '' : 'amber'}">${zEma.toFixed(2)} / 0.75${cFadeTag}${rollDampTag}${psTiltTag}</div><div class="meter-track" style="height:4px;margin-top:3px;"><div class="meter-fill" style="width:${zPct.toFixed(0)}%;background:${zEma <= 0.75 ? 'var(--green)' : 'var(--amber)'};"></div></div></div>`
             : '—';

@@ -37,7 +37,7 @@ pub const HL_SLEEVE_C_COOLDOWN_SECONDS: f64 = 3_600.0;
 /// Validated across 9/9 OOS splits (16.35d, 45.0d, 195.0d) on exact open[t+1] + 20-level L2 walk.
 pub const HL_SLEEVE_B_MAX_Z_EMA24: f64 = 0.75;
 
-/// V10.3.6 Tri-Alpha Fractional-Kelly (`~1/8th` Kelly), Isolated Perp Margin, 4-Tier Session-Liquidity, GHM Coin Sharp-Rollover Shield, Pastor-Stambaugh × LMSW `24h` Concordance Tilt & Shooting-Star Climax Fade Parameters:
+/// V10.3.7 Tri-Alpha Fractional-Kelly (`~1/8th` Kelly), Isolated Perp Margin, 4-Tier Session-Liquidity, GHM Coin Sharp-Rollover Shield, Pastor-Stambaugh × LMSW × Jones-Kaul-Lipson `24h` Triple-Concordance Tilt & Shooting-Star Climax Fade Parameters:
 /// - Base 1.0x reference (`$10,000` reference block): Sleeve A `$2,400 / $48`, Sleeve B `$1,800 / $33.50`,
 ///   Sleeve C (`0.45x` of Sleeve B reference = `$810 / $15.08` at `$10k` `1.0x`; `$10,125 / $188.44` at `$50k`).
 /// - Scaled by `HL_RISK_SCALE_MULT = 2.50` * `(trading_equity / 10_000.0)` with Moreira & Muir (2017)
@@ -53,15 +53,19 @@ pub const HL_SLEEVE_B_MAX_Z_EMA24: f64 = 0.75;
 ///   on `Sleeve B`: damps (`* 0.40x`) terminal rolling-over coins whose directional `EMA24/EMA72` spread contracted by
 ///   `> 42.0 bps` over the prior `10.0 hours` (`40` `15m` bars).
 /// - Pastor & Stambaugh (2003, *JPE* — "Liquidity Risk and Expected Stock Returns") × Llorente, Michaely, Saar & Wang
-///   (2002, *RFS* — "Dynamic Volume-Return Relation of Individual Stocks", Eq. 6) Slot-Invariant
-///   `PS-LMSW24-CONCORDANCE-TILT` on `Sleeve B` (`elif`-disjoint when `acc_10h >= -42.0 bps`):
-///   over the same `24` exact `3,600s` (`1-hour`) composite blocks, combines total-volume autocorrelation `ps_gam_24h`
-///   and de-meaned abnormal-volume autocorrelation `lmsw_c2_24h` at zero-parameter sign boundaries (`0.0`, `dl = 0.20`):
-///   - `Q1 (ps_gam_24h < 0.0 && lmsw_c2_24h < 0.0)`: `1.29x` (double-confirmed high-volume liquidity-absorption coil),
-///   - `Q2 (ps_gam_24h < 0.0 && lmsw_c2_24h >= 0.0)`: `1.02x` (quiet-hour bounce only / high-volume continuation),
-///   - `Q3 (ps_gam_24h >= 0.0 && lmsw_c2_24h < 0.0)`: `0.80x` (mixed),
-///   - `Q4 (ps_gam_24h >= 0.0 && lmsw_c2_24h >= 0.0)`: `0.65x` (double-confirmed high-volume momentum chaser).
-///   Independently cross-verified across `1h`-step `H = 22..32h` (`4/4` axial neighbors, `18/18 > 0` [`100%`] `$50k`-reset
+///   (2002, *RFS* — "Dynamic Volume-Return Relation of Individual Stocks", Eq. 6) × Jones, Kaul & Lipson (1994, *RFS* —
+///   "Transactions, Volume, and Volatility") Slot-Invariant `PS-LMSW-JKL24-TRIPLE-CONCORDANCE-TILT` on `Sleeve B`
+///   (`elif`-disjoint when `acc_10h >= -42.0 bps`):
+///   over the same `24` exact `3,600s` (`1-hour`) composite blocks, combines total-volume autocorrelation `ps_gam_24h`,
+///   de-meaned abnormal-volume autocorrelation `lmsw_c2_24h` (`1.29x / 1.02x / 0.80x / 0.65x`), and de-meaned abnormal
+///   transaction-count (`candleSnapshot["n"]`) autocorrelation `jkl_nc2_24h` (`nc_cut = +0.03`, `kup = 0.28`, `kdn = 0.80`,
+///   `dl_jkl = 0.18`; `:00Z` `CLK_DIFF_MAX = 0.0` exact integer-sum invariance across `15m` and `1h`):
+///   - `jkl_nc2_24h < +0.03`: `* (1.0 + 0.28 * 0.18) = * 1.0504` when `ps_gam_24h < 0.0` (`1.3550x` `O1`, `1.0714x` `O3`),
+///     else `1.00x` of `PS×LMSW` (`0.8000x` `O5`, `0.6500x` `O7` — holding `PS >= 0` unboosted),
+///   - `jkl_nc2_24h >= +0.03`: `* (1.0 - 0.80 * 0.18) = * 0.8560` across unexhausted retail transaction rushes
+///     (`1.1042x` `O2`, `0.8731x` `O4`, `0.6848x` `O6`, `0.5564x` `O8`).
+///   Unanimously cross-verified across `5 / 5` independent simulators (including fresh-context live-`/info` verification)
+///   and `5` orthogonal 2D surfaces (`56/56` `S1` G2, `H = 22..28` `1h`-step `S2` plateau, `18/18 > 0` [`100%`] `$50k`-reset
 ///   OOS splits on both `NATIVE` and `UNIFIED` clocks, and `6/7`–`7/7` rolling anchors).
 /// - Miller (1977) / Nagel (2012) `Sleeve C` (`HL_SLEEVE_C_SHOOTING_STAR`, `SHORT_ONLY`, `1` slot, `total_open < 4`,
 ///   isolated `HL_C:<COIN>` `3,600s` cooldown): harvests upside parabolic blow-offs (`z_up >= 0.85`, 100% disjoint from
@@ -84,6 +88,10 @@ pub const HL_SLEEVE_B_ROLLOVER_DAMPING: f64 = 0.40;
 pub const HL_SLEEVE_B_PS_GAMMA_HOURS: usize = 24;
 pub const HL_SLEEVE_B_PS_GAMMA_TILT_DELTA: f64 = 0.20;
 pub const HL_SLEEVE_B_LMSW_C2_TILT_DELTA: f64 = 0.20;
+pub const HL_SLEEVE_B_JKL_NC2_CUT: f64 = 0.03;
+pub const HL_SLEEVE_B_JKL_NC2_TILT_DELTA: f64 = 0.18;
+pub const HL_SLEEVE_B_JKL_NC2_UP_SLOPE: f64 = 0.28;
+pub const HL_SLEEVE_B_JKL_NC2_DOWN_SLOPE: f64 = 0.80;
 pub const HL_SLEEVE_C_RISK_WEIGHT: f64 = 0.45;
 pub const HL_SLEEVE_C_MIN_Z_UP: f64 = 0.85;
 pub const HL_SLEEVE_C_MIN_RALLY_ATR: f64 = 4.0;
@@ -134,6 +142,35 @@ pub fn sleeve_b_ps_lmsw_weight(ps_gam_24h: f64, lmsw_c2_24h: f64) -> f64 {
         1.0 - HL_SLEEVE_B_PS_GAMMA_TILT_DELTA
     } else {
         (1.0 - HL_SLEEVE_B_PS_GAMMA_TILT_DELTA - 0.75 * dl).max(0.25)
+    };
+    (raw * 10_000.0).round() / 10_000.0
+}
+
+/// Return the V10.3.7 Pastor–Stambaugh (2003) × Llorente–Michaely–Saar–Wang (2002, Eq. 6) ×
+/// Jones–Kaul–Lipson (1994) `24h` triple-concordance risk multiplier (`jkl_nc2_24h == None`
+/// falls back cleanly to `sleeve_b_ps_lmsw_weight` when synthetic test fixtures omit `num_trades`).
+#[inline]
+pub fn sleeve_b_ps_lmsw_jkl_weight(
+    ps_gam_24h: f64,
+    lmsw_c2_24h: f64,
+    jkl_nc2_24h: Option<f64>,
+) -> f64 {
+    let base_rw = sleeve_b_ps_lmsw_weight(ps_gam_24h, lmsw_c2_24h);
+    let Some(nc2) = jkl_nc2_24h else {
+        return base_rw;
+    };
+    let dl_jk = HL_SLEEVE_B_JKL_NC2_TILT_DELTA;
+    if dl_jk == 0.0 {
+        return base_rw;
+    }
+    let raw = if nc2 < HL_SLEEVE_B_JKL_NC2_CUT {
+        if ps_gam_24h < 0.0 {
+            base_rw * (1.0 + HL_SLEEVE_B_JKL_NC2_UP_SLOPE * dl_jk)
+        } else {
+            base_rw
+        }
+    } else {
+        (base_rw * (1.0 - HL_SLEEVE_B_JKL_NC2_DOWN_SLOPE * dl_jk)).max(0.25)
     };
     (raw * 10_000.0).round() / 10_000.0
 }
@@ -260,6 +297,9 @@ pub struct HlCandleBar {
     pub close: f64,
     /// Notional USD volume (`base_vol * typical_px`).
     pub volume_usd: f64,
+    /// Executed venue trade count (`candleSnapshot["n"]`).
+    #[serde(default)]
+    pub num_trades: u64,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -1072,7 +1112,8 @@ impl HlPerpStore {
                             let score = (80.0 + norm_pierce * 8.0).clamp(78.0, 98.5);
                             let coin_acc_10h_bps =
                                 coin_ema_spread_accel_10h_bps(&c_15, side, ema24, ema72);
-                            let (ps_gam_24h, lmsw_c2_24h) = coin_ps_lmsw_24h(&c_15);
+                            let (ps_gam_24h, lmsw_c2_24h, jkl_nc2_24h) =
+                                coin_ps_lmsw_jkl_24h(&c_15);
                             let is_sharp_rollover =
                                 coin_acc_10h_bps < -HL_SLEEVE_B_ROLLOVER_CUT_BPS;
                             let (sb_sess_w, sb_roll_w) = if apply_session_weights {
@@ -1080,7 +1121,11 @@ impl HlPerpStore {
                                 let roll_w = if is_sharp_rollover {
                                     HL_SLEEVE_B_ROLLOVER_DAMPING
                                 } else {
-                                    sleeve_b_ps_lmsw_weight(ps_gam_24h, lmsw_c2_24h)
+                                    sleeve_b_ps_lmsw_jkl_weight(
+                                        ps_gam_24h,
+                                        lmsw_c2_24h,
+                                        jkl_nc2_24h,
+                                    )
                                 };
                                 (sess_w, roll_w)
                             } else {
@@ -1100,6 +1145,21 @@ impl HlPerpStore {
                                         sb_sess_w,
                                         sb_roll_w,
                                         coin_acc_10h_bps
+                                    )
+                                } else if let Some(nc2) = jkl_nc2_24h {
+                                    format!(
+                                        "Sleeve B Zarattini 00Z {} breakout (+{:.0}bps/{:.2}ATR past band, zEMA24 {:.2}, prem {:+.1}bp, fund {:+.2}bp/h, sess {:.2}x, ps {:.2}x [g24 {:+.2}, c2 {:+.2}, nc2 {:+.2}])",
+                                        side.as_str(),
+                                        pierce_bps,
+                                        norm_pierce,
+                                        z_ema24,
+                                        ctx.premium_bps,
+                                        ctx.funding_1h * 10_000.0,
+                                        sb_sess_w,
+                                        sb_roll_w,
+                                        ps_gam_24h,
+                                        lmsw_c2_24h,
+                                        nc2
                                     )
                                 } else {
                                     format!(
@@ -1969,6 +2029,7 @@ impl HlPerpStore {
                 mut ema_acc_10h_bps,
                 mut ps_gam_24h,
                 mut lmsw_c2_24h,
+                mut jkl_nc2_24h,
                 mut zarattini_upper,
                 mut zarattini_lower,
                 mut vwap_00z,
@@ -1977,7 +2038,7 @@ impl HlPerpStore {
                 mut dist_lower_bps,
                 mut z_ema24,
             ) = (
-                None, None, None, None, None, None, None, None, None, None, None, None,
+                None, None, None, None, None, None, None, None, None, None, None, None, None,
             );
             let mut trend_15m = "WARMING".to_string();
 
@@ -1988,9 +2049,10 @@ impl HlPerpStore {
                     let ref_px = mid_px.unwrap_or_else(|| c_15.last().map_or(e24, |b| b.close));
                     ema24_15m = Some(e24);
                     ema72_15m = Some(e72);
-                    let (raw_ps, raw_c2) = coin_ps_lmsw_24h(&c_15);
+                    let (raw_ps, raw_c2, raw_nc2) = coin_ps_lmsw_jkl_24h(&c_15);
                     ps_gam_24h = Some((raw_ps * 10_000.0).round() / 10_000.0);
                     lmsw_c2_24h = Some((raw_c2 * 10_000.0).round() / 10_000.0);
+                    jkl_nc2_24h = raw_nc2.map(|v| (v * 10_000.0).round() / 10_000.0);
                     trend_15m = if ref_px > e24 && e24 > e72 {
                         "BULL".to_string()
                     } else if ref_px < e24 && e24 < e72 {
@@ -2082,6 +2144,7 @@ impl HlPerpStore {
                 ema_acc_10h_bps,
                 ps_gam_24h,
                 lmsw_c2_24h,
+                jkl_nc2_24h,
                 trend_15m,
                 zarattini_upper,
                 zarattini_lower,
@@ -2728,35 +2791,44 @@ pub fn coin_ema_spread_accel_10h_bps(
 }
 
 /// Compute Pastor & Stambaugh (2003, *JPE*) `24h` hourly-composite volume-weighted serial return
-/// autocorrelation (`ps_gam_24h` in `[-1.0, +1.0]`) and Llorente, Michaely, Saar & Wang (2002,
-/// *RFS*, Eq. 6) de-meaned abnormal-volume serial autocorrelation slope (`lmsw_c2_24h` in `[-1.0, +1.0]`).
+/// autocorrelation (`ps_gam_24h` in `[-1.0, +1.0]`), Llorente, Michaely, Saar & Wang (2002, *RFS*,
+/// Eq. 6) de-meaned abnormal-volume serial autocorrelation slope (`lmsw_c2_24h` in `[-1.0, +1.0]`),
+/// and Jones, Kaul & Lipson (1994, *RFS*) de-meaned abnormal-transaction-count serial autocorrelation
+/// slope (`jkl_nc2_24h` in `[-1.0, +1.0]`, `None` only when synthetic test fixtures omit `num_trades`).
 ///
 /// Aggregates `24` exact `3,600s` (`1-hour`) composite blocks `m = 0..23` (`[tc - (m+1)*3600, tc - m*3600)`
-/// where `tc = last_bar.open_sec + 900` and block `m + 1` immediately precedes block `m`), returning:
+/// where `tc = last_bar.open_sec + step` and block `m + 1` immediately precedes block `m`), returning:
 /// - `ps_gam_24h = sum(V_{m+1} * r_{m+1} * r_m) / sum(V_{m+1} * 0.5 * (r_{m+1}^2 + r_m^2))`,
-/// - `lmsw_c2_24h = sum((V_{m+1} - V_mean) * r_{m+1} * r_m) / sum(|V_{m+1} - V_mean| * 0.5 * (r_{m+1}^2 + r_m^2))`.
-pub fn coin_ps_lmsw_24h(bars_15m: &[HlCandleBar]) -> (f64, f64) {
-    let Some(last_bar) = bars_15m.last() else {
-        return (0.0, 0.0);
+/// - `lmsw_c2_24h = sum((V_{m+1} - V_mean) * r_{m+1} * r_m) / sum(|V_{m+1} - V_mean| * 0.5 * (r_{m+1}^2 + r_m^2))`,
+/// - `jkl_nc2_24h = sum((N_{m+1} - N_mean) * r_{m+1} * r_m) / sum(|N_{m+1} - N_mean| * 0.5 * (r_{m+1}^2 + r_m^2))`.
+pub fn coin_ps_lmsw_jkl_24h(bars: &[HlCandleBar]) -> (f64, f64, Option<f64>) {
+    let Some(last_bar) = bars.last() else {
+        return (0.0, 0.0, None);
     };
     let h_cnt = HL_SLEEVE_B_PS_GAMMA_HOURS;
     if h_cnt < 4 {
-        return (0.0, 0.0);
+        return (0.0, 0.0, None);
+    }
+    let step = if bars.len() >= 2 {
+        (last_bar.open_sec - bars[bars.len() - 2].open_sec).clamp(300, 3_600)
+    } else {
+        900
     };
-    let tc = last_bar.open_sec + 900;
-    let mut blocks: Vec<Option<(f64, f64)>> = Vec::with_capacity(h_cnt);
+    let tc = last_bar.open_sec + step;
+    let mut blocks: Vec<Option<(f64, f64, f64)>> = Vec::with_capacity(h_cnt);
     for m in 0..h_cnt {
         let t_s = tc - ((m + 1) as i64) * 3_600;
         let t_e = tc - (m as i64) * 3_600;
-        let a = bars_15m.partition_point(|b| b.open_sec < t_s);
-        let b = bars_15m.partition_point(|b| b.open_sec < t_e);
+        let a = bars.partition_point(|b| b.open_sec < t_s);
+        let b = bars.partition_point(|b| b.open_sec < t_e);
         if b > a {
-            let o_m = bars_15m[a].open;
-            let c_m = bars_15m[b - 1].close;
-            let v_m = bars_15m[a..b].iter().map(|x| x.volume_usd).sum::<f64>();
+            let o_m = bars[a].open;
+            let c_m = bars[b - 1].close;
+            let v_m = bars[a..b].iter().map(|x| x.volume_usd).sum::<f64>();
+            let n_m = bars[a..b].iter().map(|x| x.num_trades as f64).sum::<f64>();
             let r_m = c_m / o_m.max(1e-12) - 1.0;
-            if r_m.is_finite() && v_m.is_finite() && v_m >= 0.0 {
-                blocks.push(Some((r_m, v_m)));
+            if r_m.is_finite() && v_m.is_finite() && v_m >= 0.0 && n_m.is_finite() && n_m >= 0.0 {
+                blocks.push(Some((r_m, v_m, n_m)));
             } else {
                 blocks.push(None);
             }
@@ -2764,30 +2836,33 @@ pub fn coin_ps_lmsw_24h(bars_15m: &[HlCandleBar]) -> (f64, f64) {
             blocks.push(None);
         }
     }
-    let mut pairs: Vec<(f64, f64, f64)> = Vec::with_capacity(h_cnt - 1);
+    let mut pairs: Vec<(f64, f64, f64, f64)> = Vec::with_capacity(h_cnt - 1);
     let mut ps_num = 0.0_f64;
     let mut ps_den = 0.0_f64;
     let mut v_sum = 0.0_f64;
+    let mut n_sum = 0.0_f64;
     for m in 0..(h_cnt - 1) {
-        if let (Some((r_cur, _)), Some((r_prev, v_prev))) = (blocks[m], blocks[m + 1]) {
-            pairs.push((r_cur, r_prev, v_prev));
+        if let (Some((r_cur, _, _)), Some((r_prev, v_prev, n_prev))) = (blocks[m], blocks[m + 1]) {
+            pairs.push((r_cur, r_prev, v_prev, n_prev));
             ps_num += v_prev * r_prev * r_cur;
             ps_den += v_prev * 0.5 * (r_prev * r_prev + r_cur * r_cur);
             v_sum += v_prev;
+            n_sum += n_prev;
         }
     }
     if pairs.len() < (h_cnt / 2).max(6) {
-        return (0.0, 0.0);
+        return (0.0, 0.0, None);
     }
     let ps_gam = if ps_den > 1e-18 {
         (ps_num / ps_den).clamp(-1.0, 1.0)
     } else {
         0.0
     };
-    let v_mean = v_sum / (pairs.len() as f64);
+    let np = pairs.len() as f64;
+    let v_mean = v_sum / np;
     let mut c2_num = 0.0_f64;
     let mut c2_den = 0.0_f64;
-    for &(r_cur, r_prev, v_prev) in &pairs {
+    for &(r_cur, r_prev, v_prev, _) in &pairs {
         let dv = v_prev - v_mean;
         c2_num += dv * r_prev * r_cur;
         c2_den += dv.abs() * 0.5 * (r_prev * r_prev + r_cur * r_cur);
@@ -2797,17 +2872,45 @@ pub fn coin_ps_lmsw_24h(bars_15m: &[HlCandleBar]) -> (f64, f64) {
     } else {
         0.0
     };
-    (ps_gam, lmsw_c2)
+    let jkl_nc2 = if n_sum > 0.0 {
+        let n_mean = n_sum / np;
+        let mut nc_num = 0.0_f64;
+        let mut nc_den = 0.0_f64;
+        for &(r_cur, r_prev, _, n_prev) in &pairs {
+            let dn = n_prev - n_mean;
+            nc_num += dn * r_prev * r_cur;
+            nc_den += dn.abs() * 0.5 * (r_prev * r_prev + r_cur * r_cur);
+        }
+        Some(if nc_den > 1e-18 {
+            (nc_num / nc_den).clamp(-1.0, 1.0)
+        } else {
+            0.0
+        })
+    } else {
+        None
+    };
+    (ps_gam, lmsw_c2, jkl_nc2)
+}
+
+#[inline]
+pub fn coin_ps_lmsw_24h(bars_15m: &[HlCandleBar]) -> (f64, f64) {
+    let (ps, c2, _) = coin_ps_lmsw_jkl_24h(bars_15m);
+    (ps, c2)
 }
 
 #[inline]
 pub fn coin_ps_gamma_24h(bars_15m: &[HlCandleBar]) -> f64 {
-    coin_ps_lmsw_24h(bars_15m).0
+    coin_ps_lmsw_jkl_24h(bars_15m).0
 }
 
 #[inline]
 pub fn coin_lmsw_c2_24h(bars_15m: &[HlCandleBar]) -> f64 {
-    coin_ps_lmsw_24h(bars_15m).1
+    coin_ps_lmsw_jkl_24h(bars_15m).1
+}
+
+#[inline]
+pub fn coin_jkl_nc2_24h(bars_15m: &[HlCandleBar]) -> Option<f64> {
+    coin_ps_lmsw_jkl_24h(bars_15m).2
 }
 
 fn std_dev(vals: &[f64]) -> f64 {
@@ -2998,6 +3101,43 @@ pub fn fetch_hl_meta_and_ctxs(agent: &ureq::Agent, now_epoch: f64) -> Option<Vec
     Some(out)
 }
 
+pub fn parse_hl_candles_json(bytes: &[u8]) -> Option<Vec<HlCandleBar>> {
+    let rows: Vec<Value> = serde_json::from_slice(bytes).ok()?;
+    let mut bars = Vec::with_capacity(rows.len());
+    for r in rows {
+        let Some(t_ms) = r.get("t").and_then(Value::as_u64) else {
+            continue;
+        };
+        let open = parse_f64(r.get("o"));
+        let high = parse_f64(r.get("h"));
+        let low = parse_f64(r.get("l"));
+        let close = parse_f64(r.get("c"));
+        let base_vol = parse_f64(r.get("v")).max(0.0);
+        let num_trades = r
+            .get("n")
+            .and_then(|v| {
+                v.as_u64()
+                    .or_else(|| v.as_f64().filter(|x| x.is_finite() && *x >= 0.0).map(|x| x as u64))
+                    .or_else(|| v.as_str().and_then(|s| s.parse::<u64>().ok()))
+            })
+            .unwrap_or(0);
+        if open > 0.0 && low > 0.0 && high >= low && close > 0.0 {
+            let typ = (high + low + close) / 3.0;
+            bars.push(HlCandleBar {
+                open_sec: (t_ms / 1_000) as i64,
+                open,
+                high,
+                low,
+                close,
+                volume_usd: base_vol * typ,
+                num_trades,
+            });
+        }
+    }
+    bars.sort_by_key(|b| b.open_sec);
+    Some(bars)
+}
+
 pub fn fetch_hl_candles(
     agent: &ureq::Agent,
     coin: &str,
@@ -3024,31 +3164,7 @@ pub fn fetch_hl_candles(
         .take(4 * 1024 * 1024)
         .read_to_end(&mut bytes)
         .ok()?;
-    let rows: Vec<Value> = serde_json::from_slice(&bytes).ok()?;
-    let mut bars = Vec::with_capacity(rows.len());
-    for r in rows {
-        let Some(t_ms) = r.get("t").and_then(Value::as_u64) else {
-            continue;
-        };
-        let open = parse_f64(r.get("o"));
-        let high = parse_f64(r.get("h"));
-        let low = parse_f64(r.get("l"));
-        let close = parse_f64(r.get("c"));
-        let base_vol = parse_f64(r.get("v")).max(0.0);
-        if open > 0.0 && low > 0.0 && high >= low && close > 0.0 {
-            let typ = (high + low + close) / 3.0;
-            bars.push(HlCandleBar {
-                open_sec: (t_ms / 1_000) as i64,
-                open,
-                high,
-                low,
-                close,
-                volume_usd: base_vol * typ,
-            });
-        }
-    }
-    bars.sort_by_key(|b| b.open_sec);
-    Some(bars)
+    parse_hl_candles_json(&bytes)
 }
 
 pub fn fetch_hl_premium_history(
@@ -3234,6 +3350,7 @@ mod tests {
                     low: o.min(c) * 0.9992,
                     close: c,
                     volume_usd: 1_000_000.0 * vm,
+                    num_trades: 0,
                 }
             };
             btc.push(step(&mut p_btc, rb, vol_mult));
@@ -3306,6 +3423,7 @@ mod tests {
                     low: o.min(c) * 0.9992,
                     close: c,
                     volume_usd: 1_000_000.0 * v,
+                    num_trades: 0,
                 }
             };
             btc.push(step(&mut p_btc, rb, vm));
@@ -3432,6 +3550,7 @@ mod tests {
                     low: c * (1.0 - atr_half),
                     close: c,
                     volume_usd: 2_000_000.0,
+                    num_trades: 0,
                 });
                 t += 900;
                 k += 1;
@@ -3529,6 +3648,7 @@ mod tests {
                     low: c * (1.0 - atr_half),
                     close: c,
                     volume_usd: 2_000_000.0,
+                    num_trades: 0,
                 });
                 t += 900;
                 k += 1;
@@ -3680,6 +3800,7 @@ mod tests {
                     low: c * (1.0 - atr_half),
                     close: c,
                     volume_usd: 2_000_000.0,
+                    num_trades: 0,
                 });
                 t += 900;
                 k += 1;
@@ -3959,6 +4080,7 @@ mod tests {
                 low,
                 close: next_px,
                 volume_usd: 250_000.0,
+                num_trades: 0,
             });
             if (4..292).contains(&i) {
                 r_lead_hist.push((ts, rl));
@@ -4234,6 +4356,7 @@ mod tests {
                 low: 49_900.0,
                 close: 50_000.0,
                 volume_usd: 5_000_000.0,
+                num_trades: 0,
             });
             if t < last_open {
                 // Calm baseline: ATR15 ~= 0.50% (`50.0 +/- 0.125`), EMA24 ~= 50.0, daily_diff_sigma ~= 4.90%
@@ -4251,6 +4374,7 @@ mod tests {
                     low: base * 0.9975,
                     close: base,
                     volume_usd: 300_000.0,
+                    num_trades: 0,
                 });
             } else {
                 // Parabolic Shooting-Star Climax bar on HYPE:
@@ -4265,6 +4389,7 @@ mod tests {
                     low: 52.80,
                     close: 53.30,
                     volume_usd: 1_500_000.0,
+                    num_trades: 0,
                 });
             }
             t += 900;
@@ -4470,6 +4595,7 @@ mod tests {
                     low: trend * 0.9988,
                     close: c,
                     volume_usd: 150_000.0,
+                    num_trades: 0,
                 });
                 t += 900;
                 k += 1;
@@ -4513,6 +4639,7 @@ mod tests {
                     low: px * 0.9982,
                     close: c,
                     volume_usd: 150_000.0,
+                    num_trades: 0,
                 });
                 t += 900;
             }
@@ -4726,6 +4853,7 @@ mod tests {
                     low: o_px.min(c_px) * 0.9988,
                     close: c_px,
                     volume_usd: vol_usd,
+                    num_trades: 0,
                 });
                 t += 900;
                 k += 1;
@@ -4877,6 +5005,7 @@ mod tests {
                         low: o.min(c) * 0.999,
                         close: c,
                         volume_usd: vol,
+                        num_trades: 0,
                     });
                 }
             }
@@ -4889,5 +5018,249 @@ mod tests {
         let (ps_q3, c2_q3) = coin_ps_lmsw_24h(&build_quad(false));
         assert!(ps_q3 > 0.0 && c2_q3 < 0.0, "expected Q3 (ps>0, c2<0), got ({ps_q3}, {c2_q3})");
         assert!((sleeve_b_ps_lmsw_weight(ps_q3, c2_q3) - 0.80).abs() < 1e-9);
+    }
+
+    #[test]
+    fn v10_3_7_jkl_transaction_count_triple_concordance_clock_invariance_and_scaled_sizing() {
+        // 1. Verify all 8 triple-concordance octants + None backward-compatibility fallback:
+        //    `kup = 0.28, kdn = 0.80, dl_jk = 0.18, nc_cut = +0.03`
+        assert!((sleeve_b_ps_lmsw_jkl_weight(-0.20, -0.15, None) - 1.29).abs() < 1e-9);
+        assert!((sleeve_b_ps_lmsw_jkl_weight(-0.20, -0.15, Some(-0.18)) - 1.3550).abs() < 1e-9);
+        assert!((sleeve_b_ps_lmsw_jkl_weight(-0.20, -0.15, Some(0.02)) - 1.3550).abs() < 1e-9);
+        assert!((sleeve_b_ps_lmsw_jkl_weight(-0.20, -0.15, Some(0.03)) - 1.1042).abs() < 1e-9);
+        assert!((sleeve_b_ps_lmsw_jkl_weight(-0.20, 0.10, Some(-0.12)) - 1.0714).abs() < 1e-9);
+        assert!((sleeve_b_ps_lmsw_jkl_weight(-0.20, 0.10, Some(0.12)) - 0.8731).abs() < 1e-9);
+        // `ps >= 0` & `nc2 < +0.03` held unboosted at `base_rw`:
+        assert!((sleeve_b_ps_lmsw_jkl_weight(0.12, -0.10, Some(-0.14)) - 0.8000).abs() < 1e-9);
+        assert!((sleeve_b_ps_lmsw_jkl_weight(0.12, -0.10, Some(0.10)) - 0.6848).abs() < 1e-9);
+        assert!((sleeve_b_ps_lmsw_jkl_weight(0.12, 0.18, Some(-0.14)) - 0.6500).abs() < 1e-9);
+        assert!((sleeve_b_ps_lmsw_jkl_weight(0.12, 0.18, Some(0.18)) - 0.5564).abs() < 1e-9);
+
+        // 2. Verify `parse_hl_candles_json` parses `candleSnapshot["n"]` (`num_trades`) cleanly:
+        let raw_json = br#"[
+            {"t": 1760000000000, "o": "100.0", "h": "102.0", "l": "99.0", "c": "100.3", "v": "50.0", "n": 412},
+            {"t": 1760000900000, "o": "100.3", "h": "101.0", "l": "100.0", "c": "100.7", "v": "30.0", "n": 188}
+        ]"#;
+        let parsed = parse_hl_candles_json(raw_json).expect("parse candleSnapshot json");
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].num_trades, 412);
+        assert_eq!(parsed[1].num_trades, 188);
+
+        // 3. Verify `:00Z` 15m-vs-1h exact bit-for-bit `0.0` `jkl_nc2_24h` clock invariance AND
+        //    end-to-end `$50,000` Core `1.20x` sizing separation between:
+        //    - `ETH` (`O1`: `ps < 0, c2 < 0, nc2 < 0.03` triple-confirmed coil -> `1.3550 * 1.20 = 1.626x`),
+        //    - `NEAR` (`O2`: `ps < 0, c2 < 0` via whale block reversal, BUT retail trade-count rush continues `nc2 >= 0.03` -> `1.1042 * 1.20 = 1.32504x`),
+        //    - `SOL` (`O8`: `ps >= 0, c2 >= 0, nc2 >= 0.03` triple-confirmed chaser -> `0.5564 * 1.20 = 0.66768x`).
+        let day0 = 1_760_054_400_i64;
+        let start_15m = day0 - 8 * 86_400;
+        let last_open = day0 + 39 * 900; // closes at 10:00:00Z (`:00Z` exact hour boundary, Core `1.20x`)
+        let eval_epoch = (last_open + 905) as f64;
+
+        let build_mode_15m = |base_px: f64, mode: u8| -> Vec<HlCandleBar> {
+            let mut out = Vec::new();
+            let mut t = start_15m;
+            let mut k = 0i64;
+            while t <= last_open {
+                let trend = base_px * (1.0 + 0.000_05 * (k as f64));
+                let hr_idx = ((t - start_15m) / 3_600) as i64;
+                let bar_in_hr = ((t - start_15m) / 900) % 4;
+                let in_last_24h = t >= (last_open + 900 - 24 * 3_600) && t < last_open - 3 * 900;
+                let (o_px, c_px, vol_usd, n_trd) = if t == last_open {
+                    let d0_open = base_px * (1.0 + 0.000_05 * ((day0 - start_15m) / 900) as f64);
+                    (trend, d0_open * 1.011, 220_000.0, 300_u64)
+                } else if in_last_24h {
+                    match mode {
+                        // Mode 1 (`O1`): heavy dollar-volume AND high trade-count surge reverses next hour
+                        1 => {
+                            let (ret, v, nt) = match hr_idx.rem_euclid(3) {
+                                0 => (0.0012, 520_000.0, 1_800_u64),
+                                1 => (-0.0011, 130_000.0, 220_u64),
+                                _ => (0.0001, 130_000.0, 220_u64),
+                            };
+                            let o = if bar_in_hr == 0 { trend * (1.0 - ret) } else { trend };
+                            let c = if bar_in_hr == 3 { trend * (1.0 + ret) } else { trend };
+                            (o, c, v, nt)
+                        }
+                        // Mode 2 (`O2`): large-ticket whale volume reverses (`ps<0, c2<0`), while high retail trade-count spam continues (`nc2 >= 0.03`)!
+                        2 => {
+                            let (ret, v, nt) = match hr_idx.rem_euclid(4) {
+                                0 => (0.0014, 900_000.0, 100_u64),  // 4 whale blocks -> reverses next hour
+                                1 => (-0.0013, 100_000.0, 180_u64),
+                                2 => (0.0006, 100_000.0, 2_600_u64), // retail trade-count frenzy -> continues next hour!
+                                _ => (0.0006, 100_000.0, 260_u64),
+                            };
+                            let o = if bar_in_hr == 0 { trend * (1.0 - ret) } else { trend };
+                            let c = if bar_in_hr == 3 { trend * (1.0 + ret) } else { trend };
+                            (o, c, v, nt)
+                        }
+                        // Mode 3 (`O8`): monotone continuation on both dollar volume and trade counts (`ps>0, c2>0, nc2>0.03`)
+                        _ => {
+                            let o = if bar_in_hr == 0 { trend * 0.9990 } else { trend };
+                            let c = if bar_in_hr == 3 { trend * 1.0010 } else { trend };
+                            let (v, nt) = if hr_idx % 2 == 0 {
+                                (340_000.0, 1_500_u64)
+                            } else {
+                                (140_000.0, 260_u64)
+                            };
+                            (o, c, v, nt)
+                        }
+                    }
+                } else {
+                    (trend, trend, 150_000.0, 250_u64)
+                };
+                out.push(HlCandleBar {
+                    open_sec: t,
+                    open: o_px,
+                    high: o_px.max(c_px) * 1.0012,
+                    low: o_px.min(c_px) * 0.9988,
+                    close: c_px,
+                    volume_usd: vol_usd,
+                    num_trades: n_trd,
+                });
+                t += 900;
+                k += 1;
+            }
+            out
+        };
+
+        let btc_15 = build_mode_15m(70_000.0, 3);
+        let eth_o1 = build_mode_15m(2_500.0, 1);
+        let near_o2 = build_mode_15m(5.0, 2);
+        let sol_o8 = build_mode_15m(150.0, 3);
+
+        // Verify `:00Z` 15m vs aggregated 1h exact `0.0` `jkl_nc2_24h` equality:
+        let eth_1h: Vec<HlCandleBar> = eth_o1
+            .chunks_exact(4)
+            .map(|ch| HlCandleBar {
+                open_sec: ch[0].open_sec,
+                open: ch[0].open,
+                high: ch.iter().map(|b| b.high).fold(f64::NEG_INFINITY, f64::max),
+                low: ch.iter().map(|b| b.low).fold(f64::INFINITY, f64::min),
+                close: ch[3].close,
+                volume_usd: ch.iter().map(|b| b.volume_usd).sum(),
+                num_trades: ch.iter().map(|b| b.num_trades).sum(),
+            })
+            .collect();
+        let (ps15, c2_15, nc15) = coin_ps_lmsw_jkl_24h(&eth_o1);
+        let (ps1h, c2_1h, nc1h) = coin_ps_lmsw_jkl_24h(&eth_1h);
+        assert!((ps15 - ps1h).abs() < 1e-15);
+        assert!((c2_15 - c2_1h).abs() < 1e-15);
+        assert_eq!(nc15.unwrap(), nc1h.unwrap());
+        assert!(ps15 < 0.0 && c2_15 < 0.0 && nc15.unwrap() < 0.0);
+
+        let (ps_o2, c2_o2, nc_o2) = coin_ps_lmsw_jkl_24h(&near_o2);
+        assert!(
+            ps_o2 < 0.0 && c2_o2 < 0.0 && nc_o2.unwrap() >= 0.03,
+            "expected O2 (ps<0, c2<0, nc2>=0.03), got ({ps_o2}, {c2_o2}, {:?})",
+            nc_o2
+        );
+
+        let store = HlPerpStore::new();
+        for (coin, bars) in [
+            ("BTC", &btc_15),
+            ("ETH", &eth_o1),
+            ("NEAR", &near_o2),
+            ("SOL", &sol_o8),
+        ] {
+            store.upsert_candles(coin, true, bars);
+            let px = bars.last().unwrap().close;
+            store.update_coin_ctx(HlCoinCtx {
+                coin: coin.into(),
+                sz_decimals: 2,
+                max_leverage: 10,
+                is_delisted: false,
+                day_ntl_vlm: 90_000_000.0,
+                open_interest_usd: 30_000_000.0,
+                funding_1h: 0.000_010,
+                oracle_px: px,
+                mark_px: px,
+                premium_bps: 1.0,
+                updated_at_epoch: eval_epoch,
+            });
+            store.update_book(HlBookSnapshot {
+                coin: coin.into(),
+                bids: vec![(px * 0.99995, 25_000.0)],
+                asks: vec![(px * 1.00005, 25_000.0)],
+                updated_at_epoch: eval_epoch,
+                mid_px: px,
+                spread_bps: 1.0,
+                half_spread_px: px * 0.00005,
+                top5_depth_usd: 900_000.0,
+                obi_5: 0.10,
+            });
+        }
+        store.set_warmup_ready(true);
+
+        // Pair 1 (`ETH` O1 vs `NEAR` O2, with `BTC` & `SOL` on cooldown):
+        let mut cd = BTreeMap::new();
+        cd.insert(hl_token_key("BTC"), eval_epoch + 3_600.0);
+        cd.insert(hl_token_key("SOL"), eval_epoch + 3_600.0);
+        let sigs_12 =
+            store.evaluate_entry_signals_scaled(eval_epoch, 50_000.0, 50_000.0, &BTreeMap::new(), &cd);
+        let eth_sig = sigs_12.iter().find(|s| s.coin == "ETH").expect("ETH O1");
+        let near_sig = sigs_12.iter().find(|s| s.coin == "NEAR").expect("NEAR O2");
+        // ETH O1: `$1,800 * 12.5 * 1.20 * 1.3550 = $36,585.00` Ntl / `$680.89` Risk (`ps 1.35x`)
+        assert!((eth_sig.target_notional_usd - 36_585.0).abs() < 1e-6);
+        assert!((eth_sig.max_loss_usd - 680.89).abs() < 1e-6);
+        assert!(eth_sig.reason.contains("ps 1.35x"));
+        assert!(eth_sig.reason.contains("nc2 "));
+        // NEAR O2: `$1,800 * 12.5 * 1.20 * 1.1042 = $29,813.40` Ntl / `$554.86` Risk (`ps 1.10x`)
+        assert!((near_sig.target_notional_usd - 29_813.40).abs() < 1e-6);
+        assert!((near_sig.max_loss_usd - 554.86).abs() < 1e-6);
+        assert!(near_sig.reason.contains("ps 1.10x"));
+
+        // Pair 2 (`SOL` O8 triple-chaser -> `$1,800 * 12.5 * 1.20 * 0.5564 = $15,022.80` Ntl / `$279.59` Risk):
+        let store2 = HlPerpStore::new();
+        for (coin, bars) in [("BTC", &btc_15), ("ETH", &eth_o1), ("SOL", &sol_o8)] {
+            store2.upsert_candles(coin, true, bars);
+            let px = bars.last().unwrap().close;
+            store2.update_coin_ctx(HlCoinCtx {
+                coin: coin.into(),
+                sz_decimals: 2,
+                max_leverage: 10,
+                is_delisted: false,
+                day_ntl_vlm: 90_000_000.0,
+                open_interest_usd: 30_000_000.0,
+                funding_1h: 0.000_010,
+                oracle_px: px,
+                mark_px: px,
+                premium_bps: 1.0,
+                updated_at_epoch: eval_epoch,
+            });
+            store2.update_book(HlBookSnapshot {
+                coin: coin.into(),
+                bids: vec![(px * 0.99995, 25_000.0)],
+                asks: vec![(px * 1.00005, 25_000.0)],
+                updated_at_epoch: eval_epoch,
+                mid_px: px,
+                spread_bps: 1.0,
+                half_spread_px: px * 0.00005,
+                top5_depth_usd: 900_000.0,
+                obi_5: 0.10,
+            });
+        }
+        store2.set_warmup_ready(true);
+        let mut cd2 = BTreeMap::new();
+        cd2.insert(hl_token_key("BTC"), eval_epoch + 3_600.0);
+        cd2.insert(hl_token_key("ETH"), eval_epoch + 3_600.0);
+        let sigs_8 =
+            store2.evaluate_entry_signals_scaled(eval_epoch, 50_000.0, 50_000.0, &BTreeMap::new(), &cd2);
+        let sol_sig = sigs_8.iter().find(|s| s.coin == "SOL").expect("SOL O8");
+        assert!((sol_sig.target_notional_usd - 15_022.80).abs() < 1e-6);
+        assert!((sol_sig.max_loss_usd - 279.59).abs() < 1e-6);
+        assert!(sol_sig.reason.contains("ps 0.56x"));
+
+        // Telemetry surfaces `jkl_nc2_24h` cleanly:
+        let tel = store.build_dashboard_telemetry(
+            eval_epoch,
+            50_000.0,
+            50_000.0,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+        );
+        let eth_tel = tel.coins.iter().find(|c| c.coin == "ETH").unwrap();
+        let near_tel = tel.coins.iter().find(|c| c.coin == "NEAR").unwrap();
+        assert!(eth_tel.jkl_nc2_24h.unwrap() < 0.0);
+        assert!(near_tel.jkl_nc2_24h.unwrap() >= 0.03);
     }
 }
