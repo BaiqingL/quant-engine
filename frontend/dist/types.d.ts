@@ -221,6 +221,7 @@ export interface HlCoinTelemetry {
     ps_gam_24h?: number | null;
     lmsw_c2_24h?: number | null;
     jkl_nc2_24h?: number | null;
+    aoib_pbd_beta4_72h?: number | null;
     trend_15m: string;
     zarattini_upper?: number | null;
     zarattini_lower?: number | null;

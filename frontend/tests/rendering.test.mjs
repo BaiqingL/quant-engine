@@ -622,6 +622,14 @@ test('trader-first cockpit renders exposure delta, locked ratchet, +1%/day goal,
             dist_upper_bps: -195, dist_lower_bps: -380, z_ema24: 0.29,
             sleeve_a_eligible: true, sleeve_b_eligible: true, sleeve_c_eligible: false, cooldown_rem_sec: 0,
           },
+          {
+            coin: 'LINK', mid_px: 18.25, spread_bps: 0.7, eff_spread_bps: 0.7, obi_5: 0.06,
+            top5_depth_usd: 950000, day_ntl_vlm_usd: 90000000, open_interest_usd: 38000000,
+            funding_1h_bps: 0.09, premium_bps: 0.6, ema_acc_10h_bps: 15.0, ps_gam_24h: -0.31, lmsw_c2_24h: -0.22, jkl_nc2_24h: -0.14, aoib_pbd_beta4_72h: 1120.5, trend_15m: 'BULL',
+            zarattini_upper: 18.70, zarattini_lower: 17.60, vwap_00z: 18.10,
+            dist_upper_bps: -160, dist_lower_bps: -310, z_ema24: 0.16,
+            sleeve_a_eligible: true, sleeve_b_eligible: true, sleeve_c_eligible: false, cooldown_rem_sec: 0,
+          },
         ],
       },
     };
@@ -653,6 +661,7 @@ test('trader-first cockpit renders exposure delta, locked ratchet, +1%/day goal,
     assert(elements.get('hl-scanner-tbody').innerHTML.includes('PS0.65x'));
     assert(elements.get('hl-scanner-tbody').innerHTML.includes('PS1.35x'));
     assert(elements.get('hl-scanner-tbody').innerHTML.includes('PS0.56x'));
+    assert(elements.get('hl-scanner-tbody').innerHTML.includes('PS1.06x'));
 
     setScannerFilter('SLEEVE_C');
     assert.equal(elements.get('tab-scanner-cnt').textContent, '1');

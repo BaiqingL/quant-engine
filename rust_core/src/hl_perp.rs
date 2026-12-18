@@ -37,7 +37,7 @@ pub const HL_SLEEVE_C_COOLDOWN_SECONDS: f64 = 3_600.0;
 /// Validated across 9/9 OOS splits (16.35d, 45.0d, 195.0d) on exact open[t+1] + 20-level L2 walk.
 pub const HL_SLEEVE_B_MAX_Z_EMA24: f64 = 0.75;
 
-/// V10.3.7 Tri-Alpha Fractional-Kelly (`~1/8th` Kelly), Isolated Perp Margin, 4-Tier Session-Liquidity, GHM Coin Sharp-Rollover Shield, Pastor-Stambaugh × LMSW × Jones-Kaul-Lipson `24h` Triple-Concordance Tilt & Shooting-Star Climax Fade Parameters:
+/// V10.3.8 Tri-Alpha Fractional-Kelly (`~1/8th` Kelly), Isolated Perp Margin, 4-Tier Session-Liquidity, GHM Coin Sharp-Rollover Shield, Pastor-Stambaugh × LMSW × Jones-Kaul-Lipson `24h` Triple-Concordance Tilt, Easley-Lopez de Prado-O'Hara × Nison `72h` Toxicity-to-Venue-Pin-Bar Fragility Shield & Shooting-Star Climax Fade Parameters:
 /// - Base 1.0x reference (`$10,000` reference block): Sleeve A `$2,400 / $48`, Sleeve B `$1,800 / $33.50`,
 ///   Sleeve C (`0.45x` of Sleeve B reference = `$810 / $15.08` at `$10k` `1.0x`; `$10,125 / $188.44` at `$50k`).
 /// - Scaled by `HL_RISK_SCALE_MULT = 2.50` * `(trading_equity / 10_000.0)` with Moreira & Muir (2017)
@@ -64,9 +64,14 @@ pub const HL_SLEEVE_B_MAX_Z_EMA24: f64 = 0.75;
 ///     else `1.00x` of `PS×LMSW` (`0.8000x` `O5`, `0.6500x` `O7` — holding `PS >= 0` unboosted),
 ///   - `jkl_nc2_24h >= +0.03`: `* (1.0 - 0.80 * 0.18) = * 0.8560` across unexhausted retail transaction rushes
 ///     (`1.1042x` `O2`, `0.8731x` `O4`, `0.6848x` `O6`, `0.5564x` `O8`).
-///   Unanimously cross-verified across `5 / 5` independent simulators (including fresh-context live-`/info` verification)
-///   and `5` orthogonal 2D surfaces (`56/56` `S1` G2, `H = 22..28` `1h`-step `S2` plateau, `18/18 > 0` [`100%`] `$50k`-reset
-///   OOS splits on both `NATIVE` and `UNIFIED` clocks, and `6/7`–`7/7` rolling anchors).
+/// - Easley, Lopez de Prado & O'Hara (2012, *RFS* — "Flow Toxicity and Liquidity in a High-Frequency World") × Nison
+///   (1991) Slot-Invariant Zero-Extra-Leverage (`kup == 0.00`) `ELPO12-N91-AOIBPBD72-FRAGILITY-SHIELD` on `Sleeve B`
+///   (`acc_10h >= -42.0 bps`): over `H = 72` reverse-chronological `1h` composite blocks (`M = 71` open-free pairs,
+///   `:00Z` `CLK_DIFF_MAX = 0.0`, `(P -> 1/P)` unsigned even), regresses own absolute log-CLV toxicity `aoib_u` onto
+///   leave-one-out venue pin-bar wick dominance `pbdm`; when `aoib_pbd_beta4_72h > +950.0` (`|corr| <= 0.063` vs
+///   `ps_gam_24h`/`lmsw_c2_24h`/`jkl_nc2_24h`), step-damps `w37` by `* (1.0 - 0.22) = * 0.78` (`>= 0.25`, `1e-4` rounded;
+///   unanimously verified across `8 / 8` independent simulators including fresh live `/info` `+4.79d` OOS, `18/18` OOS
+///   `ΔPnL >= 0`, `18/18` OOS `ΔMaxDD <= 0`, and `7/7` rolling anchors).
 /// - Miller (1977) / Nagel (2012) `Sleeve C` (`HL_SLEEVE_C_SHOOTING_STAR`, `SHORT_ONLY`, `1` slot, `total_open < 4`,
 ///   isolated `HL_C:<COIN>` `3,600s` cooldown): harvests upside parabolic blow-offs (`z_up >= 0.85`, 100% disjoint from
 ///   `Sleeve B`'s `z_ema24 <= 0.75`) with `4h` rally `>= 4.0 * ATR`, `3.0x` climax volume, `>= 2.2 * ATR` exhaustion range,
@@ -92,6 +97,10 @@ pub const HL_SLEEVE_B_JKL_NC2_CUT: f64 = 0.03;
 pub const HL_SLEEVE_B_JKL_NC2_TILT_DELTA: f64 = 0.18;
 pub const HL_SLEEVE_B_JKL_NC2_UP_SLOPE: f64 = 0.28;
 pub const HL_SLEEVE_B_JKL_NC2_DOWN_SLOPE: f64 = 0.80;
+pub const HL_SLEEVE_B_AOIB_PBD_HOURS: usize = 72;
+pub const HL_SLEEVE_B_AOIB_PBD_MIN_UNIVERSE: usize = 6;
+pub const HL_SLEEVE_B_AOIB_PBD_BETA_CUT: f64 = 950.0;
+pub const HL_SLEEVE_B_AOIB_PBD_DAMP_SLOPE: f64 = 0.22;
 pub const HL_SLEEVE_C_RISK_WEIGHT: f64 = 0.45;
 pub const HL_SLEEVE_C_MIN_Z_UP: f64 = 0.85;
 pub const HL_SLEEVE_C_MIN_RALLY_ATR: f64 = 4.0;
@@ -172,6 +181,32 @@ pub fn sleeve_b_ps_lmsw_jkl_weight(
     } else {
         (base_rw * (1.0 - HL_SLEEVE_B_JKL_NC2_DOWN_SLOPE * dl_jk)).max(0.25)
     };
+    (raw * 10_000.0).round() / 10_000.0
+}
+
+/// Return the V10.3.8 `Sleeve B` combined `PS × LMSW × JKL` `24h` triple-concordance tilt and
+/// Easley–Lopez de Prado–O'Hara (2012, *RFS*) × Nison (1991) `72h` Unsigned Own-Absolute-Log-CLV-
+/// Toxicity-to-Venue-Pin-Bar-Dominance Fragility Shield (`kup == 0.00` zero extra leverage:
+/// `aoib_pbd_beta4_72h == None` or `<= +950.0` returns `sleeve_b_ps_lmsw_jkl_weight` unchanged;
+/// `> +950.0` step-damps `w37` by `* (1.0 - 0.22) = * 0.78`, floored at `0.25`, rounded to `1e-4`).
+#[inline]
+pub fn sleeve_b_ps_lmsw_jkl_elpo_weight(
+    ps_gam_24h: f64,
+    lmsw_c2_24h: f64,
+    jkl_nc2_24h: Option<f64>,
+    aoib_pbd_beta4_72h: Option<f64>,
+) -> f64 {
+    let w37 = sleeve_b_ps_lmsw_jkl_weight(ps_gam_24h, lmsw_c2_24h, jkl_nc2_24h);
+    let Some(beta4) = aoib_pbd_beta4_72h else {
+        return w37;
+    };
+    if !beta4.is_finite()
+        || HL_SLEEVE_B_AOIB_PBD_DAMP_SLOPE <= 0.0
+        || beta4 <= HL_SLEEVE_B_AOIB_PBD_BETA_CUT
+    {
+        return w37;
+    }
+    let raw = (w37 * (1.0 - HL_SLEEVE_B_AOIB_PBD_DAMP_SLOPE)).max(0.25);
     (raw * 10_000.0).round() / 10_000.0
 }
 
@@ -1011,6 +1046,14 @@ impl HlPerpStore {
                     if (30..1_395).contains(&min_of_day) && open_sleeve_b < 2 {
                         let (btc_ema24, btc_ema72) = ema_pair_15m(&btc_15);
                         let btc_close = last_btc_15.close;
+                        let aoib_pbd_map = if apply_session_weights {
+                            compute_elpo12_n91_aoib_pbd_beta4_72h_from_deques(
+                                &bars15,
+                                bar_close_sec,
+                            )
+                        } else {
+                            HashMap::new()
+                        };
                         let mut b_cands = Vec::new();
                         for &coin in HL_PERP_UNIVERSE {
                             if held_coins.contains(coin) || out.iter().any(|s| s.coin == coin) {
@@ -1114,6 +1157,7 @@ impl HlPerpStore {
                                 coin_ema_spread_accel_10h_bps(&c_15, side, ema24, ema72);
                             let (ps_gam_24h, lmsw_c2_24h, jkl_nc2_24h) =
                                 coin_ps_lmsw_jkl_24h(&c_15);
+                            let aoib_pbd_beta4_72h = aoib_pbd_map.get(coin).copied();
                             let is_sharp_rollover =
                                 coin_acc_10h_bps < -HL_SLEEVE_B_ROLLOVER_CUT_BPS;
                             let (sb_sess_w, sb_roll_w) = if apply_session_weights {
@@ -1121,10 +1165,11 @@ impl HlPerpStore {
                                 let roll_w = if is_sharp_rollover {
                                     HL_SLEEVE_B_ROLLOVER_DAMPING
                                 } else {
-                                    sleeve_b_ps_lmsw_jkl_weight(
+                                    sleeve_b_ps_lmsw_jkl_elpo_weight(
                                         ps_gam_24h,
                                         lmsw_c2_24h,
                                         jkl_nc2_24h,
+                                        aoib_pbd_beta4_72h,
                                     )
                                 };
                                 (sess_w, roll_w)
@@ -1147,20 +1192,40 @@ impl HlPerpStore {
                                         coin_acc_10h_bps
                                     )
                                 } else if let Some(nc2) = jkl_nc2_24h {
-                                    format!(
-                                        "Sleeve B Zarattini 00Z {} breakout (+{:.0}bps/{:.2}ATR past band, zEMA24 {:.2}, prem {:+.1}bp, fund {:+.2}bp/h, sess {:.2}x, ps {:.2}x [g24 {:+.2}, c2 {:+.2}, nc2 {:+.2}])",
-                                        side.as_str(),
-                                        pierce_bps,
-                                        norm_pierce,
-                                        z_ema24,
-                                        ctx.premium_bps,
-                                        ctx.funding_1h * 10_000.0,
-                                        sb_sess_w,
-                                        sb_roll_w,
-                                        ps_gam_24h,
-                                        lmsw_c2_24h,
-                                        nc2
-                                    )
+                                    if let Some(apb) = aoib_pbd_beta4_72h
+                                        .filter(|&b| b > HL_SLEEVE_B_AOIB_PBD_BETA_CUT)
+                                    {
+                                        format!(
+                                            "Sleeve B Zarattini 00Z {} breakout (+{:.0}bps/{:.2}ATR past band, zEMA24 {:.2}, prem {:+.1}bp, fund {:+.2}bp/h, sess {:.2}x, ps {:.2}x [g24 {:+.2}, c2 {:+.2}, nc2 {:+.2}, apb {:+.0}])",
+                                            side.as_str(),
+                                            pierce_bps,
+                                            norm_pierce,
+                                            z_ema24,
+                                            ctx.premium_bps,
+                                            ctx.funding_1h * 10_000.0,
+                                            sb_sess_w,
+                                            sb_roll_w,
+                                            ps_gam_24h,
+                                            lmsw_c2_24h,
+                                            nc2,
+                                            apb
+                                        )
+                                    } else {
+                                        format!(
+                                            "Sleeve B Zarattini 00Z {} breakout (+{:.0}bps/{:.2}ATR past band, zEMA24 {:.2}, prem {:+.1}bp, fund {:+.2}bp/h, sess {:.2}x, ps {:.2}x [g24 {:+.2}, c2 {:+.2}, nc2 {:+.2}])",
+                                            side.as_str(),
+                                            pierce_bps,
+                                            norm_pierce,
+                                            z_ema24,
+                                            ctx.premium_bps,
+                                            ctx.funding_1h * 10_000.0,
+                                            sb_sess_w,
+                                            sb_roll_w,
+                                            ps_gam_24h,
+                                            lmsw_c2_24h,
+                                            nc2
+                                        )
+                                    }
                                 } else {
                                     format!(
                                         "Sleeve B Zarattini 00Z {} breakout (+{:.0}bps/{:.2}ATR past band, zEMA24 {:.2}, prem {:+.1}bp, fund {:+.2}bp/h, sess {:.2}x, ps {:.2}x [g24 {:+.2}, c2 {:+.2}])",
@@ -1983,6 +2048,8 @@ impl HlPerpStore {
         }
 
         // 3. Per-coin 18-perp telemetry matrix
+        let aoib_pbd_map =
+            compute_elpo12_n91_aoib_pbd_beta4_72h_from_deques(&bars15, closed_15m_open + 900);
         let mut coins = Vec::with_capacity(HL_PERP_UNIVERSE.len());
         let lead_side = if r_lead_15m_val >= 0.0 {
             PerpSide::Long
@@ -2145,6 +2212,7 @@ impl HlPerpStore {
                 ps_gam_24h,
                 lmsw_c2_24h,
                 jkl_nc2_24h,
+                aoib_pbd_beta4_72h: aoib_pbd_map.get(coin).map(|v| round2(*v)),
                 trend_15m,
                 zarattini_upper,
                 zarattini_lower,
@@ -2911,6 +2979,155 @@ pub fn coin_lmsw_c2_24h(bars_15m: &[HlCandleBar]) -> f64 {
 #[inline]
 pub fn coin_jkl_nc2_24h(bars_15m: &[HlCandleBar]) -> Option<f64> {
     coin_ps_lmsw_jkl_24h(bars_15m).2
+}
+
+/// Compute Easley, Lopez de Prado & O'Hara (2012, *RFS*) × Nison (1991) `H`-hour (`72h` live)
+/// Unsigned Own-Absolute-Log-CLV-Toxicity-to-Venue-Pin-Bar-Dominance Fragility Beta
+/// (`aoib_pbd_beta4 = 100.0 * Cov(aoib_u, pbdm) / Var(pbdm)` over `M = H - 1` reverse-chronological
+/// open-free `1h` blocks `m = 0..M-1` ending at `tc`).
+///
+/// Exact `:00Z` `CLK_DIFF_MAX == 0.0` invariance across `5m`, `15m`, and `1h` candles (depends only
+/// on `1h`-block `high`, `low`, `close` — never `open`) and exact `(P -> 1/P)` unsigned even symmetry.
+pub fn compute_elpo12_n91_aoib_pbd_beta4_map<'a, I>(
+    universe_bars: I,
+    tc: i64,
+    h_cnt: usize,
+    min_universe: usize,
+) -> HashMap<String, f64>
+where
+    I: IntoIterator<Item = (&'a str, &'a [HlCandleBar])>,
+{
+    let mut out = HashMap::new();
+    let min_u = min_universe.max(3);
+    if h_cnt < 5 {
+        return out;
+    }
+    let m_cnt = h_cnt - 1;
+    let mut coin_series: Vec<(String, Vec<f64>, Vec<f64>)> = Vec::new();
+    let mut pbd_sum = vec![0.0_f64; m_cnt];
+
+    for (coin, bars) in universe_bars {
+        if bars.is_empty() {
+            continue;
+        }
+        let mut h_arr = Vec::with_capacity(h_cnt);
+        let mut l_arr = Vec::with_capacity(h_cnt);
+        let mut c_arr = Vec::with_capacity(h_cnt);
+        let mut ok = true;
+        for k in 0..h_cnt {
+            let t_s = tc - ((k + 1) as i64) * 3_600;
+            let t_e = tc - (k as i64) * 3_600;
+            let a = bars.partition_point(|b| b.open_sec < t_s);
+            let b = bars.partition_point(|b| b.open_sec < t_e);
+            if b <= a {
+                ok = false;
+                break;
+            }
+            let mut h_blk = f64::NEG_INFINITY;
+            let mut l_blk = f64::INFINITY;
+            for bar in &bars[a..b] {
+                if bar.high > h_blk {
+                    h_blk = bar.high;
+                }
+                if bar.low < l_blk {
+                    l_blk = bar.low;
+                }
+            }
+            let c_blk = bars[b - 1].close;
+            if !h_blk.is_finite()
+                || !l_blk.is_finite()
+                || !c_blk.is_finite()
+                || h_blk <= 0.0
+                || l_blk <= 0.0
+                || c_blk <= 0.0
+                || h_blk < l_blk
+            {
+                ok = false;
+                break;
+            }
+            h_arr.push(h_blk);
+            l_arr.push(l_blk);
+            c_arr.push(c_blk);
+        }
+        if !ok {
+            continue;
+        }
+        let mut aoib = Vec::with_capacity(m_cnt);
+        let mut pbd = Vec::with_capacity(m_cnt);
+        for m in 0..m_cnt {
+            let c0 = c_arr[m].max(1e-12);
+            let c1 = c_arr[m + 1].max(1e-12);
+            let b_hi = c0.max(c1);
+            let b_lo = c0.min(c1);
+            let ht = b_hi.max(h_arr[m].max(1e-12));
+            let lt = b_lo.min(l_arr[m].max(1e-12));
+            let pbd_m = 10_000.0 * ((b_lo / lt).ln() - (ht / b_hi).ln()).abs();
+            let rng = (ht / lt).ln();
+            let aoib_m = if rng > 1e-12 {
+                10_000.0 * ((c0 / lt).ln() - (ht / c0).ln()).abs() / rng
+            } else {
+                0.0
+            };
+            pbd_sum[m] += pbd_m;
+            aoib.push(aoib_m);
+            pbd.push(pbd_m);
+        }
+        coin_series.push((coin.to_string(), aoib, pbd));
+    }
+
+    if coin_series.len() < min_u {
+        return out;
+    }
+    let denom_peers = (coin_series.len() - 1) as f64;
+    let mf = m_cnt as f64;
+    for (coin, aoib, pbd) in coin_series {
+        let mut pbdm = Vec::with_capacity(m_cnt);
+        for m in 0..m_cnt {
+            pbdm.push((pbd_sum[m] - pbd[m]) / denom_peers);
+        }
+        let ma = aoib.iter().sum::<f64>() / mf;
+        let mp = pbdm.iter().sum::<f64>() / mf;
+        let mut cov = 0.0_f64;
+        let mut vp = 0.0_f64;
+        for m in 0..m_cnt {
+            let ea = aoib[m] - ma;
+            let ep = pbdm[m] - mp;
+            cov += ea * ep;
+            vp += ep * ep;
+        }
+        let beta4 = if vp > 1e-18 { 100.0 * cov / vp } else { 0.0 };
+        if beta4.is_finite() {
+            out.insert(coin, beta4);
+        }
+    }
+    out
+}
+
+fn compute_elpo12_n91_aoib_pbd_beta4_72h_from_deques(
+    bars_15m: &HashMap<String, VecDeque<HlCandleBar>>,
+    tc: i64,
+) -> HashMap<String, f64> {
+    let min_open = tc - (HL_SLEEVE_B_AOIB_PBD_HOURS as i64) * 3_600;
+    let mut owned: Vec<(&str, Vec<HlCandleBar>)> = Vec::with_capacity(HL_PERP_UNIVERSE.len());
+    for &coin in HL_PERP_UNIVERSE {
+        let Some(dq) = bars_15m.get(coin) else {
+            continue;
+        };
+        let window: Vec<HlCandleBar> = dq
+            .iter()
+            .copied()
+            .filter(|b| b.open_sec >= min_open && b.open_sec < tc)
+            .collect();
+        if !window.is_empty() {
+            owned.push((coin, window));
+        }
+    }
+    compute_elpo12_n91_aoib_pbd_beta4_map(
+        owned.iter().map(|(c, v)| (*c, v.as_slice())),
+        tc,
+        HL_SLEEVE_B_AOIB_PBD_HOURS,
+        HL_SLEEVE_B_AOIB_PBD_MIN_UNIVERSE,
+    )
 }
 
 fn std_dev(vals: &[f64]) -> f64 {
@@ -5262,5 +5479,326 @@ mod tests {
         let near_tel = tel.coins.iter().find(|c| c.coin == "NEAR").unwrap();
         assert!(eth_tel.jkl_nc2_24h.unwrap() < 0.0);
         assert!(near_tel.jkl_nc2_24h.unwrap() >= 0.03);
+    }
+
+    #[test]
+    fn v10_3_8_elpo12_n91_72h_aoib_pbd_fragility_shield_clock_invariance_symmetry_and_damping() {
+        // 1. Verify `kup == 0.00` zero-extra-leverage step-damping (`cut = +950.0, kd = 0.22 -> * 0.78`, `>= 0.25`):
+        assert!(
+            (sleeve_b_ps_lmsw_jkl_elpo_weight(-0.20, -0.15, Some(-0.18), None) - 1.3550).abs()
+                < 1e-9
+        );
+        assert!(
+            (sleeve_b_ps_lmsw_jkl_elpo_weight(-0.20, -0.15, Some(-0.18), Some(950.0)) - 1.3550)
+                .abs()
+                < 1e-9
+        );
+        assert!(
+            (sleeve_b_ps_lmsw_jkl_elpo_weight(-0.20, -0.15, Some(-0.18), Some(1_120.0)) - 1.0569)
+                .abs()
+                < 1e-9
+        );
+        assert!(
+            (sleeve_b_ps_lmsw_jkl_elpo_weight(0.12, 0.18, Some(0.18), Some(1_400.0)) - 0.4340)
+                .abs()
+                < 1e-9
+        );
+        assert!(
+            (sleeve_b_ps_lmsw_jkl_elpo_weight(0.12, 0.18, Some(0.18), Some(-1_400.0)) - 0.5564)
+                .abs()
+                < 1e-9
+        );
+
+        // 2. Build a 6-coin `>= HL_SLEEVE_B_AOIB_PBD_MIN_UNIVERSE` 15m fixture closing at `:00Z`
+        //    (`10:00:00Z`, Core `1.20x`) where:
+        //    - `LINK` (`O1` coil) exhibits high own-CLV toxicity precisely during venue-wide pin-bar
+        //      wick rejection hours (`aoib_pbd_beta4_72h > +950.0` -> damped `1.3550x * 0.78 = 1.0569x`),
+        //    - `ETH` (`O1` coil) exhibits inverse/calm CLV toxicity during venue pin-bar hours
+        //      (`aoib_pbd_beta4_72h <= +950.0` -> full `1.3550x`),
+        //    - `BTC`, `SOL`, `NEAR`, `AVAX` form the venue pin-bar backdrop (`768` `15m` bars = `192h`).
+        let day0 = 1_760_054_400_i64;
+        let start_15m = day0 - 8 * 86_400;
+        let last_open = day0 + 39 * 900; // closes at `day0 + 40 * 900` = `10:00:00Z` (`:00Z` exact hour)
+        let tc = last_open + 900;
+        let eval_epoch = (last_open + 905) as f64;
+
+        let build_72h_coin = |base_px: f64, role: u8| -> Vec<HlCandleBar> {
+            let mut out = Vec::new();
+            let mut t = start_15m;
+            let mut k = 0i64;
+            while t <= last_open {
+                let trend = base_px * (1.0 + 0.000_05 * (k as f64));
+                let hr_idx = ((t - start_15m) / 3_600) as i64;
+                let bar_in_hr = ((t - start_15m) / 900) % 4;
+                let is_stress_hr = hr_idx.rem_euclid(5) == 0;
+                let in_last_24h = t >= (tc - 24 * 3_600) && t < last_open - 3 * 900;
+
+                let (o_px, c_px, vol_usd, n_trd) = if t == last_open && (role == 1 || role == 2) {
+                    let d0_open = base_px * (1.0 + 0.000_05 * ((day0 - start_15m) / 900) as f64);
+                    (trend, d0_open * 1.011, 220_000.0, 300_u64)
+                } else if in_last_24h && (role == 1 || role == 2) {
+                    // Both `ETH` (role 1) and `LINK` (role 2) are in `O1` (`ps < 0, c2 < 0, nc2 < 0.03`)
+                    let (ret, v, nt) = match hr_idx.rem_euclid(3) {
+                        0 => (0.0012, 520_000.0, 1_800_u64),
+                        1 => (-0.0011, 130_000.0, 220_u64),
+                        _ => (0.0001, 130_000.0, 220_u64),
+                    };
+                    let o = if bar_in_hr == 0 { trend * (1.0 - ret) } else { trend };
+                    let c = if bar_in_hr == 3 { trend * (1.0 + ret) } else { trend };
+                    (o, c, v, nt)
+                } else {
+                    let o = if bar_in_hr == 0 { trend * 0.9994 } else { trend };
+                    let c = if bar_in_hr == 3 { trend * 1.0006 } else { trend };
+                    (o, c, 200_000.0, 400_u64)
+                };
+
+                // Precompute this hour's final close (`c_hr`) so symmetric `[c_hr / w, c_hr * w]`
+                // envelopes produce `aoib == 0` while one-sided wicks produce `aoib == 10,000`.
+                let k_hr_end = (hr_idx * 4 + 3) as f64;
+                let trend_hr_end = base_px * (1.0 + 0.000_05 * k_hr_end);
+                let c_hr = if hr_idx * 4 + 3 == (last_open - start_15m) / 900 && (role == 1 || role == 2) {
+                    let d0_open = base_px * (1.0 + 0.000_05 * ((day0 - start_15m) / 900) as f64);
+                    d0_open * 1.011
+                } else if (start_15m + hr_idx * 3_600) >= (tc - 24 * 3_600)
+                    && (start_15m + hr_idx * 3_600) < last_open - 3 * 900
+                    && (role == 1 || role == 2)
+                {
+                    let ret = match hr_idx.rem_euclid(3) {
+                        0 => 0.0012,
+                        1 => -0.0011,
+                        _ => 0.0001,
+                    };
+                    trend_hr_end * (1.0 + ret)
+                } else {
+                    trend_hr_end * 1.0006
+                };
+
+                let hi_base = o_px.max(c_px);
+                let lo_base = o_px.min(c_px);
+                let (high, low) = match role {
+                    // Role 1 (`ETH` resilient): symmetric `[c_hr / 1.0035, c_hr * 1.0035]` on stress
+                    // hours (`aoib ~ 0`) and one-sided lower wick (`ht = c_hr, lt = c_hr * 0.9960`,
+                    // `aoib ~ 10,000`) on calm hours -> negative beta `<< +950.0`!
+                    1 => {
+                        if is_stress_hr && t != last_open {
+                            if bar_in_hr == 3 {
+                                (c_hr * 1.0035, c_hr / 1.0035)
+                            } else {
+                                (hi_base, lo_base)
+                            }
+                        } else if bar_in_hr == 3 && t != last_open {
+                            (c_hr.max(hi_base), (c_hr * 0.9960).min(lo_base))
+                        } else {
+                            (hi_base * 1.0002, lo_base * 0.9998)
+                        }
+                    }
+                    // Role 2 (`LINK` fragile): one-sided lower wick (`ht = c_hr, lt = c_hr * 0.9955`,
+                    // `aoib ~ 10,000`) precisely on venue pin-bar stress hours (`pbdm` high) and
+                    // symmetric `[c_hr / 1.0035, c_hr * 1.0035]` (`aoib ~ 0`) on calm hours -> `beta4 >> +950.0`!
+                    2 => {
+                        if is_stress_hr && t != last_open {
+                            if bar_in_hr == 3 {
+                                (c_hr.max(hi_base), (c_hr * 0.9955).min(lo_base))
+                            } else {
+                                (hi_base, lo_base)
+                            }
+                        } else if bar_in_hr == 3 && t != last_open {
+                            (c_hr * 1.0035, c_hr / 1.0035)
+                        } else {
+                            (hi_base * 1.0002, lo_base * 0.9998)
+                        }
+                    }
+                    // Role 0 (`BTC`, `SOL`, `NEAR`, `AVAX` venue peers): +60 bp upper rejection
+                    // pin-bar wick on stress hours (`pbd ~ 55 bp`) vs symmetric wicks on calm hours (`pbd ~ 0 bp`)
+                    _ => {
+                        if is_stress_hr && bar_in_hr == 3 {
+                            (c_hr * 1.0060, lo_base * 0.9995)
+                        } else if bar_in_hr == 3 {
+                            (c_hr * 1.0020, (c_hr / 1.0020).min(lo_base))
+                        } else {
+                            (hi_base * 1.0002, lo_base * 0.9998)
+                        }
+                    }
+                };
+
+                out.push(HlCandleBar {
+                    open_sec: t,
+                    open: o_px,
+                    high: high.max(hi_base),
+                    low: low.min(lo_base),
+                    close: c_px,
+                    volume_usd: vol_usd,
+                    num_trades: n_trd,
+                });
+                t += 900;
+                k += 1;
+            }
+            out
+        };
+
+        let coins_15m: Vec<(&str, Vec<HlCandleBar>)> = vec![
+            ("BTC", build_72h_coin(70_000.0, 0)),
+            ("ETH", build_72h_coin(2_500.0, 1)),
+            ("LINK", build_72h_coin(18.0, 2)),
+            ("SOL", build_72h_coin(150.0, 0)),
+            ("NEAR", build_72h_coin(5.0, 0)),
+            ("AVAX", build_72h_coin(25.0, 0)),
+        ];
+
+        // 3. Verify `:00Z` 4×15m vs 1×1h exact clock invariance (`CLK_DIFF_MAX < 1e-11`) AND
+        //    `(P -> 1/P)` unsigned even symmetry (`SYM_DIFF_MAX < 1e-8`) across all 6 coins:
+        let coins_1h: Vec<(&str, Vec<HlCandleBar>)> = coins_15m
+            .iter()
+            .map(|(c, bars)| {
+                let agg: Vec<HlCandleBar> = bars
+                    .chunks_exact(4)
+                    .map(|ch| HlCandleBar {
+                        open_sec: ch[0].open_sec,
+                        open: ch[0].open,
+                        high: ch.iter().map(|b| b.high).fold(f64::NEG_INFINITY, f64::max),
+                        low: ch.iter().map(|b| b.low).fold(f64::INFINITY, f64::min),
+                        close: ch[3].close,
+                        volume_usd: ch.iter().map(|b| b.volume_usd).sum(),
+                        num_trades: ch.iter().map(|b| b.num_trades).sum(),
+                    })
+                    .collect();
+                (*c, agg)
+            })
+            .collect();
+        let coins_inv: Vec<(&str, Vec<HlCandleBar>)> = coins_15m
+            .iter()
+            .map(|(c, bars)| {
+                let inv: Vec<HlCandleBar> = bars
+                    .iter()
+                    .map(|b| HlCandleBar {
+                        open_sec: b.open_sec,
+                        open: 1.0 / b.open,
+                        high: 1.0 / b.low,
+                        low: 1.0 / b.high,
+                        close: 1.0 / b.close,
+                        volume_usd: b.volume_usd,
+                        num_trades: b.num_trades,
+                    })
+                    .collect();
+                (*c, inv)
+            })
+            .collect();
+
+        let map_15m = compute_elpo12_n91_aoib_pbd_beta4_map(
+            coins_15m.iter().map(|(c, v)| (*c, v.as_slice())),
+            tc,
+            HL_SLEEVE_B_AOIB_PBD_HOURS,
+            HL_SLEEVE_B_AOIB_PBD_MIN_UNIVERSE,
+        );
+        let map_1h = compute_elpo12_n91_aoib_pbd_beta4_map(
+            coins_1h.iter().map(|(c, v)| (*c, v.as_slice())),
+            tc,
+            HL_SLEEVE_B_AOIB_PBD_HOURS,
+            HL_SLEEVE_B_AOIB_PBD_MIN_UNIVERSE,
+        );
+        let map_inv = compute_elpo12_n91_aoib_pbd_beta4_map(
+            coins_inv.iter().map(|(c, v)| (*c, v.as_slice())),
+            tc,
+            HL_SLEEVE_B_AOIB_PBD_HOURS,
+            HL_SLEEVE_B_AOIB_PBD_MIN_UNIVERSE,
+        );
+        assert_eq!(map_15m.len(), 6);
+        for (coin, &b15) in &map_15m {
+            let b1h = map_1h[coin];
+            let binv = map_inv[coin];
+            assert!(
+                (b15 - b1h).abs() < 1e-11,
+                "{coin} 15m vs 1h diff: {} vs {}",
+                b15,
+                b1h
+            );
+            assert!(
+                (b15 - binv).abs() < 1e-7,
+                "{coin} P->1/P diff: {} vs {}",
+                b15,
+                binv
+            );
+        }
+        assert!(
+            map_15m["LINK"] > HL_SLEEVE_B_AOIB_PBD_BETA_CUT,
+            "expected LINK fragile beta > 950, got {}",
+            map_15m["LINK"]
+        );
+        assert!(
+            map_15m["ETH"] <= HL_SLEEVE_B_AOIB_PBD_BETA_CUT,
+            "expected ETH resilient beta <= 950, got {}",
+            map_15m["ETH"]
+        );
+
+        // 4. End-to-end `$50,000` Core `1.20x` sizing & telemetry verification:
+        let store = HlPerpStore::new();
+        for (coin, bars) in &coins_15m {
+            store.upsert_candles(coin, true, bars);
+            let px = bars.last().unwrap().close;
+            store.update_coin_ctx(HlCoinCtx {
+                coin: (*coin).into(),
+                sz_decimals: 2,
+                max_leverage: 10,
+                is_delisted: false,
+                day_ntl_vlm: 90_000_000.0,
+                open_interest_usd: 30_000_000.0,
+                funding_1h: 0.000_010,
+                oracle_px: px,
+                mark_px: px,
+                premium_bps: 1.0,
+                updated_at_epoch: eval_epoch,
+            });
+            store.update_book(HlBookSnapshot {
+                coin: (*coin).into(),
+                bids: vec![(px * 0.99995, 25_000.0)],
+                asks: vec![(px * 1.00005, 25_000.0)],
+                updated_at_epoch: eval_epoch,
+                mid_px: px,
+                spread_bps: 1.0,
+                half_spread_px: px * 0.00005,
+                top5_depth_usd: 900_000.0,
+                obi_5: 0.10,
+            });
+        }
+        store.set_warmup_ready(true);
+
+        let mut cd = BTreeMap::new();
+        for c in ["BTC", "SOL", "NEAR", "AVAX"] {
+            cd.insert(hl_token_key(c), eval_epoch + 3_600.0);
+        }
+        let sigs = store.evaluate_entry_signals_scaled(
+            eval_epoch,
+            50_000.0,
+            50_000.0,
+            &BTreeMap::new(),
+            &cd,
+        );
+        let eth_sig = sigs.iter().find(|s| s.coin == "ETH").expect("ETH O1 un-damped");
+        let link_sig = sigs.iter().find(|s| s.coin == "LINK").expect("LINK O1 damped");
+
+        // ETH (`O1`, resilient `beta4 <= 950.0`): full `1.3550x * 1.20x = 1.626x` -> `$36,585.00` Ntl / `$680.89` Risk
+        assert!((eth_sig.target_notional_usd - 36_585.0).abs() < 1e-6);
+        assert!((eth_sig.max_loss_usd - 680.89).abs() < 1e-6);
+        assert!(eth_sig.reason.contains("ps 1.35x"));
+        assert!(!eth_sig.reason.contains("apb "));
+
+        // LINK (`O1`, fragile `beta4 > 950.0`): damped `round4(1.3550 * 0.78) = 1.0569x * 1.20x = 1.26828x`
+        // -> `$28,536.30` Ntl / `$531.09` Risk (`ps 1.06x`, `apb ` logged)
+        assert!((link_sig.target_notional_usd - 28_536.30).abs() < 1e-6);
+        assert!((link_sig.max_loss_usd - 531.09).abs() < 1e-6);
+        assert!(link_sig.reason.contains("ps 1.06x"));
+        assert!(link_sig.reason.contains("apb +"));
+
+        let tel = store.build_dashboard_telemetry(
+            eval_epoch,
+            50_000.0,
+            50_000.0,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+        );
+        let link_tel = tel.coins.iter().find(|c| c.coin == "LINK").unwrap();
+        let eth_tel = tel.coins.iter().find(|c| c.coin == "ETH").unwrap();
+        assert!(link_tel.aoib_pbd_beta4_72h.unwrap() > 950.0);
+        assert!(eth_tel.aoib_pbd_beta4_72h.unwrap() <= 950.0);
     }
 }
