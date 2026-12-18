@@ -413,7 +413,7 @@ test('v10.3.2 renders Sleeve C shooting-star slot summary, C>=0.85 overextension
     });
     assert.match(elements.get('kpi-slots-sub').textContent, /C: 1\/1 \(\$10\.1K Ntl\)/);
     assert(elements.get('hl-scanner-tbody').innerHTML.includes('C≥0.85'));
-    assert(elements.get('hl-scanner-tbody').innerHTML.includes('R0.4x'));
+    assert(elements.get('hl-scanner-tbody').innerHTML.includes('R0.3x'));
     assert(elements.get('overview-hft-tbody').innerHTML.includes('SLEEVE C · 15m FADE'));
   } finally {
     delete globalThis.document;
@@ -661,7 +661,7 @@ test('trader-first cockpit renders exposure delta, locked ratchet, +1%/day goal,
     assert(elements.get('hl-scanner-tbody').innerHTML.includes('PS0.65x'));
     assert(elements.get('hl-scanner-tbody').innerHTML.includes('PS1.35x'));
     assert(elements.get('hl-scanner-tbody').innerHTML.includes('PS0.56x'));
-    assert(elements.get('hl-scanner-tbody').innerHTML.includes('PS1.06x'));
+    assert(elements.get('hl-scanner-tbody').innerHTML.includes('PS0.92x'));
 
     setScannerFilter('SLEEVE_C');
     assert.equal(elements.get('tab-scanner-cnt').textContent, '1');

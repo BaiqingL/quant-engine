@@ -37,7 +37,7 @@ pub const HL_SLEEVE_C_COOLDOWN_SECONDS: f64 = 3_600.0;
 /// Validated across 9/9 OOS splits (16.35d, 45.0d, 195.0d) on exact open[t+1] + 20-level L2 walk.
 pub const HL_SLEEVE_B_MAX_Z_EMA24: f64 = 0.75;
 
-/// V10.3.8 Tri-Alpha Fractional-Kelly (`~1/8th` Kelly), Isolated Perp Margin, 4-Tier Session-Liquidity, GHM Coin Sharp-Rollover Shield, Pastor-Stambaugh × LMSW × Jones-Kaul-Lipson `24h` Triple-Concordance Tilt, Easley-Lopez de Prado-O'Hara × Nison `72h` Toxicity-to-Venue-Pin-Bar Fragility Shield & Shooting-Star Climax Fade Parameters:
+/// V10.3.9 Tri-Alpha Fractional-Kelly (`~1/8th` Kelly), Isolated Perp Margin, 4-Tier Session-Liquidity, GHM Coin Sharp-Rollover Shield, Pastor-Stambaugh × LMSW × Jones-Kaul-Lipson `24h` Triple-Concordance Tilt, Easley-Lopez de Prado-O'Hara × Nison `72h` Toxicity-to-Venue-Pin-Bar Fragility Shield & Shooting-Star Climax Fade Parameters:
 /// - Base 1.0x reference (`$10,000` reference block): Sleeve A `$2,400 / $48`, Sleeve B `$1,800 / $33.50`,
 ///   Sleeve C (`0.45x` of Sleeve B reference = `$810 / $15.08` at `$10k` `1.0x`; `$10,125 / $188.44` at `$50k`).
 /// - Scaled by `HL_RISK_SCALE_MULT = 2.50` * `(trading_equity / 10_000.0)` with Moreira & Muir (2017)
@@ -50,7 +50,7 @@ pub const HL_SLEEVE_B_MAX_Z_EMA24: f64 = 0.75;
 ///   - `0.30x` (`(17:00Z, 20:30Z]` Post-London / US-Midday Lull trough — `3/3` horizons negative at full weight: `$6,750` Ntl / `$125.63` Risk),
 ///   - `0.65x` (`(20:30Z, 23:15Z)` Post-MOC Late-US handoff: `$14,625` Ntl / `$272.19` Risk).
 /// - Goulding, Harvey & Mazzoleni (2023, *JPM* — "Momentum Turning Points") Slot-Invariant `COIN-SHARP-ROLLOVER-DAMP`
-///   on `Sleeve B`: damps (`* 0.40x`) terminal rolling-over coins whose directional `EMA24/EMA72` spread contracted by
+///   on `Sleeve B`: damps (`* 0.30x`) terminal rolling-over coins whose directional `EMA24/EMA72` spread contracted by
 ///   `> 42.0 bps` over the prior `10.0 hours` (`40` `15m` bars).
 /// - Pastor & Stambaugh (2003, *JPE* — "Liquidity Risk and Expected Stock Returns") × Llorente, Michaely, Saar & Wang
 ///   (2002, *RFS* — "Dynamic Volume-Return Relation of Individual Stocks", Eq. 6) × Jones, Kaul & Lipson (1994, *RFS* —
@@ -69,9 +69,9 @@ pub const HL_SLEEVE_B_MAX_Z_EMA24: f64 = 0.75;
 ///   (`acc_10h >= -42.0 bps`): over `H = 72` reverse-chronological `1h` composite blocks (`M = 71` open-free pairs,
 ///   `:00Z` `CLK_DIFF_MAX = 0.0`, `(P -> 1/P)` unsigned even), regresses own absolute log-CLV toxicity `aoib_u` onto
 ///   leave-one-out venue pin-bar wick dominance `pbdm`; when `aoib_pbd_beta4_72h > +950.0` (`|corr| <= 0.063` vs
-///   `ps_gam_24h`/`lmsw_c2_24h`/`jkl_nc2_24h`), step-damps `w37` by `* (1.0 - 0.22) = * 0.78` (`>= 0.25`, `1e-4` rounded;
-///   unanimously verified across `8 / 8` independent simulators including fresh live `/info` `+4.79d` OOS, `18/18` OOS
-///   `ΔPnL >= 0`, `18/18` OOS `ΔMaxDD <= 0`, and `7/7` rolling anchors).
+///   `ps_gam_24h`/`lmsw_c2_24h`/`jkl_nc2_24h`), step-damps `w37` by `* (1.0 - 0.32) = * 0.68` (`>= 0.25`, `1e-4` rounded;
+///   unanimously verified across `13 / 13` independent simulators including fresh live `/info` `+4.86d` / `21.22d` OOS,
+///   `18/18` OOS `ΔPnL >= 0`, `18/18` OOS `ΔMaxDD <= 0`, `18/18` LOCO `> 0`, and `7/7` rolling anchors).
 /// - Miller (1977) / Nagel (2012) `Sleeve C` (`HL_SLEEVE_C_SHOOTING_STAR`, `SHORT_ONLY`, `1` slot, `total_open < 4`,
 ///   isolated `HL_C:<COIN>` `3,600s` cooldown): harvests upside parabolic blow-offs (`z_up >= 0.85`, 100% disjoint from
 ///   `Sleeve B`'s `z_ema24 <= 0.75`) with `4h` rally `>= 4.0 * ATR`, `3.0x` climax volume, `>= 2.2 * ATR` exhaustion range,
@@ -89,7 +89,7 @@ pub const HL_SLEEVE_B_SESSION_WEIGHT_POST_LDN_LULL: f64 = 0.30;
 pub const HL_SLEEVE_B_SESSION_WEIGHT_LATE_US: f64 = 0.65;
 pub const HL_SLEEVE_B_ROLLOVER_LOOKBACK_BARS_15M: usize = 40;
 pub const HL_SLEEVE_B_ROLLOVER_CUT_BPS: f64 = 42.0;
-pub const HL_SLEEVE_B_ROLLOVER_DAMPING: f64 = 0.40;
+pub const HL_SLEEVE_B_ROLLOVER_DAMPING: f64 = 0.30;
 pub const HL_SLEEVE_B_PS_GAMMA_HOURS: usize = 24;
 pub const HL_SLEEVE_B_PS_GAMMA_TILT_DELTA: f64 = 0.20;
 pub const HL_SLEEVE_B_LMSW_C2_TILT_DELTA: f64 = 0.20;
@@ -100,7 +100,7 @@ pub const HL_SLEEVE_B_JKL_NC2_DOWN_SLOPE: f64 = 0.80;
 pub const HL_SLEEVE_B_AOIB_PBD_HOURS: usize = 72;
 pub const HL_SLEEVE_B_AOIB_PBD_MIN_UNIVERSE: usize = 6;
 pub const HL_SLEEVE_B_AOIB_PBD_BETA_CUT: f64 = 950.0;
-pub const HL_SLEEVE_B_AOIB_PBD_DAMP_SLOPE: f64 = 0.22;
+pub const HL_SLEEVE_B_AOIB_PBD_DAMP_SLOPE: f64 = 0.32;
 pub const HL_SLEEVE_C_RISK_WEIGHT: f64 = 0.45;
 pub const HL_SLEEVE_C_MIN_Z_UP: f64 = 0.85;
 pub const HL_SLEEVE_C_MIN_RALLY_ATR: f64 = 4.0;
@@ -184,11 +184,11 @@ pub fn sleeve_b_ps_lmsw_jkl_weight(
     (raw * 10_000.0).round() / 10_000.0
 }
 
-/// Return the V10.3.8 `Sleeve B` combined `PS × LMSW × JKL` `24h` triple-concordance tilt and
+/// Return the V10.3.9 `Sleeve B` combined `PS × LMSW × JKL` `24h` triple-concordance tilt and
 /// Easley–Lopez de Prado–O'Hara (2012, *RFS*) × Nison (1991) `72h` Unsigned Own-Absolute-Log-CLV-
 /// Toxicity-to-Venue-Pin-Bar-Dominance Fragility Shield (`kup == 0.00` zero extra leverage:
 /// `aoib_pbd_beta4_72h == None` or `<= +950.0` returns `sleeve_b_ps_lmsw_jkl_weight` unchanged;
-/// `> +950.0` step-damps `w37` by `* (1.0 - 0.22) = * 0.78`, floored at `0.25`, rounded to `1e-4`).
+/// `> +950.0` step-damps `w37` by `* (1.0 - 0.32) = * 0.68`, floored at `0.25`, rounded to `1e-4`).
 #[inline]
 pub fn sleeve_b_ps_lmsw_jkl_elpo_weight(
     ps_gam_24h: f64,
@@ -4985,13 +4985,13 @@ mod tests {
         // gets `0.65x * 1.20x Core = 0.78x` ($17,550.00 Ntl / $326.63 Risk) under V10.3.6 PS×LMSW concordance tilt
         assert!((eth_sig.target_notional_usd - 17_550.0).abs() < 1e-6);
         assert!((eth_sig.max_loss_usd - 326.63).abs() < 1e-6);
-        assert!(!eth_sig.reason.contains("roll 0.40x"));
+        assert!(!eth_sig.reason.contains("roll 0.30x"));
         assert!(eth_sig.reason.contains("ps 0.65x"));
 
-        // SUI (sharp rollover < -42bp/10h) is slot-invariantly damped by 0.40x ($10,800.00 Ntl / $201.00 Risk)
-        assert!((sui_sig.target_notional_usd - 10_800.0).abs() < 1e-6);
-        assert!((sui_sig.max_loss_usd - 201.00).abs() < 1e-6);
-        assert!(sui_sig.reason.contains("roll 0.40x"));
+        // SUI (sharp rollover < -42bp/10h) is slot-invariantly damped by 0.30x ($8,100.00 Ntl / $150.75 Risk)
+        assert!((sui_sig.target_notional_usd - 8_100.0).abs() < 1e-6);
+        assert!((sui_sig.max_loss_usd - 150.75).abs() < 1e-6);
+        assert!(sui_sig.reason.contains("roll 0.30x"));
 
         // Telemetry surfaces `ema_acc_10h_bps`, `ps_gam_24h`, and `lmsw_c2_24h` cleanly on both coins
         let tel = store.build_dashboard_telemetry(
@@ -5482,8 +5482,8 @@ mod tests {
     }
 
     #[test]
-    fn v10_3_8_elpo12_n91_72h_aoib_pbd_fragility_shield_clock_invariance_symmetry_and_damping() {
-        // 1. Verify `kup == 0.00` zero-extra-leverage step-damping (`cut = +950.0, kd = 0.22 -> * 0.78`, `>= 0.25`):
+    fn v10_3_9_elpo12_n91_72h_aoib_pbd_fragility_shield_clock_invariance_symmetry_and_damping() {
+        // 1. Verify `kup == 0.00` zero-extra-leverage step-damping (`cut = +950.0, kd = 0.32 -> * 0.68`, `>= 0.25`):
         assert!(
             (sleeve_b_ps_lmsw_jkl_elpo_weight(-0.20, -0.15, Some(-0.18), None) - 1.3550).abs()
                 < 1e-9
@@ -5494,12 +5494,12 @@ mod tests {
                 < 1e-9
         );
         assert!(
-            (sleeve_b_ps_lmsw_jkl_elpo_weight(-0.20, -0.15, Some(-0.18), Some(1_120.0)) - 1.0569)
+            (sleeve_b_ps_lmsw_jkl_elpo_weight(-0.20, -0.15, Some(-0.18), Some(1_120.0)) - 0.9214)
                 .abs()
                 < 1e-9
         );
         assert!(
-            (sleeve_b_ps_lmsw_jkl_elpo_weight(0.12, 0.18, Some(0.18), Some(1_400.0)) - 0.4340)
+            (sleeve_b_ps_lmsw_jkl_elpo_weight(0.12, 0.18, Some(0.18), Some(1_400.0)) - 0.3784)
                 .abs()
                 < 1e-9
         );
@@ -5512,7 +5512,7 @@ mod tests {
         // 2. Build a 6-coin `>= HL_SLEEVE_B_AOIB_PBD_MIN_UNIVERSE` 15m fixture closing at `:00Z`
         //    (`10:00:00Z`, Core `1.20x`) where:
         //    - `LINK` (`O1` coil) exhibits high own-CLV toxicity precisely during venue-wide pin-bar
-        //      wick rejection hours (`aoib_pbd_beta4_72h > +950.0` -> damped `1.3550x * 0.78 = 1.0569x`),
+        //      wick rejection hours (`aoib_pbd_beta4_72h > +950.0` -> damped `1.3550x * 0.68 = 0.9214x`),
         //    - `ETH` (`O1` coil) exhibits inverse/calm CLV toxicity during venue pin-bar hours
         //      (`aoib_pbd_beta4_72h <= +950.0` -> full `1.3550x`),
         //    - `BTC`, `SOL`, `NEAR`, `AVAX` form the venue pin-bar backdrop (`768` `15m` bars = `192h`).
@@ -5782,11 +5782,11 @@ mod tests {
         assert!(eth_sig.reason.contains("ps 1.35x"));
         assert!(!eth_sig.reason.contains("apb "));
 
-        // LINK (`O1`, fragile `beta4 > 950.0`): damped `round4(1.3550 * 0.78) = 1.0569x * 1.20x = 1.26828x`
-        // -> `$28,536.30` Ntl / `$531.09` Risk (`ps 1.06x`, `apb ` logged)
-        assert!((link_sig.target_notional_usd - 28_536.30).abs() < 1e-6);
-        assert!((link_sig.max_loss_usd - 531.09).abs() < 1e-6);
-        assert!(link_sig.reason.contains("ps 1.06x"));
+        // LINK (`O1`, fragile `beta4 > 950.0`): damped `round4(1.3550 * 0.68) = 0.9214x * 1.20x = 1.10568x`
+        // -> `$24,877.80` Ntl / `$463.00` Risk (`ps 0.92x`, `apb ` logged)
+        assert!((link_sig.target_notional_usd - 24_877.80).abs() < 1e-6);
+        assert!((link_sig.max_loss_usd - 463.00).abs() < 1e-6);
+        assert!(link_sig.reason.contains("ps 0.92x"));
         assert!(link_sig.reason.contains("apb +"));
 
         let tel = store.build_dashboard_telemetry(

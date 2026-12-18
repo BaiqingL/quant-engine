@@ -918,7 +918,7 @@ function renderHlScannerRows(hl: HlDashboardTelemetry): void {
       const cFadeTag = c.sleeve_c_eligible && zEma !== null && zEma >= 0.85 ? ' · C≥0.85' : '';
       const rollDampTag =
         (c.trend_15m === 'BULL' || c.trend_15m === 'BEAR') && acc10h !== null && acc10h < -42.0
-          ? ' · R0.4x'
+          ? ' · R0.3x'
           : '';
       let psTiltTag = '';
       if (rollDampTag === '' && (c.trend_15m === 'BULL' || c.trend_15m === 'BEAR') && psGam !== null) {
@@ -936,7 +936,7 @@ function renderHlScannerRows(hl: HlDashboardTelemetry): void {
             effW = Math.round(rawJklW * 10000) / 10000;
           }
           if (aoibPbdBeta !== null && aoibPbdBeta > 950.0) {
-            effW = Math.round(Math.max(0.25, effW * (1.0 - 0.22)) * 10000) / 10000;
+            effW = Math.round(Math.max(0.25, effW * (1.0 - 0.32)) * 10000) / 10000;
           }
           psTiltTag = ` · PS${effW.toFixed(2)}x`;
         } else {
@@ -1149,7 +1149,7 @@ function renderHlStrategyPanels(hl: HlDashboardTelemetry): void {
     setText('sb-closest-watch', 'Warming bands...');
   }
 
-  // Sleeve C card (15m Shooting-Star Climax Fade + R0.4x Rollover Count)
+  // Sleeve C card (15m Shooting-Star Climax Fade + R0.3x Rollover Count)
   const scBadge = document.getElementById('sleeve-c-badge');
   const maxC = hl.sleeve_c_max_slots ?? 1;
   const openC = hl.sleeve_c_open_slots ?? 0;
