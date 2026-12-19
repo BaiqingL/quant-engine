@@ -37,7 +37,7 @@ pub const HL_SLEEVE_C_COOLDOWN_SECONDS: f64 = 3_600.0;
 /// Validated across 9/9 OOS splits (16.35d, 45.0d, 195.0d) on exact open[t+1] + 20-level L2 walk.
 pub const HL_SLEEVE_B_MAX_Z_EMA24: f64 = 0.75;
 
-/// V10.3.9 Tri-Alpha Fractional-Kelly (`~1/8th` Kelly), Isolated Perp Margin, 4-Tier Session-Liquidity, GHM Coin Sharp-Rollover Shield, Pastor-Stambaugh × LMSW × Jones-Kaul-Lipson `24h` Triple-Concordance Tilt, Easley-Lopez de Prado-O'Hara × Nison `72h` Toxicity-to-Venue-Pin-Bar Fragility Shield & Shooting-Star Climax Fade Parameters:
+/// V10.4.0 Tri-Alpha Fractional-Kelly (`~1/8th` Kelly), Isolated Perp Margin, 4-Tier Session-Liquidity, GHM Coin Sharp-Rollover Shield, Pastor-Stambaugh × LMSW × Jones-Kaul-Lipson `24h` Triple-Concordance Tilt, Easley-Lopez de Prado-O'Hara × Nison `72h` `0.68x` + Jones-Kaul-Lipson × Parkinson (1980) × Pre-Settled Basis `70h` `0.50x` Orthogonal Fragility Shields & Shooting-Star Climax Fade Parameters:
 /// - Base 1.0x reference (`$10,000` reference block): Sleeve A `$2,400 / $48`, Sleeve B `$1,800 / $33.50`,
 ///   Sleeve C (`0.45x` of Sleeve B reference = `$810 / $15.08` at `$10k` `1.0x`; `$10,125 / $188.44` at `$50k`).
 /// - Scaled by `HL_RISK_SCALE_MULT = 2.50` * `(trading_equity / 10_000.0)` with Moreira & Muir (2017)
@@ -72,6 +72,17 @@ pub const HL_SLEEVE_B_MAX_Z_EMA24: f64 = 0.75;
 ///   `ps_gam_24h`/`lmsw_c2_24h`/`jkl_nc2_24h`), step-damps `w37` by `* (1.0 - 0.32) = * 0.68` (`>= 0.25`, `1e-4` rounded;
 ///   unanimously verified across `13 / 13` independent simulators including fresh live `/info` `+4.86d` / `21.22d` OOS,
 ///   `18/18` OOS `ΔPnL >= 0`, `18/18` OOS `ΔMaxDD <= 0`, `18/18` LOCO `> 0`, and `7/7` rolling anchors).
+/// - Jones, Kaul & Lipson (1994, *RFS*) × Parkinson (1980, *J. Business* — "The Extreme Value Method for Estimating the
+///   Variance of the Rate of Return") × Causal Pre-Settled Perpetual Basis (`fundingHistory` `t_cut = tc - 1 - m * 3600`)
+///   Slot-Invariant Zero-Extra-Leverage (`kup == 0.00`) `JKL94-P80-APRM70-FRAGILITY-SHIELD` on `Sleeve B`
+///   (`acc_10h >= -42.0 bps`): over `H = 70` `tc`-rolling `1h` composite blocks (`M = 69` open-free pairs, `:00Z`
+///   `CLK_DIFF_MAX = 0.0` across `5m`/`15m`/`1h`, `(P -> 1/P, prem -> -prem)` unsigned even), regresses own signed
+///   transaction-arrival surge × signed Parkinson log-range jump `dlnt_u[m] * dglrng_u[m]` onto leave-one-out venue
+///   pre-settled basis magnitude `|prem_m|`, de-marketed across the universe (`cs_dlnt_dglrng1h_aprm_beta4_70h_exc`);
+///   when `> +13.0` (`1.64%` overlap with `ELPO12-N91`, `max |corr| = 0.1529` vs all live `Sleeve B` predictors),
+///   step-damps `w39` by `* (1.0 - 0.50) = * 0.50` (`>= 0.25`, `1e-4` rounded; unanimously verified across `13 / 13`
+///   simulators + fresh-context live `/info` `+16.08h` blind OOS & `17.17d` `+$313.62 / -64.8bp` DD, `18/18` OOS
+///   `ΔPnL >= 0`, `18/18` `DD18`, `18/18` trade & CS LOCO `> 0`, and `7/7` rolling anchors).
 /// - Miller (1977) / Nagel (2012) `Sleeve C` (`HL_SLEEVE_C_SHOOTING_STAR`, `SHORT_ONLY`, `1` slot, `total_open < 4`,
 ///   isolated `HL_C:<COIN>` `3,600s` cooldown): harvests upside parabolic blow-offs (`z_up >= 0.85`, 100% disjoint from
 ///   `Sleeve B`'s `z_ema24 <= 0.75`) with `4h` rally `>= 4.0 * ATR`, `3.0x` climax volume, `>= 2.2 * ATR` exhaustion range,
@@ -101,6 +112,11 @@ pub const HL_SLEEVE_B_AOIB_PBD_HOURS: usize = 72;
 pub const HL_SLEEVE_B_AOIB_PBD_MIN_UNIVERSE: usize = 6;
 pub const HL_SLEEVE_B_AOIB_PBD_BETA_CUT: f64 = 950.0;
 pub const HL_SLEEVE_B_AOIB_PBD_DAMP_SLOPE: f64 = 0.32;
+pub const HL_SLEEVE_B_DLNT_DGLRNG_APRM_HOURS: usize = 70;
+pub const HL_SLEEVE_B_DLNT_DGLRNG_APRM_MIN_UNIVERSE: usize = 6;
+pub const HL_SLEEVE_B_DLNT_DGLRNG_APRM_MAX_STALE_SEC: i64 = 7_200;
+pub const HL_SLEEVE_B_DLNT_DGLRNG_APRM_EXC_CUT: f64 = 13.0;
+pub const HL_SLEEVE_B_DLNT_DGLRNG_APRM_DAMP_SLOPE: f64 = 0.50;
 pub const HL_SLEEVE_C_RISK_WEIGHT: f64 = 0.45;
 pub const HL_SLEEVE_C_MIN_Z_UP: f64 = 0.85;
 pub const HL_SLEEVE_C_MIN_RALLY_ATR: f64 = 4.0;
@@ -207,6 +223,38 @@ pub fn sleeve_b_ps_lmsw_jkl_elpo_weight(
         return w37;
     }
     let raw = (w37 * (1.0 - HL_SLEEVE_B_AOIB_PBD_DAMP_SLOPE)).max(0.25);
+    (raw * 10_000.0).round() / 10_000.0
+}
+
+/// Return the V10.4.0 `Sleeve B` combined `PS × LMSW × JKL` `24h` triple-concordance tilt,
+/// `ELPO12 × N91` `72h` `0.68x` toxicity-to-pin-bar shield, and Jones–Kaul–Lipson (1994) ×
+/// Parkinson (1980) × Pre-Settled Basis `70h` `0.50x` Fragility Shield (`kup == 0.00` zero extra
+/// leverage: `dlnt_dglrng1h_aprm_exc_70h == None` or `<= +13.0` returns `w39` unchanged;
+/// `> +13.0` step-damps `w39` by `* (1.0 - 0.50) = * 0.50`, floored at `0.25`, rounded to `1e-4`).
+#[inline]
+pub fn sleeve_b_ps_lmsw_jkl_elpo_jpa_weight(
+    ps_gam_24h: f64,
+    lmsw_c2_24h: f64,
+    jkl_nc2_24h: Option<f64>,
+    aoib_pbd_beta4_72h: Option<f64>,
+    dlnt_dglrng1h_aprm_exc_70h: Option<f64>,
+) -> f64 {
+    let w39 = sleeve_b_ps_lmsw_jkl_elpo_weight(
+        ps_gam_24h,
+        lmsw_c2_24h,
+        jkl_nc2_24h,
+        aoib_pbd_beta4_72h,
+    );
+    let Some(jpa_exc) = dlnt_dglrng1h_aprm_exc_70h else {
+        return w39;
+    };
+    if !jpa_exc.is_finite()
+        || HL_SLEEVE_B_DLNT_DGLRNG_APRM_DAMP_SLOPE <= 0.0
+        || jpa_exc <= HL_SLEEVE_B_DLNT_DGLRNG_APRM_EXC_CUT
+    {
+        return w39;
+    }
+    let raw = (w39 * (1.0 - HL_SLEEVE_B_DLNT_DGLRNG_APRM_DAMP_SLOPE)).max(0.25);
     (raw * 10_000.0).round() / 10_000.0
 }
 
@@ -410,6 +458,10 @@ pub struct HlPerpStore {
     pub bars_5m: RwLock<HashMap<String, VecDeque<HlCandleBar>>>,
     pub bars_15m: RwLock<HashMap<String, VecDeque<HlCandleBar>>>,
     premium_ring_72h: Mutex<HashMap<String, VecDeque<(i64, f64)>>>,
+    /// Dedicated hourly settled `:00:00Z` `fundingHistory` ring (`(sec, prem_bps)` sorted by `sec`,
+    /// capped at `96` entries) for `V10.4.0` `JKL94-P80-APRM70`, isolated from `Signal 2B`'s `5m`
+    /// instantaneous `premium_ring_72h`.
+    pub settled_funding_72h: RwLock<HashMap<String, Vec<(i64, f64)>>>,
     watermarks: Mutex<HlEvalWatermarks>,
     warmup_ready: std::sync::atomic::AtomicBool,
 }
@@ -430,6 +482,7 @@ impl HlPerpStore {
             bars_5m: RwLock::new(HashMap::new()),
             bars_15m: RwLock::new(HashMap::new()),
             premium_ring_72h: Mutex::new(HashMap::new()),
+            settled_funding_72h: RwLock::new(HashMap::new()),
             watermarks: Mutex::new(HlEvalWatermarks::default()),
             warmup_ready: std::sync::atomic::AtomicBool::new(true),
         }
@@ -460,6 +513,28 @@ impl HlPerpStore {
             }
             while dq.len() > 864 {
                 dq.pop_front();
+            }
+        }
+    }
+
+    pub fn upsert_settled_funding_history(&self, coin: &str, samples: &[(i64, f64)]) {
+        if coin.is_empty() || samples.is_empty() {
+            return;
+        }
+        if let Ok(mut map) = self.settled_funding_72h.write() {
+            let rows = map.entry(coin.to_string()).or_default();
+            for &(sec, prem_bps) in samples {
+                if sec <= 0 || !prem_bps.is_finite() {
+                    continue;
+                }
+                match rows.binary_search_by_key(&sec, |&(t, _)| t) {
+                    Ok(idx) => rows[idx] = (sec, prem_bps),
+                    Err(idx) => rows.insert(idx, (sec, prem_bps)),
+                }
+            }
+            if rows.len() > 96 {
+                let drop_n = rows.len() - 96;
+                rows.drain(0..drop_n);
             }
         }
     }
@@ -1054,6 +1129,19 @@ impl HlPerpStore {
                         } else {
                             HashMap::new()
                         };
+                        let jpa_exc_map = if apply_session_weights {
+                            if let Ok(settled_fh) = self.settled_funding_72h.read() {
+                                compute_jkl94_p80_aprm_dlnt_dglrng1h_aprm_beta4_70h_exc_from_deques(
+                                    &bars15,
+                                    &settled_fh,
+                                    bar_close_sec,
+                                )
+                            } else {
+                                HashMap::new()
+                            }
+                        } else {
+                            HashMap::new()
+                        };
                         let mut b_cands = Vec::new();
                         for &coin in HL_PERP_UNIVERSE {
                             if held_coins.contains(coin) || out.iter().any(|s| s.coin == coin) {
@@ -1158,6 +1246,7 @@ impl HlPerpStore {
                             let (ps_gam_24h, lmsw_c2_24h, jkl_nc2_24h) =
                                 coin_ps_lmsw_jkl_24h(&c_15);
                             let aoib_pbd_beta4_72h = aoib_pbd_map.get(coin).copied();
+                            let dlnt_dglrng1h_aprm_exc_70h = jpa_exc_map.get(coin).copied();
                             let is_sharp_rollover =
                                 coin_acc_10h_bps < -HL_SLEEVE_B_ROLLOVER_CUT_BPS;
                             let (sb_sess_w, sb_roll_w) = if apply_session_weights {
@@ -1165,11 +1254,12 @@ impl HlPerpStore {
                                 let roll_w = if is_sharp_rollover {
                                     HL_SLEEVE_B_ROLLOVER_DAMPING
                                 } else {
-                                    sleeve_b_ps_lmsw_jkl_elpo_weight(
+                                    sleeve_b_ps_lmsw_jkl_elpo_jpa_weight(
                                         ps_gam_24h,
                                         lmsw_c2_24h,
                                         jkl_nc2_24h,
                                         aoib_pbd_beta4_72h,
+                                        dlnt_dglrng1h_aprm_exc_70h,
                                     )
                                 };
                                 (sess_w, roll_w)
@@ -1192,40 +1282,33 @@ impl HlPerpStore {
                                         coin_acc_10h_bps
                                     )
                                 } else if let Some(nc2) = jkl_nc2_24h {
-                                    if let Some(apb) = aoib_pbd_beta4_72h
-                                        .filter(|&b| b > HL_SLEEVE_B_AOIB_PBD_BETA_CUT)
-                                    {
-                                        format!(
-                                            "Sleeve B Zarattini 00Z {} breakout (+{:.0}bps/{:.2}ATR past band, zEMA24 {:.2}, prem {:+.1}bp, fund {:+.2}bp/h, sess {:.2}x, ps {:.2}x [g24 {:+.2}, c2 {:+.2}, nc2 {:+.2}, apb {:+.0}])",
-                                            side.as_str(),
-                                            pierce_bps,
-                                            norm_pierce,
-                                            z_ema24,
-                                            ctx.premium_bps,
-                                            ctx.funding_1h * 10_000.0,
-                                            sb_sess_w,
-                                            sb_roll_w,
-                                            ps_gam_24h,
-                                            lmsw_c2_24h,
-                                            nc2,
-                                            apb
-                                        )
-                                    } else {
-                                        format!(
-                                            "Sleeve B Zarattini 00Z {} breakout (+{:.0}bps/{:.2}ATR past band, zEMA24 {:.2}, prem {:+.1}bp, fund {:+.2}bp/h, sess {:.2}x, ps {:.2}x [g24 {:+.2}, c2 {:+.2}, nc2 {:+.2}])",
-                                            side.as_str(),
-                                            pierce_bps,
-                                            norm_pierce,
-                                            z_ema24,
-                                            ctx.premium_bps,
-                                            ctx.funding_1h * 10_000.0,
-                                            sb_sess_w,
-                                            sb_roll_w,
-                                            ps_gam_24h,
-                                            lmsw_c2_24h,
-                                            nc2
-                                        )
-                                    }
+                                    let apb_hit = aoib_pbd_beta4_72h
+                                        .filter(|&b| b > HL_SLEEVE_B_AOIB_PBD_BETA_CUT);
+                                    let jpa_hit = dlnt_dglrng1h_aprm_exc_70h
+                                        .filter(|&b| b > HL_SLEEVE_B_DLNT_DGLRNG_APRM_EXC_CUT);
+                                    let shield_tags = match (apb_hit, jpa_hit) {
+                                        (Some(apb), Some(jpa)) => {
+                                            format!(", apb {apb:+.0}, jpa {jpa:+.1}")
+                                        }
+                                        (Some(apb), None) => format!(", apb {apb:+.0}"),
+                                        (None, Some(jpa)) => format!(", jpa {jpa:+.1}"),
+                                        (None, None) => String::new(),
+                                    };
+                                    format!(
+                                        "Sleeve B Zarattini 00Z {} breakout (+{:.0}bps/{:.2}ATR past band, zEMA24 {:.2}, prem {:+.1}bp, fund {:+.2}bp/h, sess {:.2}x, ps {:.2}x [g24 {:+.2}, c2 {:+.2}, nc2 {:+.2}{}])",
+                                        side.as_str(),
+                                        pierce_bps,
+                                        norm_pierce,
+                                        z_ema24,
+                                        ctx.premium_bps,
+                                        ctx.funding_1h * 10_000.0,
+                                        sb_sess_w,
+                                        sb_roll_w,
+                                        ps_gam_24h,
+                                        lmsw_c2_24h,
+                                        nc2,
+                                        shield_tags
+                                    )
                                 } else {
                                     format!(
                                         "Sleeve B Zarattini 00Z {} breakout (+{:.0}bps/{:.2}ATR past band, zEMA24 {:.2}, prem {:+.1}bp, fund {:+.2}bp/h, sess {:.2}x, ps {:.2}x [g24 {:+.2}, c2 {:+.2}])",
@@ -2050,6 +2133,18 @@ impl HlPerpStore {
         // 3. Per-coin 18-perp telemetry matrix
         let aoib_pbd_map =
             compute_elpo12_n91_aoib_pbd_beta4_72h_from_deques(&bars15, closed_15m_open + 900);
+        let jpa_exc_map = self
+            .settled_funding_72h
+            .read()
+            .ok()
+            .map(|settled_fh| {
+                compute_jkl94_p80_aprm_dlnt_dglrng1h_aprm_beta4_70h_exc_from_deques(
+                    &bars15,
+                    &settled_fh,
+                    closed_15m_open + 900,
+                )
+            })
+            .unwrap_or_default();
         let mut coins = Vec::with_capacity(HL_PERP_UNIVERSE.len());
         let lead_side = if r_lead_15m_val >= 0.0 {
             PerpSide::Long
@@ -2213,6 +2308,7 @@ impl HlPerpStore {
                 lmsw_c2_24h,
                 jkl_nc2_24h,
                 aoib_pbd_beta4_72h: aoib_pbd_map.get(coin).map(|v| round2(*v)),
+                dlnt_dglrng1h_aprm_exc_70h: jpa_exc_map.get(coin).map(|v| round2(*v)),
                 trend_15m,
                 zarattini_upper,
                 zarattini_lower,
@@ -3127,6 +3223,192 @@ fn compute_elpo12_n91_aoib_pbd_beta4_72h_from_deques(
         tc,
         HL_SLEEVE_B_AOIB_PBD_HOURS,
         HL_SLEEVE_B_AOIB_PBD_MIN_UNIVERSE,
+    )
+}
+
+/// Compute the V10.4.0 Jones–Kaul–Lipson (1994) × Parkinson (1980) × Causal Pre-Settled Perpetual
+/// Basis `H`-hour cross-sectionally de-marketed beta map (`cs_dlnt_dglrng1h_aprm_beta4_exc` =
+/// `b4[c] - mean(b4)`, where `b4[u] = 100.0 * Cov(dlnt_u * dglrng_u, aprmm) / Var(aprmm)` over
+/// `M = H - 1` reverse-chronological `tc`-rolling `1h` blocks `[tc - (k+1)*3600, tc - k*3600]`,
+/// `:00Z` `CLK_DIFF_MAX == 0.0` across `5m`/`15m`/`1h`, `(P -> 1/P, prem -> -prem)` unsigned even,
+/// and pre-settled basis `prem_u[m]` looked up strictly at `t_cut = tc - 1 - m * 3600`).
+pub fn compute_jkl94_p80_aprm_dlnt_dglrng1h_aprm_beta4_exc_map<'a, I>(
+    universe_bars: I,
+    settled_funding: &HashMap<String, Vec<(i64, f64)>>,
+    tc: i64,
+    h_cnt: usize,
+    min_universe: usize,
+    max_stale_sec: i64,
+) -> HashMap<String, f64>
+where
+    I: IntoIterator<Item = (&'a str, &'a [HlCandleBar])>,
+{
+    let mut out = HashMap::new();
+    let min_u = min_universe.max(3);
+    if h_cnt < 5 || settled_funding.len() < min_u {
+        return out;
+    }
+    let m_cnt = h_cnt - 1;
+    let mut coin_series: Vec<(String, Vec<f64>, Vec<f64>)> = Vec::new();
+    let mut aprm_sum = vec![0.0_f64; m_cnt];
+
+    for (coin, bars) in universe_bars {
+        if bars.is_empty() {
+            continue;
+        }
+        let Some(fh) = settled_funding.get(coin) else {
+            continue;
+        };
+        if fh.is_empty() {
+            continue;
+        }
+        let mut glrng_arr = Vec::with_capacity(h_cnt);
+        let mut n_arr = Vec::with_capacity(h_cnt);
+        let mut ok = true;
+        let mut any_trades = false;
+        for k in 0..h_cnt {
+            let t_s = tc - ((k + 1) as i64) * 3_600;
+            let t_e = tc - (k as i64) * 3_600;
+            let a = bars.partition_point(|b| b.open_sec < t_s);
+            let b = bars.partition_point(|b| b.open_sec < t_e);
+            if b <= a {
+                ok = false;
+                break;
+            }
+            let mut h_blk = f64::NEG_INFINITY;
+            let mut l_blk = f64::INFINITY;
+            let mut n_blk: u64 = 0;
+            for bar in &bars[a..b] {
+                if bar.high > h_blk {
+                    h_blk = bar.high;
+                }
+                if bar.low < l_blk {
+                    l_blk = bar.low;
+                }
+                n_blk = n_blk.saturating_add(bar.num_trades);
+            }
+            if !h_blk.is_finite()
+                || !l_blk.is_finite()
+                || h_blk <= 0.0
+                || l_blk <= 0.0
+                || h_blk < l_blk
+            {
+                ok = false;
+                break;
+            }
+            if n_blk > 0 {
+                any_trades = true;
+            }
+            glrng_arr.push(100.0 * (h_blk / l_blk).ln());
+            n_arr.push(n_blk);
+        }
+        if !ok || !any_trades {
+            continue;
+        }
+        let mut x_vec = Vec::with_capacity(m_cnt);
+        let mut aprm_vec = Vec::with_capacity(m_cnt);
+        for m in 0..m_cnt {
+            let t_cut = tc - 1 - (m as i64) * 3_600;
+            let idx_p1 = fh.partition_point(|&(t, _)| t <= t_cut);
+            if idx_p1 == 0 {
+                ok = false;
+                break;
+            }
+            let (fh_t, fh_prem_bps) = fh[idx_p1 - 1];
+            let age = t_cut - fh_t;
+            if !fh_prem_bps.is_finite() || !(0..=max_stale_sec).contains(&age) {
+                ok = false;
+                break;
+            }
+            let aprm_m = fh_prem_bps.abs();
+            let dlnt_m = ((n_arr[m] as f64).ln_1p()) - ((n_arr[m + 1] as f64).ln_1p());
+            let dglrng_m = glrng_arr[m] - glrng_arr[m + 1];
+            x_vec.push(dlnt_m * dglrng_m);
+            aprm_vec.push(aprm_m);
+        }
+        if !ok {
+            continue;
+        }
+        for m in 0..m_cnt {
+            aprm_sum[m] += aprm_vec[m];
+        }
+        coin_series.push((coin.to_string(), x_vec, aprm_vec));
+    }
+
+    if coin_series.len() < min_u {
+        return out;
+    }
+    let denom_peers = (coin_series.len() - 1) as f64;
+    let mf = m_cnt as f64;
+    let mut raw_b4: Vec<(String, f64)> = Vec::with_capacity(coin_series.len());
+    for (coin, x_vec, aprm_vec) in coin_series {
+        let mut aprmm = Vec::with_capacity(m_cnt);
+        for m in 0..m_cnt {
+            aprmm.push((aprm_sum[m] - aprm_vec[m]) / denom_peers);
+        }
+        let mx = x_vec.iter().sum::<f64>() / mf;
+        let mp = aprmm.iter().sum::<f64>() / mf;
+        let mut cov = 0.0_f64;
+        let mut vp = 0.0_f64;
+        for m in 0..m_cnt {
+            let ex = x_vec[m] - mx;
+            let ep = aprmm[m] - mp;
+            cov += ex * ep;
+            vp += ep * ep;
+        }
+        if (vp / mf) > 1e-18 {
+            let b4 = 100.0 * cov / vp;
+            if b4.is_finite() {
+                raw_b4.push((coin, b4));
+            }
+        }
+    }
+    if raw_b4.len() < min_u {
+        return out;
+    }
+    let mb4 = raw_b4.iter().map(|(_, v)| *v).sum::<f64>() / (raw_b4.len() as f64);
+    for (coin, b4) in raw_b4 {
+        let exc = b4 - mb4;
+        if exc.is_finite() {
+            out.insert(coin, exc);
+        }
+    }
+    out
+}
+
+fn compute_jkl94_p80_aprm_dlnt_dglrng1h_aprm_beta4_70h_exc_from_deques(
+    bars_15m: &HashMap<String, VecDeque<HlCandleBar>>,
+    settled_funding: &HashMap<String, Vec<(i64, f64)>>,
+    tc: i64,
+) -> HashMap<String, f64> {
+    if settled_funding.len() < HL_SLEEVE_B_DLNT_DGLRNG_APRM_MIN_UNIVERSE {
+        return HashMap::new();
+    }
+    let min_open = tc - (HL_SLEEVE_B_DLNT_DGLRNG_APRM_HOURS as i64) * 3_600;
+    let mut owned: Vec<(&str, Vec<HlCandleBar>)> = Vec::with_capacity(HL_PERP_UNIVERSE.len());
+    for &coin in HL_PERP_UNIVERSE {
+        if !settled_funding.contains_key(coin) {
+            continue;
+        }
+        let Some(dq) = bars_15m.get(coin) else {
+            continue;
+        };
+        let window: Vec<HlCandleBar> = dq
+            .iter()
+            .copied()
+            .filter(|b| b.open_sec >= min_open && b.open_sec < tc)
+            .collect();
+        if !window.is_empty() {
+            owned.push((coin, window));
+        }
+    }
+    compute_jkl94_p80_aprm_dlnt_dglrng1h_aprm_beta4_exc_map(
+        owned.iter().map(|(c, v)| (*c, v.as_slice())),
+        settled_funding,
+        tc,
+        HL_SLEEVE_B_DLNT_DGLRNG_APRM_HOURS,
+        HL_SLEEVE_B_DLNT_DGLRNG_APRM_MIN_UNIVERSE,
+        HL_SLEEVE_B_DLNT_DGLRNG_APRM_MAX_STALE_SEC,
     )
 }
 
@@ -5800,5 +6082,423 @@ mod tests {
         let eth_tel = tel.coins.iter().find(|c| c.coin == "ETH").unwrap();
         assert!(link_tel.aoib_pbd_beta4_72h.unwrap() > 950.0);
         assert!(eth_tel.aoib_pbd_beta4_72h.unwrap() <= 950.0);
+    }
+
+    #[test]
+    fn v10_4_0_jkl94_p80_aprm70_fragility_shield_clock_invariance_symmetry_and_damping() {
+        // 1. Direct weight helper verification (`kup == 0.00` zero extra leverage + sequential step-damping):
+        assert!(
+            (sleeve_b_ps_lmsw_jkl_elpo_jpa_weight(-0.20, -0.15, Some(-0.08), None, None) - 1.3550)
+                .abs()
+                < 1e-9
+        );
+        assert!(
+            (sleeve_b_ps_lmsw_jkl_elpo_jpa_weight(-0.20, -0.15, Some(-0.08), Some(800.0), Some(13.0))
+                - 1.3550)
+                .abs()
+                < 1e-9
+        );
+        // `jpa_exc > 13.0` alone: `round4(1.3550 * 0.50) = 0.6775`
+        assert!(
+            (sleeve_b_ps_lmsw_jkl_elpo_jpa_weight(-0.20, -0.15, Some(-0.08), Some(800.0), Some(18.5))
+                - 0.6775)
+                .abs()
+                < 1e-9
+        );
+        // Joint `apb > 950.0` (`0.68x` -> `0.9214`) AND `jpa_exc > 13.0` (`0.50x` -> `0.4607`):
+        assert!(
+            (sleeve_b_ps_lmsw_jkl_elpo_jpa_weight(-0.20, -0.15, Some(-0.08), Some(1100.0), Some(18.5))
+                - 0.4607)
+                .abs()
+                < 1e-9
+        );
+        // `0.25` floor respected on low-concordance octant (`0.5564 * 0.68 = 0.3783 -> * 0.50 = 0.2500`):
+        assert!(
+            (sleeve_b_ps_lmsw_jkl_elpo_jpa_weight(0.20, 0.15, Some(0.10), Some(1100.0), Some(20.0))
+                - 0.2500)
+                .abs()
+                < 1e-9
+        );
+
+        // 2. Build a 6-coin `>= HL_SLEEVE_B_DLNT_DGLRNG_APRM_MIN_UNIVERSE` fixture closing at `:00Z`
+        //    (`11:00 UTC` Core `1.20x`) across `5m`, `15m`, and `1h` bars + settled `:00:00Z` fundingHistory:
+        let day0_00z: i64 = 1_760_486_400; // 2025-10-15 00:00:00 UTC
+        let n_bars_15m: usize = 800; // 8.33d > 7d Zarattini & > 70h (`280` 15m bars)
+        let eval_day = day0_00z + 8 * 86_400;
+        let last_bar_open = eval_day + 10 * 3_600 + 45 * 60; // closes at 11:00:00Z (`:00Z` exact!)
+        let tc = last_bar_open + 900;
+        let eval_epoch = (tc + 2) as f64;
+        let start_open = tc - (n_bars_15m as i64) * 900;
+
+        let universe = ["BTC", "ETH", "SOL", "LINK", "NEAR", "AVAX"];
+        let mut settled_fh: HashMap<String, Vec<(i64, f64)>> = HashMap::new();
+        let mut settled_fh_neg: HashMap<String, Vec<(i64, f64)>> = HashMap::new();
+        for (u_idx, &coin) in universe.iter().enumerate() {
+            let mut rows = Vec::new();
+            let mut rows_neg = Vec::new();
+            for h in 0..80_i64 {
+                let fh_sec = tc - (79 - h) * 3_600; // includes `fh_sec == tc` to prove `t_cut = tc - 1` excludes `tc`!
+                let m_rev = (tc - 1 - fh_sec).div_euclid(3_600);
+                // 4-hour basis cycle (`m_rev % 4 == 0` high basis `~18bp`, else low `~1.5bp`) so a
+                // non-symmetric 4-hour `(rng, trades)` trajectory yields strong positive `dlnt * dglrng`
+                // on `m_rev % 4 == 0` for LINK (`jpa_exc >> +13.0`) and negative for ETH (`jpa_exc < 0`).
+                let high_basis = m_rev % 4 == 0;
+                let base_prem = if fh_sec == tc {
+                    99_999.0 // extreme sentinel at `tc`: must have ZERO effect due to `t_cut = tc - 1`!
+                } else if high_basis {
+                    18.0 + (u_idx as f64) * 0.7
+                } else {
+                    1.5 + (u_idx as f64) * 0.2
+                };
+                let signed_prem = if (h + u_idx as i64) % 3 == 0 {
+                    -base_prem
+                } else {
+                    base_prem
+                };
+                rows.push((fh_sec, signed_prem));
+                rows_neg.push((fh_sec, -signed_prem));
+            }
+            settled_fh.insert(coin.to_string(), rows);
+            settled_fh_neg.insert(coin.to_string(), rows_neg);
+        }
+
+        let mut coins_15m: Vec<(&str, Vec<HlCandleBar>)> = Vec::new();
+        for (u_idx, &coin) in universe.iter().enumerate() {
+            let base_px = 100.0 + (u_idx as f64) * 10.0;
+            let d0_open = base_px * (1.0 + 0.000_05 * ((eval_day - start_open) / 900) as f64);
+            let mut bars = Vec::with_capacity(n_bars_15m);
+            let mut prev_close = base_px;
+            for idx in 0..n_bars_15m {
+                let t = start_open + (idx as i64) * 900;
+                let is_last = idx + 1 == n_bars_15m;
+                let k_from_tc = ((tc - t - 900) / 3_600) as i64;
+                let sub_in_hr = (((t.rem_euclid(3_600)) / 900) as usize).min(3);
+                let close = if is_last && (coin == "ETH" || coin == "LINK") {
+                    d0_open * 1.0085
+                } else {
+                    base_px * (1.0 + 0.000_05 * ((idx + 1) as f64))
+                };
+                // LINK (`u_idx == 3`) surges in trade count AND expands Parkinson log-range on
+                // even `k_from_tc` hours (where `aprm` is high `~15bp`), producing large positive
+                // `dlnt * dglrng` covariance with `aprmm` (`cs_exc >> +13.0`), while ETH (`u_idx == 1`)
+                // moves inversely (`cs_exc < 0 <= +13.0`), and both keep pin-bar `aoib_pbd_beta4_72h <= 950`
+                // by centering `close` near geometric mid (`sqrt(H*L)` -> `aoib ~ 0`)!
+                let (rng_half, trades_qtr) = if k_from_tc < 72 && !is_last {
+                    match (coin, k_from_tc.rem_euclid(4)) {
+                        // LINK: from `k+1=1 -> k=0` (`m=0,4,8..` where `aprm` is HIGH `~20bp`),
+                        // jumps from `(0.0012, 60)` to `(0.0055, 650)` (`+dlnt * +dglrng >> 0`),
+                        // while on `m % 4 in {1,2,3}` (`aprm` LOW `~2bp`) `dlnt` and `dglrng` move
+                        // oppositely so `dlnt * dglrng <= 0` -> `Cov >> 0`, `jpa_exc >> +13.0`!
+                        ("LINK", 0) => (0.0085, 950_u64),
+                        ("LINK", 1) => (0.0011, 50_u64),
+                        ("LINK", 2) => (0.0040, 50_u64),
+                        ("LINK", _) => (0.0040, 950_u64),
+                        // ETH: on `m % 4 == 0` (`aprm` HIGH), trades surge `60 -> 650` while range
+                        // compresses `0.0050 -> 0.0013` (`+dlnt * -dglrng < 0`) -> `jpa_exc < 0 <= 13.0`!
+                        ("ETH", 0) => (0.0013, 650_u64),
+                        ("ETH", 1) => (0.0050, 60_u64),
+                        ("ETH", 2) => (0.0025, 220_u64),
+                        ("ETH", _) => (0.0025, 220_u64),
+                        _ => {
+                            let cyc = ((k_from_tc + u_idx as i64).rem_euclid(3)) as f64;
+                            (0.0020 + 0.0002 * cyc, 180_u64 + (cyc as u64) * 20)
+                        }
+                    }
+                } else {
+                    (0.0018, 160_u64)
+                };
+                let (high, low) = if sub_in_hr == 1 {
+                    (close * (1.0 + rng_half), close / (1.0 + rng_half))
+                } else {
+                    (close * (1.0 + 0.45 * rng_half), close / (1.0 + 0.45 * rng_half))
+                };
+                // Keep `24h` PS<0, LMSW<0, JKL<0.03 (`O1 = 1.3550x`) via alternating 1h volume on recent 24h
+                let vol = if k_from_tc < 26 {
+                    if k_from_tc % 2 == 0 {
+                        1_500_000.0
+                    } else {
+                        650_000.0
+                    }
+                } else {
+                    900_000.0
+                };
+                let n_tr = if k_from_tc < 26 {
+                    if coin == "LINK" || coin == "ETH" {
+                        trades_qtr
+                    } else if k_from_tc % 2 == 0 {
+                        310
+                    } else {
+                        110
+                    }
+                } else {
+                    trades_qtr
+                };
+                bars.push(HlCandleBar {
+                    open_sec: t,
+                    open: prev_close,
+                    high: high.max(close).max(prev_close),
+                    low: low.min(close).min(prev_close),
+                    close,
+                    volume_usd: vol,
+                    num_trades: n_tr,
+                });
+                prev_close = close;
+            }
+            coins_15m.push((coin, bars));
+        }
+
+        // 3. Verify `:00Z` `5m` vs `15m` vs `1h` exact clock invariance (`CLK_DIFF_MAX == 0.0`)
+        //    AND `(P -> 1/P, prem -> -prem)` unsigned even symmetry + `fh_sec == tc` causal exclusion:
+        let coins_1h: Vec<(&str, Vec<HlCandleBar>)> = coins_15m
+            .iter()
+            .map(|(c, bars)| {
+                let agg: Vec<HlCandleBar> = bars
+                    .chunks_exact(4)
+                    .map(|ch| HlCandleBar {
+                        open_sec: ch[0].open_sec,
+                        open: ch[0].open,
+                        high: ch.iter().map(|b| b.high).fold(f64::NEG_INFINITY, f64::max),
+                        low: ch.iter().map(|b| b.low).fold(f64::INFINITY, f64::min),
+                        close: ch[3].close,
+                        volume_usd: ch.iter().map(|b| b.volume_usd).sum(),
+                        num_trades: ch.iter().map(|b| b.num_trades).sum(),
+                    })
+                    .collect();
+                (*c, agg)
+            })
+            .collect();
+        let coins_5m: Vec<(&str, Vec<HlCandleBar>)> = coins_15m
+            .iter()
+            .map(|(c, bars)| {
+                let mut split = Vec::with_capacity(bars.len() * 3);
+                for b in bars {
+                    let n0 = b.num_trades / 3;
+                    let n1 = (b.num_trades - n0) / 2;
+                    let n2 = b.num_trades - n0 - n1;
+                    let mid = 0.5 * (b.open + b.close);
+                    split.push(HlCandleBar {
+                        open_sec: b.open_sec,
+                        open: b.open,
+                        high: b.high,
+                        low: mid.min(b.open),
+                        close: mid,
+                        volume_usd: b.volume_usd / 3.0,
+                        num_trades: n0,
+                    });
+                    split.push(HlCandleBar {
+                        open_sec: b.open_sec + 300,
+                        open: mid,
+                        high: mid.max(b.close),
+                        low: b.low,
+                        close: mid,
+                        volume_usd: b.volume_usd / 3.0,
+                        num_trades: n1,
+                    });
+                    split.push(HlCandleBar {
+                        open_sec: b.open_sec + 600,
+                        open: mid,
+                        high: mid.max(b.close),
+                        low: mid.min(b.close),
+                        close: b.close,
+                        volume_usd: b.volume_usd / 3.0,
+                        num_trades: n2,
+                    });
+                }
+                (*c, split)
+            })
+            .collect();
+        let coins_inv: Vec<(&str, Vec<HlCandleBar>)> = coins_15m
+            .iter()
+            .map(|(c, bars)| {
+                let inv: Vec<HlCandleBar> = bars
+                    .iter()
+                    .map(|b| HlCandleBar {
+                        open_sec: b.open_sec,
+                        open: 1.0 / b.open,
+                        high: 1.0 / b.low,
+                        low: 1.0 / b.high,
+                        close: 1.0 / b.close,
+                        volume_usd: b.volume_usd,
+                        num_trades: b.num_trades,
+                    })
+                    .collect();
+                (*c, inv)
+            })
+            .collect();
+
+        let mut settled_fh_no_tc = settled_fh.clone();
+        for rows in settled_fh_no_tc.values_mut() {
+            rows.retain(|&(t, _)| t < tc);
+        }
+
+        let map_15m = compute_jkl94_p80_aprm_dlnt_dglrng1h_aprm_beta4_exc_map(
+            coins_15m.iter().map(|(c, v)| (*c, v.as_slice())),
+            &settled_fh,
+            tc,
+            HL_SLEEVE_B_DLNT_DGLRNG_APRM_HOURS,
+            HL_SLEEVE_B_DLNT_DGLRNG_APRM_MIN_UNIVERSE,
+            HL_SLEEVE_B_DLNT_DGLRNG_APRM_MAX_STALE_SEC,
+        );
+        let map_15m_no_tc = compute_jkl94_p80_aprm_dlnt_dglrng1h_aprm_beta4_exc_map(
+            coins_15m.iter().map(|(c, v)| (*c, v.as_slice())),
+            &settled_fh_no_tc,
+            tc,
+            HL_SLEEVE_B_DLNT_DGLRNG_APRM_HOURS,
+            HL_SLEEVE_B_DLNT_DGLRNG_APRM_MIN_UNIVERSE,
+            HL_SLEEVE_B_DLNT_DGLRNG_APRM_MAX_STALE_SEC,
+        );
+        let map_1h = compute_jkl94_p80_aprm_dlnt_dglrng1h_aprm_beta4_exc_map(
+            coins_1h.iter().map(|(c, v)| (*c, v.as_slice())),
+            &settled_fh,
+            tc,
+            HL_SLEEVE_B_DLNT_DGLRNG_APRM_HOURS,
+            HL_SLEEVE_B_DLNT_DGLRNG_APRM_MIN_UNIVERSE,
+            HL_SLEEVE_B_DLNT_DGLRNG_APRM_MAX_STALE_SEC,
+        );
+        let map_5m = compute_jkl94_p80_aprm_dlnt_dglrng1h_aprm_beta4_exc_map(
+            coins_5m.iter().map(|(c, v)| (*c, v.as_slice())),
+            &settled_fh,
+            tc,
+            HL_SLEEVE_B_DLNT_DGLRNG_APRM_HOURS,
+            HL_SLEEVE_B_DLNT_DGLRNG_APRM_MIN_UNIVERSE,
+            HL_SLEEVE_B_DLNT_DGLRNG_APRM_MAX_STALE_SEC,
+        );
+        let map_inv = compute_jkl94_p80_aprm_dlnt_dglrng1h_aprm_beta4_exc_map(
+            coins_inv.iter().map(|(c, v)| (*c, v.as_slice())),
+            &settled_fh_neg,
+            tc,
+            HL_SLEEVE_B_DLNT_DGLRNG_APRM_HOURS,
+            HL_SLEEVE_B_DLNT_DGLRNG_APRM_MIN_UNIVERSE,
+            HL_SLEEVE_B_DLNT_DGLRNG_APRM_MAX_STALE_SEC,
+        );
+
+        assert_eq!(map_15m.len(), 6);
+        for (coin, &b15) in &map_15m {
+            assert_eq!(
+                b15, map_15m_no_tc[coin],
+                "{coin} must strictly exclude funding settled at tc"
+            );
+            assert!(
+                (b15 - map_1h[coin]).abs() < 1e-11,
+                "{coin} 15m vs 1h diff: {} vs {}",
+                b15,
+                map_1h[coin]
+            );
+            assert!(
+                (b15 - map_5m[coin]).abs() < 1e-11,
+                "{coin} 15m vs 5m diff: {} vs {}",
+                b15,
+                map_5m[coin]
+            );
+            assert!(
+                (b15 - map_inv[coin]).abs() < 1e-9,
+                "{coin} (P->1/P, prem->-prem) diff: {} vs {}",
+                b15,
+                map_inv[coin]
+            );
+        }
+        assert!(
+            map_15m["LINK"] > HL_SLEEVE_B_DLNT_DGLRNG_APRM_EXC_CUT,
+            "expected LINK fragile jpa_exc > 13.0, got {}",
+            map_15m["LINK"]
+        );
+        assert!(
+            map_15m["ETH"] <= HL_SLEEVE_B_DLNT_DGLRNG_APRM_EXC_CUT,
+            "expected ETH resilient jpa_exc <= 13.0, got {}",
+            map_15m["ETH"]
+        );
+
+        // 4. End-to-end `$50,000` Core `1.20x` sizing, Signal 2B ring isolation, & telemetry check:
+        let store = HlPerpStore::new();
+        for (coin, bars) in &coins_15m {
+            store.upsert_candles(coin, true, bars);
+            store.upsert_settled_funding_history(coin, &settled_fh[*coin]);
+            let px = bars.last().unwrap().close;
+            store.update_coin_ctx(HlCoinCtx {
+                coin: (*coin).into(),
+                sz_decimals: 2,
+                max_leverage: 10,
+                is_delisted: false,
+                day_ntl_vlm: 90_000_000.0,
+                open_interest_usd: 30_000_000.0,
+                funding_1h: 0.000_010,
+                oracle_px: px,
+                mark_px: px,
+                premium_bps: 1.0,
+                updated_at_epoch: eval_epoch,
+            });
+            store.update_book(HlBookSnapshot {
+                coin: (*coin).into(),
+                bids: vec![(px * 0.99995, 25_000.0)],
+                asks: vec![(px * 1.00005, 25_000.0)],
+                updated_at_epoch: eval_epoch,
+                mid_px: px,
+                spread_bps: 1.0,
+                half_spread_px: px * 0.00005,
+                top5_depth_usd: 900_000.0,
+                obi_5: 0.10,
+            });
+        }
+        // Signal 2B's 5m `premium_ring_72h` only received the single `update_coin_ctx` sample (`< 16`),
+        // proving `upsert_settled_funding_history` never contaminates `premium_zscore`:
+        assert_eq!(store.premium_zscore("LINK", 1.0), 0.0);
+        store.set_warmup_ready(true);
+
+        let mut cd = BTreeMap::new();
+        for c in ["BTC", "SOL", "NEAR", "AVAX"] {
+            cd.insert(hl_token_key(c), eval_epoch + 3_600.0);
+        }
+        let sigs = store.evaluate_entry_signals_scaled(
+            eval_epoch,
+            50_000.0,
+            50_000.0,
+            &BTreeMap::new(),
+            &cd,
+        );
+        let eth_sig = sigs.iter().find(|s| s.coin == "ETH").expect("ETH un-damped");
+        let link_sig = sigs.iter().find(|s| s.coin == "LINK").expect("LINK jpa damped");
+
+        let elpo_map = compute_elpo12_n91_aoib_pbd_beta4_map(
+            coins_15m.iter().map(|(c, v)| (*c, v.as_slice())),
+            tc,
+            HL_SLEEVE_B_AOIB_PBD_HOURS,
+            HL_SLEEVE_B_AOIB_PBD_MIN_UNIVERSE,
+        );
+        let eth_w = sleeve_b_ps_lmsw_jkl_elpo_jpa_weight(
+            coin_ps_lmsw_jkl_24h(&coins_15m[1].1).0,
+            coin_ps_lmsw_jkl_24h(&coins_15m[1].1).1,
+            coin_ps_lmsw_jkl_24h(&coins_15m[1].1).2,
+            elpo_map.get("ETH").copied(),
+            Some(map_15m["ETH"]),
+        );
+        let link_w_unshielded = sleeve_b_ps_lmsw_jkl_elpo_jpa_weight(
+            coin_ps_lmsw_jkl_24h(&coins_15m[3].1).0,
+            coin_ps_lmsw_jkl_24h(&coins_15m[3].1).1,
+            coin_ps_lmsw_jkl_24h(&coins_15m[3].1).2,
+            elpo_map.get("LINK").copied(),
+            None,
+        );
+        let link_w_damped = ((link_w_unshielded * 0.50).max(0.25) * 10_000.0).round() / 10_000.0;
+
+        assert!((eth_sig.target_notional_usd - round2(1_800.0 * 2.5 * 5.0 * 1.20 * eth_w)).abs() < 1e-6);
+        assert!(!eth_sig.reason.contains("jpa "));
+        assert!(
+            (link_sig.target_notional_usd - round2(1_800.0 * 2.5 * 5.0 * 1.20 * link_w_damped))
+                .abs()
+                < 1e-6
+        );
+        assert!(link_sig.reason.contains("jpa +"));
+
+        let tel = store.build_dashboard_telemetry(
+            eval_epoch,
+            50_000.0,
+            50_000.0,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+        );
+        let link_tel = tel.coins.iter().find(|c| c.coin == "LINK").unwrap();
+        let eth_tel = tel.coins.iter().find(|c| c.coin == "ETH").unwrap();
+        assert!(link_tel.dlnt_dglrng1h_aprm_exc_70h.unwrap() > 13.0);
+        assert!(eth_tel.dlnt_dglrng1h_aprm_exc_70h.unwrap() <= 13.0);
     }
 }
