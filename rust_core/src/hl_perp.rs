@@ -607,13 +607,39 @@ impl HlPerpStore {
         if bbo.updated_at_epoch < prev.updated_at_epoch {
             return false;
         }
+        let prev_best_bid = prev
+            .bids
+            .first()
+            .map(|x| x.0)
+            .filter(|p| p.is_finite() && *p > 0.0)
+            .unwrap_or(bbo.bid_px);
+        let prev_best_ask = prev
+            .asks
+            .first()
+            .map(|x| x.0)
+            .filter(|p| p.is_finite() && *p > 0.0)
+            .unwrap_or(bbo.ask_px);
+        // When `bbo` jumps >25 bps away from `prev` L1 before the next 20-level `l2Book` frame
+        // arrives (e.g., a -145 bps flash move), shift uncrossed retreating deeper levels
+        // proportionally by `bbo_px / prev_l1_px` so stale pre-move levels never fabricate a
+        // >100 bps vacuum chasm; preserve exact price ticks on normal <=25 bps micro-steps.
+        let bid_shift = if bbo.bid_px > prev_best_bid * 1.0025 {
+            bbo.bid_px / prev_best_bid
+        } else {
+            1.0
+        };
+        let ask_shift = if bbo.ask_px < prev_best_ask * 0.9975 {
+            bbo.ask_px / prev_best_ask
+        } else {
+            1.0
+        };
         let mut bids = Vec::with_capacity(prev.bids.len().clamp(1, 20));
         bids.push((bbo.bid_px, bbo.bid_sz));
         bids.extend(
             prev.bids
                 .iter()
                 .skip(1)
-                .copied()
+                .map(|&(px, sz)| (px * bid_shift, sz))
                 .filter(|&(px, _)| px < bbo.bid_px)
                 .take(19),
         );
@@ -623,7 +649,7 @@ impl HlPerpStore {
             prev.asks
                 .iter()
                 .skip(1)
-                .copied()
+                .map(|&(px, sz)| (px * ask_shift, sz))
                 .filter(|&(px, _)| px > bbo.ask_px)
                 .take(19),
         );
@@ -1634,6 +1660,9 @@ impl HlPerpStore {
             pos.oracle_px_usd = Some(ctx.oracle_px);
         }
 
+        if book.bids.is_empty() || book.asks.is_empty() {
+            return None;
+        }
         let side = if pos.is_short() {
             PerpSide::Short
         } else {
@@ -1647,7 +1676,8 @@ impl HlPerpStore {
             PerpSide::Long => &book.bids,
             PerpSide::Short => &book.asks,
         };
-        let exit_vwap_px = walk_l2_vwap(exit_levels, qty)?;
+        let strict_exit_vwap = walk_l2_vwap(exit_levels, qty);
+        let exit_vwap_px = strict_exit_vwap.or_else(|| walk_l2_vwap_or_tail(exit_levels, qty))?;
 
         pos.quote_stale = false;
         pos.quote_age_seconds = Some((now_epoch - book.updated_at_epoch).max(0.0));
@@ -1677,9 +1707,12 @@ impl HlPerpStore {
 
         let cur_gain = side.sign() * (exit_vwap_px / pos.entry_px_usd - 1.0);
         pos.gain_pct = round2(cur_gain * 100.0);
-        if cur_gain * 100.0 > pos.peak_gain_pct {
-            pos.peak_gain_pct = round2(cur_gain * 100.0);
-            pos.peak_px_usd = exit_vwap_px;
+        if let Some(full_vwap) = strict_exit_vwap {
+            let full_gain = side.sign() * (full_vwap / pos.entry_px_usd - 1.0);
+            if full_gain * 100.0 > pos.peak_gain_pct {
+                pos.peak_gain_pct = round2(full_gain * 100.0);
+                pos.peak_px_usd = full_vwap;
+            }
         }
         let (val, upnl) = estimate_hl_liquidation(pos, exit_vwap_px);
         pos.current_value_usd = val;
@@ -1823,11 +1856,11 @@ impl HlPerpStore {
             }
         }
 
-        // Direct taker TP if exit VWAP already cleared target
-        let taker_tp_hit = match side {
-            PerpSide::Long => exit_vwap_px >= tp_px,
-            PerpSide::Short => exit_vwap_px <= tp_px,
-        };
+        // Direct taker TP if full visible depth exit VWAP already cleared target
+        let taker_tp_hit = strict_exit_vwap.is_some_and(|full_vwap| match side {
+            PerpSide::Long => full_vwap >= tp_px,
+            PerpSide::Short => full_vwap <= tp_px,
+        });
         if taker_tp_hit {
             return Some(build_hl_exit_decision(
                 pos,
@@ -1844,10 +1877,14 @@ impl HlPerpStore {
             ));
         }
 
-        // 2. Hard Stop-Loss / Ratcheted Trailing Stop (`4.5 bps` taker)
+        // 2. Hard Stop-Loss / Ratcheted Trailing Stop (`4.5 bps` taker):
+        //    Exchange stop-market orders trigger when top-of-book (`best_bid` Long / `best_ask`
+        //    Short) crosses `new_sl`, then sweep L2 depth (`exit_vwap_px`) for realistic Taker
+        //    slippage — preventing deep-level L20 book impact from false-triggering a stop while
+        //    BBO/mid is still comfortably inside profit.
         let stop_hit = match side {
-            PerpSide::Long => exit_vwap_px <= new_sl,
-            PerpSide::Short => exit_vwap_px >= new_sl,
+            PerpSide::Long => best_bid <= new_sl,
+            PerpSide::Short => best_ask >= new_sl,
         };
         if stop_hit {
             let ratcheted_in_profit = match side {
@@ -2540,6 +2577,37 @@ pub fn walk_l2_vwap(levels: &[(f64, f64)], qty: f64) -> Option<f64> {
         }
     }
     None
+}
+
+/// Fail-safe exit L2 walk for open `$50k`-scale perpetual positions: walks all visible L2 levels
+/// first, and if a flash thin-out momentarily leaves `rem > 0` beyond the 20th visible level,
+/// prices the residual `rem` at the worst visible tail level `last_px` so resting Maker-TP,
+/// hard stops, and `23:45Z` EOD barriers never hang on `None`.
+pub fn walk_l2_vwap_or_tail(levels: &[(f64, f64)], qty: f64) -> Option<f64> {
+    if !qty.is_finite() || qty <= 0.0 || levels.is_empty() {
+        return None;
+    }
+    let mut rem = qty;
+    let mut notional = 0.0_f64;
+    let mut last_px = 0.0_f64;
+    for &(px, sz) in levels {
+        if !px.is_finite() || !sz.is_finite() || px <= 0.0 || sz <= 0.0 {
+            continue;
+        }
+        last_px = px;
+        let take = rem.min(sz);
+        notional += take * px;
+        rem -= take;
+        if rem <= 1e-11 {
+            return Some(notional / qty);
+        }
+    }
+    if last_px > 0.0 {
+        notional += rem * last_px;
+        Some(notional / qty)
+    } else {
+        None
+    }
 }
 
 /// Cent-exact `1.0x` cash-collateralized mark-to-market for `LONG` and `SHORT` perps.
@@ -5307,7 +5375,7 @@ mod tests {
             let mut k = 0i64;
             while t <= last_open {
                 let trend = base_px * (1.0 + 0.000_05 * (k as f64));
-                let hr_idx = ((t - start_15m) / 3_600) as i64;
+                let hr_idx = (t - start_15m) / 3_600;
                 let bar_in_hr = ((t - start_15m) / 900) % 4;
                 let in_last_24h = t >= (last_open + 900 - 24 * 3_600) && t < last_open - 3 * 900;
                 let (o_px, c_px, vol_usd) = if t == last_open {
@@ -5561,7 +5629,7 @@ mod tests {
             let mut k = 0i64;
             while t <= last_open {
                 let trend = base_px * (1.0 + 0.000_05 * (k as f64));
-                let hr_idx = ((t - start_15m) / 3_600) as i64;
+                let hr_idx = (t - start_15m) / 3_600;
                 let bar_in_hr = ((t - start_15m) / 900) % 4;
                 let in_last_24h = t >= (last_open + 900 - 24 * 3_600) && t < last_open - 3 * 900;
                 let (o_px, c_px, vol_usd, n_trd) = if t == last_open {
@@ -5629,7 +5697,9 @@ mod tests {
 
         // Verify `:00Z` 15m vs aggregated 1h exact `0.0` `jkl_nc2_24h` equality:
         let eth_1h: Vec<HlCandleBar> = eth_o1
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .map(|ch| HlCandleBar {
                 open_sec: ch[0].open_sec,
                 open: ch[0].open,
@@ -5810,7 +5880,7 @@ mod tests {
             let mut k = 0i64;
             while t <= last_open {
                 let trend = base_px * (1.0 + 0.000_05 * (k as f64));
-                let hr_idx = ((t - start_15m) / 3_600) as i64;
+                let hr_idx = (t - start_15m) / 3_600;
                 let bar_in_hr = ((t - start_15m) / 900) % 4;
                 let is_stress_hr = hr_idx.rem_euclid(5) == 0;
                 let in_last_24h = t >= (tc - 24 * 3_600) && t < last_open - 3 * 900;
@@ -5933,7 +6003,9 @@ mod tests {
             .iter()
             .map(|(c, bars)| {
                 let agg: Vec<HlCandleBar> = bars
-                    .chunks_exact(4)
+                    .as_chunks::<4>()
+            .0
+            .iter()
                     .map(|ch| HlCandleBar {
                         open_sec: ch[0].open_sec,
                         open: ch[0].open,
@@ -6171,7 +6243,7 @@ mod tests {
             for idx in 0..n_bars_15m {
                 let t = start_open + (idx as i64) * 900;
                 let is_last = idx + 1 == n_bars_15m;
-                let k_from_tc = ((tc - t - 900) / 3_600) as i64;
+                let k_from_tc = (tc - t - 900) / 3_600;
                 let sub_in_hr = (((t.rem_euclid(3_600)) / 900) as usize).min(3);
                 let close = if is_last && (coin == "ETH" || coin == "LINK") {
                     d0_open * 1.0085
@@ -6253,7 +6325,9 @@ mod tests {
             .iter()
             .map(|(c, bars)| {
                 let agg: Vec<HlCandleBar> = bars
-                    .chunks_exact(4)
+                    .as_chunks::<4>()
+            .0
+            .iter()
                     .map(|ch| HlCandleBar {
                         open_sec: ch[0].open_sec,
                         open: ch[0].open,
@@ -6500,5 +6574,142 @@ mod tests {
         let eth_tel = tel.coins.iter().find(|c| c.coin == "ETH").unwrap();
         assert!(link_tel.dlnt_dglrng1h_aprm_exc_70h.unwrap() > 13.0);
         assert!(eth_tel.dlnt_dglrng1h_aprm_exc_70h.unwrap() <= 13.0);
+    }
+
+    #[test]
+    fn v10_4_1_50k_flash_crash_resting_maker_tp_bbo_shift_and_bbo_stop_trigger_are_exact() {
+        let store = HlPerpStore::new();
+        let t0 = 1_797_774_306.0;
+        store.update_coin_ctx(HlCoinCtx {
+            coin: "SOL".into(),
+            sz_decimals: 2,
+            max_leverage: 10,
+            is_delisted: false,
+            day_ntl_vlm: 500_000_000.0,
+            open_interest_usd: 150_000_000.0,
+            funding_1h: 0.000_012_5,
+            oracle_px: 61.025,
+            mark_px: 61.025,
+            premium_bps: -5.0,
+            updated_at_epoch: t0,
+        });
+
+        let base_pos = HftPosition {
+            execution_mode: "PAPER".into(),
+            execution_endpoint: HL_TRADE_ENDPOINT.into(),
+            strategy_id: STRATEGY_SLEEVE_C.into(),
+            chain: "hyperliquid".into(),
+            symbol: "SOL".into(),
+            token_address: hl_token_key("SOL"),
+            pool_address: hl_pool_key("SOL"),
+            side: Some("SHORT".into()),
+            size_coins: Some(166.57),
+            sz_decimals: Some(2),
+            oracle_px_usd: Some(61.025),
+            last_funding_hour: Some((t0 as i64) / 3_600),
+            cum_funding_pnl_usd: Some(0.0),
+            resting_tp_px_usd: Some(59.9984),
+            entry_px_usd: 61.025,
+            current_px_usd: 61.025,
+            peak_px_usd: 61.025,
+            initial_cost_usd: 4_065.97,
+            remaining_cost_usd: 4_065.97,
+            current_value_usd: 4_065.97,
+            fees_paid_usd: 4.57,
+            realized_pnl_usd: Some(-4.57),
+            trade_fee_bps: Some(HL_TAKER_FEE_BPS),
+            target_wave_tp_px_usd: 59.9984,
+            stop_loss_px_usd: 61.6164,
+            max_hold_seconds: 28_800.0,
+            opened_at_epoch: t0,
+            opened_at: "2026-12-20T13:45:06Z".into(),
+            ..Default::default()
+        };
+
+        // 1. Flash crash to `$59.63` where visible 20-level ask depth is momentarily `< 166.57 SOL` (`90 SOL`):
+        //    Resting Maker-TP at `$59.9984` MUST still execute at `1.5 bps` Maker fee instead of aborting on `None`!
+        store.update_book(HlBookSnapshot {
+            coin: "SOL".into(),
+            bids: vec![(59.620, 45.0), (59.600, 45.0)],
+            asks: vec![(59.630, 45.0), (59.650, 45.0)],
+            updated_at_epoch: t0 + 905.0,
+            mid_px: 59.625,
+            spread_bps: 1.677,
+            half_spread_px: 0.005,
+            top5_depth_usd: 10_732.0,
+            obi_5: 0.0,
+        });
+        let mut pos_tp = base_pos.clone();
+        let d_tp = store
+            .evaluate_open_position(&mut pos_tp, t0 + 905.1)
+            .expect("resting Maker-TP must not fail closed on thin Taker L20 depth");
+        assert!(d_tp.should_exit);
+        assert_eq!(d_tp.reason, "Maker limit take-profit");
+        assert!((d_tp.fee_bps - HL_MAKER_FEE_BPS).abs() < 1e-9);
+        assert!((d_tp.exit_px_usd - 59.9984).abs() < 1e-9);
+        assert!(d_tp.net_pnl_usd > 165.0);
+
+        // 2. `update_bbo` flash drop (`-141 bps`: `$61.295 -> $60.429`) shifts uncrossed retreating
+        //    deeper ask levels proportionally instead of leaving stale `$61.30+` asks glued into L2..L5,
+        //    AND a ratcheted profit stop at `$60.7924` does NOT false-trigger while `best_ask = $60.429`!
+        store.update_book(HlBookSnapshot {
+            coin: "SOL".into(),
+            bids: vec![(61.285, 30.0), (61.275, 60.0), (61.260, 120.0)],
+            asks: vec![(61.295, 30.0), (61.305, 60.0), (61.320, 120.0)],
+            updated_at_epoch: t0 + 913.0,
+            mid_px: 61.290,
+            spread_bps: 1.631,
+            half_spread_px: 0.005,
+            top5_depth_usd: 25_740.0,
+            obi_5: 0.0,
+        });
+        assert!(store.update_bbo(HlBboQuote {
+            coin: "SOL".into(),
+            bid_px: 60.372,
+            bid_sz: 28.0,
+            ask_px: 60.429,
+            ask_sz: 30.0,
+            updated_at_epoch: t0 + 914.0,
+        }));
+        let spliced = store.books.read().unwrap().get("SOL").cloned().unwrap();
+        assert!(
+            spliced.asks[1].0 < 60.50,
+            "expected flash-dropped deeper asks shifted near $60.44, got {}",
+            spliced.asks[1].0
+        );
+
+        let mut pos_ratcheted = base_pos.clone();
+        pos_ratcheted.target_wave_tp_px_usd = 59.000;
+        pos_ratcheted.resting_tp_px_usd = Some(59.000);
+        pos_ratcheted.peak_gain_pct = 1.58;
+        pos_ratcheted.stop_loss_px_usd = 60.7924;
+        let d_hold = store
+            .evaluate_open_position(&mut pos_ratcheted, t0 + 914.5)
+            .expect("ratcheted position holds cleanly at $60.40");
+        assert!(
+            !d_hold.should_exit,
+            "stop at $60.7924 must never false-trigger when best_ask is $60.429"
+        );
+        assert!(pos_ratcheted.unrealized_pnl_usd > 90.0);
+
+        // 3. When `best_ask` genuinely crosses `stop_loss_px_usd` (`$60.800 >= $60.7924`) even on a
+        //    thin `< 166.57 SOL` visible book (`80 SOL`), stop triggers and executes fail-safe via tail walk!
+        store.update_book(HlBookSnapshot {
+            coin: "SOL".into(),
+            bids: vec![(60.780, 40.0), (60.770, 40.0)],
+            asks: vec![(60.800, 40.0), (60.820, 40.0)],
+            updated_at_epoch: t0 + 920.0,
+            mid_px: 60.790,
+            spread_bps: 3.290,
+            half_spread_px: 0.010,
+            top5_depth_usd: 9_727.0,
+            obi_5: 0.0,
+        });
+        let d_sl = store
+            .evaluate_open_position(&mut pos_ratcheted, t0 + 920.1)
+            .expect("breached stop must execute fail-safe even on <qty visible depth");
+        assert!(d_sl.should_exit);
+        assert_eq!(d_sl.reason, "Price-ratchet stop");
+        assert!((d_sl.exit_px_usd - (40.0 * 60.800 + 126.57 * 60.820) / 166.57).abs() < 1e-9);
     }
 }
