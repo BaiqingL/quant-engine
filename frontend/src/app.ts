@@ -916,6 +916,7 @@ function renderHlScannerRows(hl: HlDashboardTelemetry): void {
       const jklNc2 = finiteNumber(c.jkl_nc2_24h);
       const aoibPbdBeta = finiteNumber(c.aoib_pbd_beta4_72h);
       const jpaBetaExc = finiteNumber(c.dlnt_dglrng1h_aprm_exc_70h);
+      const v1042Add = finiteNumber(c.v1042_s_add_72h);
       const cFadeTag = c.sleeve_c_eligible && zEma !== null && zEma >= 0.85 ? ' · C≥0.85' : '';
       const rollDampTag =
         (c.trend_15m === 'BULL' || c.trend_15m === 'BEAR') && acc10h !== null && acc10h < -42.0
@@ -941,6 +942,10 @@ function renderHlScannerRows(hl: HlDashboardTelemetry): void {
           }
           if (jpaBetaExc !== null && jpaBetaExc > 13.0) {
             effW = Math.round(Math.max(0.25, effW * (1.0 - 0.50)) * 10000) / 10000;
+          }
+          if (v1042Add !== null && v1042Add > 67.81) {
+            const uRamp = Math.min(1.0, Math.max(0.0, (v1042Add - 67.81) / 22.8));
+            effW = Math.round((Math.max(0.25, effW * (1.0 - 0.54 * uRamp)) + 1e-12) * 10000) / 10000;
           }
           psTiltTag = ` · PS${effW.toFixed(2)}x`;
         } else {

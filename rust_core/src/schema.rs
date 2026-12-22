@@ -862,6 +862,8 @@ pub struct HlCoinTelemetry {
     pub aoib_pbd_beta4_72h: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dlnt_dglrng1h_aprm_exc_70h: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub v1042_s_add_72h: Option<f64>,
     pub trend_15m: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub zarattini_upper: Option<f64>,
