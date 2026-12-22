@@ -546,10 +546,19 @@ impl HlPerpStore {
         }
         if let Ok(mut ring_map) = self.premium_ring_72h.lock() {
             let dq = ring_map.entry(coin.to_string()).or_default();
-            for &(sec, prem_bps) in samples {
-                if sec <= 0 || !prem_bps.is_finite() {
-                    continue;
-                }
+            let mut merged: Vec<(i64, f64)> = dq
+                .iter()
+                .copied()
+                .chain(
+                    samples
+                        .iter()
+                        .copied()
+                        .filter(|&(sec, p)| sec > 0 && p.is_finite()),
+                )
+                .collect();
+            merged.sort_by_key(|&(t, _)| t);
+            dq.clear();
+            for (sec, prem_bps) in merged {
                 if dq.back().is_none_or(|&(last_t, _)| sec - last_t >= 300) {
                     dq.push_back((sec, prem_bps));
                 }
@@ -7586,8 +7595,11 @@ mod tests {
             .collect();
         store.upsert_settled_funding_history("BTC", &hist);
         assert_eq!(store.settled_funding_ready_coin_count(71), 1);
-        store.backfill_premium_ring_if_sparse("BTC", &hist);
+        store.seed_premium_history("BTC", &hist);
         let z = store.premium_zscore("BTC", 3.0);
-        assert!(z > 2.5, "expected active 72h z-score after sparse ring self-heal, got {z}");
+        assert!(
+            z > 2.5,
+            "expected active 72h z-score when seed_premium_history follows update_coin_ctx, got {z}"
+        );
     }
 }
