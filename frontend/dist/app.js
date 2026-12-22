@@ -820,9 +820,15 @@ function renderHlScannerRows(hl) {
                 }
                 if (v1042Add !== null) {
                     const vz12 = v1050Vwhip !== null ? v1050Vwhip : 0.0;
-                    const notchOk = vz12 > 0.5 || (v1042Add >= 15.0 && v1042Add < 45.0) || v1042Add >= 55.5;
-                    if (notchOk) {
-                        effW = Math.round((Math.max(0.25, effW - 0.0002) + 1e-12) * 10000) / 10000;
+                    const inNotch = vz12 <= 0.5 && v1042Add >= 45.0 && v1042Add < 55.5;
+                    if (!inNotch) {
+                        const wc72 = v1042Add + 0.65 * vz12;
+                        const eps = (vz12 > 0.5 && wc72 >= 28.0) ||
+                            (v1042Add >= 28.0 && v1042Add < 41.5) ||
+                            v1042Add >= 55.5
+                            ? 0.0003
+                            : 0.0002;
+                        effW = Math.round((Math.max(0.25, effW - eps) + 1e-12) * 10000) / 10000;
                     }
                 }
                 psTiltTag = ` · PS${effW.toFixed(2)}x`;
