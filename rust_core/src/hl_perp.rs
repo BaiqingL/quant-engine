@@ -582,6 +582,53 @@ impl HlPerpStore {
         }
     }
 
+    /// Count how many universe coins currently hold at least `min_rows` causal hourly
+    /// `(ts_s, premium_bps)` entries in `settled_funding_72h` (`>= 71` required by `V10.4.2`).
+    pub fn settled_funding_ready_coin_count(&self, min_rows: usize) -> usize {
+        let Ok(map) = self.settled_funding_72h.read() else {
+            return 0;
+        };
+        HL_PERP_UNIVERSE
+            .iter()
+            .filter(|&&c| map.get(c).is_some_and(|rows| rows.len() >= min_rows))
+            .count()
+    }
+
+    /// Self-heal `premium_ring_72h` (`Signal 2B` 72h z-score) if startup warmup was
+    /// rate-limited and left `< 16` samples in the ring after 1-2 live `update_coin_ctx` ticks:
+    /// merges historical `72h` samples with any newer live ticks in sorted `>= 300s`-spaced order.
+    pub fn backfill_premium_ring_if_sparse(&self, coin: &str, samples: &[(i64, f64)]) {
+        if coin.is_empty() || samples.is_empty() {
+            return;
+        }
+        if let Ok(mut ring_map) = self.premium_ring_72h.lock() {
+            let dq = ring_map.entry(coin.to_string()).or_default();
+            if dq.len() >= 16 {
+                return;
+            }
+            let mut merged: Vec<(i64, f64)> = dq
+                .iter()
+                .copied()
+                .chain(
+                    samples
+                        .iter()
+                        .copied()
+                        .filter(|&(sec, p)| sec > 0 && p.is_finite()),
+                )
+                .collect();
+            merged.sort_by_key(|&(t, _)| t);
+            dq.clear();
+            for (sec, prem_bps) in merged {
+                if dq.back().is_none_or(|&(last_t, _)| sec - last_t >= 300) {
+                    dq.push_back((sec, prem_bps));
+                }
+            }
+            while dq.len() > 864 {
+                dq.pop_front();
+            }
+        }
+    }
+
     pub fn update_book(&self, snap: HlBookSnapshot) {
         if snap.coin.is_empty() || snap.mid_px <= 0.0 || !snap.mid_px.is_finite() {
             return;
@@ -4133,6 +4180,45 @@ pub fn parse_hl_candles_json(bytes: &[u8]) -> Option<Vec<HlCandleBar>> {
     Some(bars)
 }
 
+fn post_hl_info_with_retry(
+    agent: &ureq::Agent,
+    payload_str: &str,
+    max_bytes: u64,
+) -> Option<Vec<u8>> {
+    for attempt in 0..3_u64 {
+        match agent
+            .post(HL_INFO_URL)
+            .set("Content-Type", "application/json")
+            .send_string(payload_str)
+        {
+            Ok(resp) => {
+                let mut bytes = Vec::new();
+                resp.into_reader()
+                    .take(max_bytes)
+                    .read_to_end(&mut bytes)
+                    .ok()?;
+                return Some(bytes);
+            }
+            Err(ureq::Error::Status(code, _)) if code == 429 || (500..=599).contains(&code) => {
+                if attempt < 2 {
+                    std::thread::sleep(std::time::Duration::from_millis(320 * (attempt + 1)));
+                    continue;
+                }
+                return None;
+            }
+            Err(ureq::Error::Transport(_)) => {
+                if attempt < 2 {
+                    std::thread::sleep(std::time::Duration::from_millis(240 * (attempt + 1)));
+                    continue;
+                }
+                return None;
+            }
+            Err(_) => return None,
+        }
+    }
+    None
+}
+
 pub fn fetch_hl_candles(
     agent: &ureq::Agent,
     coin: &str,
@@ -4149,17 +4235,32 @@ pub fn fetch_hl_candles(
             "endTime": end_ms,
         }
     });
-    let resp = agent
-        .post(HL_INFO_URL)
-        .set("Content-Type", "application/json")
-        .send_string(&payload.to_string())
-        .ok()?;
-    let mut bytes = Vec::new();
-    resp.into_reader()
-        .take(4 * 1024 * 1024)
-        .read_to_end(&mut bytes)
-        .ok()?;
+    let bytes = post_hl_info_with_retry(agent, &payload.to_string(), 4 * 1024 * 1024)?;
     parse_hl_candles_json(&bytes)
+}
+
+pub fn parse_hl_premium_history_json(bytes: &[u8]) -> Option<Vec<(i64, f64)>> {
+    let rows: Vec<Value> = serde_json::from_slice(bytes).ok()?;
+    let mut out = Vec::with_capacity(rows.len());
+    for r in rows {
+        let Some(t_ms) = r.get("time").and_then(|v| {
+            v.as_u64()
+                .or_else(|| v.as_i64().and_then(|x| u64::try_from(x).ok()))
+        }) else {
+            continue;
+        };
+        let Some(prem_dec) = r.get("premium").and_then(|v| {
+            v.as_f64()
+                .or_else(|| v.as_str().and_then(|s| s.parse::<f64>().ok()))
+        }) else {
+            continue;
+        };
+        if prem_dec.is_finite() {
+            out.push(((t_ms / 1_000) as i64, prem_dec * 10_000.0));
+        }
+    }
+    out.sort_by_key(|&(t, _)| t);
+    Some(out)
 }
 
 pub fn fetch_hl_premium_history(
@@ -4172,35 +4273,8 @@ pub fn fetch_hl_premium_history(
         "coin": coin,
         "startTime": start_ms,
     });
-    let resp = agent
-        .post(HL_INFO_URL)
-        .set("Content-Type", "application/json")
-        .send_string(&payload.to_string())
-        .ok()?;
-    let mut bytes = Vec::new();
-    resp.into_reader()
-        .take(2 * 1024 * 1024)
-        .read_to_end(&mut bytes)
-        .ok()?;
-    let rows: Vec<Value> = serde_json::from_slice(&bytes).ok()?;
-    let mut out = Vec::with_capacity(rows.len());
-    for r in rows {
-        let Some(t_ms) = r.get("time").and_then(Value::as_u64) else {
-            continue;
-        };
-        let Some(prem_dec) = r
-            .get("premium")
-            .and_then(Value::as_str)
-            .and_then(|s| s.parse::<f64>().ok())
-        else {
-            continue;
-        };
-        if prem_dec.is_finite() {
-            out.push(((t_ms / 1_000) as i64, prem_dec * 10_000.0));
-        }
-    }
-    out.sort_by_key(|&(t, _)| t);
-    Some(out)
+    let bytes = post_hl_info_with_retry(agent, &payload.to_string(), 2 * 1024 * 1024)?;
+    parse_hl_premium_history_json(&bytes)
 }
 
 #[cfg(test)]
@@ -7474,5 +7548,46 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn funding_history_json_parses_string_and_numeric_premiums_and_sparse_ring_self_heals() {
+        let raw = br#"[
+            {"coin":"SOL","fundingRate":"0.0000125","premium":"-0.00025","time":1797652800000},
+            {"coin":"SOL","fundingRate":0.0000100,"premium":0.00040,"time":1797649200000}
+        ]"#;
+        let parsed = parse_hl_premium_history_json(raw).expect("valid fundingHistory JSON");
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].0, 1_797_649_200);
+        assert!((parsed[0].1 - 4.0).abs() < 1e-12);
+        assert_eq!(parsed[1].0, 1_797_652_800);
+        assert!((parsed[1].1 - (-2.5)).abs() < 1e-12);
+
+        let store = HlPerpStore::new();
+        assert_eq!(store.settled_funding_ready_coin_count(71), 0);
+        // Simulate 1 live `update_coin_ctx` tick arriving before 76h funding backfill self-heals:
+        let now_sec = 1_797_656_500_i64;
+        store.update_coin_ctx(HlCoinCtx {
+            coin: "BTC".into(),
+            sz_decimals: 5,
+            max_leverage: 40,
+            mark_px: 85_000.0,
+            oracle_px: 85_000.0,
+            funding_1h: 0.00001,
+            open_interest_usd: 500_000_000.0,
+            day_ntl_vlm: 2_000_000_000.0,
+            premium_bps: 3.0,
+            is_delisted: false,
+            updated_at_epoch: now_sec as f64,
+        });
+        assert_eq!(store.premium_zscore("BTC", 3.0), 0.0);
+        let hist: Vec<(i64, f64)> = (0..72)
+            .map(|k| (1_797_656_400 - (71 - k) * 3_600, if k % 2 == 0 { -1.0 } else { 1.0 }))
+            .collect();
+        store.upsert_settled_funding_history("BTC", &hist);
+        assert_eq!(store.settled_funding_ready_coin_count(71), 1);
+        store.backfill_premium_ring_if_sparse("BTC", &hist);
+        let z = store.premium_zscore("BTC", 3.0);
+        assert!(z > 2.5, "expected active 72h z-score after sparse ring self-heal, got {z}");
     }
 }

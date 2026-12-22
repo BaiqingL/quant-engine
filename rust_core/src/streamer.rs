@@ -1735,6 +1735,7 @@ impl MultiChainPushStreamer {
                     .collect();
                 self.engine.hl_perp.seed_premium_history(coin, &prem_72h);
             }
+            std::thread::sleep(Duration::from_millis(180));
             if let Some(b5) =
                 crate::hl_perp::fetch_hl_candles(&agent, coin, "5m", start_5m_ms, end_ms)
             {
@@ -1816,24 +1817,40 @@ impl MultiChainPushStreamer {
 
             // Refresh settled hourly `:00:00Z` `fundingHistory` into `settled_funding_72h` after each
             // UTC hour boundary (`sec_into_1h >= 6`, 20s retry until `>= 12` coins publish the new
-            // `:00:00Z` row). Note `t_cut_0 = tc - 1` only consumes `H:00:00Z` starting at `H:15:00Z`,
-            // giving ~14.9 minutes of causal margin while keeping `Signal 2B`'s `premium_ring_72h` untouched.
+            // `:00:00Z` row), AND automatically self-heal with a full `76h` backfill whenever any
+            // universe coin holds `< 71` settled hourly rows. Note `t_cut_0 = tc - 1` only consumes
+            // `H:00:00Z` starting at `H:15:00Z`, giving ~14.9 minutes of causal margin.
             let cur_1h_slot = now_sec / 3_600;
             let sec_into_1h = now_sec.rem_euclid(3_600);
-            if cur_1h_slot > last_synced_fund_hour
-                && sec_into_1h >= 6
+            let ready_71h_coins = self.engine.hl_perp.settled_funding_ready_coin_count(71);
+            let needs_76h_backfill = ready_71h_coins < crate::hl_perp::HL_PERP_UNIVERSE.len();
+            if ((cur_1h_slot > last_synced_fund_hour && sec_into_1h >= 6) || needs_76h_backfill)
                 && last_fund_attempt.elapsed() >= Duration::from_secs(20)
             {
                 last_fund_attempt = Instant::now();
-                let fund_end_ms = (now_epoch_seconds() * 1_000.0) as u64;
-                let fund_start_ms = fund_end_ms.saturating_sub(6 * 3_600 * 1_000);
+                let fund_now = now_epoch_seconds();
+                let fund_now_sec = fund_now.floor() as i64;
+                let fund_end_ms = (fund_now * 1_000.0) as u64;
+                let lookback_hours = if needs_76h_backfill { 76 } else { 6 };
+                let fund_start_ms = fund_end_ms.saturating_sub(lookback_hours * 3_600 * 1_000);
                 let target_hour_sec = cur_1h_slot * 3_600;
-                let fresh_hour_coins =
-                    self.sync_hl_settled_funding_parallel(&agent, fund_start_ms, target_hour_sec);
+                let backfill_ring_min_sec = if needs_76h_backfill {
+                    Some(fund_now_sec - 72 * 3_600)
+                } else {
+                    None
+                };
+                let fresh_hour_coins = self.sync_hl_settled_funding_parallel(
+                    &agent,
+                    fund_start_ms,
+                    target_hour_sec,
+                    backfill_ring_min_sec,
+                );
                 if self.stop_flag.load(Ordering::Relaxed) {
                     return;
                 }
-                if fresh_hour_coins >= 12 || sec_into_1h >= 600 {
+                if cur_1h_slot > last_synced_fund_hour
+                    && (fresh_hour_coins >= 12 || sec_into_1h >= 600)
+                {
                     last_synced_fund_hour = cur_1h_slot;
                 }
             }
@@ -1985,6 +2002,7 @@ impl MultiChainPushStreamer {
         agent: &ureq::Agent,
         start_ms: u64,
         target_hour_sec: i64,
+        backfill_ring_min_sec: Option<i64>,
     ) -> usize {
         let universe = crate::hl_perp::HL_PERP_UNIVERSE;
         let chunk_sz = universe.len().div_ceil(3).max(1);
@@ -1993,9 +2011,12 @@ impl MultiChainPushStreamer {
             for chunk in universe.chunks(chunk_sz) {
                 handles.push(s.spawn(move || {
                     let mut fetched = Vec::with_capacity(chunk.len());
-                    for &coin in chunk {
+                    for (idx, &coin) in chunk.iter().enumerate() {
                         if self.stop_flag.load(Ordering::Relaxed) {
                             break;
+                        }
+                        if idx > 0 {
+                            std::thread::sleep(Duration::from_millis(120));
                         }
                         if let Some(rows) =
                             crate::hl_perp::fetch_hl_premium_history(agent, coin, start_ms)
@@ -2016,6 +2037,15 @@ impl MultiChainPushStreamer {
                         self.engine
                             .hl_perp
                             .upsert_settled_funding_history(coin, &rows);
+                        if let Some(min_sec) = backfill_ring_min_sec {
+                            let prem_72h: Vec<(i64, f64)> = rows
+                                .into_iter()
+                                .filter(|&(sec, _)| sec >= min_sec)
+                                .collect();
+                            self.engine
+                                .hl_perp
+                                .backfill_premium_ring_if_sparse(coin, &prem_72h);
+                        }
                     }
                 }
             }
