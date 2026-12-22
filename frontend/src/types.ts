@@ -238,6 +238,8 @@ export interface HlCoinTelemetry {
   aoib_pbd_beta4_72h?: number | null;
   dlnt_dglrng1h_aprm_exc_70h?: number | null;
   v1042_s_add_72h?: number | null;
+  v1050_v_whip_z12_24h?: number | null;
+  v1050_whip_comb_72h?: number | null;
   trend_15m: string;
   zarattini_upper?: number | null;
   zarattini_lower?: number | null;

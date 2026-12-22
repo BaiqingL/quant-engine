@@ -123,6 +123,21 @@ pub const HL_SLEEVE_B_V1042_ADD_MAX_STALE_SEC: i64 = 7_200;
 pub const HL_SLEEVE_B_V1042_ADD_CUT: f64 = 67.81;
 pub const HL_SLEEVE_B_V1042_ADD_RAMP_WIDTH: f64 = 22.80;
 pub const HL_SLEEVE_B_V1042_ADD_DAMP_SLOPE: f64 = 0.54;
+pub const HL_SLEEVE_B_V1050_VWHIP_HOURS: usize = 25;
+pub const HL_SLEEVE_B_V1050_VWHIP_COMB_COEFF: f64 = 0.65;
+pub const HL_SLEEVE_B_V1050_NOTCH_VZ_MIN: f64 = 0.50;
+pub const HL_SLEEVE_B_V1050_NOTCH_SV_LO: f64 = 15.0;
+pub const HL_SLEEVE_B_V1050_NOTCH_SV_MID_LO: f64 = 45.0;
+pub const HL_SLEEVE_B_V1050_NOTCH_SV_MID_HI: f64 = 55.5;
+pub const HL_SLEEVE_B_V1050_EPS_WEIGHT: f64 = 0.0002;
+pub const HL_SLEEVE_B_V1050_FAILED_ORB_HOLD_SEC: i64 = 2_700;
+pub const HL_SLEEVE_B_V1050_FAILED_ORB_PEAK_FRAC_MAX: f64 = 0.55;
+pub const HL_SLEEVE_B_V1050_FAILED_ORB_BASE_TRIM_ATR: f64 = 0.06;
+pub const HL_SLEEVE_B_V1050_FAILED_ORB_BASE_MIN_DIST: f64 = 0.0080;
+pub const HL_SLEEVE_B_V1050_FAILED_ORB_WHIP_CUT: f64 = 56.5;
+pub const HL_SLEEVE_B_V1050_FAILED_ORB_DBUF_ATR: f64 = 0.14;
+pub const HL_SLEEVE_B_V1050_FAILED_ORB_K_SL_ATR: f64 = 1.27;
+pub const HL_SLEEVE_B_V1050_FAILED_ORB_FLOOR_ATR: f64 = 0.65;
 pub const HL_SLEEVE_C_RISK_WEIGHT: f64 = 0.45;
 pub const HL_SLEEVE_C_MIN_Z_UP: f64 = 0.85;
 pub const HL_SLEEVE_C_MIN_RALLY_ATR: f64 = 4.0;
@@ -301,6 +316,45 @@ pub fn sleeve_b_ps_lmsw_jkl_elpo_jpa_v1042_weight(
     ((raw + 1e-12) * 10_000.0).round() / 10_000.0
 }
 
+/// Return the V10.5.0 `Sleeve B` combined `V10.4.2` weight and `24h` Multiplicative V-Reversal
+/// (`V_WHIP_Z12`) + `[45.0, 55.5)` Monotonic-Trend Notch `2`-ULP (`-0.0002`) risk cushion
+/// (`kup == 0.00` zero extra leverage: active only when `v1042_s_add_72h` is finite and
+/// `(v_whip_z12 > 0.50) || (15.0 <= sv_72 < 45.0) || (sv_72 >= 55.5)`, floored at `0.25`, `1e-4` rounded).
+#[inline]
+pub fn sleeve_b_ps_lmsw_jkl_elpo_jpa_v1050_weight(
+    ps_gam_24h: f64,
+    lmsw_c2_24h: f64,
+    jkl_nc2_24h: Option<f64>,
+    aoib_pbd_beta4_72h: Option<f64>,
+    dlnt_dglrng1h_aprm_exc_70h: Option<f64>,
+    v1042_s_add_72h: Option<f64>,
+    v1050_v_whip_z12_24h: Option<f64>,
+) -> f64 {
+    let w42 = sleeve_b_ps_lmsw_jkl_elpo_jpa_v1042_weight(
+        ps_gam_24h,
+        lmsw_c2_24h,
+        jkl_nc2_24h,
+        aoib_pbd_beta4_72h,
+        dlnt_dglrng1h_aprm_exc_70h,
+        v1042_s_add_72h,
+    );
+    let Some(sv72) = v1042_s_add_72h else {
+        return w42;
+    };
+    if !sv72.is_finite() || HL_SLEEVE_B_V1050_EPS_WEIGHT <= 0.0 {
+        return w42;
+    }
+    let vz12 = v1050_v_whip_z12_24h.filter(|v| v.is_finite()).unwrap_or(0.0);
+    let notch_ok = vz12 > HL_SLEEVE_B_V1050_NOTCH_VZ_MIN
+        || (HL_SLEEVE_B_V1050_NOTCH_SV_LO..HL_SLEEVE_B_V1050_NOTCH_SV_MID_LO).contains(&sv72)
+        || sv72 >= HL_SLEEVE_B_V1050_NOTCH_SV_MID_HI;
+    if !notch_ok {
+        return w42;
+    }
+    let raw = (w42 - HL_SLEEVE_B_V1050_EPS_WEIGHT).max(0.25);
+    ((raw + 1e-12) * 10_000.0).round() / 10_000.0
+}
+
 pub const STRATEGY_SLEEVE_A: &str = "HL_SLEEVE_A_LEAD_LAG";
 pub const STRATEGY_SLEEVE_B: &str = "HL_SLEEVE_B_ZARATTINI";
 pub const STRATEGY_SLEEVE_C: &str = "HL_SLEEVE_C_SHOOTING_STAR";
@@ -447,6 +501,8 @@ pub struct HlCandidateSignal {
     pub tp_dist_pct: f64,
     pub max_hold_seconds: f64,
     pub dynamic_band_px_usd: Option<f64>,
+    pub sleeve_b_whip_comb: Option<f64>,
+    pub sleeve_b_is_rollover: bool,
     pub score: f64,
     pub reason: String,
 }
@@ -1192,6 +1248,8 @@ impl HlPerpStore {
                                         tp_dist_pct: tp_dist,
                                         max_hold_seconds: 9_000.0,
                                         dynamic_band_px_usd: None,
+                                        sleeve_b_whip_comb: None,
+                                        sleeve_b_is_rollover: false,
                                         score: rank_score,
                                         reason,
                                     },
@@ -1251,6 +1309,11 @@ impl HlPerpStore {
                                 &bars15,
                                 bar_close_sec,
                             )
+                        } else {
+                            HashMap::new()
+                        };
+                        let v1050_vwhip_map = if apply_session_weights {
+                            compute_v1050_v_whip_z12_24h_from_deques(&bars15, bar_close_sec)
                         } else {
                             HashMap::new()
                         };
@@ -1384,20 +1447,37 @@ impl HlPerpStore {
                                     PerpSide::Long => sp,
                                     PerpSide::Short => sm,
                                 });
+                            let v1050_v_whip_z12_24h =
+                                v1050_vwhip_map.get(coin).map(|&(vp, vm)| match side {
+                                    PerpSide::Long => vp,
+                                    PerpSide::Short => vm,
+                                });
                             let is_sharp_rollover =
                                 coin_acc_10h_bps < -HL_SLEEVE_B_ROLLOVER_CUT_BPS;
+                            let sleeve_b_whip_comb = if apply_session_weights && !is_sharp_rollover
+                            {
+                                v1042_s_add_72h.filter(|s| s.is_finite()).map(|sv| {
+                                    sv + HL_SLEEVE_B_V1050_VWHIP_COMB_COEFF
+                                        * v1050_v_whip_z12_24h
+                                            .filter(|v| v.is_finite())
+                                            .unwrap_or(0.0)
+                                })
+                            } else {
+                                None
+                            };
                             let (sb_sess_w, sb_roll_w) = if apply_session_weights {
                                 let sess_w = sleeve_b_session_weight(min_of_day);
                                 let roll_w = if is_sharp_rollover {
                                     HL_SLEEVE_B_ROLLOVER_DAMPING
                                 } else {
-                                    sleeve_b_ps_lmsw_jkl_elpo_jpa_v1042_weight(
+                                    sleeve_b_ps_lmsw_jkl_elpo_jpa_v1050_weight(
                                         ps_gam_24h,
                                         lmsw_c2_24h,
                                         jkl_nc2_24h,
                                         aoib_pbd_beta4_72h,
                                         dlnt_dglrng1h_aprm_exc_70h,
                                         v1042_s_add_72h,
+                                        v1050_v_whip_z12_24h,
                                     )
                                 };
                                 (sess_w, roll_w)
@@ -1435,6 +1515,11 @@ impl HlPerpStore {
                                     }
                                     if let Some(s42) = s42_hit {
                                         shield_tags.push_str(&format!(", s42 {s42:.1}"));
+                                    }
+                                    if let Some(wc) = sleeve_b_whip_comb
+                                        .filter(|&w| w >= HL_SLEEVE_B_V1050_FAILED_ORB_WHIP_CUT)
+                                    {
+                                        shield_tags.push_str(&format!(", wc {wc:.1}"));
                                     }
                                     format!(
                                         "Sleeve B Zarattini 00Z {} breakout (+{:.0}bps/{:.2}ATR past band, zEMA24 {:.2}, prem {:+.1}bp, fund {:+.2}bp/h, sess {:.2}x, ps {:.2}x [g24 {:+.2}, c2 {:+.2}, nc2 {:+.2}{}])",
@@ -1491,6 +1576,8 @@ impl HlPerpStore {
                                     tp_dist_pct: tp_dist,
                                     max_hold_seconds: 86_400.0,
                                     dynamic_band_px_usd: Some(band_ref),
+                                    sleeve_b_whip_comb,
+                                    sleeve_b_is_rollover: is_sharp_rollover,
                                     score,
                                     reason,
                                 },
@@ -1627,6 +1714,8 @@ impl HlPerpStore {
                                     tp_dist_pct: tp_dist,
                                     max_hold_seconds: HL_SLEEVE_C_MAX_HOLD_SECONDS,
                                     dynamic_band_px_usd: None,
+                                    sleeve_b_whip_comb: None,
+                                    sleeve_b_is_rollover: false,
                                     score,
                                     reason,
                                 },
@@ -1993,6 +2082,121 @@ impl HlPerpStore {
             ));
         }
 
+        // 1b. V10.5.0 Sleeve B (`HL_SLEEVE_B_ZARATTINI`) 45m Failed-ORB Stop Tightening:
+        //     On closed `15m` bars (`>= 2,700s` / `3` closed `15m` bars after entry), when a
+        //     non-rollover breakout stalls inside `[outer_lower, outer_upper]` without reaching
+        //     `0.55 * trail_trig` peak excursion, monotonically tighten `new_sl` by `0.06 * ATR`
+        //     unconditional `sl_base` plus `dbuf = 0.14 * ATR` inner-box `whip_comb >= 56.5`
+        //     (`1.27 * ATR` from `15m` close, floored at `0.65 * ATR` from entry).
+        if pos.strategy_id == STRATEGY_SLEEVE_B
+            && !pos.sleeve_b_is_rollover.unwrap_or(false)
+            && peak_frac < HL_SLEEVE_B_V1050_FAILED_ORB_PEAK_FRAC_MAX * trail_trig
+        {
+            let now_sec = now_epoch.floor() as i64;
+            let closed_15m_open = (now_sec.div_euclid(900) - 1) * 900;
+            let tc_15m = closed_15m_open + 900;
+            let entry_15m_slot = (pos.opened_at_epoch.floor() as i64).div_euclid(900) * 900;
+            if tc_15m - entry_15m_slot >= HL_SLEEVE_B_V1050_FAILED_ORB_HOLD_SEC
+                && (tc_15m as f64) - pos.opened_at_epoch
+                    >= (HL_SLEEVE_B_V1050_FAILED_ORB_HOLD_SEC as f64) - 120.0
+                && pos.last_failed_orb_15m_close_sec != Some(tc_15m)
+            {
+                if let Ok(bars15) = self.bars_15m.read() {
+                    if let Some(c_dq) = bars15.get(&pos.symbol) {
+                        let c_15 = closed_prefix(c_dq, closed_15m_open);
+                        if let Some(last_b) =
+                            c_15.last().filter(|b| b.open_sec == closed_15m_open)
+                        {
+                            pos.last_failed_orb_15m_close_sec = Some(tc_15m);
+                            if let Some((u, l, vwap, atr15_cur)) =
+                                compute_zarattini_bands(&c_15, last_b.open_sec)
+                            {
+                                let ou_cur = u.max(vwap);
+                                let ol_cur = l.min(vwap);
+                                let cck = last_b.close;
+                                let init_sld = pos
+                                    .initial_sl_dist_pct
+                                    .filter(|d| d.is_finite() && *d > 0.0)
+                                    .unwrap_or_else(|| {
+                                        (pos.entry_px_usd - pos.stop_loss_px_usd).abs()
+                                            / pos.entry_px_usd.max(1e-12)
+                                    });
+                                let sl_base_dist = (init_sld
+                                    - HL_SLEEVE_B_V1050_FAILED_ORB_BASE_TRIM_ATR * atr15_cur)
+                                    .max(HL_SLEEVE_B_V1050_FAILED_ORB_BASE_MIN_DIST);
+                                let u_w = pos
+                                    .sleeve_b_whip_comb
+                                    .filter(|wc| {
+                                        wc.is_finite()
+                                            && *wc >= HL_SLEEVE_B_V1050_FAILED_ORB_WHIP_CUT
+                                    })
+                                    .map_or(0.0, |_| 1.0);
+                                match side {
+                                    PerpSide::Long if cck < ou_cur => {
+                                        let u_w_eff = if cck
+                                            < ou_cur
+                                                * (1.0
+                                                    - HL_SLEEVE_B_V1050_FAILED_ORB_DBUF_ATR
+                                                        * atr15_cur)
+                                        {
+                                            u_w
+                                        } else {
+                                            0.0
+                                        };
+                                        let sl_base =
+                                            new_sl.max(pos.entry_px_usd * (1.0 - sl_base_dist));
+                                        let sl_tgt = sl_base.max(
+                                            (cck
+                                                * (1.0
+                                                    - HL_SLEEVE_B_V1050_FAILED_ORB_K_SL_ATR
+                                                        * atr15_cur))
+                                                .min(
+                                                    pos.entry_px_usd
+                                                        * (1.0
+                                                            - HL_SLEEVE_B_V1050_FAILED_ORB_FLOOR_ATR
+                                                                * atr15_cur),
+                                                ),
+                                        );
+                                        new_sl = new_sl.max(sl_base + u_w_eff * (sl_tgt - sl_base));
+                                        pos.stop_loss_px_usd = new_sl;
+                                    }
+                                    PerpSide::Short if cck > ol_cur => {
+                                        let u_w_eff = if cck
+                                            > ol_cur
+                                                * (1.0
+                                                    + HL_SLEEVE_B_V1050_FAILED_ORB_DBUF_ATR
+                                                        * atr15_cur)
+                                        {
+                                            u_w
+                                        } else {
+                                            0.0
+                                        };
+                                        let sl_base =
+                                            new_sl.min(pos.entry_px_usd * (1.0 + sl_base_dist));
+                                        let sl_tgt = sl_base.min(
+                                            (cck
+                                                * (1.0
+                                                    + HL_SLEEVE_B_V1050_FAILED_ORB_K_SL_ATR
+                                                        * atr15_cur))
+                                                .max(
+                                                    pos.entry_px_usd
+                                                        * (1.0
+                                                            + HL_SLEEVE_B_V1050_FAILED_ORB_FLOOR_ATR
+                                                                * atr15_cur),
+                                                ),
+                                        );
+                                        new_sl = new_sl.min(sl_base + u_w_eff * (sl_tgt - sl_base));
+                                        pos.stop_loss_px_usd = new_sl;
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         // 2. Hard Stop-Loss / Ratcheted Trailing Stop (`4.5 bps` taker):
         //    Exchange stop-market orders trigger when top-of-book (`best_bid` Long / `best_ask`
         //    Short) crosses `new_sl`, then sweep L2 depth (`exit_vwap_px`) for realistic Taker
@@ -2286,6 +2490,8 @@ impl HlPerpStore {
         // 3. Per-coin 18-perp telemetry matrix
         let aoib_pbd_map =
             compute_elpo12_n91_aoib_pbd_beta4_72h_from_deques(&bars15, closed_15m_open + 900);
+        let v1050_vwhip_map =
+            compute_v1050_v_whip_z12_24h_from_deques(&bars15, closed_15m_open + 900);
         let (jpa_exc_map, v1042_add_map) = self
             .settled_funding_72h
             .read()
@@ -2474,6 +2680,23 @@ impl HlPerpStore {
                         "BULL" => sp,
                         "BEAR" => sm,
                         _ => sp.max(sm),
+                    })
+                }),
+                v1050_v_whip_z12_24h: v1050_vwhip_map.get(coin).map(|&(vp, vm)| {
+                    round2(match trend_15m.as_str() {
+                        "BULL" => vp,
+                        "BEAR" => vm,
+                        _ => vp.max(vm),
+                    })
+                }),
+                v1050_whip_comb_72h: v1042_add_map.get(coin).map(|&(sp, sm)| {
+                    let (vp, vm) = v1050_vwhip_map.get(coin).copied().unwrap_or((0.0, 0.0));
+                    let wp = sp + HL_SLEEVE_B_V1050_VWHIP_COMB_COEFF * vp;
+                    let wm = sm + HL_SLEEVE_B_V1050_VWHIP_COMB_COEFF * vm;
+                    round2(match trend_15m.as_str() {
+                        "BULL" => wp,
+                        "BEAR" => wm,
+                        _ => wp.max(wm),
                     })
                 }),
                 trend_15m,
@@ -3964,6 +4187,112 @@ fn compute_v1042_s_add_72h_from_deques(
     )
 }
 
+/// Compute the V10.5.0 `24h` Multiplicative V-Reversal score map `coin -> (vz_long, vz_short)`
+/// over `25` reverse-chronological `tc`-rolling `1h` composite blocks (`24` open-free log-TR
+/// blocks; `:00Z` `CLK_DIFF_MAX == 0.0`, `0.25x` & `100x` invariant, `(P -> 1/P, s -> -s)` symmetric,
+/// and identically `0.0` on monotonic `24h` trends).
+pub fn compute_v1050_v_whip_z12_map<'a, I>(
+    universe_bars: I,
+    tc: i64,
+) -> HashMap<String, (f64, f64)>
+where
+    I: IntoIterator<Item = (&'a str, &'a [HlCandleBar])>,
+{
+    let mut out = HashMap::new();
+    let h_cnt = HL_SLEEVE_B_V1050_VWHIP_HOURS;
+    let sq12 = 12.0_f64.sqrt();
+    for (coin, bars) in universe_bars {
+        if bars.is_empty() {
+            continue;
+        }
+        let mut ha = Vec::with_capacity(h_cnt);
+        let mut la = Vec::with_capacity(h_cnt);
+        let mut ca = Vec::with_capacity(h_cnt);
+        let mut ok = true;
+        for k in 0..h_cnt {
+            let t_s = tc - ((k + 1) as i64) * 3_600;
+            let t_e = tc - (k as i64) * 3_600;
+            let a = bars.partition_point(|b| b.open_sec < t_s);
+            let b = bars.partition_point(|b| b.open_sec < t_e);
+            if b <= a {
+                ok = false;
+                break;
+            }
+            let mut h_blk = f64::NEG_INFINITY;
+            let mut l_blk = f64::INFINITY;
+            for bar in &bars[a..b] {
+                if bar.high > h_blk {
+                    h_blk = bar.high;
+                }
+                if bar.low < l_blk {
+                    l_blk = bar.low;
+                }
+            }
+            let c_blk = bars[b - 1].close;
+            if !h_blk.is_finite()
+                || !l_blk.is_finite()
+                || !c_blk.is_finite()
+                || h_blk <= 0.0
+                || l_blk <= 0.0
+                || c_blk <= 0.0
+                || h_blk < l_blk
+            {
+                ok = false;
+                break;
+            }
+            ha.push(h_blk);
+            la.push(l_blk);
+            ca.push(c_blk);
+        }
+        if !ok {
+            continue;
+        }
+        let mut tr_sq_sum = 0.0_f64;
+        for m in 0..24 {
+            let c0 = ca[m];
+            let c1 = ca[m + 1];
+            let bh = c0.max(c1);
+            let bl = c0.min(c1);
+            let ht = ha[m].max(bh);
+            let lt = la[m].min(bl);
+            let tr = (ht / lt).ln();
+            tr_sq_sum += tr * tr;
+        }
+        let rms24 = (tr_sq_sum / 24.0).sqrt().max(1e-12);
+        let den12 = sq12 * rms24;
+        let z12_0 = (ca[0] / ca[12]).ln() / den12;
+        let z12_1 = (ca[12] / ca[24]).ln() / den12;
+        let vz_long = 100.0 * z12_0.max(0.0) * (-z12_1).max(0.0);
+        let vz_short = 100.0 * (-z12_0).max(0.0) * z12_1.max(0.0);
+        if vz_long.is_finite() && vz_short.is_finite() {
+            out.insert(coin.to_string(), (vz_long, vz_short));
+        }
+    }
+    out
+}
+
+fn compute_v1050_v_whip_z12_24h_from_deques(
+    bars_15m: &HashMap<String, VecDeque<HlCandleBar>>,
+    tc: i64,
+) -> HashMap<String, (f64, f64)> {
+    let min_open = tc - (HL_SLEEVE_B_V1050_VWHIP_HOURS as i64) * 3_600;
+    let mut owned: Vec<(&str, Vec<HlCandleBar>)> = Vec::with_capacity(HL_PERP_UNIVERSE.len());
+    for &coin in HL_PERP_UNIVERSE {
+        let Some(dq) = bars_15m.get(coin) else {
+            continue;
+        };
+        let window: Vec<HlCandleBar> = dq
+            .iter()
+            .copied()
+            .filter(|b| b.open_sec >= min_open && b.open_sec < tc)
+            .collect();
+        if !window.is_empty() {
+            owned.push((coin, window));
+        }
+    }
+    compute_v1050_v_whip_z12_map(owned.iter().map(|(c, v)| (*c, v.as_slice())), tc)
+}
+
 fn std_dev(vals: &[f64]) -> f64 {
     if vals.len() < 2 {
         return 0.0;
@@ -4340,6 +4669,8 @@ mod tests {
             tp_dist_pct: 0.030,
             max_hold_seconds: 9_000.0,
             dynamic_band_px_usd: None,
+            sleeve_b_whip_comb: None,
+            sleeve_b_is_rollover: false,
             score: 88.0,
             reason: "test short".into(),
         };
@@ -5294,6 +5625,8 @@ mod tests {
             tp_dist_pct: 0.045,
             max_hold_seconds: 86_400.0,
             dynamic_band_px_usd: Some(99.5),
+            sleeve_b_whip_comb: None,
+            sleeve_b_is_rollover: false,
             score: 85.0,
             reason: "50k adaptive L2 test".into(),
         };
@@ -5601,6 +5934,7 @@ mod tests {
             pending_security_check: None,
             pending_cross_chain_exit: None,
             execution_blocked_reason: None,
+            ..Default::default()
         };
 
         // Drop price -3.8% (> 0.55 * 6.0% = 3.3% trigger) -> ratchets SHORT stop into profit (< entry_px)!
@@ -5823,6 +6157,7 @@ mod tests {
                 pending_security_check: None,
                 pending_cross_chain_exit: None,
                 execution_blocked_reason: None,
+                ..Default::default()
             },
         );
 
@@ -7601,5 +7936,403 @@ mod tests {
             z > 2.5,
             "expected active 72h z-score when seed_premium_history follows update_coin_ctx, got {z}"
         );
+    }
+
+    #[test]
+    fn v10_5_0_v_whip_z12_notch_and_45m_failed_orb_sl_tightening_12dec_parity() {
+        // 1. Exact `[45.0, 55.5)` Monotonic-Trend Notch & `kup == 0.00` weight transitions:
+        assert!(
+            (sleeve_b_ps_lmsw_jkl_elpo_jpa_v1050_weight(
+                -0.20,
+                -0.15,
+                Some(-0.18),
+                Some(420.0),
+                Some(4.0),
+                None,
+                Some(25.0),
+            ) - 1.3550)
+                .abs()
+                < 1e-12
+        );
+        // Clean low-toxicity (`sv < 15.0`, `vz == 0.0`) -> untouched `1.3550`
+        assert!(
+            (sleeve_b_ps_lmsw_jkl_elpo_jpa_v1050_weight(
+                -0.20,
+                -0.15,
+                Some(-0.18),
+                Some(420.0),
+                Some(4.0),
+                Some(12.335103479302),
+                Some(0.0),
+            ) - 1.3550)
+                .abs()
+                < 1e-12
+        );
+        // Lower cushion band (`15.0 <= sv < 45.0`, `vz == 0.0`) -> `1.3548`
+        assert!(
+            (sleeve_b_ps_lmsw_jkl_elpo_jpa_v1050_weight(
+                -0.20,
+                -0.15,
+                Some(-0.18),
+                Some(420.0),
+                Some(4.0),
+                Some(29.70),
+                Some(0.0),
+            ) - 1.3548)
+                .abs()
+                < 1e-12
+        );
+        // Monotonic-trend `[45.0, 55.5)` Notch (`ENA -1` golden: `sv = 47.781565870259, vz = 0.0`) -> untouched `1.3550`
+        assert!(
+            (sleeve_b_ps_lmsw_jkl_elpo_jpa_v1050_weight(
+                -0.20,
+                -0.15,
+                Some(-0.18),
+                Some(420.0),
+                Some(4.0),
+                Some(47.781565870259),
+                Some(0.0),
+            ) - 1.3550)
+                .abs()
+                < 1e-12
+        );
+        // V-whipsaw override inside `[45.0, 55.5)` (`ENA +1` golden: `sv = 51.301822951748, vz = 21.135473421559 > 0.5`) -> `1.3548`
+        assert!(
+            (sleeve_b_ps_lmsw_jkl_elpo_jpa_v1050_weight(
+                -0.20,
+                -0.15,
+                Some(-0.18),
+                Some(420.0),
+                Some(4.0),
+                Some(51.301822951748),
+                Some(21.135473421559),
+            ) - 1.3548)
+                .abs()
+                < 1e-12
+        );
+        // Upper band (`sv >= 55.5`, `vz == 0.0`) -> `1.3548`, and `0.2500` floor never breached
+        assert!(
+            (sleeve_b_ps_lmsw_jkl_elpo_jpa_v1050_weight(
+                -0.20,
+                -0.15,
+                Some(-0.18),
+                Some(420.0),
+                Some(4.0),
+                Some(55.50),
+                Some(0.0),
+            ) - 1.3548)
+                .abs()
+                < 1e-12
+        );
+        assert!(
+            (sleeve_b_ps_lmsw_jkl_elpo_jpa_v1050_weight(
+                0.20,
+                0.15,
+                Some(0.18),
+                Some(1_200.0),
+                Some(18.0),
+                Some(95.0),
+                Some(30.0),
+            ) - 0.2500)
+                .abs()
+                < 1e-12
+        );
+
+        // 2. All 6 invariances on `compute_v1050_v_whip_z12_map` (`:00Z 5m==15m==1h`, `open`-free, `0.25x`, `100x`, `1/P`):
+        let tc = 1_770_000_000_i64; // exact `:00Z`
+        let mut b1h_v = Vec::new();
+        let mut b15_v = Vec::new();
+        let mut b5_v = Vec::new();
+        let mut b15_opn = Vec::new();
+        let mut b15_025 = Vec::new();
+        let mut b15_100 = Vec::new();
+        let mut b15_inv = Vec::new();
+        let mut b15_mono = Vec::new();
+
+        // Build 26 exact 1h blocks `[tc - 26*3600 .. tc)`:
+        // - `VWHIP` coin drops `-6%` from `-24h` (`ca[24]`) to `-12h` (`ca[12]`), then snaps `+7%` to `0h` (`ca[0]`) -> `vz_long > 0, vz_short == 0`
+        // - `MONO` coin climbs monotonically every hour -> `vz_long == 0.0, vz_short == 0.0`
+        let px_at_hr = |hr_from_start: usize| -> f64 {
+            // `hr_from_start = 1` is `ca[24]`, `13` is `ca[12]`, `25` is `ca[0]`
+            if hr_from_start <= 13 {
+                100.0 * (1.0 - 0.005 * (hr_from_start as f64))
+            } else {
+                100.0 * (1.0 - 0.005 * 13.0) * (1.0 + 0.006 * ((hr_from_start - 13) as f64))
+            }
+        };
+        for h_idx in 0..26_usize {
+            let t_hr = tc - ((26 - h_idx) as i64) * 3_600;
+            let p0 = px_at_hr(h_idx);
+            let p1 = px_at_hr(h_idx + 1);
+            let hi = p0.max(p1) * 1.003;
+            let lo = p0.min(p1) * 0.997;
+            b1h_v.push(HlCandleBar {
+                open_sec: t_hr,
+                open: p0,
+                high: hi,
+                low: lo,
+                close: p1,
+                volume_usd: 250_000.0,
+                num_trades: 400,
+            });
+            for q in 0..4_i64 {
+                let f0 = (q as f64) / 4.0;
+                let f1 = ((q + 1) as f64) / 4.0;
+                let qo = p0 + (p1 - p0) * f0;
+                let qc = if q == 3 { p1 } else { p0 + (p1 - p0) * f1 };
+                let qh = if q == 1 { hi } else { qo.max(qc) * 1.0005 };
+                let ql = if q == 2 { lo } else { qo.min(qc) * 0.9995 };
+                let bar = HlCandleBar {
+                    open_sec: t_hr + q * 900,
+                    open: qo,
+                    high: qh,
+                    low: ql,
+                    close: qc,
+                    volume_usd: 62_500.0,
+                    num_trades: 100,
+                };
+                b15_v.push(bar);
+                b15_opn.push(HlCandleBar {
+                    open: qo * 1.37,
+                    ..bar
+                });
+                b15_025.push(HlCandleBar {
+                    open: qo * 0.25,
+                    high: qh * 0.25,
+                    low: ql * 0.25,
+                    close: qc * 0.25,
+                    ..bar
+                });
+                b15_100.push(HlCandleBar {
+                    volume_usd: bar.volume_usd * 100.0,
+                    num_trades: bar.num_trades * 100,
+                    ..bar
+                });
+                b15_inv.push(HlCandleBar {
+                    open: 1.0 / qo,
+                    high: 1.0 / ql,
+                    low: 1.0 / qh,
+                    close: 1.0 / qc,
+                    ..bar
+                });
+                let mp = 100.0 * (1.0 + 0.001 * ((h_idx * 4 + (q as usize)) as f64));
+                b15_mono.push(HlCandleBar {
+                    open_sec: t_hr + q * 900,
+                    open: mp * 0.9995,
+                    high: mp * 1.001,
+                    low: mp * 0.999,
+                    close: mp,
+                    volume_usd: 50_000.0,
+                    num_trades: 80,
+                });
+            }
+            for s in 0..12_i64 {
+                let f0 = (s as f64) / 12.0;
+                let f1 = ((s + 1) as f64) / 12.0;
+                let so = p0 + (p1 - p0) * f0;
+                let sc = if s == 11 { p1 } else { p0 + (p1 - p0) * f1 };
+                let sh = if s == 4 { hi } else { so.max(sc) * 1.0002 };
+                let sl = if s == 8 { lo } else { so.min(sc) * 0.9998 };
+                b5_v.push(HlCandleBar {
+                    open_sec: t_hr + s * 300,
+                    open: so,
+                    high: sh,
+                    low: sl,
+                    close: sc,
+                    volume_usd: 20_833.33,
+                    num_trades: 33,
+                });
+            }
+        }
+        let m15 = compute_v1050_v_whip_z12_map(
+            [("ENA", b15_v.as_slice()), ("ETH", b15_mono.as_slice())],
+            tc,
+        );
+        let m1h = compute_v1050_v_whip_z12_map([("ENA", b1h_v.as_slice())], tc);
+        let m5 = compute_v1050_v_whip_z12_map([("ENA", b5_v.as_slice())], tc);
+        let mopn = compute_v1050_v_whip_z12_map([("ENA", b15_opn.as_slice())], tc);
+        let m025 = compute_v1050_v_whip_z12_map([("ENA", b15_025.as_slice())], tc);
+        let m100 = compute_v1050_v_whip_z12_map([("ENA", b15_100.as_slice())], tc);
+        let minv = compute_v1050_v_whip_z12_map([("ENA", b15_inv.as_slice())], tc);
+
+        let (vp, vm) = m15["ENA"];
+        assert!(vp > 15.0 && vm == 0.0, "expected V-reversal long hazard > 15, got ({vp}, {vm})");
+        assert_eq!(m15["ETH"], (0.0, 0.0), "monotonic 24h trend must have V_WHIP_Z12 === 0.0");
+        assert!((vp - m1h["ENA"].0).abs() < 1e-12 && (vm - m1h["ENA"].1).abs() < 1e-12);
+        assert!((vp - m5["ENA"].0).abs() < 1e-12 && (vm - m5["ENA"].1).abs() < 1e-12);
+        assert_eq!((vp, vm), mopn["ENA"]);
+        assert!((vp - m025["ENA"].0).abs() < 1e-12 && (vm - m025["ENA"].1).abs() < 1e-12);
+        assert_eq!((vp, vm), m100["ENA"]);
+        assert!((vp - minv["ENA"].1).abs() < 1e-11 && (vm - minv["ENA"].0).abs() < 1e-11);
+
+        // 3. Full 18-coin CS18 12-decimal `tc_ref = 1797656400` cross-engine golden parity when fixture is present:
+        let fixture_path = std::path::Path::new("/tmp/opencode/v1042_tc_ref_fixture.json");
+        if fixture_path.exists() {
+            let raw = std::fs::read_to_string(fixture_path).expect("read v1042 fixture");
+            let doc: Value = serde_json::from_str(&raw).expect("parse v1042 fixture");
+            let tc_ref = doc["tc"].as_i64().unwrap();
+            let mut cs_bars: Vec<(String, Vec<HlCandleBar>)> = Vec::new();
+            for &coin in HL_PERP_UNIVERSE {
+                let rows = doc["coins"][coin].as_array().unwrap();
+                let bars: Vec<HlCandleBar> = rows
+                    .iter()
+                    .map(|r| HlCandleBar {
+                        open_sec: r[0].as_i64().unwrap(),
+                        open: r[1].as_f64().unwrap(),
+                        high: r[2].as_f64().unwrap(),
+                        low: r[3].as_f64().unwrap(),
+                        close: r[4].as_f64().unwrap(),
+                        volume_usd: r[5].as_f64().unwrap(),
+                        num_trades: r[6].as_u64().unwrap(),
+                    })
+                    .collect();
+                cs_bars.push((coin.to_string(), bars));
+            }
+            let got_vz = compute_v1050_v_whip_z12_map(
+                cs_bars.iter().map(|(c, v)| (c.as_str(), v.as_slice())),
+                tc_ref,
+            );
+            assert!(
+                (got_vz["ENA"].0 - 21.135473421559).abs() < 1e-10
+                    && got_vz["ENA"].1.abs() < 1e-12,
+                "ENA 12-dec V_WHIP_Z12 mismatch: {:?}",
+                got_vz["ENA"]
+            );
+            let wc_ena_p = 51.301822951748 + HL_SLEEVE_B_V1050_VWHIP_COMB_COEFF * got_vz["ENA"].0;
+            assert!((wc_ena_p - 65.039880675761).abs() < 1e-10);
+            for coin in ["BTC", "ETH", "SOL", "NEAR", "ZEC", "LINK", "HYPE"] {
+                assert!(
+                    got_vz[coin].0.abs() < 1e-12 && got_vz[coin].1.abs() < 1e-12,
+                    "expected zero V_WHIP_Z12 on {coin}, got {:?}",
+                    got_vz[coin]
+                );
+            }
+        }
+
+        // 4. Exact 45m (`3 x 15m` closed bars) Failed-ORB `sl_base` (`0.06*ATR`) + `dbuf = 0.14*ATR` `sl_tgt` (`1.27*ATR`, `0.65*ATR` floor) lifecycle:
+        let store = HlPerpStore::new();
+        let day0 = 1_760_054_400_i64; // 00:00:00 UTC
+        let start_15m = day0 - 8 * 86_400;
+        let entry_bar_close = day0 + 40 * 900; // 10:00:00 UTC entry
+        let bar45_open = entry_bar_close + 2 * 900; // 10:30..10:45 UTC (3rd closed bar after entry -> `tc_15m = 10:45:00`)
+        let mut bars = Vec::new();
+        let mut t = start_15m;
+        while t <= bar45_open {
+            // Prior days move ~0.50% by 10:45Z so `upper ~ 101.00`, while `00Z` VWAP stays lower (`~100.20`),
+            // giving `inner_band = min(u, vwap) < cck < outer_upper = max(u, vwap)`!
+            let day_start = (t.div_euclid(86_400)) * 86_400;
+            let tod_idx = ((t - day_start) / 900) as f64;
+            let base = if day_start < day0 {
+                100.0 * (1.0 + 0.00012 * tod_idx)
+            } else if t < bar45_open {
+                100.20
+            } else {
+                100.55 // stalled below `outer_upper` (~101.05) and below `ou_cur * (1 - 0.14 * atr)`, above `vwap` (~100.21)
+            };
+            bars.push(HlCandleBar {
+                open_sec: t,
+                open: base,
+                high: base * 1.005,
+                low: base * 0.995,
+                close: base,
+                volume_usd: 200_000.0,
+                num_trades: 250,
+            });
+            t += 900;
+        }
+        store.upsert_candles("ENA", true, &bars);
+        store.update_coin_ctx(HlCoinCtx {
+            coin: "ENA".into(),
+            sz_decimals: 0,
+            max_leverage: 10,
+            is_delisted: false,
+            day_ntl_vlm: 80_000_000.0,
+            open_interest_usd: 25_000_000.0,
+            funding_1h: 0.000_005,
+            oracle_px: 100.55,
+            mark_px: 100.55,
+            premium_bps: 1.0,
+            updated_at_epoch: (entry_bar_close + 2_705) as f64,
+        });
+        let (u45, _l45, vw45, atr45) =
+            compute_zarattini_bands(&bars, bar45_open).expect("zarattini bands at +45m");
+        let ou45 = u45.max(vw45);
+        let inner45 = u45.min(vw45);
+        assert!(
+            100.55 > inner45 && 100.55 < ou45 * (1.0 - HL_SLEEVE_B_V1050_FAILED_ORB_DBUF_ATR * atr45),
+            "fixture must sit strictly inside inner-to-dbuf Failed-ORB zone: inner={inner45}, c=100.55, ou={ou45}, atr={atr45}"
+        );
+
+        let init_sld = (2.2 * atr45).clamp(0.0090, 0.0450);
+        let entry_px = 101.10;
+        let init_sl = entry_px * (1.0 - init_sld);
+        let mk_pos = |wc: Option<f64>, is_roll: bool| HftPosition {
+            execution_mode: "PAPER".into(),
+            execution_endpoint: HL_TRADE_ENDPOINT.into(),
+            strategy_id: STRATEGY_SLEEVE_B.into(),
+            chain: "hyperliquid".into(),
+            symbol: "ENA".into(),
+            token_address: hl_token_key("ENA"),
+            pool_address: hl_pool_key("ENA"),
+            side: Some("LONG".into()),
+            size_coins: Some(200.0),
+            sz_decimals: Some(0),
+            oracle_px_usd: Some(100.55),
+            entry_px_usd: entry_px,
+            current_px_usd: 100.55,
+            peak_px_usd: entry_px,
+            initial_cost_usd: 8_088.0,
+            remaining_cost_usd: 8_088.0,
+            current_value_usd: 8_088.0,
+            fees_paid_usd: 9.10,
+            realized_pnl_usd: Some(-9.10),
+            trade_fee_bps: Some(HL_TAKER_FEE_BPS),
+            target_wave_tp_px_usd: entry_px * 1.065,
+            resting_tp_px_usd: Some(entry_px * 1.065),
+            stop_loss_px_usd: init_sl,
+            initial_sl_dist_pct: Some(init_sld),
+            sleeve_b_whip_comb: wc,
+            sleeve_b_is_rollover: Some(is_roll),
+            max_hold_seconds: 86_400.0,
+            opened_at_epoch: (entry_bar_close + 2) as f64, // realistic +2s post-bar-close live fill!
+            ..Default::default()
+        };
+
+        // (a) At +30m (`entry_bar_close + 1,805s`), Failed-ORB is NOT yet armed:
+        let mut pos_early = mk_pos(Some(65.04), false);
+        store.update_book(sample_book("ENA", 100.55, (entry_bar_close + 1_805) as f64));
+        let d_early = store
+            .evaluate_open_position(&mut pos_early, (entry_bar_close + 1_805) as f64)
+            .unwrap();
+        assert!(!d_early.should_exit);
+        assert!((pos_early.stop_loss_px_usd - init_sl).abs() < 1e-12);
+
+        // (b) At +45m (`entry_bar_close + 2,705s`) with low `wc = 32.0 < 56.5`, ONLY `0.06*ATR` `sl_base` applies:
+        let mut pos_low_wc = mk_pos(Some(32.0), false);
+        store.update_book(sample_book("ENA", 100.55, (entry_bar_close + 2_705) as f64));
+        let d_low = store
+            .evaluate_open_position(&mut pos_low_wc, (entry_bar_close + 2_705) as f64)
+            .unwrap();
+        let exp_sl_base = entry_px * (1.0 - (init_sld - 0.06 * atr45).max(0.0080));
+        assert!(!d_low.should_exit);
+        assert!((pos_low_wc.stop_loss_px_usd - exp_sl_base).abs() < 1e-9);
+
+        // (c) At +45m with high `wc = 65.04 >= 56.5` (`ENA +1`), `sl_tgt` (`1.27*ATR`, `0.65*ATR` floor) tightens stop significantly:
+        let mut pos_whip = mk_pos(Some(65.04), false);
+        let d_whip = store
+            .evaluate_open_position(&mut pos_whip, (entry_bar_close + 2_705) as f64)
+            .unwrap();
+        let exp_sl_tgt = exp_sl_base
+            .max((100.55 * (1.0 - 1.27 * atr45)).min(entry_px * (1.0 - 0.65 * atr45)));
+        assert!(!d_whip.should_exit);
+        assert!(exp_sl_tgt > exp_sl_base + 0.15);
+        assert!((pos_whip.stop_loss_px_usd - exp_sl_tgt).abs() < 1e-9);
+
+        // (d) Sharp-rollover (`0.30x`) trades are exempt from Failed-ORB tightening:
+        let mut pos_roll = mk_pos(Some(65.04), true);
+        let _ = store
+            .evaluate_open_position(&mut pos_roll, (entry_bar_close + 2_705) as f64)
+            .unwrap();
+        assert!((pos_roll.stop_loss_px_usd - init_sl).abs() < 1e-12);
     }
 }

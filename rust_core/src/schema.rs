@@ -295,6 +295,14 @@ pub struct HftPosition {
     pub resting_tp_px_usd: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dynamic_band_px_usd: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initial_sl_dist_pct: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sleeve_b_whip_comb: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sleeve_b_is_rollover: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_failed_orb_15m_close_sec: Option<i64>,
 }
 
 impl Default for HftPosition {
@@ -342,6 +350,10 @@ impl Default for HftPosition {
             cum_funding_pnl_usd: None,
             resting_tp_px_usd: None,
             dynamic_band_px_usd: None,
+            initial_sl_dist_pct: None,
+            sleeve_b_whip_comb: None,
+            sleeve_b_is_rollover: None,
+            last_failed_orb_15m_close_sec: None,
         }
     }
 }
@@ -413,6 +425,8 @@ impl HftPosition {
             ("cum_funding_pnl_usd", self.cum_funding_pnl_usd),
             ("resting_tp_px_usd", self.resting_tp_px_usd),
             ("dynamic_band_px_usd", self.dynamic_band_px_usd),
+            ("initial_sl_dist_pct", self.initial_sl_dist_pct),
+            ("sleeve_b_whip_comb", self.sleeve_b_whip_comb),
         ] {
             if value.is_some_and(|value| !value.is_finite()) {
                 return Err(format!("{name} must be finite when present"));
@@ -864,6 +878,10 @@ pub struct HlCoinTelemetry {
     pub dlnt_dglrng1h_aprm_exc_70h: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub v1042_s_add_72h: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub v1050_v_whip_z12_24h: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub v1050_whip_comb_72h: Option<f64>,
     pub trend_15m: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub zarattini_upper: Option<f64>,
