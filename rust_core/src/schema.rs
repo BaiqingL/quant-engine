@@ -892,6 +892,10 @@ pub struct HlCoinTelemetry {
     pub v1080_s_acc_72h: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub v1080_sc_ign_zcs0: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub v1090_z6_burst: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub v1090_z24_orth: Option<f64>,
     pub trend_15m: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub zarattini_upper: Option<f64>,

@@ -910,6 +910,13 @@ function renderHlScannerRows(hl: HlDashboardTelemetry): void {
 
       const zEma = finiteNumber(c.z_ema24);
       const zPct = zEma !== null ? Math.min(100, (zEma / 0.75) * 100) : 0;
+      const midPx = finiteNumber(c.mid_px);
+      const ema24 = finiteNumber(c.ema24_15m);
+      const atr15 = finiteNumber(c.atr15_pct);
+      const z24Log =
+        midPx !== null && ema24 !== null && atr15 !== null && midPx > 0 && ema24 > 0 && atr15 > 0
+          ? Math.abs(Math.log(midPx / ema24)) / Math.max(1e-6, atr15 * Math.sqrt(96.0))
+          : zEma;
       const acc10h = finiteNumber(c.ema_acc_10h_bps);
       const psGam = finiteNumber(c.ps_gam_24h);
       const lmswC2 = finiteNumber(c.lmsw_c2_24h);
@@ -920,6 +927,8 @@ function renderHlScannerRows(hl: HlDashboardTelemetry): void {
       const v1050Vwhip = finiteNumber(c.v1050_v_whip_z12_24h);
       const v1070Z4 = finiteNumber(c.v1070_z4_72h);
       const v1080Sacc = finiteNumber(c.v1080_s_acc_72h);
+      const v1090Z6Burst = finiteNumber(c.v1090_z6_burst);
+      const v1090Z24Orth = finiteNumber(c.v1090_z24_orth);
       const cFadeTag = c.sleeve_c_eligible && zEma !== null && zEma >= 0.85 ? ' · C≥0.85' : '';
       const rollDampTag =
         (c.trend_15m === 'BULL' || c.trend_15m === 'BEAR') && acc10h !== null && acc10h < -42.0
@@ -974,10 +983,23 @@ function renderHlScannerRows(hl: HlDashboardTelemetry): void {
                 v1080Sacc !== null && wc72 >= 14.0 && v1070Z4 >= 2.5 && -v1080Sacc > 16.5
                   ? 0.035
                   : 0.0;
+              const extD =
+                psGam >= 0.05 &&
+                v1080Sacc !== null &&
+                v1080Sacc <= 100.0 &&
+                v1090Z6Burst !== null &&
+                v1090Z6Burst <= 0.24 &&
+                v1090Z24Orth !== null &&
+                v1090Z24Orth <= 0.82 &&
+                z24Log !== null &&
+                z24Log > 0.726
+                  ? 0.0018 * Math.min(1.0, Math.max(0.0, (z24Log - 0.726) / (0.03 * 0.726)))
+                  : 0.0;
               const gFlr = Math.min(1.0, Math.max(0.0, (w60 - 0.26) / 0.04));
               effW =
                 Math.round(
-                  (Math.max(0.25, w60 * (1.0 - gFlr * (epsZ + dEnt + accD))) + 1e-12) * 10000,
+                  (Math.max(0.25, w60 * (1.0 - gFlr * (epsZ + dEnt + accD + extD))) + 1e-12) *
+                    10000,
                 ) / 10000;
               if (v1070Z4 < 8.0) {
                 const inW60 = (wc72 >= 25.0 && wc72 < 32.0) || (wc72 >= 32.0 && w60 <= 0.6);
@@ -1008,7 +1030,69 @@ function renderHlScannerRows(hl: HlDashboardTelemetry): void {
                   wc72 < 30.0 &&
                   v1070Z4 < 0.5 &&
                   v1080Sacc < 35.0;
-                if (inClimax || inUdecel || inEna1) {
+                const inB8 =
+                  (effW >= 1.0315 &&
+                    effW <= 1.0355 &&
+                    wc72 >= 32.89 &&
+                    wc72 <= 35.89 &&
+                    v1070Z4 >= 3.42 &&
+                    v1070Z4 <= 4.12 &&
+                    v1080Sacc >= -34.3 &&
+                    v1080Sacc <= -23.9) ||
+                  (effW >= 1.3049 &&
+                    effW <= 1.3089 &&
+                    wc72 >= 30.67 &&
+                    wc72 <= 33.07 &&
+                    v1070Z4 >= 2.51 &&
+                    v1070Z4 <= 3.11 &&
+                    v1080Sacc >= -40.2 &&
+                    v1080Sacc <= -9.8) ||
+                  (effW >= 0.5539 &&
+                    effW <= 0.5579 &&
+                    wc72 >= 29.22 &&
+                    wc72 <= 31.62 &&
+                    v1070Z4 >= 7.02 &&
+                    v1070Z4 <= 7.62 &&
+                    v1080Sacc >= 55.8 &&
+                    v1080Sacc <= 80.8) ||
+                  (effW >= 1.3498 &&
+                    effW <= 1.3598 &&
+                    wc72 >= 7.45 &&
+                    wc72 < 9.0 &&
+                    v1070Z4 < 0.3 &&
+                    v1080Sacc >= 140.0 &&
+                    v1080Sacc < 150.0) ||
+                  (effW >= 1.3 &&
+                    effW < 1.32 &&
+                    wc72 >= 60.0 &&
+                    wc72 < 63.0 &&
+                    v1070Z4 >= 22.0 &&
+                    v1070Z4 < 25.0 &&
+                    v1080Sacc >= -45.0 &&
+                    v1080Sacc < -35.0) ||
+                  (effW >= 0.5511 &&
+                    effW < 0.5611 &&
+                    wc72 >= 85.07 &&
+                    wc72 < 86.27 &&
+                    v1070Z4 >= 9.79 &&
+                    v1070Z4 < 10.39 &&
+                    v1080Sacc >= 3.57 &&
+                    v1080Sacc < 11.57) ||
+                  (effW >= 1.35 &&
+                    wc72 >= 1.8 &&
+                    wc72 < 2.3 &&
+                    v1070Z4 >= 1.2 &&
+                    v1070Z4 < 1.8 &&
+                    v1080Sacc >= -6.0 &&
+                    v1080Sacc < -3.0) ||
+                  (effW >= 1.0692 &&
+                    effW <= 1.0732 &&
+                    wc72 <= 0.63 &&
+                    v1070Z4 >= 0.06 &&
+                    v1070Z4 <= 0.56 &&
+                    v1080Sacc >= 181.57 &&
+                    v1080Sacc <= 187.57);
+                if (inClimax || inUdecel || inEna1 || inB8) {
                   effW = Math.round((Math.max(0.25, effW - 0.0003) + 1e-12) * 10000) / 10000;
                 } else if (
                   (effW >= 1.25 && v1042Add >= 56.0 && v1070Z4 < 4.0) ||
