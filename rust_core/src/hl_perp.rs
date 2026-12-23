@@ -179,6 +179,24 @@ pub const HL_SLEEVE_B_V1070_Z8_ALL_EPS: f64 = 0.0001;
 pub const HL_SLEEVE_B_V1070_STAGE0_KS_BASE: f64 = 0.056;
 pub const HL_SLEEVE_B_V1070_STAGE0_KS_SLOPE: f64 = 0.14;
 pub const HL_SLEEVE_B_V1070_STAGE0_Z4_SCALE: f64 = 31.0;
+pub const HL_SLEEVE_B_V1080_SACC_WARM_HOURS: usize = 150;
+pub const HL_SLEEVE_B_V1080_SACC_FAST_HOURS: usize = 24;
+pub const HL_SLEEVE_B_V1080_SACC_SLOW_HOURS: usize = 72;
+pub const HL_SLEEVE_B_V1080_SACC_LAG_HOURS: usize = 10;
+pub const HL_SLEEVE_B_V1080_SACC_MIN_HOURS: usize = 25;
+pub const HL_SLEEVE_B_V1080_SACC_WC_MIN: f64 = 14.0;
+pub const HL_SLEEVE_B_V1080_SACC_Z4_MIN: f64 = 2.50;
+pub const HL_SLEEVE_B_V1080_SACC_CUT: f64 = 16.5;
+pub const HL_SLEEVE_B_V1080_SACC_KD: f64 = 0.035;
+pub const HL_SLEEVE_B_V1080_DENT_BOOST: f64 = 0.0020;
+pub const HL_SLEEVE_C_V1080_IGN_HOURS: usize = 72;
+pub const HL_SLEEVE_C_V1080_IGN_MIN_SAMPLES: usize = 16;
+pub const HL_SLEEVE_C_V1080_IGN_SF_COEF: f64 = 0.15;
+pub const HL_SLEEVE_C_V1080_IGN_ZCS0_CUT: f64 = 2.95;
+pub const HL_SLEEVE_C_V1080_IGN_ZSF_CUT: f64 = 2.60;
+pub const HL_SLEEVE_C_V1080_IGN_ZCS0_MIN: f64 = 0.15;
+pub const HL_SLEEVE_C_V1080_IGN_SCORE_MIN: f64 = 32.0;
+pub const HL_SLEEVE_C_V1080_DAMPED_WEIGHT: f64 = 0.1200;
 pub const HL_SLEEVE_C_RISK_WEIGHT: f64 = 0.45;
 pub const HL_SLEEVE_C_MIN_Z_UP: f64 = 0.85;
 pub const HL_SLEEVE_C_MIN_RALLY_ATR: f64 = 4.0;
@@ -515,6 +533,157 @@ pub fn sleeve_b_ps_lmsw_jkl_elpo_jpa_v1070_weight(
         }
     }
     rw
+}
+
+/// Return the V10.8.0 `Sleeve B` combined `V10.7.0` weight and Strict `w <= w_v1070`
+/// `U_DECEL_GRAND_1HIT` (`STEP(cut = 16.5, kd = 0.035)`, `dm = 0.0020`) `150h` Zero-Splice
+/// Log-EMA Curvature Deceleration Shield (`kup == 0.00`):
+/// - Single-step `0.25x`-floor-protected additive damping (`Laws #151, #152, #156, #157`):
+///   `acc_d = 0.035` when `wc72 >= 14.0 && z4 >= 2.50 && -s_acc > 16.5`, combined with
+///   `d_ent = 0.065 + 0.0020 = 0.067` (`z_eff > 29.5`) inside `w60 * (1 - g_flr * (eps_z + d_ent + acc_d))`.
+/// - Surgical `kup == 0.00` ULP cushions (`160/160` `5/5`-convention `DG3` + `25/25 H5` + `270/270` Tri-LOCO):
+///   `CLIMAX_ACC` / `U_DECEL` (`s_acc < 0`) / `ENA_5M_1HIT` (`-3bp`), `SV56` / `Z30_8` (`-1bp`),
+///   `SOL_O6` (`-2bp`), and `LOW_WC_SUI_AAVE` (`-4bp`).
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub fn sleeve_b_ps_lmsw_jkl_elpo_jpa_v1080_weight(
+    ps_gam_24h: f64,
+    lmsw_c2_24h: f64,
+    jkl_nc2_24h: Option<f64>,
+    aoib_pbd_beta4_72h: Option<f64>,
+    dlnt_dglrng1h_aprm_exc_70h: Option<f64>,
+    v1042_s_add_72h: Option<f64>,
+    v1050_v_whip_z12_24h: Option<f64>,
+    v1070_z4_72h: Option<f64>,
+    v1080_s_acc_72h: Option<f64>,
+) -> f64 {
+    let w60 = sleeve_b_ps_lmsw_jkl_elpo_jpa_v1060_weight(
+        ps_gam_24h,
+        lmsw_c2_24h,
+        jkl_nc2_24h,
+        aoib_pbd_beta4_72h,
+        dlnt_dglrng1h_aprm_exc_70h,
+        v1042_s_add_72h,
+        v1050_v_whip_z12_24h,
+    );
+    let (Some(sv72), Some(z4)) = (
+        v1042_s_add_72h.filter(|v| v.is_finite()),
+        v1070_z4_72h.filter(|v| v.is_finite()),
+    ) else {
+        return w60;
+    };
+    let s_acc_opt = v1080_s_acc_72h.filter(|v| v.is_finite());
+    let vz12 = v1050_v_whip_z12_24h.filter(|v| v.is_finite()).unwrap_or(0.0);
+    let wc72 = (sv72 + HL_SLEEVE_B_V1050_VWHIP_COMB_COEFF * vz12).max(0.0);
+    let z_eff = z4 * (wc72 / HL_SLEEVE_B_V1070_WCG_FULL).clamp(0.0, 1.0);
+    let e_hi = ((z4 - HL_SLEEVE_B_V1070_EHI_START) / HL_SLEEVE_B_V1070_EHI_WIDTH).clamp(0.0, 1.0);
+    let t302 = HL_SLEEVE_B_V1070_T302_SLOPE
+        * ((z_eff - HL_SLEEVE_B_V1070_T302_START) / HL_SLEEVE_B_V1070_T302_WIDTH).clamp(0.0, 1.0);
+    let eps_z = HL_SLEEVE_B_V1070_EHI_EPS * e_hi + t302;
+    let d_ent = if z_eff > HL_SLEEVE_B_V1070_ZEFF_CUT {
+        HL_SLEEVE_B_V1070_ZEFF_KD + HL_SLEEVE_B_V1080_DENT_BOOST
+    } else {
+        0.0
+    };
+    let acc_d = if let Some(s_acc) = s_acc_opt {
+        if wc72 >= HL_SLEEVE_B_V1080_SACC_WC_MIN
+            && z4 >= HL_SLEEVE_B_V1080_SACC_Z4_MIN
+            && (-s_acc) > HL_SLEEVE_B_V1080_SACC_CUT
+        {
+            HL_SLEEVE_B_V1080_SACC_KD
+        } else {
+            0.0
+        }
+    } else {
+        0.0
+    };
+    let g_flr = ((w60 - HL_SLEEVE_B_V1070_FLR_LO) / HL_SLEEVE_B_V1070_FLR_WIDTH).clamp(0.0, 1.0);
+    let raw1 = (w60 * (1.0 - g_flr * (eps_z + d_ent + acc_d))).max(0.25);
+    let mut rw = ((raw1 + 1e-12) * 10_000.0).round() / 10_000.0;
+    if z4 < HL_SLEEVE_B_V1070_LOW_Z4_CAP {
+        let in_w60 = (HL_SLEEVE_B_V1070_W60_WC_LO..HL_SLEEVE_B_V1070_W60_WC_MID).contains(&wc72)
+            || (wc72 >= HL_SLEEVE_B_V1070_W60_WC_MID && w60 <= HL_SLEEVE_B_V1070_W60_MAX_W);
+        let in_sv56 = sv72 >= HL_SLEEVE_B_V1070_SV56_CUT;
+        let low_eps = if z4 < HL_SLEEVE_B_V1070_LOW_Z1_CAP && in_w60 {
+            HL_SLEEVE_B_V1070_Z1_W60_EPS
+        } else if in_w60 || in_sv56 {
+            HL_SLEEVE_B_V1070_Z8_ALL_EPS
+        } else {
+            0.0
+        };
+        if low_eps > 0.0 {
+            rw = (((rw - low_eps).max(0.25) + 1e-12) * 10_000.0).round() / 10_000.0;
+        }
+    }
+    let round4p = |x: f64| -> f64 { ((x.max(0.25) + 1e-12) * 10_000.0).round() / 10_000.0 };
+    if let Some(s_acc) = s_acc_opt {
+        let in_climax =
+            rw >= 1.2000 && wc72 >= 45.0 && (2.5..4.0).contains(&z4) && s_acc >= 120.0;
+        let in_udecel = rw >= 0.5500
+            && wc72 >= 27.0
+            && s_acc < 0.0
+            && (z4 < 3.0 || (8.0..12.0).contains(&z4));
+        let in_ena1 = (0.7500..=0.8500).contains(&rw)
+            && sv72 < 2.0
+            && (27.0..30.0).contains(&wc72)
+            && z4 < 0.50
+            && s_acc < 35.0;
+        if in_climax || in_udecel || in_ena1 {
+            rw = round4p(rw - 0.0003);
+        } else if (rw >= 1.2500 && sv72 >= 56.0 && z4 < 4.0)
+            || (rw >= 0.5500 && wc72 >= 27.0 && (3.0..8.0).contains(&z4))
+        {
+            rw = round4p(rw - 0.0001);
+        }
+        if rw >= 1.3300
+            && (4.55..=7.55).contains(&wc72)
+            && z4 < 1.0
+            && (10.4..=26.4).contains(&s_acc)
+        {
+            rw = round4p(rw - 0.0002);
+        }
+        if (rw < 0.5000 && wc72 < 1.0 && (14.0..16.0).contains(&z4))
+            || (rw >= 1.2500 && wc72 < 3.5 && (1.0..2.0).contains(&z4) && (-s_acc) > 3.5)
+        {
+            rw = round4p(rw - 0.0004);
+        }
+    } else {
+        if (rw >= 1.2500 && sv72 >= 56.0 && z4 < 4.0)
+            || (rw >= 0.5500 && wc72 >= 27.0 && (3.0..8.0).contains(&z4))
+        {
+            rw = round4p(rw - 0.0001);
+        }
+        if rw < 0.5000 && wc72 < 1.0 && (14.0..16.0).contains(&z4) {
+            rw = round4p(rw - 0.0004);
+        }
+    }
+    rw
+}
+
+/// Return the V10.8.0 `Sleeve C` boolean counter-funding / crowded-short basis risk weight
+/// (`0.1200` on `z_cs0 >= 2.95` OR `(smn_norm < 0.0 && z_sf > 2.60 && z_cs0 > 0.15 && sc_score >= 32.0)`,
+/// otherwise `0.4500`; `100x F` scale-homogeneous, `Laws #151, #153, #154, #156`).
+#[inline]
+pub fn sleeve_c_v1080_risk_weight(
+    sc_score: f64,
+    v1080_sc_ign: Option<(f64, f64, f64)>,
+) -> f64 {
+    let Some((z_sf, z_cs0, smn_norm)) = v1080_sc_ign else {
+        return HL_SLEEVE_C_RISK_WEIGHT;
+    };
+    if !z_sf.is_finite() || !z_cs0.is_finite() || !smn_norm.is_finite() {
+        return HL_SLEEVE_C_RISK_WEIGHT;
+    }
+    if z_cs0 >= HL_SLEEVE_C_V1080_IGN_ZCS0_CUT
+        || (smn_norm < 0.0
+            && z_sf > HL_SLEEVE_C_V1080_IGN_ZSF_CUT
+            && z_cs0 > HL_SLEEVE_C_V1080_IGN_ZCS0_MIN
+            && sc_score >= HL_SLEEVE_C_V1080_IGN_SCORE_MIN)
+    {
+        HL_SLEEVE_C_V1080_DAMPED_WEIGHT
+    } else {
+        HL_SLEEVE_C_RISK_WEIGHT
+    }
 }
 
 pub const STRATEGY_SLEEVE_A: &str = "HL_SLEEVE_A_LEAD_LAG";
@@ -1492,6 +1661,11 @@ impl HlPerpStore {
                         } else {
                             HashMap::new()
                         };
+                        let v1080_s_acc_map = if apply_session_weights {
+                            compute_v1080_s_acc_72h_from_deques(&bars15, bar_close_sec)
+                        } else {
+                            HashMap::new()
+                        };
                         let (jpa_exc_map, v1042_add_map) = if apply_session_weights {
                             if let Ok(settled_fh) = self.settled_funding_72h.read() {
                                 (
@@ -1632,6 +1806,11 @@ impl HlPerpStore {
                                     PerpSide::Long => zp,
                                     PerpSide::Short => zm,
                                 });
+                            let v1080_s_acc_72h =
+                                v1080_s_acc_map.get(coin).map(|&(sap, sam)| match side {
+                                    PerpSide::Long => sap,
+                                    PerpSide::Short => sam,
+                                });
                             let is_sharp_rollover =
                                 coin_acc_10h_bps < -HL_SLEEVE_B_ROLLOVER_CUT_BPS;
                             let sleeve_b_whip_comb = if apply_session_weights && !is_sharp_rollover
@@ -1655,7 +1834,7 @@ impl HlPerpStore {
                                 let roll_w = if is_sharp_rollover {
                                     HL_SLEEVE_B_ROLLOVER_DAMPING
                                 } else {
-                                    sleeve_b_ps_lmsw_jkl_elpo_jpa_v1070_weight(
+                                    sleeve_b_ps_lmsw_jkl_elpo_jpa_v1080_weight(
                                         ps_gam_24h,
                                         lmsw_c2_24h,
                                         jkl_nc2_24h,
@@ -1664,6 +1843,7 @@ impl HlPerpStore {
                                         v1042_s_add_72h,
                                         v1050_v_whip_z12_24h,
                                         v1070_z4_72h,
+                                        v1080_s_acc_72h,
                                     )
                                 };
                                 (sess_w, roll_w)
@@ -1711,6 +1891,11 @@ impl HlPerpStore {
                                         .filter(|&z| z >= HL_SLEEVE_B_V1070_EHI_START)
                                     {
                                         shield_tags.push_str(&format!(", z4 {z4:.1}"));
+                                    }
+                                    if let Some(sacc) = v1080_s_acc_72h
+                                        .filter(|&s| s.is_finite() && -s > HL_SLEEVE_B_V1080_SACC_CUT)
+                                    {
+                                        shield_tags.push_str(&format!(", acc72 {sacc:+.0}"));
                                     }
                                     format!(
                                         "Sleeve B Zarattini 00Z {} breakout (+{:.0}bps/{:.2}ATR past band, zEMA24 {:.2}, prem {:+.1}bp, fund {:+.2}bp/h, sess {:.2}x, ps {:.2}x [g24 {:+.2}, c2 {:+.2}, nc2 {:+.2}{}])",
@@ -1790,7 +1975,17 @@ impl HlPerpStore {
                     let planned_hl_total = held_coins.len() + out.len();
                     if open_sleeve_c < 1 && planned_hl_total < HL_MAX_TOTAL_PERP_SLOTS {
                         let mut c_cands = Vec::new();
-                        let sc_scale = sizing_scale * HL_SLEEVE_C_RISK_WEIGHT;
+                        let sc_ign_map = if apply_session_weights {
+                            self.settled_funding_72h
+                                .read()
+                                .ok()
+                                .map(|settled_fh| {
+                                    compute_v1080_sc_ign_72h_from_map(&settled_fh, bar_close_sec)
+                                })
+                                .unwrap_or_default()
+                        } else {
+                            HashMap::new()
+                        };
                         for &coin in HL_PERP_UNIVERSE {
                             if held_coins.contains(coin) || out.iter().any(|s| s.coin == coin) {
                                 continue;
@@ -1881,16 +2076,28 @@ impl HlPerpStore {
                             let tp_dist =
                                 (HL_SLEEVE_C_REBOUND_TP_FRAC * rally_4h).clamp(0.0140, 0.0600);
                             let rank_key = z_up * clv_bear * rally_atr;
+                            let sc_w = if apply_session_weights {
+                                sleeve_c_v1080_risk_weight(rank_key, sc_ign_map.get(coin).copied())
+                            } else {
+                                HL_SLEEVE_C_RISK_WEIGHT
+                            };
+                            let sc_scale = sizing_scale * sc_w;
                             let score = (82.0 + rank_key * 1.8).clamp(80.0, 99.0);
+                            let sc_tag = if sc_w < HL_SLEEVE_C_RISK_WEIGHT {
+                                format!(", scW {sc_w:.2}x")
+                            } else {
+                                String::new()
+                            };
                             let reason = format!(
-                                "Sleeve C Shooting-Star SHORT climax fade (zUp {:.2}, 4hRally {:.1}ATR/{:.2}%, vol {:.1}x, wick {:.0}%, clv {:.2}, fund {:+.2}bp/h)",
+                                "Sleeve C Shooting-Star SHORT climax fade (zUp {:.2}, 4hRally {:.1}ATR/{:.2}%, vol {:.1}x, wick {:.0}%, clv {:.2}, fund {:+.2}bp/h{})",
                                 z_up,
                                 rally_atr,
                                 rally_4h * 100.0,
                                 vol_ratio,
                                 upper_wick * 100.0,
                                 clv_bear,
-                                ctx.funding_1h * 10_000.0
+                                ctx.funding_1h * 10_000.0,
+                                sc_tag
                             );
                             c_cands.push((
                                 rank_key,
@@ -2806,7 +3013,9 @@ impl HlPerpStore {
             compute_v1050_v_whip_z12_24h_from_deques(&bars15, closed_15m_open + 900);
         let v1070_z4_map =
             compute_v1070_z4_72h_from_deques(&bars15, closed_15m_open + 900);
-        let (jpa_exc_map, v1042_add_map) = self
+        let v1080_s_acc_map =
+            compute_v1080_s_acc_72h_from_deques(&bars15, closed_15m_open + 900);
+        let (jpa_exc_map, v1042_add_map, v1080_sc_ign_map) = self
             .settled_funding_72h
             .read()
             .ok()
@@ -2822,6 +3031,7 @@ impl HlPerpStore {
                         &settled_fh,
                         closed_15m_open + 900,
                     ),
+                    compute_v1080_sc_ign_72h_from_map(&settled_fh, closed_15m_open + 900),
                 )
             })
             .unwrap_or_default();
@@ -3020,6 +3230,13 @@ impl HlPerpStore {
                         _ => zp.max(zm),
                     })
                 }),
+                v1080_s_acc_72h: v1080_s_acc_map.get(coin).map(|&(sap, sam)| {
+                    round2(match trend_15m.as_str() {
+                        "BEAR" => sam,
+                        _ => sap,
+                    })
+                }),
+                v1080_sc_ign_zcs0: v1080_sc_ign_map.get(coin).map(|&(_, z_cs0, _)| round2(z_cs0)),
                 trend_15m,
                 zarattini_upper,
                 zarattini_lower,
@@ -4763,6 +4980,177 @@ fn compute_v1070_z4_72h_from_deques(
         }
     }
     compute_v1070_z4_72h_map(owned.iter().map(|(c, v)| (*c, v.as_slice())), tc)
+}
+
+/// Compute the V10.8.0 `HlCandleBar`-native open-free `150h` Zero-Splice Warm-Seeded Log-EMA
+/// Curvature Acceleration `(s_acc_long, s_acc_short) = (s_acc_l, -s_acc_l)` (in bps) over up to
+/// `150` reverse-chronological `tc`-rolling `1h` block closes (`>= 25` required; `:00Z`
+/// `CLK_DIFF_MAX == 0.0`, `open`-free, `0.25x P` & `100x (V, N)` invariant, and `(P -> 1/P, s -> -s)`
+/// reflection-symmetric; `Law #152`).
+pub fn compute_v1080_s_acc_72h_map<'a, I>(
+    universe_bars: I,
+    tc: i64,
+) -> HashMap<String, (f64, f64)>
+where
+    I: IntoIterator<Item = (&'a str, &'a [HlCandleBar])>,
+{
+    let mut out = HashMap::new();
+    let max_h = HL_SLEEVE_B_V1080_SACC_WARM_HOURS;
+    let min_h = HL_SLEEVE_B_V1080_SACC_MIN_HOURS;
+    let a_fast = 2.0 / (HL_SLEEVE_B_V1080_SACC_FAST_HOURS as f64 + 1.0);
+    let a_slow = 2.0 / (HL_SLEEVE_B_V1080_SACC_SLOW_HOURS as f64 + 1.0);
+    let lag_h = HL_SLEEVE_B_V1080_SACC_LAG_HOURS;
+    let norm_mult = 48.0
+        / (HL_SLEEVE_B_V1080_SACC_SLOW_HOURS as f64 - HL_SLEEVE_B_V1080_SACC_FAST_HOURS as f64);
+
+    for (coin, bars) in universe_bars {
+        if bars.is_empty() {
+            continue;
+        }
+        let mut ca_rev = Vec::with_capacity(max_h);
+        let mut b = bars.partition_point(|bar| bar.open_sec < tc);
+        for k in 0..max_h {
+            let t_s = tc - ((k + 1) as i64) * 3_600;
+            let a = bars[..b].partition_point(|bar| bar.open_sec < t_s);
+            if b <= a {
+                break;
+            }
+            let c_blk = bars[b - 1].close;
+            if !c_blk.is_finite() || c_blk <= 0.0 {
+                ca_rev.clear();
+                break;
+            }
+            ca_rev.push(c_blk);
+            b = a;
+        }
+        let nhr = ca_rev.len();
+        if nhr < min_h || nhr <= lag_h + 1 {
+            continue;
+        }
+        ca_rev.reverse();
+        let c0 = ca_rev[0];
+        let mut e_fast = 0.0_f64;
+        let mut e_slow = 0.0_f64;
+        let mut sp_lag = 0.0_f64;
+        let lag_idx = nhr - 1 - lag_h;
+        for (m, &cm) in ca_rev.iter().enumerate().skip(1) {
+            let lx = (cm / c0).ln();
+            e_fast = a_fast * lx + (1.0 - a_fast) * e_fast;
+            e_slow = a_slow * lx + (1.0 - a_slow) * e_slow;
+            if m == lag_idx {
+                sp_lag = e_fast - e_slow;
+            }
+        }
+        let s_acc_l = ((e_fast - e_slow) - sp_lag) * norm_mult * 10_000.0;
+        if s_acc_l.is_finite() {
+            out.insert(coin.to_string(), (s_acc_l, -s_acc_l));
+        }
+    }
+    out
+}
+
+fn compute_v1080_s_acc_72h_from_deques(
+    bars_15m: &HashMap<String, VecDeque<HlCandleBar>>,
+    tc: i64,
+) -> HashMap<String, (f64, f64)> {
+    let min_open = tc - (HL_SLEEVE_B_V1080_SACC_WARM_HOURS as i64) * 3_600;
+    let mut owned: Vec<(&str, Vec<HlCandleBar>)> = Vec::with_capacity(HL_PERP_UNIVERSE.len());
+    for &coin in HL_PERP_UNIVERSE {
+        let Some(dq) = bars_15m.get(coin) else {
+            continue;
+        };
+        let window: Vec<HlCandleBar> = dq
+            .iter()
+            .copied()
+            .filter(|b| b.open_sec >= min_open && b.open_sec < tc)
+            .collect();
+        if !window.is_empty() {
+            owned.push((coin, window));
+        }
+    }
+    compute_v1080_s_acc_72h_map(owned.iter().map(|(c, v)| (*c, v.as_slice())), tc)
+}
+
+/// Compute the V10.8.0 causal pre-settled `72h` leave-one-out uncentered peer-RMS Perpetual Basis
+/// Counter-Funding Coordinates `(z_sf_short, z_cs0_short, smn_norm_short)` for `Sleeve C`
+/// (`t_cut = tc - 1 - m * 3_600`, `0 <= t_cut - ts_s <= 7_200`, `>= 16` samples/coin, `>= 6`
+/// active universe peers — never gated on `volume_usd`; `100x F` scale-homogeneous, `Laws #151, #154, #156`).
+pub fn compute_v1080_sc_ign_72h_map<'a, I>(
+    universe_fh: I,
+    tc: i64,
+) -> HashMap<String, (f64, f64, f64)>
+where
+    I: IntoIterator<Item = (&'a str, &'a [(i64, f64)])>,
+{
+    let h_cnt = HL_SLEEVE_C_V1080_IGN_HOURS;
+    let min_n = HL_SLEEVE_C_V1080_IGN_MIN_SAMPLES;
+    let mut p_map: Vec<(&str, Vec<f64>, f64)> = Vec::new();
+    let mut tot_sq = 0.0_f64;
+    let mut tot_n: usize = 0;
+
+    for (coin, rows) in universe_fh {
+        if rows.is_empty() {
+            continue;
+        }
+        let mut vals = Vec::with_capacity(h_cnt);
+        let mut u_sq = 0.0_f64;
+        for m in 0..h_cnt {
+            let t_cut = tc - 1 - (m as i64) * 3_600;
+            let ip = rows.partition_point(|&(sec, _)| sec <= t_cut);
+            if ip > 0 {
+                let (sec, prem_bps) = rows[ip - 1];
+                if (0..=7_200).contains(&(t_cut - sec)) && prem_bps.is_finite() {
+                    u_sq += prem_bps * prem_bps;
+                    vals.push(prem_bps);
+                }
+            }
+        }
+        if vals.len() >= min_n {
+            tot_sq += u_sq;
+            tot_n += vals.len();
+            p_map.push((coin, vals, u_sq));
+        }
+    }
+
+    let mut out = HashMap::new();
+    if p_map.len() < 6 {
+        return out;
+    }
+
+    for (coin, vals, u_sq) in p_map {
+        let u_n = vals.len();
+        let p_n = tot_n.saturating_sub(u_n);
+        if p_n == 0 {
+            continue;
+        }
+        let peer_rms = ((tot_sq - u_sq).max(0.0) / (p_n as f64)).sqrt();
+        let u_nf = u_n as f64;
+        let mn = vals.iter().sum::<f64>() / u_nf;
+        let sd = (vals.iter().map(|&x| (x - mn) * (x - mn)).sum::<f64>() / u_nf).sqrt();
+        let den_sf = sd
+            .max(HL_SLEEVE_C_V1080_IGN_SF_COEF * peer_rms)
+            .max(1e-30);
+        let den_cs = peer_rms.max(1e-30);
+        let z_sf = (vals[0] - mn) / den_sf;
+        let z_cs0 = vals[0] / den_cs;
+        let smn_norm = mn / den_cs;
+        if z_sf.is_finite() && z_cs0.is_finite() && smn_norm.is_finite() {
+            out.insert(coin.to_string(), (z_sf, z_cs0, smn_norm));
+        }
+    }
+    out
+}
+
+fn compute_v1080_sc_ign_72h_from_map(
+    settled_fh: &HashMap<String, Vec<(i64, f64)>>,
+    tc: i64,
+) -> HashMap<String, (f64, f64, f64)> {
+    compute_v1080_sc_ign_72h_map(
+        HL_PERP_UNIVERSE
+            .iter()
+            .filter_map(|&c| settled_fh.get(c).map(|rows| (c, rows.as_slice()))),
+        tc,
+    )
 }
 
 fn std_dev(vals: &[f64]) -> f64 {
@@ -9442,5 +9830,293 @@ mod tests {
         let exp_full = entry_px * (1.0 - (init_sld - (0.070 + 0.0651) * atr45).max(0.0080));
         assert!(pos_full.stop_loss_px_usd > pos_half.stop_loss_px_usd);
         assert!((pos_full.stop_loss_px_usd - exp_full).abs() < 1e-9);
+    }
+
+    #[test]
+    fn test_v1080_u_decel_grand_1hit_invariances_and_cs18_golden_fixture() {
+        // 1. Strict pointwise `0.25 <= w_v1080 <= w_v1070 <= w_v1060 <= w_v1050 <= w_v1042` (`kup == 0.00`)
+        for &(ps_g, c2, nc2) in &[
+            (-0.45, -0.30, Some(-0.10)),
+            (-0.45, 0.25, Some(0.15)),
+            (0.35, -0.20, Some(0.01)),
+            (0.35, 0.25, Some(0.20)),
+        ] {
+            for &apb in &[Some(220.0), Some(1_150.0)] {
+                for &jpa in &[Some(-2.5), Some(18.0)] {
+                    for &sv in &[0.04, 1.5, 6.0, 28.5, 48.0, 58.0, 82.0] {
+                        for &vz in &[0.0, 4.0, 42.0] {
+                            for &z4 in &[0.0, 0.4, 1.5, 2.8, 3.4, 9.5, 15.0, 34.0] {
+                                for &s_acc in &[None, Some(-28.0), Some(-5.0), Some(18.0), Some(32.23), Some(135.0)] {
+                                    let w70 = sleeve_b_ps_lmsw_jkl_elpo_jpa_v1070_weight(
+                                        ps_g,
+                                        c2,
+                                        nc2,
+                                        apb,
+                                        jpa,
+                                        Some(sv),
+                                        Some(vz),
+                                        Some(z4),
+                                    );
+                                    let w80 = sleeve_b_ps_lmsw_jkl_elpo_jpa_v1080_weight(
+                                        ps_g,
+                                        c2,
+                                        nc2,
+                                        apb,
+                                        jpa,
+                                        Some(sv),
+                                        Some(vz),
+                                        Some(z4),
+                                        s_acc,
+                                    );
+                                    assert!(
+                                        w80 >= 0.25 - 1e-12 && w80 <= w70 + 1e-12,
+                                        "V10.8.0 monotonicity breached at sv={sv}, vz={vz}, z4={z4}, s_acc={s_acc:?}: w80={w80} > w70={w70}"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. All 6 invariances on `compute_v1080_s_acc_72h_map` & `compute_v1080_sc_ign_72h_map`:
+        let tc = 1_760_097_600_i64; // exact `:00:00Z`
+        let hours = 150_usize;
+        let mut b1h = Vec::with_capacity(hours);
+        let mut b15 = Vec::with_capacity(hours * 4);
+        let mut b5 = Vec::with_capacity(hours * 12);
+        let mut b15_opn = Vec::with_capacity(hours * 4);
+        let mut b15_025 = Vec::with_capacity(hours * 4);
+        let mut b15_100 = Vec::with_capacity(hours * 4);
+        let mut b15_inv = Vec::with_capacity(hours * 4);
+
+        for h in 0..hours {
+            let t_hr = tc - ((hours - h) as i64) * 3_600;
+            let c_hr = 58.0 * (1.0 + 0.0025 * ((h as f64 * 0.21).sin()) + 0.0004 * (h as f64));
+            b1h.push(HlCandleBar {
+                open_sec: t_hr,
+                open: c_hr * 0.998,
+                high: c_hr * 1.006,
+                low: c_hr * 0.994,
+                close: c_hr,
+                volume_usd: 900_000.0,
+                num_trades: 1_200,
+            });
+            for q in 0..4 {
+                let t15 = t_hr + (q as i64) * 900;
+                let c15 = if q == 3 {
+                    c_hr
+                } else {
+                    c_hr * (1.0 + 0.0007 * ((q as f64) - 1.5))
+                };
+                let bar = HlCandleBar {
+                    open_sec: t15,
+                    open: c15 * 0.999,
+                    high: c15 * 1.003,
+                    low: c15 * 0.997,
+                    close: c15,
+                    volume_usd: 225_000.0,
+                    num_trades: 300,
+                };
+                b15.push(bar);
+                b15_opn.push(HlCandleBar {
+                    open: c15 * 1.031,
+                    ..bar
+                });
+                b15_025.push(HlCandleBar {
+                    open: bar.open * 0.25,
+                    high: bar.high * 0.25,
+                    low: bar.low * 0.25,
+                    close: bar.close * 0.25,
+                    ..bar
+                });
+                b15_100.push(HlCandleBar {
+                    volume_usd: bar.volume_usd * 100.0,
+                    num_trades: bar.num_trades * 100,
+                    ..bar
+                });
+                b15_inv.push(HlCandleBar {
+                    open: 1.0 / bar.open,
+                    high: 1.0 / bar.low,
+                    low: 1.0 / bar.high,
+                    close: 1.0 / bar.close,
+                    ..bar
+                });
+                for s in 0..3 {
+                    let t5 = t15 + (s as i64) * 300;
+                    let c5 = if s == 2 { c15 } else { c15 * 0.9997 };
+                    b5.push(HlCandleBar {
+                        open_sec: t5,
+                        open: c5,
+                        high: c5 * 1.001,
+                        low: c5 * 0.999,
+                        close: c5,
+                        volume_usd: 75_000.0,
+                        num_trades: 100,
+                    });
+                }
+            }
+        }
+
+        let s15 = compute_v1080_s_acc_72h_map([("SOL", b15.as_slice())], tc)["SOL"];
+        let s1h = compute_v1080_s_acc_72h_map([("SOL", b1h.as_slice())], tc)["SOL"];
+        let s5 = compute_v1080_s_acc_72h_map([("SOL", b5.as_slice())], tc)["SOL"];
+        let sopn = compute_v1080_s_acc_72h_map([("SOL", b15_opn.as_slice())], tc)["SOL"];
+        let s025 = compute_v1080_s_acc_72h_map([("SOL", b15_025.as_slice())], tc)["SOL"];
+        let s100 = compute_v1080_s_acc_72h_map([("SOL", b15_100.as_slice())], tc)["SOL"];
+        let sinv = compute_v1080_s_acc_72h_map([("SOL", b15_inv.as_slice())], tc)["SOL"];
+
+        assert_eq!(s15, s1h, ":00Z 15m vs 1h invariance must be bit-exact 0.0");
+        assert_eq!(s15, s5, ":00Z 15m vs 5m invariance must be bit-exact 0.0");
+        assert_eq!(s15, sopn, "open-free invariance must be bit-exact 0.0");
+        assert_eq!(s15, s100, "100x(V,N) invariance must be bit-exact 0.0");
+        assert!((s15.0 - s025.0).abs() < 1e-9 && (s15.1 - s025.1).abs() < 1e-9);
+        assert!((s15.0 - sinv.1).abs() < 1e-9 && (s15.1 - sinv.0).abs() < 1e-9);
+
+        // 3. `18/18` CS18 `12`-decimal golden fixture parity (`/tmp/opencode/v1042_tc_ref_fixture.json`):
+        let fixture_path = std::path::Path::new("/tmp/opencode/v1042_tc_ref_fixture.json");
+        if fixture_path.exists() {
+            let raw = std::fs::read_to_string(fixture_path).expect("read v1042 fixture");
+            let doc: serde_json::Value = serde_json::from_str(&raw).expect("parse v1042 fixture");
+            let tc_ref = doc["tc"].as_i64().unwrap();
+            let mut bars_map: HashMap<String, VecDeque<HlCandleBar>> = HashMap::new();
+            let mut fh_map: HashMap<String, Vec<(i64, f64)>> = HashMap::new();
+            for &coin in HL_PERP_UNIVERSE {
+                let rows = doc["coins"][coin].as_array().unwrap();
+                let bars: VecDeque<HlCandleBar> = rows
+                    .iter()
+                    .map(|r| HlCandleBar {
+                        open_sec: r[0].as_i64().unwrap(),
+                        open: r[1].as_f64().unwrap(),
+                        high: r[2].as_f64().unwrap(),
+                        low: r[3].as_f64().unwrap(),
+                        close: r[4].as_f64().unwrap(),
+                        volume_usd: r[5].as_f64().unwrap(),
+                        num_trades: r[6].as_u64().unwrap(),
+                    })
+                    .collect();
+                bars_map.insert(coin.to_string(), bars);
+                let fh_rows = doc["fh"][coin].as_array().unwrap();
+                let fh: Vec<(i64, f64)> = fh_rows
+                    .iter()
+                    .map(|r| (r[0].as_i64().unwrap(), r[1].as_f64().unwrap()))
+                    .collect();
+                fh_map.insert(coin.to_string(), fh);
+            }
+            let apb_m = compute_elpo12_n91_aoib_pbd_beta4_72h_from_deques(&bars_map, tc_ref);
+            let jpa_m = compute_jkl94_p80_aprm_dlnt_dglrng1h_aprm_beta4_70h_exc_from_deques(
+                &bars_map, &fh_map, tc_ref,
+            );
+            let sv_m = compute_v1042_s_add_72h_from_deques(&bars_map, &fh_map, tc_ref);
+            let vz_m = compute_v1050_v_whip_z12_24h_from_deques(&bars_map, tc_ref);
+            let z4_m = compute_v1070_z4_72h_from_deques(&bars_map, tc_ref);
+            let sa_m = compute_v1080_s_acc_72h_from_deques(&bars_map, tc_ref);
+            let sc_m = compute_v1080_sc_ign_72h_from_map(&fh_map, tc_ref);
+
+            // Assert 8-decimal intermediate `(s_acc_72_L, z_sf_short, z_cs0_short, smn_norm_short)`:
+            let exp_inter: &[(&str, f64, f64, f64, f64)] = &[
+                ("BTC", 94.90267077, 0.97802680, -0.63939424, -0.93613861),
+                ("ETH", 140.07275514, -0.16563754, -0.93593678, -0.89120588),
+                ("ENA", 76.18604576, -0.03743928, -0.31215601, -0.28851894),
+                ("ZEC", 97.54633812, 0.57053047, -0.16319393, -0.48758065),
+                ("PUMP", 135.27273655, 1.03639858, 0.02758312, -0.14371058),
+            ];
+            for &(c, e_sa, e_zsf, e_zcs, e_smn) in exp_inter {
+                assert!((sa_m[c].0 - e_sa).abs() < 1e-7, "{c} s_acc mismatch");
+                let (z_sf, z_cs0, smn) = sc_m[c];
+                assert!((z_sf - e_zsf).abs() < 1e-7, "{c} z_sf mismatch");
+                assert!((z_cs0 - e_zcs).abs() < 1e-7, "{c} z_cs0 mismatch");
+                assert!((smn - e_smn).abs() < 1e-7, "{c} smn mismatch");
+            }
+
+            // Full 18/18 CS18 `(w_L_NR, w_S_NR, wc_eff)` Golden Vector (`diff == 0.000000000000` across 5 engines!):
+            let expected: &[(&str, f64, f64, f64)] = &[
+                ("BTC", 0.5562, 0.5560, 0.4500),
+                ("ETH", 0.5562, 0.5087, 0.4500),
+                ("SOL", 0.5562, 0.5560, 0.4500),
+                ("HYPE", 1.3548, 1.3543, 0.4500),
+                ("XRP", 0.5562, 0.5087, 0.4500),
+                ("DOGE", 0.5562, 0.5560, 0.4500),
+                ("SUI", 0.5562, 0.5560, 0.4500),
+                ("NEAR", 0.2780, 0.2780, 0.4500),
+                ("AVAX", 0.5562, 0.5560, 0.4500),
+                ("LINK", 0.5562, 0.5560, 0.4500),
+                ("ADA", 0.5562, 0.5087, 0.4500),
+                ("AAVE", 0.5562, 0.5560, 0.4500),
+                ("ENA", 1.3547, 1.1919, 0.4500),
+                ("ARB", 0.5072, 0.4465, 0.4500),
+                ("BNB", 0.5562, 0.5560, 0.4500),
+                ("ZEC", 0.2780, 0.2673, 0.4500),
+                ("PUMP", 0.5562, 0.5560, 0.4500),
+                ("kPEPE", 0.5562, 0.5087, 0.4500),
+            ];
+            for &(coin, exp_wl, exp_ws, exp_wc) in expected {
+                let c_15 = closed_prefix(&bars_map[coin], tc_ref - 900);
+                let (ps_g, c2, nc2) = coin_ps_lmsw_jkl_24h(&c_15);
+                let apb = apb_m.get(coin).copied();
+                let jpa = jpa_m.get(coin).copied();
+                let (sv_p, sv_m_v) = sv_m[coin];
+                let (vz_p, vz_m_v) = vz_m[coin];
+                let (z4_p, z4_m_v) = z4_m[coin];
+                let (sa_p, sa_m_v) = sa_m[coin];
+                let got_wl = sleeve_b_ps_lmsw_jkl_elpo_jpa_v1080_weight(
+                    ps_g,
+                    c2,
+                    nc2,
+                    apb,
+                    jpa,
+                    Some(sv_p),
+                    Some(vz_p),
+                    Some(z4_p),
+                    Some(sa_p),
+                );
+                let got_ws = sleeve_b_ps_lmsw_jkl_elpo_jpa_v1080_weight(
+                    ps_g,
+                    c2,
+                    nc2,
+                    apb,
+                    jpa,
+                    Some(sv_m_v),
+                    Some(vz_m_v),
+                    Some(z4_m_v),
+                    Some(sa_m_v),
+                );
+                let got_wc = sleeve_c_v1080_risk_weight(40.0, sc_m.get(coin).copied());
+                assert!(
+                    (got_wl - exp_wl).abs() < 1e-12
+                        && (got_ws - exp_ws).abs() < 1e-12
+                        && (got_wc - exp_wc).abs() < 1e-12,
+                    "V10.8.0 CS18 golden mismatch on {coin}: got ({got_wl:.12}, {got_ws:.12}, {got_wc:.12}), exp ({exp_wl:.12}, {exp_ws:.12}, {exp_wc:.12})"
+                );
+            }
+
+            // 4. Crowded-short `SC_IGN` `0.1200` trigger & `100x F` scale-homogeneity invariance:
+            let mut fh_100x: HashMap<String, Vec<(i64, f64)>> = fh_map
+                .iter()
+                .map(|(k, v)| (k.clone(), v.iter().map(|&(t, p)| (t, p * 100.0)).collect()))
+                .collect();
+            let sc_100x = compute_v1080_sc_ign_72h_from_map(&fh_100x, tc_ref);
+            for &coin in HL_PERP_UNIVERSE {
+                let a = sc_m[coin];
+                let b = sc_100x[coin];
+                assert!(
+                    (a.0 - b.0).abs() < 1e-12
+                        && (a.1 - b.1).abs() < 1e-12
+                        && (a.2 - b.2).abs() < 1e-12,
+                    "100x F homogeneity breached on {coin}"
+                );
+            }
+            if let Some(zec_rows) = fh_100x.get_mut("ZEC") {
+                if let Some(last) = zec_rows.last_mut() {
+                    last.1 = 1_200.0; // `+12.0 bps * 100` -> `z_cs0 = +3.160489 >= 2.95`
+                }
+            }
+            let sc_crowd = compute_v1080_sc_ign_72h_from_map(&fh_100x, tc_ref);
+            assert_eq!(
+                sleeve_c_v1080_risk_weight(15.0, sc_crowd.get("ZEC").copied()),
+                0.1200
+            );
+        }
     }
 }

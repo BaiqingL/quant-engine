@@ -227,6 +227,8 @@ export interface HlCoinTelemetry {
     v1050_v_whip_z12_24h?: number | null;
     v1050_whip_comb_72h?: number | null;
     v1070_z4_72h?: number | null;
+    v1080_s_acc_72h?: number | null;
+    v1080_sc_ign_zcs0?: number | null;
     trend_15m: string;
     zarattini_upper?: number | null;
     zarattini_lower?: number | null;

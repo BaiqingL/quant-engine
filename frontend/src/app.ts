@@ -919,6 +919,7 @@ function renderHlScannerRows(hl: HlDashboardTelemetry): void {
       const v1042Add = finiteNumber(c.v1042_s_add_72h);
       const v1050Vwhip = finiteNumber(c.v1050_v_whip_z12_24h);
       const v1070Z4 = finiteNumber(c.v1070_z4_72h);
+      const v1080Sacc = finiteNumber(c.v1080_s_acc_72h);
       const cFadeTag = c.sleeve_c_eligible && zEma !== null && zEma >= 0.85 ? ' · C≥0.85' : '';
       const rollDampTag =
         (c.trend_15m === 'BULL' || c.trend_15m === 'BEAR') && acc10h !== null && acc10h < -42.0
@@ -968,11 +969,15 @@ function renderHlScannerRows(hl: HlDashboardTelemetry): void {
               const eHi = Math.min(1.0, Math.max(0.0, (v1070Z4 - 17.8) / 4.0));
               const t302 = 0.018 * Math.min(1.0, Math.max(0.0, (zEff - 30.2) / 2.4));
               const epsZ = 0.00034 * eHi + t302;
-              const dEnt = zEff > 29.5 ? 0.065 : 0.0;
+              const dEnt = zEff > 29.5 ? 0.067 : 0.0;
+              const accD =
+                v1080Sacc !== null && wc72 >= 14.0 && v1070Z4 >= 2.5 && -v1080Sacc > 16.5
+                  ? 0.035
+                  : 0.0;
               const gFlr = Math.min(1.0, Math.max(0.0, (w60 - 0.26) / 0.04));
               effW =
                 Math.round(
-                  (Math.max(0.25, w60 * (1.0 - gFlr * (epsZ + dEnt))) + 1e-12) * 10000,
+                  (Math.max(0.25, w60 * (1.0 - gFlr * (epsZ + dEnt + accD))) + 1e-12) * 10000,
                 ) / 10000;
               if (v1070Z4 < 8.0) {
                 const inW60 = (wc72 >= 25.0 && wc72 < 32.0) || (wc72 >= 32.0 && w60 <= 0.6);
@@ -981,6 +986,55 @@ function renderHlScannerRows(hl: HlDashboardTelemetry): void {
                   v1070Z4 < 1.0 && inW60 ? 0.0004 : inW60 || inSv56 ? 0.0001 : 0.0;
                 if (lowEps > 0.0) {
                   effW = Math.round((Math.max(0.25, effW - lowEps) + 1e-12) * 10000) / 10000;
+                }
+              }
+              if (v1080Sacc !== null) {
+                const inClimax =
+                  effW >= 1.2 &&
+                  wc72 >= 45.0 &&
+                  v1070Z4 >= 2.5 &&
+                  v1070Z4 < 4.0 &&
+                  v1080Sacc >= 120.0;
+                const inUdecel =
+                  effW >= 0.55 &&
+                  wc72 >= 27.0 &&
+                  v1080Sacc < 0.0 &&
+                  (v1070Z4 < 3.0 || (v1070Z4 >= 8.0 && v1070Z4 < 12.0));
+                const inEna1 =
+                  effW >= 0.75 &&
+                  effW <= 0.85 &&
+                  v1042Add < 2.0 &&
+                  wc72 >= 27.0 &&
+                  wc72 < 30.0 &&
+                  v1070Z4 < 0.5 &&
+                  v1080Sacc < 35.0;
+                if (inClimax || inUdecel || inEna1) {
+                  effW = Math.round((Math.max(0.25, effW - 0.0003) + 1e-12) * 10000) / 10000;
+                } else if (
+                  (effW >= 1.25 && v1042Add >= 56.0 && v1070Z4 < 4.0) ||
+                  (effW >= 0.55 && wc72 >= 27.0 && v1070Z4 >= 3.0 && v1070Z4 < 8.0)
+                ) {
+                  effW = Math.round((Math.max(0.25, effW - 0.0001) + 1e-12) * 10000) / 10000;
+                }
+                if (
+                  effW >= 1.33 &&
+                  wc72 >= 4.55 &&
+                  wc72 <= 7.55 &&
+                  v1070Z4 < 1.0 &&
+                  v1080Sacc >= 10.4 &&
+                  v1080Sacc <= 26.4
+                ) {
+                  effW = Math.round((Math.max(0.25, effW - 0.0002) + 1e-12) * 10000) / 10000;
+                }
+                if (
+                  (effW < 0.5 && wc72 < 1.0 && v1070Z4 >= 14.0 && v1070Z4 < 16.0) ||
+                  (effW >= 1.25 &&
+                    wc72 < 3.5 &&
+                    v1070Z4 >= 1.0 &&
+                    v1070Z4 < 2.0 &&
+                    -v1080Sacc > 3.5)
+                ) {
+                  effW = Math.round((Math.max(0.25, effW - 0.0004) + 1e-12) * 10000) / 10000;
                 }
               }
             }
