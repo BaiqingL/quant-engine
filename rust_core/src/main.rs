@@ -89,8 +89,8 @@ fn main() {
     engine.configure_startup_metadata(
         fresh_state_init,
         live_base_cap,
-        "10.6.0",
-        "Hyperliquid Perp CLOB Tri-Alpha ($50k Base · 2.5x Iso Margin · C0 30bp DD Collar · AP-4TIER + GHM 0.30x Rollover + PS×LMSW×JKL-24h Tilt + ELPO×N91-72h 0.68x + JKL×P80×APRM-70h 0.50x + S_V1042_ADD-72h 0.46x Ramp + V10.6.0 Strict Two-Tier Notch, 45m/60m 2-Stage ORB Stop & Adaptive Ratchet + Shooting-Star Fade)",
+        "10.7.0",
+        "Hyperliquid Perp CLOB Tri-Alpha ($50k Base · 2.5x Iso Margin · C0 30bp DD Collar · AP-4TIER + GHM 0.30x Rollover + PS×LMSW×JKL-24h Tilt + ELPO×N91-72h 0.68x + JKL×P80×APRM-70h 0.50x + S_V1042_ADD-72h 0.46x Ramp + V10.7.0 Z4-72h Split-Clock FLR Shield, KS56 Stage-0/1 ORB Stop & Adaptive Ratchet + Shooting-Star Fade)",
     );
     let streamer = Arc::new(MultiChainPushStreamer::new(Arc::clone(&engine)));
     let _stream_handles = streamer.start_background_threads();

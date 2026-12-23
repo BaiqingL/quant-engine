@@ -791,6 +791,7 @@ function renderHlScannerRows(hl) {
         const jpaBetaExc = finiteNumber(c.dlnt_dglrng1h_aprm_exc_70h);
         const v1042Add = finiteNumber(c.v1042_s_add_72h);
         const v1050Vwhip = finiteNumber(c.v1050_v_whip_z12_24h);
+        const v1070Z4 = finiteNumber(c.v1070_z4_72h);
         const cFadeTag = c.sleeve_c_eligible && zEma !== null && zEma >= 0.85 ? ' · C≥0.85' : '';
         const rollDampTag = (c.trend_15m === 'BULL' || c.trend_15m === 'BEAR') && acc10h !== null && acc10h < -42.0
             ? ' · R0.3x'
@@ -820,15 +821,34 @@ function renderHlScannerRows(hl) {
                 }
                 if (v1042Add !== null) {
                     const vz12 = v1050Vwhip !== null ? v1050Vwhip : 0.0;
+                    const wc72 = Math.max(0.0, v1042Add + 0.65 * vz12);
                     const inNotch = vz12 <= 0.5 && v1042Add >= 45.0 && v1042Add < 55.5;
                     if (!inNotch) {
-                        const wc72 = v1042Add + 0.65 * vz12;
                         const eps = (vz12 > 0.5 && wc72 >= 28.0) ||
                             (v1042Add >= 28.0 && v1042Add < 41.5) ||
                             v1042Add >= 55.5
                             ? 0.0003
                             : 0.0002;
                         effW = Math.round((Math.max(0.25, effW - eps) + 1e-12) * 10000) / 10000;
+                    }
+                    if (v1070Z4 !== null) {
+                        const w60 = effW;
+                        const zEff = v1070Z4 * Math.min(1.0, wc72 / 12.0);
+                        const eHi = Math.min(1.0, Math.max(0.0, (v1070Z4 - 17.8) / 4.0));
+                        const t302 = 0.018 * Math.min(1.0, Math.max(0.0, (zEff - 30.2) / 2.4));
+                        const epsZ = 0.00034 * eHi + t302;
+                        const dEnt = zEff > 29.5 ? 0.065 : 0.0;
+                        const gFlr = Math.min(1.0, Math.max(0.0, (w60 - 0.26) / 0.04));
+                        effW =
+                            Math.round((Math.max(0.25, w60 * (1.0 - gFlr * (epsZ + dEnt))) + 1e-12) * 10000) / 10000;
+                        if (v1070Z4 < 8.0) {
+                            const inW60 = (wc72 >= 25.0 && wc72 < 32.0) || (wc72 >= 32.0 && w60 <= 0.6);
+                            const inSv56 = v1042Add >= 56.0;
+                            const lowEps = v1070Z4 < 1.0 && inW60 ? 0.0004 : inW60 || inSv56 ? 0.0001 : 0.0;
+                            if (lowEps > 0.0) {
+                                effW = Math.round((Math.max(0.25, effW - lowEps) + 1e-12) * 10000) / 10000;
+                            }
+                        }
                     }
                 }
                 psTiltTag = ` · PS${effW.toFixed(2)}x`;
