@@ -929,6 +929,8 @@ function renderHlScannerRows(hl: HlDashboardTelemetry): void {
       const v1080Sacc = finiteNumber(c.v1080_s_acc_72h);
       const v1090Z6Burst = finiteNumber(c.v1090_z6_burst);
       const v1090Z24Orth = finiteNumber(c.v1090_z24_orth);
+      const v1010Ws6Orth = finiteNumber(c.v1010_ws6_orth);
+      const v1010WsAdj = finiteNumber(c.v1010_ws_adj);
       const cFadeTag = c.sleeve_c_eligible && zEma !== null && zEma >= 0.85 ? ' · C≥0.85' : '';
       const rollDampTag =
         (c.trend_15m === 'BULL' || c.trend_15m === 'BEAR') && acc10h !== null && acc10h < -42.0
@@ -1123,6 +1125,37 @@ function renderHlScannerRows(hl: HlDashboardTelemetry): void {
               }
             }
           }
+          const w90 = effW;
+          if (
+            psGam >= 0.05 &&
+            v1080Sacc !== null &&
+            v1080Sacc <= 100.0 &&
+            v1090Z6Burst !== null &&
+            v1090Z6Burst <= 0.24 &&
+            v1090Z24Orth !== null &&
+            v1090Z24Orth <= 0.82 &&
+            z24Log !== null &&
+            z24Log > 0.727
+          ) {
+            const g1 = Math.min(1.0, Math.max(0.0, (z24Log - 0.727) / (0.03 * 0.727)));
+            effW = Math.min(
+              effW,
+              Math.round((Math.max(0.25, effW - 0.0003 * g1) + 1e-12) * 10000) / 10000,
+            );
+          }
+          if (
+            v1010Ws6Orth !== null &&
+            v1010WsAdj !== null &&
+            v1010Ws6Orth >= 0.09 &&
+            v1010WsAdj > 0.352
+          ) {
+            const g2 = Math.min(1.0, Math.max(0.0, (v1010WsAdj - 0.352) / (0.08 * 0.352)));
+            effW = Math.min(
+              effW,
+              Math.round((Math.max(0.25, effW * (1.0 - 0.04 * g2)) + 1e-12) * 10000) / 10000,
+            );
+          }
+          effW = Math.min(effW, w90);
           psTiltTag = ` · PS${effW.toFixed(2)}x`;
         } else {
           psTiltTag = psGam < 0 ? ' · PS1.2x' : ' · PS0.8x';

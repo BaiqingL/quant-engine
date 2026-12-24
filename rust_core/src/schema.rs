@@ -302,6 +302,12 @@ pub struct HftPosition {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sleeve_b_z4_72h: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sleeve_b_ps_24h: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sleeve_b_s_acc_72h: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sleeve_b_z24_orth: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sleeve_b_is_rollover: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_failed_orb_15m_close_sec: Option<i64>,
@@ -355,6 +361,9 @@ impl Default for HftPosition {
             initial_sl_dist_pct: None,
             sleeve_b_whip_comb: None,
             sleeve_b_z4_72h: None,
+            sleeve_b_ps_24h: None,
+            sleeve_b_s_acc_72h: None,
+            sleeve_b_z24_orth: None,
             sleeve_b_is_rollover: None,
             last_failed_orb_15m_close_sec: None,
         }
@@ -896,6 +905,10 @@ pub struct HlCoinTelemetry {
     pub v1090_z6_burst: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub v1090_z24_orth: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub v1010_ws6_orth: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub v1010_ws_adj: Option<f64>,
     pub trend_15m: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub zarattini_upper: Option<f64>,

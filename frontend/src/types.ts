@@ -58,6 +58,9 @@ export interface HftPosition {
   cum_funding_pnl_usd?: number | null;
   resting_tp_px_usd?: number | null;
   dynamic_band_px_usd?: number | null;
+  sleeve_b_ps_24h?: number | null;
+  sleeve_b_s_acc_72h?: number | null;
+  sleeve_b_z24_orth?: number | null;
 }
 
 export interface TokenSecurityVerdict {
@@ -245,6 +248,8 @@ export interface HlCoinTelemetry {
   v1080_sc_ign_zcs0?: number | null;
   v1090_z6_burst?: number | null;
   v1090_z24_orth?: number | null;
+  v1010_ws6_orth?: number | null;
+  v1010_ws_adj?: number | null;
   trend_15m: string;
   zarattini_upper?: number | null;
   zarattini_lower?: number | null;

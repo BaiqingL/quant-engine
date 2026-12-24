@@ -1364,6 +1364,9 @@ impl HftExecutionEngine {
                     initial_sl_dist_pct: Some(sig.sl_dist_pct),
                     sleeve_b_whip_comb: sig.sleeve_b_whip_comb,
                     sleeve_b_z4_72h: sig.sleeve_b_z4_72h,
+                    sleeve_b_ps_24h: sig.sleeve_b_ps_24h,
+                    sleeve_b_s_acc_72h: sig.sleeve_b_s_acc_72h,
+                    sleeve_b_z24_orth: sig.sleeve_b_z24_orth,
                     sleeve_b_is_rollover: (sig.strategy_id == crate::hl_perp::STRATEGY_SLEEVE_B)
                         .then_some(sig.sleeve_b_is_rollover),
                     last_failed_orb_15m_close_sec: None,
