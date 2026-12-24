@@ -61,6 +61,9 @@ export interface HftPosition {
   sleeve_b_ps_24h?: number | null;
   sleeve_b_s_acc_72h?: number | null;
   sleeve_b_z24_orth?: number | null;
+  sleeve_b_clv_orth3?: number | null;
+  sleeve_b_vr18_o1?: number | null;
+  sleeve_b_sv72_o1?: number | null;
 }
 
 export interface TokenSecurityVerdict {
@@ -252,6 +255,8 @@ export interface HlCoinTelemetry {
   v1010_ws_adj?: number | null;
   v1011_vr6_orth?: number | null;
   v1011_clv_orth3?: number | null;
+  v1012_vr18_o1?: number | null;
+  v1012_sv72_o1?: number | null;
   trend_15m: string;
   zarattini_upper?: number | null;
   zarattini_lower?: number | null;

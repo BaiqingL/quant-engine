@@ -1168,6 +1168,17 @@ function renderHlScannerRows(hl: HlDashboardTelemetry): void {
               ),
             );
           }
+          const w1011 = effW;
+          if (v1042Add !== null && v1070Z4 !== null && v1070Z4 > 31.0) {
+            const gZ4 = Math.min(1.0, Math.max(0.0, (v1070Z4 - 31.0) / (0.15 * 31.0)));
+            effW = Math.max(
+              0.25,
+              Math.min(
+                w1011,
+                Math.round((Math.max(0.25, w1011 - 0.00025 * gZ4) + 1e-12) * 10000) / 10000,
+              ),
+            );
+          }
           psTiltTag = ` · PS${effW.toFixed(2)}x`;
         } else {
           psTiltTag = psGam < 0 ? ' · PS1.2x' : ' · PS0.8x';
