@@ -931,6 +931,7 @@ function renderHlScannerRows(hl: HlDashboardTelemetry): void {
       const v1090Z24Orth = finiteNumber(c.v1090_z24_orth);
       const v1010Ws6Orth = finiteNumber(c.v1010_ws6_orth);
       const v1010WsAdj = finiteNumber(c.v1010_ws_adj);
+      const v1011Vr6Orth = finiteNumber(c.v1011_vr6_orth);
       const cFadeTag = c.sleeve_c_eligible && zEma !== null && zEma >= 0.85 ? ' · C≥0.85' : '';
       const rollDampTag =
         (c.trend_15m === 'BULL' || c.trend_15m === 'BEAR') && acc10h !== null && acc10h < -42.0
@@ -1156,6 +1157,17 @@ function renderHlScannerRows(hl: HlDashboardTelemetry): void {
             );
           }
           effW = Math.min(effW, w90);
+          const w1010 = effW;
+          if (v1011Vr6Orth !== null && v1011Vr6Orth > 0.96) {
+            const gVro = Math.min(1.0, Math.max(0.0, (v1011Vr6Orth - 0.96) / (0.15 * 0.96)));
+            effW = Math.max(
+              0.25,
+              Math.min(
+                w1010,
+                Math.round((Math.max(0.25, w1010 - 0.0001 * gVro) + 1e-12) * 10000) / 10000,
+              ),
+            );
+          }
           psTiltTag = ` · PS${effW.toFixed(2)}x`;
         } else {
           psTiltTag = psGam < 0 ? ' · PS1.2x' : ' · PS0.8x';
