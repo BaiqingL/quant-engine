@@ -314,9 +314,21 @@ pub struct HftPosition {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sleeve_b_sv72_o1: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub v1013_c18n_o1: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub v1013_fb1c_o1: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub v1013_kf48p_o1: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub v1013_f_disp_o1: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub v1013_brcp_o1: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sleeve_b_is_rollover: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_failed_orb_15m_close_sec: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_v1013_shave_15m_close_sec: Option<i64>,
 }
 
 impl Default for HftPosition {
@@ -373,8 +385,14 @@ impl Default for HftPosition {
             sleeve_b_clv_orth3: None,
             sleeve_b_vr18_o1: None,
             sleeve_b_sv72_o1: None,
+            v1013_c18n_o1: None,
+            v1013_fb1c_o1: None,
+            v1013_kf48p_o1: None,
+            v1013_f_disp_o1: None,
+            v1013_brcp_o1: None,
             sleeve_b_is_rollover: None,
             last_failed_orb_15m_close_sec: None,
+            last_v1013_shave_15m_close_sec: None,
         }
     }
 }
@@ -455,6 +473,11 @@ impl HftPosition {
             ("sleeve_b_clv_orth3", self.sleeve_b_clv_orth3),
             ("sleeve_b_vr18_o1", self.sleeve_b_vr18_o1),
             ("sleeve_b_sv72_o1", self.sleeve_b_sv72_o1),
+            ("v1013_c18n_o1", self.v1013_c18n_o1),
+            ("v1013_fb1c_o1", self.v1013_fb1c_o1),
+            ("v1013_kf48p_o1", self.v1013_kf48p_o1),
+            ("v1013_f_disp_o1", self.v1013_f_disp_o1),
+            ("v1013_brcp_o1", self.v1013_brcp_o1),
         ] {
             if value.is_some_and(|value| !value.is_finite()) {
                 return Err(format!("{name} must be finite when present"));
@@ -932,6 +955,16 @@ pub struct HlCoinTelemetry {
     pub v1012_vr18_o1: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub v1012_sv72_o1: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub v1013_c18n_o1: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub v1013_fb1c_o1: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub v1013_kf48p_o1: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub v1013_f_disp_o1: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub v1013_brcp_o1: Option<f64>,
     pub trend_15m: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub zarattini_upper: Option<f64>,

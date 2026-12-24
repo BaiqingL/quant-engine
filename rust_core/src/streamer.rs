@@ -1723,12 +1723,15 @@ impl MultiChainPushStreamer {
             if self.stop_flag.load(Ordering::Relaxed) {
                 return;
             }
-            if let Some(prem_hist) =
-                crate::hl_perp::fetch_hl_premium_history(&agent, coin, start_fund_76h_ms)
+            if let Some((prem_hist, rate_hist)) =
+                crate::hl_perp::fetch_hl_funding_history_both(&agent, coin, start_fund_76h_ms)
             {
                 self.engine
                     .hl_perp
                     .upsert_settled_funding_history(coin, &prem_hist);
+                self.engine
+                    .hl_perp
+                    .upsert_settled_funding_rate_history(coin, &rate_hist);
                 let prem_72h: Vec<(i64, f64)> = prem_hist
                     .into_iter()
                     .filter(|&(sec, _)| sec >= min_fund_72h_sec)
@@ -1822,8 +1825,11 @@ impl MultiChainPushStreamer {
             // `H:00:00Z` starting at `H:15:00Z`, giving ~14.9 minutes of causal margin.
             let cur_1h_slot = now_sec / 3_600;
             let sec_into_1h = now_sec.rem_euclid(3_600);
-            let ready_71h_coins = self.engine.hl_perp.settled_funding_ready_coin_count(71);
-            let needs_76h_backfill = ready_71h_coins < crate::hl_perp::HL_PERP_UNIVERSE.len();
+            let ready_72h_prem_coins = self.engine.hl_perp.settled_funding_ready_coin_count(72);
+            let ready_72h_rate_coins =
+                self.engine.hl_perp.settled_funding_rate_ready_coin_count(72);
+            let needs_76h_backfill = ready_72h_prem_coins < crate::hl_perp::HL_PERP_UNIVERSE.len()
+                || ready_72h_rate_coins < crate::hl_perp::HL_PERP_UNIVERSE.len();
             if ((cur_1h_slot > last_synced_fund_hour && sec_into_1h >= 6) || needs_76h_backfill)
                 && last_fund_attempt.elapsed() >= Duration::from_secs(20)
             {
@@ -2018,10 +2024,10 @@ impl MultiChainPushStreamer {
                         if idx > 0 {
                             std::thread::sleep(Duration::from_millis(120));
                         }
-                        if let Some(rows) =
-                            crate::hl_perp::fetch_hl_premium_history(agent, coin, start_ms)
+                        if let Some((prem_rows, rate_rows)) =
+                            crate::hl_perp::fetch_hl_funding_history_both(agent, coin, start_ms)
                         {
-                            fetched.push((coin, rows));
+                            fetched.push((coin, prem_rows, rate_rows));
                         }
                     }
                     fetched
@@ -2030,13 +2036,16 @@ impl MultiChainPushStreamer {
             let mut fresh_hour_coins = 0_usize;
             for h in handles {
                 if let Ok(rows_per_coin) = h.join() {
-                    for (coin, rows) in rows_per_coin {
+                    for (coin, rows, rate_rows) in rows_per_coin {
                         if rows.iter().any(|&(t, _)| t >= target_hour_sec - 60) {
                             fresh_hour_coins += 1;
                         }
                         self.engine
                             .hl_perp
                             .upsert_settled_funding_history(coin, &rows);
+                        self.engine
+                            .hl_perp
+                            .upsert_settled_funding_rate_history(coin, &rate_rows);
                         if let Some(min_sec) = backfill_ring_min_sec {
                             let prem_72h: Vec<(i64, f64)> = rows
                                 .into_iter()
