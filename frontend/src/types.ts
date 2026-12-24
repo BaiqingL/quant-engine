@@ -262,6 +262,10 @@ export interface HlCoinTelemetry {
   v1013_kf48p_o1?: number | null;
   v1013_f_disp_o1?: number | null;
   v1013_brcp_o1?: number | null;
+  v1014_fp_ret_div_o1?: number | null;
+  v1014_part18_o1?: number | null;
+  v1014_f_flip72_o1?: number | null;
+  v1014_vov72_o1?: number | null;
   trend_15m: string;
   zarattini_upper?: number | null;
   zarattini_lower?: number | null;

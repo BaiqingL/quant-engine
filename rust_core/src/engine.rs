@@ -1375,6 +1375,10 @@ impl HftExecutionEngine {
                     v1013_kf48p_o1: sig.v1013_kf48p_o1,
                     v1013_f_disp_o1: sig.v1013_f_disp_o1,
                     v1013_brcp_o1: sig.v1013_brcp_o1,
+                    v1014_fp_ret_div_o1: sig.v1014_fp_ret_div_o1,
+                    v1014_part18_o1: sig.v1014_part18_o1,
+                    v1014_f_flip72_o1: sig.v1014_f_flip72_o1,
+                    v1014_vov72_o1: sig.v1014_vov72_o1,
                     sleeve_b_is_rollover: (sig.strategy_id == crate::hl_perp::STRATEGY_SLEEVE_B)
                         .then_some(sig.sleeve_b_is_rollover),
                     last_failed_orb_15m_close_sec: None,

@@ -324,6 +324,14 @@ pub struct HftPosition {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub v1013_brcp_o1: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub v1014_fp_ret_div_o1: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub v1014_part18_o1: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub v1014_f_flip72_o1: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub v1014_vov72_o1: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sleeve_b_is_rollover: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_failed_orb_15m_close_sec: Option<i64>,
@@ -390,6 +398,10 @@ impl Default for HftPosition {
             v1013_kf48p_o1: None,
             v1013_f_disp_o1: None,
             v1013_brcp_o1: None,
+            v1014_fp_ret_div_o1: None,
+            v1014_part18_o1: None,
+            v1014_f_flip72_o1: None,
+            v1014_vov72_o1: None,
             sleeve_b_is_rollover: None,
             last_failed_orb_15m_close_sec: None,
             last_v1013_shave_15m_close_sec: None,
@@ -478,6 +490,10 @@ impl HftPosition {
             ("v1013_kf48p_o1", self.v1013_kf48p_o1),
             ("v1013_f_disp_o1", self.v1013_f_disp_o1),
             ("v1013_brcp_o1", self.v1013_brcp_o1),
+            ("v1014_fp_ret_div_o1", self.v1014_fp_ret_div_o1),
+            ("v1014_part18_o1", self.v1014_part18_o1),
+            ("v1014_f_flip72_o1", self.v1014_f_flip72_o1),
+            ("v1014_vov72_o1", self.v1014_vov72_o1),
         ] {
             if value.is_some_and(|value| !value.is_finite()) {
                 return Err(format!("{name} must be finite when present"));
@@ -965,6 +981,14 @@ pub struct HlCoinTelemetry {
     pub v1013_f_disp_o1: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub v1013_brcp_o1: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub v1014_fp_ret_div_o1: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub v1014_part18_o1: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub v1014_f_flip72_o1: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub v1014_vov72_o1: Option<f64>,
     pub trend_15m: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub zarattini_upper: Option<f64>,

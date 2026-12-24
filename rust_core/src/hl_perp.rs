@@ -328,6 +328,18 @@ pub const HL_V1013_L4_FDISP_K: f64 = 0.00050;
 pub const HL_V1013_L4_FDISP_A2: f64 = 0.025;
 pub const HL_V1013_L5_BRCP_CUT: f64 = 0.125;
 pub const HL_V1013_L5_BRCP_K: f64 = 0.00040;
+pub const HL_SLEEVE_B_V1014_SHAVE_HOLD_SEC_1800: i64 = 1_800;
+pub const HL_V1014_RAMP_FRAC: f64 = 0.15;
+pub const HL_V1014_L6_FP_RET_DIV_CUT: f64 = 0.378;
+pub const HL_V1014_L6_FP_RET_DIV_K: f64 = 0.00030;
+pub const HL_V1014_L6_FP_RET_DIV_D2: f64 = 0.000004;
+pub const HL_V1014_L7_PART18_CUT: f64 = 0.725;
+pub const HL_V1014_L7_PART18_K: f64 = 0.00028;
+pub const HL_V1014_L8_F_FLIP72_CUT: f64 = 0.527;
+pub const HL_V1014_L8_F_FLIP72_K: f64 = 0.00035;
+pub const HL_V1014_L8_F_FLIP72_D2: f64 = 0.000012;
+pub const HL_V1014_L9_VOV72_CUT: f64 = 0.267;
+pub const HL_V1014_L9_VOV72_K: f64 = 0.00300;
 pub const HL_SLEEVE_C_RISK_WEIGHT: f64 = 0.45;
 pub const HL_SLEEVE_C_MIN_Z_UP: f64 = 0.85;
 pub const HL_SLEEVE_C_MIN_RALLY_ATR: f64 = 4.0;
@@ -1179,8 +1191,8 @@ pub fn compute_v1012_sv72_o1(sv72_raw_dir: f64, clv_orth3_dir: f64) -> f64 {
     (sv72_raw_dir - HL_SLEEVE_B_V1012_SV72_MU) + HL_SLEEVE_B_V1012_SV72_BETA_CO3 * clv_orth3_dir
 }
 
-/// Complete V10.13.0 (`TUPLE_SYNTH_5L`) per-coin `O(1)` analytical fixed-coefficient open-free
-/// predictor pack evaluated at closed `15m`/`1h` bar boundary `tc`.
+/// Complete V10.13.0 (`TUPLE_SYNTH_5L`) + V10.14.0 (`TUPLE_V1014_4L`) per-coin `O(1)` analytical
+/// fixed-coefficient open-free predictor pack evaluated at closed `15m`/`1h` bar boundary `tc`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct HlV1013O1Pack {
     pub sup18_l: f64,
@@ -1193,6 +1205,10 @@ pub struct HlV1013O1Pack {
     pub kf48p_o1: f64,
     pub f_disp_o1: Option<f64>,
     pub brcp_o1: f64,
+    pub fp_ret_div_o1: Option<f64>,
+    pub part18_o1: f64,
+    pub f_flip72_o1: Option<f64>,
+    pub vov72_o1: f64,
 }
 
 #[inline]
@@ -1270,6 +1286,99 @@ pub fn eval_v1013_s2_d_add(
     if let Some(v) = f_disp {
         tot += (HL_V1013_L4_FDISP_A2 * HL_V1013_L4_FDISP_K)
             * v1013_ramp(v, HL_V1013_L4_FDISP_CUT, HL_V1013_RAMP_FRAC);
+    }
+    tot
+}
+
+/// Evaluate the V10.14.0 (`TUPLE_SYNTH_5L + TUPLE_V1014_4L`, `RAMP`, `rf = 0.15`) two-tier
+/// (`sel = 1,800s` on `L7..L9` and `sel = 2,700s` on `L1..L6`) Stage-0/1 `k * r` stop-shave
+/// multiplier on `atr15_cur` (`BCA` on `L1, L3..L8`; `BA` on `L2`; `CA` on `L9`).
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub fn eval_v1014_s01_shave(
+    strategy_id: &str,
+    slot_elapsed: i64,
+    wall_elapsed: f64,
+    c18n: Option<f64>,
+    fb1c: Option<f64>,
+    kf48p: Option<f64>,
+    f_disp: Option<f64>,
+    brcp: Option<f64>,
+    fp_ret_div: Option<f64>,
+    part18: Option<f64>,
+    f_flip72: Option<f64>,
+    vov72: Option<f64>,
+) -> f64 {
+    let is_bca = matches!(
+        strategy_id,
+        STRATEGY_SLEEVE_A | STRATEGY_SLEEVE_B | STRATEGY_SLEEVE_C
+    );
+    if !is_bca {
+        return 0.0;
+    }
+    let is_ca = matches!(strategy_id, STRATEGY_SLEEVE_A | STRATEGY_SLEEVE_C);
+    let mut tot = 0.0;
+    if slot_elapsed >= HL_SLEEVE_B_V1013_SHAVE_HOLD_SEC
+        && wall_elapsed >= (HL_SLEEVE_B_V1013_SHAVE_HOLD_SEC as f64) - 120.0
+    {
+        tot += eval_v1013_s01_shave(strategy_id, c18n, fb1c, kf48p, f_disp, brcp);
+        if let Some(v) = fp_ret_div {
+            tot += HL_V1014_L6_FP_RET_DIV_K
+                * v1013_ramp(v, HL_V1014_L6_FP_RET_DIV_CUT, HL_V1014_RAMP_FRAC);
+        }
+    }
+    if slot_elapsed >= HL_SLEEVE_B_V1014_SHAVE_HOLD_SEC_1800
+        && wall_elapsed >= (HL_SLEEVE_B_V1014_SHAVE_HOLD_SEC_1800 as f64) - 120.0
+    {
+        if let Some(v) = part18 {
+            tot += HL_V1014_L7_PART18_K
+                * v1013_ramp(v, HL_V1014_L7_PART18_CUT, HL_V1014_RAMP_FRAC);
+        }
+        if let Some(v) = f_flip72 {
+            tot += HL_V1014_L8_F_FLIP72_K
+                * v1013_ramp(v, HL_V1014_L8_F_FLIP72_CUT, HL_V1014_RAMP_FRAC);
+        }
+        if is_ca {
+            if let Some(v) = vov72 {
+                tot += HL_V1014_L9_VOV72_K
+                    * v1013_ramp(v, HL_V1014_L9_VOV72_CUT, HL_V1014_RAMP_FRAC);
+            }
+        }
+    }
+    tot
+}
+
+/// Evaluate the V10.14.0 (`TUPLE_SYNTH_5L + TUPLE_V1014_4L`, `RAMP`, `rf = 0.15`) coupled Stage-2
+/// profit-lock tightening `d_add` across `BCA` (`L1 c18n_o1`, `L4 f_disp_o1`, `L6 fp_ret_div_o1`, `L8 f_flip72_o1`).
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub fn eval_v1014_s2_d_add(
+    strategy_id: &str,
+    c18n: Option<f64>,
+    fb1c: Option<f64>,
+    kf48p: Option<f64>,
+    f_disp: Option<f64>,
+    brcp: Option<f64>,
+    fp_ret_div: Option<f64>,
+    _part18: Option<f64>,
+    f_flip72: Option<f64>,
+    _vov72: Option<f64>,
+) -> f64 {
+    let is_bca = matches!(
+        strategy_id,
+        STRATEGY_SLEEVE_A | STRATEGY_SLEEVE_B | STRATEGY_SLEEVE_C
+    );
+    if !is_bca {
+        return 0.0;
+    }
+    let mut tot = eval_v1013_s2_d_add(strategy_id, c18n, fb1c, kf48p, f_disp, brcp);
+    if let Some(v) = fp_ret_div {
+        tot += HL_V1014_L6_FP_RET_DIV_D2
+            * v1013_ramp(v, HL_V1014_L6_FP_RET_DIV_CUT, HL_V1014_RAMP_FRAC);
+    }
+    if let Some(v) = f_flip72 {
+        tot += HL_V1014_L8_F_FLIP72_D2
+            * v1013_ramp(v, HL_V1014_L8_F_FLIP72_CUT, HL_V1014_RAMP_FRAC);
     }
     tot
 }
@@ -1525,6 +1634,10 @@ pub struct HlCandidateSignal {
     pub v1013_kf48p_o1: Option<f64>,
     pub v1013_f_disp_o1: Option<f64>,
     pub v1013_brcp_o1: Option<f64>,
+    pub v1014_fp_ret_div_o1: Option<f64>,
+    pub v1014_part18_o1: Option<f64>,
+    pub v1014_f_flip72_o1: Option<f64>,
+    pub v1014_vov72_o1: Option<f64>,
     pub sleeve_b_is_rollover: bool,
     pub score: f64,
     pub reason: String,
@@ -2213,20 +2326,15 @@ impl HlPerpStore {
                             };
                             let v1013_sa_map = if apply_session_weights {
                                 let tc_15m_snap = ((latest_common + 300).div_euclid(900)) * 900;
-                                if let Ok(rate_fh) = self.settled_funding_rate_72h.read() {
-                                    compute_v1013_o1_72h_from_deques(
-                                        &bars15,
-                                        &rate_fh,
-                                        tc_15m_snap,
-                                    )
-                                } else {
-                                    let empty_fh: HashMap<String, Vec<(i64, f64)>> = HashMap::new();
-                                    compute_v1013_o1_72h_from_deques(
-                                        &bars15,
-                                        &empty_fh,
-                                        tc_15m_snap,
-                                    )
-                                }
+                                let empty_fh: HashMap<String, Vec<(i64, f64)>> = HashMap::new();
+                                let rate_guard = self.settled_funding_rate_72h.read().ok();
+                                let prem_guard = self.settled_funding_72h.read().ok();
+                                compute_v1014_o1_72h_from_deques(
+                                    &bars15,
+                                    rate_guard.as_deref().unwrap_or(&empty_fh),
+                                    prem_guard.as_deref().unwrap_or(&empty_fh),
+                                    tc_15m_snap,
+                                )
                             } else {
                                 HashMap::new()
                             };
@@ -2357,6 +2465,10 @@ impl HlPerpStore {
                                         v1013_kf48p_o1: pk_sa.map(|p| p.kf48p_o1),
                                         v1013_f_disp_o1: pk_sa.and_then(|p| p.f_disp_o1),
                                         v1013_brcp_o1: pk_sa.map(|p| p.brcp_o1),
+                                        v1014_fp_ret_div_o1: pk_sa.and_then(|p| p.fp_ret_div_o1),
+                                        v1014_part18_o1: pk_sa.map(|p| p.part18_o1),
+                                        v1014_f_flip72_o1: pk_sa.and_then(|p| p.f_flip72_o1),
+                                        v1014_vov72_o1: pk_sa.map(|p| p.vov72_o1),
                                         sleeve_b_is_rollover: false,
                                         score: rank_score,
                                         reason,
@@ -2412,12 +2524,15 @@ impl HlPerpStore {
                         && (((30..1_395).contains(&min_of_day) && open_sleeve_b < 2)
                             || open_sleeve_c < 1)
                     {
-                        if let Ok(rate_fh) = self.settled_funding_rate_72h.read() {
-                            compute_v1013_o1_72h_from_deques(&bars15, &rate_fh, bar_close_sec)
-                        } else {
-                            let empty_fh: HashMap<String, Vec<(i64, f64)>> = HashMap::new();
-                            compute_v1013_o1_72h_from_deques(&bars15, &empty_fh, bar_close_sec)
-                        }
+                        let empty_fh: HashMap<String, Vec<(i64, f64)>> = HashMap::new();
+                        let rate_guard = self.settled_funding_rate_72h.read().ok();
+                        let prem_guard = self.settled_funding_72h.read().ok();
+                        compute_v1014_o1_72h_from_deques(
+                            &bars15,
+                            rate_guard.as_deref().unwrap_or(&empty_fh),
+                            prem_guard.as_deref().unwrap_or(&empty_fh),
+                            bar_close_sec,
+                        )
                     } else {
                         HashMap::new()
                     };
@@ -2913,6 +3028,10 @@ impl HlPerpStore {
                                     v1013_kf48p_o1: pk_sb.map(|p| p.kf48p_o1),
                                     v1013_f_disp_o1: pk_sb.and_then(|p| p.f_disp_o1),
                                     v1013_brcp_o1: pk_sb.map(|p| p.brcp_o1),
+                                    v1014_fp_ret_div_o1: pk_sb.and_then(|p| p.fp_ret_div_o1),
+                                    v1014_part18_o1: pk_sb.map(|p| p.part18_o1),
+                                    v1014_f_flip72_o1: pk_sb.and_then(|p| p.f_flip72_o1),
+                                    v1014_vov72_o1: pk_sb.map(|p| p.vov72_o1),
                                     sleeve_b_is_rollover: is_sharp_rollover,
                                     score,
                                     reason,
@@ -3138,6 +3257,10 @@ impl HlPerpStore {
                                     v1013_kf48p_o1: pk_sc.map(|p| p.kf48p_o1),
                                     v1013_f_disp_o1: pk_sc.and_then(|p| p.f_disp_o1),
                                     v1013_brcp_o1: pk_sc.map(|p| p.brcp_o1),
+                                    v1014_fp_ret_div_o1: pk_sc.and_then(|p| p.fp_ret_div_o1),
+                                    v1014_part18_o1: pk_sc.map(|p| p.part18_o1),
+                                    v1014_f_flip72_o1: pk_sc.and_then(|p| p.f_flip72_o1),
+                                    v1014_vov72_o1: pk_sc.map(|p| p.vov72_o1),
                                     sleeve_b_is_rollover: false,
                                     score,
                                     reason,
@@ -3407,13 +3530,17 @@ impl HlPerpStore {
         let (trail_trig, trail_giveback, lock_gain_min) = if pos.strategy_id == STRATEGY_SLEEVE_A {
             let sa_trig = tp_dist_pct * 0.60;
             let d_sa = if peak_frac >= sa_trig {
-                eval_v1013_s2_d_add(
+                eval_v1014_s2_d_add(
                     &pos.strategy_id,
                     pos.v1013_c18n_o1,
                     pos.v1013_fb1c_o1,
                     pos.v1013_kf48p_o1,
                     pos.v1013_f_disp_o1,
                     pos.v1013_brcp_o1,
+                    pos.v1014_fp_ret_div_o1,
+                    pos.v1014_part18_o1,
+                    pos.v1014_f_flip72_o1,
+                    pos.v1014_vov72_o1,
                 )
             } else {
                 0.0
@@ -3442,13 +3569,17 @@ impl HlPerpStore {
                 0.0
             };
             if peak_frac >= sc_trig {
-                d_sc += eval_v1013_s2_d_add(
+                d_sc += eval_v1014_s2_d_add(
                     &pos.strategy_id,
                     pos.v1013_c18n_o1,
                     pos.v1013_fb1c_o1,
                     pos.v1013_kf48p_o1,
                     pos.v1013_f_disp_o1,
                     pos.v1013_brcp_o1,
+                    pos.v1014_fp_ret_div_o1,
+                    pos.v1014_part18_o1,
+                    pos.v1014_f_flip72_o1,
+                    pos.v1014_vov72_o1,
                 );
             }
             (
@@ -3551,13 +3682,17 @@ impl HlPerpStore {
                 0.0
             };
             let d_v1013_b = if peak_frac >= sb_trig {
-                eval_v1013_s2_d_add(
+                eval_v1014_s2_d_add(
                     &pos.strategy_id,
                     pos.v1013_c18n_o1,
                     pos.v1013_fb1c_o1,
                     pos.v1013_kf48p_o1,
                     pos.v1013_f_disp_o1,
                     pos.v1013_brcp_o1,
+                    pos.v1014_fp_ret_div_o1,
+                    pos.v1014_part18_o1,
+                    pos.v1014_f_flip72_o1,
+                    pos.v1014_vov72_o1,
                 )
             } else {
                 0.0
@@ -4371,28 +4506,33 @@ impl HlPerpStore {
             }
         }
 
-        // 1c. V10.13.0 (`TUPLE_SYNTH_5L`) 5-Leg Orthogonal `O(1)` Coupled `BCA/BA` Closed-`15m`
-        //     Stage-0/1 Stop Shave (`slot_elapsed >= 2,700s && wall_elapsed >= 2,580.0s`,
-        //     `d_new = max(flr, d_cur - shv * atr15_cur)` with `flr = 65 bps` `Sleeve A` / `80 bps` `Sleeve B,C`,
-        //     idempotent once per `tc_15m` via `last_v1013_shave_15m_close_sec`):
-        let shv_v1013 = eval_v1013_s01_shave(
+        // 1c. V10.14.0 (`TUPLE_SYNTH_5L + TUPLE_V1014_4L`) 9-Leg Orthogonal `O(1)` Coupled `BCA/BA/CA`
+        //     Two-Tier (`sel = 1,800s` on `L7..L9` and `sel = 2,700s` on `L1..L6`) Closed-`15m`
+        //     Stage-0/1 Stop Shave (`d_new = max(flr, d_cur - shv * atr15_cur)` with `flr = 65 bps` `Sleeve A`
+        //     / `80 bps` `Sleeve B,C`, idempotent once per `tc_15m` via `last_v1013_shave_15m_close_sec`):
+        let now_sec_shv = now_epoch.floor() as i64;
+        let closed_15m_open_shv = (now_sec_shv.div_euclid(900) - 1) * 900;
+        let tc_15m_shv = closed_15m_open_shv + 900;
+        let entry_15m_slot_shv = (pos.opened_at_epoch.floor() as i64).div_euclid(900) * 900;
+        let slot_elapsed_shv = tc_15m_shv - entry_15m_slot_shv;
+        let wall_elapsed_shv = (tc_15m_shv as f64) - pos.opened_at_epoch;
+        let shv_v1014 = eval_v1014_s01_shave(
             &pos.strategy_id,
+            slot_elapsed_shv,
+            wall_elapsed_shv,
             pos.v1013_c18n_o1,
             pos.v1013_fb1c_o1,
             pos.v1013_kf48p_o1,
             pos.v1013_f_disp_o1,
             pos.v1013_brcp_o1,
+            pos.v1014_fp_ret_div_o1,
+            pos.v1014_part18_o1,
+            pos.v1014_f_flip72_o1,
+            pos.v1014_vov72_o1,
         );
-        if shv_v1013 > 0.0 {
-            let now_sec = now_epoch.floor() as i64;
-            let closed_15m_open = (now_sec.div_euclid(900) - 1) * 900;
-            let tc_15m = closed_15m_open + 900;
-            let entry_15m_slot = (pos.opened_at_epoch.floor() as i64).div_euclid(900) * 900;
-            let slot_elapsed = tc_15m - entry_15m_slot;
-            let wall_elapsed = (tc_15m as f64) - pos.opened_at_epoch;
-            if slot_elapsed >= HL_SLEEVE_B_V1013_SHAVE_HOLD_SEC
-                && wall_elapsed >= (HL_SLEEVE_B_V1013_SHAVE_HOLD_SEC as f64) - 120.0
-                && pos.last_v1013_shave_15m_close_sec != Some(tc_15m)
+        if shv_v1014 > 0.0 && pos.last_v1013_shave_15m_close_sec != Some(tc_15m_shv) {
+            let closed_15m_open = closed_15m_open_shv;
+            let tc_15m = tc_15m_shv;
             {
                 if let Ok(bars15) = self.bars_15m.read() {
                     if let Some(c_dq) = bars15.get(&pos.symbol) {
@@ -4417,7 +4557,7 @@ impl HlPerpStore {
                                         }
                                     };
                                     if d_cur > flr {
-                                        let d_new = (d_cur - shv_v1013 * atr15_cur).max(flr);
+                                        let d_new = (d_cur - shv_v1014 * atr15_cur).max(flr);
                                         new_sl = match side {
                                             PerpSide::Long => {
                                                 new_sl.max(pos.entry_px_usd * (1.0 - d_new))
@@ -4743,11 +4883,16 @@ impl HlPerpStore {
             compute_v1011_vr6_clv_24h_from_deques(&bars15, closed_15m_open + 900);
         let v1012_o1_map =
             compute_v1012_vr18_sv72_72h_from_deques(&bars15, closed_15m_open + 900);
-        let v1013_o1_map = if let Ok(rate_fh) = self.settled_funding_rate_72h.read() {
-            compute_v1013_o1_72h_from_deques(&bars15, &rate_fh, closed_15m_open + 900)
-        } else {
+        let v1013_o1_map = {
             let empty_fh: HashMap<String, Vec<(i64, f64)>> = HashMap::new();
-            compute_v1013_o1_72h_from_deques(&bars15, &empty_fh, closed_15m_open + 900)
+            let rate_guard = self.settled_funding_rate_72h.read().ok();
+            let prem_guard = self.settled_funding_72h.read().ok();
+            compute_v1014_o1_72h_from_deques(
+                &bars15,
+                rate_guard.as_deref().unwrap_or(&empty_fh),
+                prem_guard.as_deref().unwrap_or(&empty_fh),
+                closed_15m_open + 900,
+            )
         };
         let (jpa_exc_map, v1042_add_map, v1080_sc_ign_map) = self
             .settled_funding_72h
@@ -5086,6 +5231,20 @@ impl HlPerpStore {
                 v1013_brcp_o1: v1013_o1_map
                     .get(coin)
                     .map(|p| (p.brcp_o1 * 10_000.0).round() / 10_000.0),
+                v1014_fp_ret_div_o1: v1013_o1_map
+                    .get(coin)
+                    .and_then(|p| p.fp_ret_div_o1)
+                    .map(|v| (v * 10_000.0).round() / 10_000.0),
+                v1014_part18_o1: v1013_o1_map
+                    .get(coin)
+                    .map(|p| (p.part18_o1 * 10_000.0).round() / 10_000.0),
+                v1014_f_flip72_o1: v1013_o1_map
+                    .get(coin)
+                    .and_then(|p| p.f_flip72_o1)
+                    .map(|v| (v * 10_000.0).round() / 10_000.0),
+                v1014_vov72_o1: v1013_o1_map
+                    .get(coin)
+                    .map(|p| (p.vov72_o1 * 10_000.0).round() / 10_000.0),
                 trend_15m,
                 zarattini_upper,
                 zarattini_lower,
@@ -7487,11 +7646,14 @@ fn compute_v1012_vr18_sv72_72h_from_deques(
 }
 
 /// Compute the V10.13.0 (`TUPLE_SYNTH_5L`) `HlCandleBar`-native open-free `:00Z`-exact per-coin
-/// `O(1)` 5-predictor pack (`c18n_o1, fb1c_o1, kf48p_o1, f_disp_o1, brcp_o1`) over up to `150`
-/// composite `1h` blocks (`>= 73` required) and causal pre-settled `fundingRate` (`bps/hr`).
-pub fn compute_v1013_o1_72h_map<'a, I>(
+/// `O(1)` 9-predictor pack (`c18n_o1, fb1c_o1, kf48p_o1, f_disp_o1, brcp_o1` + V10.14.0
+/// `fp_ret_div_o1, part18_o1, f_flip72_o1, vov72_o1`) over up to `150` composite `1h` blocks
+/// (`>= 73` required; all 4 V10.14.0 predictors strictly `<= 72h` ring-invariant) and causal
+/// pre-settled `fundingRate` (`bps/hr`) + `premium` (`bps`).
+pub fn compute_v1014_o1_72h_map<'a, I>(
     universe_bars: I,
     settled_funding_rate_72h: &HashMap<String, Vec<(i64, f64)>>,
+    settled_funding_72h: &HashMap<String, Vec<(i64, f64)>>,
     tc: i64,
 ) -> HashMap<String, HlV1013O1Pack>
 where
@@ -7680,10 +7842,39 @@ where
         let br_raw = (1.0 - abs_r1 / sum_tr.max(1e-12)) - 0.80 * (0.5 * (wal + was) - 0.24);
         let brcp_o1 = br_raw - 0.35;
 
-        // L2 (fb1c_o1) & L4 (f_disp_o1) from pre-settled `fundingRate` (`bps/hr`)
+        // V10.14.0 L7 (`part18_o1`, strictly `<= hd = 72h`) & L9 (`vov72_o1`, strictly `<= hd = 72h`)
+        let mn72 = na[..hd].iter().sum::<f64>() / (hd as f64);
+        let thin_raw = if mn72 > 0.0 && den_tr > 1e-12 {
+            let nr18 = 0.70 * (mn18 / mn72).min(4.0);
+            let tr_rat18 = (s18 / (h18 as f64)) / den_tr;
+            1.22 + 0.65 * tr_rat18 - nr18
+        } else {
+            0.87
+        };
+        let part18_o1 = 2.0 - (thin_raw + 0.20 * vr18_o1 + 0.15 * (vro - 1.0));
+
+        let rms72_tr = (tr1.iter().map(|&t| t * t).sum::<f64>() / (hd as f64))
+            .sqrt()
+            .max(1e-12);
+        let rk_raw = if den_tr > 1e-12 {
+            rms72_tr / den_tr - 1.0
+        } else {
+            0.25
+        };
+        let vov_raw = if den_tr > 1e-12 {
+            let diff_sum: f64 = (0..(hd - 1)).map(|q| (tr1[q] - tr1[q + 1]).abs()).sum();
+            (diff_sum / ((hd - 1) as f64)) / den_tr
+        } else {
+            0.70
+        };
+        let vov72_o1 =
+            vov_raw - 1.10 * rk_raw - 0.22 * brcp_o1 + 0.10 * vr18_o1 + 0.04 * (vro - 1.0);
+
+        // L2 (fb1c_o1), L4 (f_disp_o1) & V10.14.0 L8 (f_flip72_o1) from pre-settled `fundingRate` (`bps/hr`)
         let mut imp12 = None;
         let mut fb1c_o1 = None;
         let mut f_disp_o1 = None;
+        let mut f_flip72_o1 = None;
         if let Some(frows) = settled_funding_rate_72h.get(coin) {
             let mut fvs = Vec::with_capacity(hd);
             for m in 0..hd {
@@ -7706,15 +7897,69 @@ where
                 let fb_l = 1.00 - (-imp + 0.0004 * sal - 0.35 * co3_l);
                 let fb_s = 1.00 - (imp - 0.0004 * sal - 0.35 * co3_s);
                 let fd = (fvs.iter().map(|&x| (x - m72).abs()).sum::<f64>() / (hd as f64)) / den;
+                let fchop_sum: f64 = (0..(hd - 1)).map(|m| (fvs[m] - fvs[m + 1]).abs()).sum();
+                let fchop = (fchop_sum / ((hd - 1) as f64)) / den;
+                let fflip = 0.50 + fchop - 0.555 * fd;
                 if imp.is_finite() && fb_l.is_finite() && fb_s.is_finite() && fd.is_finite() {
                     imp12 = Some(imp);
                     fb1c_o1 = Some((fb_l, fb_s));
                     f_disp_o1 = Some(fd);
+                    if fflip.is_finite() {
+                        f_flip72_o1 = Some(fflip);
+                    }
                 }
             }
         }
 
-        if c18n_l.is_finite() && c18n_s.is_finite() && kf48p_o1.is_finite() && brcp_o1.is_finite() {
+        // V10.14.0 L6 (`fp_ret_div_o1`) from pre-settled `premium_bps` (`settled_funding_72h`)
+        let mut fp_ret_div_o1 = None;
+        if let Some(prows) = settled_funding_72h.get(coin) {
+            let mut pvs = Vec::with_capacity(hd);
+            for m in 0..hd {
+                let t_cut = tc - 1 - (m as i64) * 3_600;
+                let ip = prows.partition_point(|&(ts, _)| ts <= t_cut);
+                if ip > 0 {
+                    let (pts, pval) = prows[ip - 1];
+                    if (0..=7_200).contains(&(t_cut - pts)) && pval.is_finite() {
+                        pvs.push(pval);
+                    }
+                }
+            }
+            if pvs.len() == hd {
+                let n_dp = hd - 1;
+                let mut dp1 = Vec::with_capacity(n_dp);
+                for m in 0..n_dp {
+                    dp1.push(pvs[m] - pvs[m + 1]);
+                }
+                let rr = &r1[..n_dp];
+                let mr = rr.iter().sum::<f64>() / (n_dp as f64);
+                let mdp = dp1.iter().sum::<f64>() / (n_dp as f64);
+                let vr: f64 = rr.iter().map(|&x| (x - mr).powi(2)).sum();
+                let vdp: f64 = dp1.iter().map(|&y| (y - mdp).powi(2)).sum();
+                let fp_corr = if vr > 1e-24 && vdp > 1e-30 {
+                    let cov: f64 = rr
+                        .iter()
+                        .zip(dp1.iter())
+                        .map(|(&x, &y)| (x - mr) * (y - mdp))
+                        .sum();
+                    cov / (vr * vdp).max(1e-30).sqrt()
+                } else {
+                    0.0
+                };
+                let fp_div = 0.50 - fp_corr;
+                if fp_div.is_finite() {
+                    fp_ret_div_o1 = Some(fp_div);
+                }
+            }
+        }
+
+        if c18n_l.is_finite()
+            && c18n_s.is_finite()
+            && kf48p_o1.is_finite()
+            && brcp_o1.is_finite()
+            && part18_o1.is_finite()
+            && vov72_o1.is_finite()
+        {
             out.insert(
                 coin.to_string(),
                 HlV1013O1Pack {
@@ -7728,6 +7973,10 @@ where
                     kf48p_o1,
                     f_disp_o1,
                     brcp_o1,
+                    fp_ret_div_o1,
+                    part18_o1,
+                    f_flip72_o1,
+                    vov72_o1,
                 },
             );
         }
@@ -7735,9 +7984,22 @@ where
     out
 }
 
-fn compute_v1013_o1_72h_from_deques(
+pub fn compute_v1013_o1_72h_map<'a, I>(
+    universe_bars: I,
+    settled_funding_rate_72h: &HashMap<String, Vec<(i64, f64)>>,
+    tc: i64,
+) -> HashMap<String, HlV1013O1Pack>
+where
+    I: IntoIterator<Item = (&'a str, &'a [HlCandleBar])>,
+{
+    let empty_prem: HashMap<String, Vec<(i64, f64)>> = HashMap::new();
+    compute_v1014_o1_72h_map(universe_bars, settled_funding_rate_72h, &empty_prem, tc)
+}
+
+fn compute_v1014_o1_72h_from_deques(
     bars_15m: &HashMap<String, VecDeque<HlCandleBar>>,
     settled_funding_rate_72h: &HashMap<String, Vec<(i64, f64)>>,
+    settled_funding_72h: &HashMap<String, Vec<(i64, f64)>>,
     tc: i64,
 ) -> HashMap<String, HlV1013O1Pack> {
     let min_open = tc - (HL_SLEEVE_B_V1080_SACC_WARM_HOURS as i64) * 3_600;
@@ -7755,11 +8017,22 @@ fn compute_v1013_o1_72h_from_deques(
             owned.push((coin, window));
         }
     }
-    compute_v1013_o1_72h_map(
+    compute_v1014_o1_72h_map(
         owned.iter().map(|(c, v)| (*c, v.as_slice())),
         settled_funding_rate_72h,
+        settled_funding_72h,
         tc,
     )
+}
+
+#[cfg(test)]
+fn compute_v1013_o1_72h_from_deques(
+    bars_15m: &HashMap<String, VecDeque<HlCandleBar>>,
+    settled_funding_rate_72h: &HashMap<String, Vec<(i64, f64)>>,
+    tc: i64,
+) -> HashMap<String, HlV1013O1Pack> {
+    let empty_prem: HashMap<String, Vec<(i64, f64)>> = HashMap::new();
+    compute_v1014_o1_72h_from_deques(bars_15m, settled_funding_rate_72h, &empty_prem, tc)
 }
 
 fn std_dev(vals: &[f64]) -> f64 {
@@ -8203,6 +8476,10 @@ mod tests {
             v1013_kf48p_o1: None,
             v1013_f_disp_o1: None,
             v1013_brcp_o1: None,
+            v1014_fp_ret_div_o1: None,
+            v1014_part18_o1: None,
+            v1014_f_flip72_o1: None,
+            v1014_vov72_o1: None,
             sleeve_b_is_rollover: false,
             score: 88.0,
             reason: "test short".into(),
@@ -9171,6 +9448,10 @@ mod tests {
             v1013_kf48p_o1: None,
             v1013_f_disp_o1: None,
             v1013_brcp_o1: None,
+            v1014_fp_ret_div_o1: None,
+            v1014_part18_o1: None,
+            v1014_f_flip72_o1: None,
+            v1014_vov72_o1: None,
             sleeve_b_is_rollover: false,
             score: 85.0,
             reason: "50k adaptive L2 test".into(),
@@ -14737,5 +15018,637 @@ mod tests {
             .evaluate_open_position(&mut p_sa_shv, (entry_bar_close + 2_710) as f64)
             .unwrap();
         assert!((p_sa_shv.stop_loss_px_usd - 100.0 * (1.0 - d_exp1)).abs() < 1e-12);
+    }
+
+    #[test]
+    fn v1014_o1_pack_satisfies_invariances_72h_ring_and_558_golden_fixture_and_two_tier_exits() {
+        // 1. 6/6 Invariances + <=72h Ring-Cap Exactness (`150h == 73h`) across synthetic 5m/15m/1h:
+        let tc = 1_797_656_400_i64;
+        let hours = 150_usize;
+        let mut bars_5m = Vec::with_capacity(hours * 12);
+        let mut bars_15m = Vec::with_capacity(hours * 4);
+        let mut bars_1h = Vec::with_capacity(hours);
+        let mut f_rate = Vec::with_capacity(hours);
+        let mut f_rate_100 = Vec::with_capacity(hours);
+        let mut f_rate_neg = Vec::with_capacity(hours);
+        let mut f_prem = Vec::with_capacity(hours);
+        let mut f_prem_100 = Vec::with_capacity(hours);
+        let mut f_prem_neg = Vec::with_capacity(hours);
+
+        let mut prev_close = 100.0_f64;
+        for h in 0..hours {
+            let h_open = tc - ((hours - h) as i64) * 3_600;
+            let mut h_hi = f64::NEG_INFINITY;
+            let mut h_lo = f64::INFINITY;
+            let mut h_nt = 0_u64;
+            let mut h_cl = prev_close;
+            for q in 0..4 {
+                let q_open = h_open + (q as i64) * 900;
+                let mut q_hi = f64::NEG_INFINITY;
+                let mut q_lo = f64::INFINITY;
+                let mut q_nt = 0_u64;
+                let mut q_cl = h_cl;
+                for m in 0..3 {
+                    let idx = (h * 12 + q * 3 + m) as f64;
+                    let drift = 0.0011 * (idx * 0.17).sin() - 0.0007 * (idx * 0.07).cos();
+                    let c = prev_close * (1.0 + drift);
+                    let hi = c.max(prev_close) * (1.0 + 0.0019 + 0.0008 * (idx * 0.23).sin().abs());
+                    let lo = c.min(prev_close) * (1.0 - 0.0017 - 0.0007 * (idx * 0.19).cos().abs());
+                    let nt = 95_u64 + ((h * 13 + q * 7 + m * 5) % 140) as u64;
+                    bars_5m.push(HlCandleBar {
+                        open_sec: q_open + (m as i64) * 300,
+                        open: prev_close * 1.07,
+                        high: hi,
+                        low: lo,
+                        close: c,
+                        volume_usd: 1_500_000.0 + idx * 1_000.0,
+                        num_trades: nt,
+                    });
+                    q_hi = q_hi.max(hi);
+                    q_lo = q_lo.min(lo);
+                    q_nt += nt;
+                    q_cl = c;
+                    prev_close = c;
+                }
+                bars_15m.push(HlCandleBar {
+                    open_sec: q_open,
+                    open: q_cl * 0.93,
+                    high: q_hi,
+                    low: q_lo,
+                    close: q_cl,
+                    volume_usd: 4_200_000.0,
+                    num_trades: q_nt,
+                });
+                h_hi = h_hi.max(q_hi);
+                h_lo = h_lo.min(q_lo);
+                h_nt += q_nt;
+                h_cl = q_cl;
+            }
+            bars_1h.push(HlCandleBar {
+                open_sec: h_open,
+                open: h_cl * 1.11,
+                high: h_hi,
+                low: h_lo,
+                close: h_cl,
+                volume_usd: 17_000_000.0,
+                num_trades: h_nt,
+            });
+            let hf = h as f64;
+            let fr = 1.15 * (hf * 0.31).sin() + 0.45 * (hf * 0.13).cos() - 0.10;
+            let pr = 7.50 * (hf * 0.27).cos() - 3.20 * (hf * 0.19).sin() + 0.85;
+            f_rate.push((h_open, fr));
+            f_rate_100.push((h_open, fr * 100.0));
+            f_rate_neg.push((h_open, -fr));
+            f_prem.push((h_open, pr));
+            f_prem_100.push((h_open, pr * 100.0));
+            f_prem_neg.push((h_open, -pr));
+        }
+
+        let mut fhr_base = HashMap::new();
+        let mut fhr_100 = HashMap::new();
+        let mut fhr_neg = HashMap::new();
+        let mut fhp_base = HashMap::new();
+        let mut fhp_100 = HashMap::new();
+        let mut fhp_neg = HashMap::new();
+        fhr_base.insert("ETH".to_string(), f_rate);
+        fhr_100.insert("ETH".to_string(), f_rate_100);
+        fhr_neg.insert("ETH".to_string(), f_rate_neg);
+        fhp_base.insert("ETH".to_string(), f_prem);
+        fhp_100.insert("ETH".to_string(), f_prem_100);
+        fhp_neg.insert("ETH".to_string(), f_prem_neg);
+
+        let p5 = compute_v1014_o1_72h_map([("ETH", bars_5m.as_slice())], &fhr_base, &fhp_base, tc)["ETH"];
+        let p15 = compute_v1014_o1_72h_map([("ETH", bars_15m.as_slice())], &fhr_base, &fhp_base, tc)["ETH"];
+        let p1h = compute_v1014_o1_72h_map([("ETH", bars_1h.as_slice())], &fhr_base, &fhp_base, tc)["ETH"];
+        for pk in [p5, p1h] {
+            assert!((pk.fp_ret_div_o1.unwrap() - p15.fp_ret_div_o1.unwrap()).abs() < 1e-13);
+            assert!((pk.part18_o1 - p15.part18_o1).abs() < 1e-13);
+            assert!((pk.f_flip72_o1.unwrap() - p15.f_flip72_o1.unwrap()).abs() < 1e-13);
+            assert!((pk.vov72_o1 - p15.vov72_o1).abs() < 1e-13);
+        }
+
+        // Exact 73h ring-cap invariance (`150h == 73h`, `diff == 0.0`) across all 4 V10.14.0 predictors:
+        let bars_15m_73h = &bars_15m[(hours - 73) * 4..];
+        let p73 = compute_v1014_o1_72h_map([("ETH", bars_15m_73h)], &fhr_base, &fhp_base, tc)["ETH"];
+        assert_eq!(p73.fp_ret_div_o1, p15.fp_ret_div_o1);
+        assert_eq!(p73.part18_o1, p15.part18_o1);
+        assert_eq!(p73.f_flip72_o1, p15.f_flip72_o1);
+        assert_eq!(p73.vov72_o1, p15.vov72_o1);
+
+        // Scale invariance (`100x P`, `100x N`, `100x F`, `open`/`volume_usd` mutation) & `(P -> 1/P, F -> -F)` symmetry:
+        let scaled_15m: Vec<HlCandleBar> = bars_15m
+            .iter()
+            .map(|b| HlCandleBar {
+                open_sec: b.open_sec,
+                open: b.open * 999.0,
+                high: b.high * 0.25,
+                low: b.low * 0.25,
+                close: b.close * 0.25,
+                volume_usd: b.volume_usd * 0.01,
+                num_trades: b.num_trades * 100,
+            })
+            .collect();
+        let inv_15m: Vec<HlCandleBar> = bars_15m
+            .iter()
+            .map(|b| HlCandleBar {
+                open_sec: b.open_sec,
+                open: 1.0 / b.open,
+                high: 1.0 / b.low,
+                low: 1.0 / b.high,
+                close: 1.0 / b.close,
+                volume_usd: b.volume_usd,
+                num_trades: b.num_trades,
+            })
+            .collect();
+        let p_sc = compute_v1014_o1_72h_map([("ETH", scaled_15m.as_slice())], &fhr_100, &fhp_100, tc)["ETH"];
+        let p_inv = compute_v1014_o1_72h_map([("ETH", inv_15m.as_slice())], &fhr_neg, &fhp_neg, tc)["ETH"];
+        for pk in [p_sc, p_inv] {
+            assert!((pk.fp_ret_div_o1.unwrap() - p15.fp_ret_div_o1.unwrap()).abs() < 1e-12);
+            assert!((pk.part18_o1 - p15.part18_o1).abs() < 1e-12);
+            assert!((pk.f_flip72_o1.unwrap() - p15.f_flip72_o1.unwrap()).abs() < 1e-12);
+            assert!((pk.vov72_o1 - p15.vov72_o1).abs() < 1e-12);
+        }
+
+        // 2. 558/558 (`18` CS18 coins x `31` checks) `< 1e-12` Golden Fixture Parity + 73h ring check:
+        let f_v14 = std::path::Path::new("/tmp/opencode/v1014_tc_ref_fixture.json");
+        let f_b11 = std::path::Path::new("/tmp/opencode/v1011_bars150h_fixture.json");
+        if f_v14.exists() && f_b11.exists() {
+            let doc14: Value =
+                serde_json::from_str(&std::fs::read_to_string(f_v14).unwrap()).unwrap();
+            let doc11: Value =
+                serde_json::from_str(&std::fs::read_to_string(f_b11).unwrap()).unwrap();
+            let tc_ref = doc14["tc"].as_i64().unwrap();
+            let mut bars_map: HashMap<String, VecDeque<HlCandleBar>> = HashMap::new();
+            let mut bars_73_map: HashMap<String, VecDeque<HlCandleBar>> = HashMap::new();
+            let mut fh_rate_map: HashMap<String, Vec<(i64, f64)>> = HashMap::new();
+            let mut fh_prem_map: HashMap<String, Vec<(i64, f64)>> = HashMap::new();
+            let cut_73 = tc_ref - 73 * 3_600;
+            for &coin in HL_PERP_UNIVERSE {
+                let bars: VecDeque<HlCandleBar> = doc11["coins"][coin]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|r| HlCandleBar {
+                        open_sec: r[0].as_i64().unwrap(),
+                        open: r[1].as_f64().unwrap(),
+                        high: r[2].as_f64().unwrap(),
+                        low: r[3].as_f64().unwrap(),
+                        close: r[4].as_f64().unwrap(),
+                        volume_usd: r[5].as_f64().unwrap(),
+                        num_trades: r[6].as_u64().unwrap(),
+                    })
+                    .collect();
+                let bars73: VecDeque<HlCandleBar> = bars
+                    .iter()
+                    .copied()
+                    .filter(|b| b.open_sec >= cut_73)
+                    .collect();
+                bars_map.insert(coin.to_string(), bars);
+                bars_73_map.insert(coin.to_string(), bars73);
+                let fhr: Vec<(i64, f64)> = doc14["fh_rate"][coin]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|r| (r[0].as_i64().unwrap(), r[1].as_f64().unwrap()))
+                    .collect();
+                let fhp: Vec<(i64, f64)> = doc14["fh_prem"][coin]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|r| (r[0].as_i64().unwrap(), r[1].as_f64().unwrap()))
+                    .collect();
+                fh_rate_map.insert(coin.to_string(), fhr);
+                fh_prem_map.insert(coin.to_string(), fhp);
+            }
+            let m14 =
+                compute_v1014_o1_72h_from_deques(&bars_map, &fh_rate_map, &fh_prem_map, tc_ref);
+            let m14_73 =
+                compute_v1014_o1_72h_from_deques(&bars_73_map, &fh_rate_map, &fh_prem_map, tc_ref);
+            let mut n_checks = 0_usize;
+            for &coin in HL_PERP_UNIVERSE {
+                let exp = &doc14["expected"][coin];
+                let pk = m14[coin];
+                let pk73 = m14_73[coin];
+                assert_eq!(pk.fp_ret_div_o1, pk73.fp_ret_div_o1, "{coin} fp_ret_div_o1 73h");
+                assert_eq!(pk.part18_o1, pk73.part18_o1, "{coin} part18_o1 73h");
+                assert_eq!(pk.f_flip72_o1, pk73.f_flip72_o1, "{coin} f_flip72_o1 73h");
+                assert_eq!(pk.vov72_o1, pk73.vov72_o1, "{coin} vov72_o1 73h");
+
+                let fb = pk.fb1c_o1.unwrap();
+                let fd = pk.f_disp_o1.unwrap();
+                let fprd = pk.fp_ret_div_o1.unwrap();
+                let fflp = pk.f_flip72_o1.unwrap();
+                for (lbl, got) in [
+                    ("sup18_L", pk.sup18_l),
+                    ("sup18_S", pk.sup18_s),
+                    ("kf48_raw", pk.kf48_raw),
+                    ("imp12", pk.imp12.unwrap()),
+                    ("br_raw", pk.br_raw),
+                    ("c18n_o1_L", pk.c18n_o1.0),
+                    ("c18n_o1_S", pk.c18n_o1.1),
+                    ("fb1c_o1_L", fb.0),
+                    ("fb1c_o1_S", fb.1),
+                    ("kf48p_o1", pk.kf48p_o1),
+                    ("f_disp_o1", fd),
+                    ("brcp_o1", pk.brcp_o1),
+                    ("fp_ret_div_o1", fprd),
+                    ("part18_o1", pk.part18_o1),
+                    ("f_flip72_o1", fflp),
+                    ("vov72_o1", pk.vov72_o1),
+                    (
+                        "shv1800_A_L",
+                        eval_v1014_s01_shave(
+                            STRATEGY_SLEEVE_A,
+                            1_800,
+                            1_680.0,
+                            Some(pk.c18n_o1.0),
+                            Some(fb.0),
+                            Some(pk.kf48p_o1),
+                            Some(fd),
+                            Some(pk.brcp_o1),
+                            Some(fprd),
+                            Some(pk.part18_o1),
+                            Some(fflp),
+                            Some(pk.vov72_o1),
+                        ),
+                    ),
+                    (
+                        "shv1800_A_S",
+                        eval_v1014_s01_shave(
+                            STRATEGY_SLEEVE_A,
+                            1_800,
+                            1_680.0,
+                            Some(pk.c18n_o1.1),
+                            Some(fb.1),
+                            Some(pk.kf48p_o1),
+                            Some(fd),
+                            Some(pk.brcp_o1),
+                            Some(fprd),
+                            Some(pk.part18_o1),
+                            Some(fflp),
+                            Some(pk.vov72_o1),
+                        ),
+                    ),
+                    (
+                        "shv1800_B_L",
+                        eval_v1014_s01_shave(
+                            STRATEGY_SLEEVE_B,
+                            1_800,
+                            1_680.0,
+                            Some(pk.c18n_o1.0),
+                            Some(fb.0),
+                            Some(pk.kf48p_o1),
+                            Some(fd),
+                            Some(pk.brcp_o1),
+                            Some(fprd),
+                            Some(pk.part18_o1),
+                            Some(fflp),
+                            Some(pk.vov72_o1),
+                        ),
+                    ),
+                    (
+                        "shv1800_B_S",
+                        eval_v1014_s01_shave(
+                            STRATEGY_SLEEVE_B,
+                            1_800,
+                            1_680.0,
+                            Some(pk.c18n_o1.1),
+                            Some(fb.1),
+                            Some(pk.kf48p_o1),
+                            Some(fd),
+                            Some(pk.brcp_o1),
+                            Some(fprd),
+                            Some(pk.part18_o1),
+                            Some(fflp),
+                            Some(pk.vov72_o1),
+                        ),
+                    ),
+                    (
+                        "shv1800_C_S",
+                        eval_v1014_s01_shave(
+                            STRATEGY_SLEEVE_C,
+                            1_800,
+                            1_680.0,
+                            Some(pk.c18n_o1.1),
+                            Some(fb.1),
+                            Some(pk.kf48p_o1),
+                            Some(fd),
+                            Some(pk.brcp_o1),
+                            Some(fprd),
+                            Some(pk.part18_o1),
+                            Some(fflp),
+                            Some(pk.vov72_o1),
+                        ),
+                    ),
+                    (
+                        "shv2700_A_L",
+                        eval_v1014_s01_shave(
+                            STRATEGY_SLEEVE_A,
+                            2_700,
+                            2_580.0,
+                            Some(pk.c18n_o1.0),
+                            Some(fb.0),
+                            Some(pk.kf48p_o1),
+                            Some(fd),
+                            Some(pk.brcp_o1),
+                            Some(fprd),
+                            Some(pk.part18_o1),
+                            Some(fflp),
+                            Some(pk.vov72_o1),
+                        ),
+                    ),
+                    (
+                        "shv2700_A_S",
+                        eval_v1014_s01_shave(
+                            STRATEGY_SLEEVE_A,
+                            2_700,
+                            2_580.0,
+                            Some(pk.c18n_o1.1),
+                            Some(fb.1),
+                            Some(pk.kf48p_o1),
+                            Some(fd),
+                            Some(pk.brcp_o1),
+                            Some(fprd),
+                            Some(pk.part18_o1),
+                            Some(fflp),
+                            Some(pk.vov72_o1),
+                        ),
+                    ),
+                    (
+                        "shv2700_B_L",
+                        eval_v1014_s01_shave(
+                            STRATEGY_SLEEVE_B,
+                            2_700,
+                            2_580.0,
+                            Some(pk.c18n_o1.0),
+                            Some(fb.0),
+                            Some(pk.kf48p_o1),
+                            Some(fd),
+                            Some(pk.brcp_o1),
+                            Some(fprd),
+                            Some(pk.part18_o1),
+                            Some(fflp),
+                            Some(pk.vov72_o1),
+                        ),
+                    ),
+                    (
+                        "shv2700_B_S",
+                        eval_v1014_s01_shave(
+                            STRATEGY_SLEEVE_B,
+                            2_700,
+                            2_580.0,
+                            Some(pk.c18n_o1.1),
+                            Some(fb.1),
+                            Some(pk.kf48p_o1),
+                            Some(fd),
+                            Some(pk.brcp_o1),
+                            Some(fprd),
+                            Some(pk.part18_o1),
+                            Some(fflp),
+                            Some(pk.vov72_o1),
+                        ),
+                    ),
+                    (
+                        "shv2700_C_S",
+                        eval_v1014_s01_shave(
+                            STRATEGY_SLEEVE_C,
+                            2_700,
+                            2_580.0,
+                            Some(pk.c18n_o1.1),
+                            Some(fb.1),
+                            Some(pk.kf48p_o1),
+                            Some(fd),
+                            Some(pk.brcp_o1),
+                            Some(fprd),
+                            Some(pk.part18_o1),
+                            Some(fflp),
+                            Some(pk.vov72_o1),
+                        ),
+                    ),
+                    (
+                        "s2_A_L",
+                        eval_v1014_s2_d_add(
+                            STRATEGY_SLEEVE_A,
+                            Some(pk.c18n_o1.0),
+                            Some(fb.0),
+                            Some(pk.kf48p_o1),
+                            Some(fd),
+                            Some(pk.brcp_o1),
+                            Some(fprd),
+                            Some(pk.part18_o1),
+                            Some(fflp),
+                            Some(pk.vov72_o1),
+                        ),
+                    ),
+                    (
+                        "s2_A_S",
+                        eval_v1014_s2_d_add(
+                            STRATEGY_SLEEVE_A,
+                            Some(pk.c18n_o1.1),
+                            Some(fb.1),
+                            Some(pk.kf48p_o1),
+                            Some(fd),
+                            Some(pk.brcp_o1),
+                            Some(fprd),
+                            Some(pk.part18_o1),
+                            Some(fflp),
+                            Some(pk.vov72_o1),
+                        ),
+                    ),
+                    (
+                        "s2_B_L",
+                        eval_v1014_s2_d_add(
+                            STRATEGY_SLEEVE_B,
+                            Some(pk.c18n_o1.0),
+                            Some(fb.0),
+                            Some(pk.kf48p_o1),
+                            Some(fd),
+                            Some(pk.brcp_o1),
+                            Some(fprd),
+                            Some(pk.part18_o1),
+                            Some(fflp),
+                            Some(pk.vov72_o1),
+                        ),
+                    ),
+                    (
+                        "s2_B_S",
+                        eval_v1014_s2_d_add(
+                            STRATEGY_SLEEVE_B,
+                            Some(pk.c18n_o1.1),
+                            Some(fb.1),
+                            Some(pk.kf48p_o1),
+                            Some(fd),
+                            Some(pk.brcp_o1),
+                            Some(fprd),
+                            Some(pk.part18_o1),
+                            Some(fflp),
+                            Some(pk.vov72_o1),
+                        ),
+                    ),
+                    (
+                        "s2_C_S",
+                        eval_v1014_s2_d_add(
+                            STRATEGY_SLEEVE_C,
+                            Some(pk.c18n_o1.1),
+                            Some(fb.1),
+                            Some(pk.kf48p_o1),
+                            Some(fd),
+                            Some(pk.brcp_o1),
+                            Some(fprd),
+                            Some(pk.part18_o1),
+                            Some(fflp),
+                            Some(pk.vov72_o1),
+                        ),
+                    ),
+                ] {
+                    let want = exp[lbl].as_f64().unwrap();
+                    let err = (got - want).abs();
+                    assert!(
+                        err < 1e-12,
+                        "V10.14.0 golden fixture mismatch on {coin}.{lbl}: got={got} want={want} err={err}"
+                    );
+                    n_checks += 1;
+                }
+            }
+            assert_eq!(n_checks, 558);
+        }
+
+        // 3. End-to-end `evaluate_open_position` Two-Tier (`1800s` -> `2700s`) Stage-0/1 Shave + Coupled Stage-2:
+        let store = HlPerpStore::new();
+        let entry_bar_close = 1_760_054_400_i64 + 8 * 900;
+        let mut bars = Vec::new();
+        let mut t = entry_bar_close - 1_500 * 900;
+        while t < entry_bar_close + 9 * 900 {
+            bars.push(HlCandleBar {
+                open_sec: t,
+                open: 100.10,
+                high: 100.80,
+                low: 99.20,
+                close: 100.10,
+                volume_usd: 400_000.0,
+                num_trades: 90,
+            });
+            t += 900;
+        }
+        store.upsert_candles("ENA", true, &bars);
+        store.update_coin_ctx(HlCoinCtx {
+            coin: "ENA".into(),
+            sz_decimals: 0,
+            max_leverage: 10,
+            is_delisted: false,
+            day_ntl_vlm: 80_000_000.0,
+            open_interest_usd: 25_000_000.0,
+            funding_1h: 0.000_005,
+            oracle_px: 102.20,
+            mark_px: 102.20,
+            premium_bps: 1.0,
+            updated_at_epoch: (entry_bar_close + 300) as f64,
+        });
+        store.update_book(sample_book("ENA", 102.20, (entry_bar_close + 300) as f64));
+
+        let mk_pos = |strat: &str, with_v14: bool| HftPosition {
+            execution_mode: "PAPER".into(),
+            execution_endpoint: HL_TRADE_ENDPOINT.into(),
+            strategy_id: strat.into(),
+            chain: "hyperliquid".into(),
+            symbol: "ENA".into(),
+            token_address: hl_token_key("ENA"),
+            pool_address: hl_pool_key("ENA"),
+            side: Some("LONG".into()),
+            size_coins: Some(200.0),
+            sz_decimals: Some(0),
+            entry_px_usd: 100.0,
+            current_px_usd: 102.20,
+            oracle_px_usd: Some(102.20),
+            peak_px_usd: 102.50,
+            peak_gain_pct: 2.50,
+            initial_cost_usd: 8_000.0,
+            remaining_cost_usd: 8_000.0,
+            current_value_usd: 8_440.0,
+            fees_paid_usd: 9.0,
+            realized_pnl_usd: Some(-9.0),
+            trade_fee_bps: Some(HL_TAKER_FEE_BPS),
+            target_wave_tp_px_usd: 103.0,
+            resting_tp_px_usd: Some(103.0),
+            stop_loss_px_usd: 98.50,
+            initial_sl_dist_pct: Some(0.015),
+            v1014_fp_ret_div_o1: with_v14.then_some(0.60),
+            v1014_part18_o1: with_v14.then_some(0.95),
+            v1014_f_flip72_o1: with_v14.then_some(0.75),
+            v1014_vov72_o1: with_v14.then_some(0.45),
+            max_hold_seconds: 9_000.0,
+            opened_at_epoch: (entry_bar_close + 2) as f64,
+            ..Default::default()
+        };
+
+        // Stage-2 coupled `L6 (4e-6)` + `L8 (1.2e-5)` = `1.6e-5`:
+        let mut p0 = mk_pos(STRATEGY_SLEEVE_A, false);
+        let mut p1 = mk_pos(STRATEGY_SLEEVE_A, true);
+        let _ = store.evaluate_open_position(&mut p0, (entry_bar_close + 300) as f64).unwrap();
+        let _ = store.evaluate_open_position(&mut p1, (entry_bar_close + 300) as f64).unwrap();
+        assert!(((p1.stop_loss_px_usd - p0.stop_loss_px_usd) - 100.0 * 0.000_016).abs() < 1e-12);
+
+        // Tier-1 (`+1805s`): `L7 (0.00028)` + `L8 (0.00035)` + `L9 CA (0.00300 on A, 0.0 on B)`:
+        let c_30 = closed_prefix(&bars.iter().copied().collect(), entry_bar_close + 900);
+        let (_, _, _, atr15_30) =
+            compute_zarattini_bands(&c_30, entry_bar_close + 900).expect("zar 30m");
+        let c_45 = closed_prefix(&bars.iter().copied().collect(), entry_bar_close + 2 * 900);
+        let (_, _, _, atr15_45) =
+            compute_zarattini_bands(&c_45, entry_bar_close + 2 * 900).expect("zar 45m");
+
+        store.update_coin_ctx(HlCoinCtx {
+            coin: "ENA".into(),
+            sz_decimals: 0,
+            max_leverage: 10,
+            is_delisted: false,
+            day_ntl_vlm: 80_000_000.0,
+            open_interest_usd: 25_000_000.0,
+            funding_1h: 0.000_005,
+            oracle_px: 100.10,
+            mark_px: 100.10,
+            premium_bps: 1.0,
+            updated_at_epoch: (entry_bar_close + 1_805) as f64,
+        });
+        store.update_book(sample_book("ENA", 100.10, (entry_bar_close + 1_805) as f64));
+        let mut p_a = HftPosition {
+            peak_px_usd: 100.10,
+            peak_gain_pct: 0.10,
+            current_px_usd: 100.10,
+            oracle_px_usd: Some(100.10),
+            ..mk_pos(STRATEGY_SLEEVE_A, true)
+        };
+        let mut p_b = HftPosition {
+            peak_px_usd: 100.10,
+            peak_gain_pct: 0.10,
+            current_px_usd: 100.10,
+            oracle_px_usd: Some(100.10),
+            ..mk_pos(STRATEGY_SLEEVE_B, true)
+        };
+        let _ = store.evaluate_open_position(&mut p_a, (entry_bar_close + 1_805) as f64).unwrap();
+        let _ = store.evaluate_open_position(&mut p_b, (entry_bar_close + 1_805) as f64).unwrap();
+        let d_a_30 = (0.015 - (0.00028 + 0.00035 + 0.00300) * atr15_30).max(HL_SLEEVE_A_V1013_SHAVE_MIN_DIST);
+        let d_b_30 = (0.015 - (0.00028 + 0.00035) * atr15_30).max(HL_SLEEVE_BC_V1013_SHAVE_MIN_DIST);
+        assert!((p_a.stop_loss_px_usd - 100.0 * (1.0 - d_a_30)).abs() < 1e-12);
+        assert!((p_b.stop_loss_px_usd - 100.0 * (1.0 - d_b_30)).abs() < 1e-12);
+
+        // Tier-2 (`+2705s`): next 15m bar (`tc_15m = entry_bar_close + 2700`) fires `L6 (0.00030)` + `L7..L9`:
+        store.update_coin_ctx(HlCoinCtx {
+            coin: "ENA".into(),
+            sz_decimals: 0,
+            max_leverage: 10,
+            is_delisted: false,
+            day_ntl_vlm: 80_000_000.0,
+            open_interest_usd: 25_000_000.0,
+            funding_1h: 0.000_005,
+            oracle_px: 100.10,
+            mark_px: 100.10,
+            premium_bps: 1.0,
+            updated_at_epoch: (entry_bar_close + 2_705) as f64,
+        });
+        store.update_book(sample_book("ENA", 100.10, (entry_bar_close + 2_705) as f64));
+        let _ = store.evaluate_open_position(&mut p_a, (entry_bar_close + 2_705) as f64).unwrap();
+        let d_a_45 = (d_a_30 - (0.00030 + 0.00028 + 0.00035 + 0.00300) * atr15_45)
+            .max(HL_SLEEVE_A_V1013_SHAVE_MIN_DIST);
+        assert!((p_a.stop_loss_px_usd - 100.0 * (1.0 - d_a_45)).abs() < 1e-12);
     }
 }
