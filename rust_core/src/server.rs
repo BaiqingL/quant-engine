@@ -1035,6 +1035,41 @@ impl DashboardServer {
             );
         }
 
+        if path == "/api/v5/kill_switch" {
+            if !self.auth.is_authenticated(headers) {
+                return write_http_response(
+                    stream,
+                    401,
+                    "Unauthorized",
+                    "application/json",
+                    b"{\"error\":\"unauthorized\"}",
+                    &[],
+                );
+            }
+            return match self
+                .engine
+                .hl_live
+                .activate_kill_switch("Manual authenticated POST /api/v5/kill_switch")
+            {
+                Ok(res) => write_http_response(
+                    stream,
+                    200,
+                    "OK",
+                    "application/json; charset=utf-8",
+                    &serde_json::to_vec(&res).unwrap_or_else(|_| b"{}".to_vec()),
+                    &[],
+                ),
+                Err(e) => write_http_response(
+                    stream,
+                    500,
+                    "Internal Server Error",
+                    "application/json; charset=utf-8",
+                    serde_json::json!({ "error": e }).to_string().as_bytes(),
+                    &[],
+                ),
+            };
+        }
+
         write_http_response(
             stream,
             404,
@@ -1139,6 +1174,19 @@ impl DashboardServer {
 
         if path == "/api/v5/candles" {
             return self.serve_hl_candles(&mut stream, query_str);
+        }
+
+        if path == "/api/v5/live_readiness" {
+            let tel = self.engine.hl_live.build_telemetry();
+            let body = serde_json::to_vec(&tel).unwrap_or_else(|_| b"{}".to_vec());
+            return write_http_response(
+                &mut stream,
+                200,
+                "OK",
+                "application/json; charset=utf-8",
+                &body,
+                &[],
+            );
         }
 
         if matches!(path, "/api/v5/status" | "/api/status") {
@@ -1349,6 +1397,7 @@ impl DashboardServer {
                 ));
             }
         }
+        summary.hl_live_execution = Some(self.engine.hl_live.build_telemetry());
         summary.execution_blocked_reason = blocked;
         summary.persistence_error = persistence_error;
         summary

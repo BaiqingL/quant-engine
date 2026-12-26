@@ -334,6 +334,7 @@ pub struct HftExecutionEngine {
     pub security_cache: RwLock<HashMap<String, SecurityStatus>>,
     pub live_tape: RwLock<HashMap<String, PoolTapeObservation>>,
     pub hl_perp: Arc<crate::hl_perp::HlPerpStore>,
+    pub hl_live: Arc<crate::hl_exchange::HlLiveExecutor>,
     solana_cpmm_entries_enabled: std::sync::atomic::AtomicBool,
     pub telegram: Arc<TelegramNotifier>,
 }
@@ -384,6 +385,7 @@ impl HftExecutionEngine {
             security_cache: RwLock::new(HashMap::new()),
             live_tape: RwLock::new(HashMap::new()),
             hl_perp: Arc::new(crate::hl_perp::HlPerpStore::new()),
+            hl_live: Arc::new(crate::hl_exchange::HlLiveExecutor::from_env()),
             solana_cpmm_entries_enabled: std::sync::atomic::AtomicBool::new(true),
             telegram: Arc::new(TelegramNotifier::new()),
         };
@@ -841,11 +843,78 @@ impl HftExecutionEngine {
                         .evaluate_open_position(pos, now_epoch)
                         .map(|dec| (dec, stop_before))
                 };
-                let Some((dec, stop_before)) = hl_outcome else {
+                let Some((mut dec, stop_before)) = hl_outcome else {
                     continue;
                 };
                 if !dec.should_exit {
+                    if self.hl_live.is_live_active()
+                        && (dec.new_stop_px_usd - stop_before).abs() > 1e-12
+                    {
+                        if let Some(pos_live) = state.hft_positions.get_mut(&t_addr) {
+                            let sz_live = pos_live
+                                .size_coins
+                                .unwrap_or_else(|| {
+                                    pos_live.remaining_cost_usd / pos_live.entry_px_usd.max(1e-12)
+                                });
+                            if let Ok(new_oid) = self.hl_live.ratchet_live_stop(
+                                &pos_live.symbol,
+                                pos_live.is_short(),
+                                sz_live,
+                                stop_before,
+                                dec.new_stop_px_usd,
+                                pos_live.hl_sl_oid,
+                            ) {
+                                pos_live.hl_sl_oid = new_oid;
+                            }
+                        }
+                    }
                     continue;
+                }
+                if self.hl_live.is_live_active() {
+                    if let Some(pos_preview) = state.hft_positions.get(&t_addr) {
+                        let sz_live = pos_preview
+                            .size_coins
+                            .unwrap_or_else(|| {
+                                pos_preview.remaining_cost_usd
+                                    / pos_preview.entry_px_usd.max(1e-12)
+                            });
+                        match self.hl_live.execute_live_exit(
+                            &pos_preview.symbol,
+                            pos_preview.is_short(),
+                            sz_live,
+                            dec.mark_mid_px,
+                            pos_preview.hl_sl_oid,
+                            pos_preview.hl_tp_oid,
+                            now_epoch,
+                        ) {
+                            Ok(live_ex) => {
+                                if let Some(real_px) = live_ex.avg_px {
+                                    let sign = if pos_preview.is_short() { -1.0 } else { 1.0 };
+                                    let fee_real = round2(
+                                        live_ex.filled_sz
+                                            * real_px
+                                            * crate::hl_perp::HL_TAKER_FEE_RATE,
+                                    );
+                                    let pnl_real = round2(
+                                        (sign * live_ex.filled_sz * (real_px - pos_preview.entry_px_usd)
+                                            + pos_preview.cum_funding_pnl_usd.unwrap_or(0.0)
+                                            - fee_real)
+                                            .max(-pos_preview.remaining_cost_usd),
+                                    );
+                                    dec.exit_px_usd = real_px;
+                                    dec.exit_fee_usd = fee_real;
+                                    dec.net_pnl_usd = pnl_real;
+                                    dec.proceeds_usd = round2(
+                                        (pos_preview.remaining_cost_usd + pnl_real).max(0.0),
+                                    );
+                                }
+                            }
+                            Err(e) => {
+                                eprintln!("[HlLiveExecutor] exit retry deferred on {}: {e}", pos_preview.symbol);
+                                continue;
+                            }
+                        }
+                    }
                 }
                 let Some(mut closed_pos) = state.hft_positions.remove(&t_addr) else {
                     continue;
@@ -1324,6 +1393,10 @@ impl HftExecutionEngine {
                     + open_upnl
                     + state.balances.profit_reserve_usd,
             );
+            if self.hl_live.kill_switch_active() || self.hl_live.is_live_requested_but_blocked() {
+                // Fail-closed: never place or simulate new entries when kill-switch is tripped
+                // or when EXECUTION_MODE=LIVE is awaiting Agent Wallet credentials.
+            } else {
             let hl_signals = self.hl_perp.evaluate_entry_signals_scaled(
                 now_epoch,
                 trading_equity_usd,
@@ -1340,9 +1413,65 @@ impl HftExecutionEngine {
                     continue;
                 }
                 let avail_cash = (state.balances.hft_cash_usd - MIN_CASH_RESERVE_USD).max(0.0);
-                let Some(fill) = self.hl_perp.plan_hl_entry(&sig, avail_cash, now_epoch) else {
+                let Some(mut fill) = self
+                    .hl_perp
+                    .plan_hl_entry_for_capital(&sig, avail_cash, initial_cap, now_epoch)
+                else {
                     continue;
                 };
+                let mut live_oids: (Option<u64>, Option<u64>, Option<u64>) = (None, None, None);
+                if self.hl_live.is_live_active() {
+                    let max_slip = if sig.strategy_id == crate::hl_perp::STRATEGY_SLEEVE_A {
+                        crate::hl_perp::HL_SLEEVE_A_ADAPTIVE_L2_CAP_BPS + fill.spread_bps * 0.5
+                    } else {
+                        crate::hl_perp::HL_SLEEVE_B_ADAPTIVE_L2_CAP_BPS + fill.spread_bps * 0.5
+                    };
+                    match self.hl_live.execute_live_entry(
+                        &sig.coin,
+                        sig.side == crate::hl_perp::PerpSide::Long,
+                        fill.size_coins,
+                        fill.mark_mid_px,
+                        max_slip.max(5.0),
+                        fill.margin_usd,
+                        fill.stop_px_usd,
+                        fill.tp_px_usd,
+                    ) {
+                        Ok(Some(exec)) => {
+                            fill.size_coins = exec.filled_sz;
+                            fill.fill_vwap_px = exec.avg_px;
+                            fill.notional_usd = round2(exec.filled_sz * exec.avg_px);
+                            fill.margin_usd = round2(
+                                (fill.notional_usd / crate::hl_perp::HL_ISO_MARGIN_DIVISOR)
+                                    .clamp(4.50, fill.notional_usd),
+                            );
+                            fill.entry_fee_usd =
+                                round2(fill.notional_usd * crate::hl_perp::HL_TAKER_FEE_RATE);
+                            fill.stop_px_usd = match sig.side {
+                                crate::hl_perp::PerpSide::Long => {
+                                    exec.avg_px * (1.0 - sig.sl_dist_pct)
+                                }
+                                crate::hl_perp::PerpSide::Short => {
+                                    exec.avg_px * (1.0 + sig.sl_dist_pct)
+                                }
+                            };
+                            fill.tp_px_usd = match sig.side {
+                                crate::hl_perp::PerpSide::Long => {
+                                    exec.avg_px * (1.0 + sig.tp_dist_pct)
+                                }
+                                crate::hl_perp::PerpSide::Short => {
+                                    exec.avg_px * (1.0 - sig.tp_dist_pct)
+                                }
+                            };
+                            live_oids = (exec.entry_oid, exec.sl_oid, exec.tp_oid);
+                            state.mode = "LIVE".to_string();
+                        }
+                        Ok(None) => continue,
+                        Err(e) => {
+                            eprintln!("[HlLiveExecutor] entry skipped on {}: {e}", sig.coin);
+                            continue;
+                        }
+                    }
+                }
                 let pool_key = crate::hl_perp::hl_pool_key(&sig.coin);
                 let cur_hour = now_epoch.floor() as i64 / 3_600;
                 let mut pos = HftPosition {
@@ -1379,6 +1508,14 @@ impl HftExecutionEngine {
                     v1014_part18_o1: sig.v1014_part18_o1,
                     v1014_f_flip72_o1: sig.v1014_f_flip72_o1,
                     v1014_vov72_o1: sig.v1014_vov72_o1,
+                    v1015_clv_acc12_48_o1: sig.v1015_clv_acc12_48_o1,
+                    v1015_n_tail18_72_o1: sig.v1015_n_tail18_72_o1,
+                    v1015_r_ac1_24_72_o1: sig.v1015_r_ac1_24_72_o1,
+                    v1015_n_nt_ac1_72_o1: sig.v1015_n_nt_ac1_72_o1,
+                    v1015_n_p_imp12_72_o1: sig.v1015_n_p_imp12_72_o1,
+                    hl_entry_oid: live_oids.0,
+                    hl_sl_oid: live_oids.1,
+                    hl_tp_oid: live_oids.2,
                     sleeve_b_is_rollover: (sig.strategy_id == crate::hl_perp::STRATEGY_SLEEVE_B)
                         .then_some(sig.sleeve_b_is_rollover),
                     last_failed_orb_15m_close_sec: None,
@@ -1496,6 +1633,7 @@ impl HftExecutionEngine {
                     }),
                     ..Default::default()
                 });
+            }
             }
         }
 
@@ -2747,7 +2885,10 @@ impl HftExecutionEngine {
         architecture: &str,
     ) {
         if let Ok(mut st) = self.state.write() {
-            if fresh_state_init && base_capital_usd.is_finite() && base_capital_usd >= 10_000.0 {
+            if fresh_state_init
+                && base_capital_usd.is_finite()
+                && base_capital_usd >= crate::hl_perp::HL_CANARY_MIN_CAPITAL_USD
+            {
                 st.balances.hft_cash_usd = round2(base_capital_usd);
                 st.balances.last_ratchet_watermark_usd = round2(base_capital_usd);
                 st.yield_sweep_state.total_idle_cash_swept_usd = round2(base_capital_usd);
@@ -2885,6 +3026,7 @@ impl HftExecutionEngine {
                 &st.hft_token_cooldowns,
             ));
         }
+        summary.hl_live_execution = Some(self.hl_live.build_telemetry());
         summary
     }
 
@@ -3170,6 +3312,7 @@ fn build_portfolio_summary(
         ws_stream_telemetry: telemetry,
         trade_log: state.trade_log.clone(),
         hl_telemetry: None,
+        hl_live_execution: None,
         execution_blocked_reason: state.execution_blocked_reason.clone(),
         persistence_error: state.persistence_error.clone(),
     }

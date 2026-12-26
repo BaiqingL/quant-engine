@@ -332,6 +332,22 @@ pub struct HftPosition {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub v1014_vov72_o1: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub v1015_clv_acc12_48_o1: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub v1015_n_tail18_72_o1: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub v1015_r_ac1_24_72_o1: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub v1015_n_nt_ac1_72_o1: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub v1015_n_p_imp12_72_o1: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hl_entry_oid: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hl_sl_oid: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hl_tp_oid: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sleeve_b_is_rollover: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_failed_orb_15m_close_sec: Option<i64>,
@@ -402,6 +418,14 @@ impl Default for HftPosition {
             v1014_part18_o1: None,
             v1014_f_flip72_o1: None,
             v1014_vov72_o1: None,
+            v1015_clv_acc12_48_o1: None,
+            v1015_n_tail18_72_o1: None,
+            v1015_r_ac1_24_72_o1: None,
+            v1015_n_nt_ac1_72_o1: None,
+            v1015_n_p_imp12_72_o1: None,
+            hl_entry_oid: None,
+            hl_sl_oid: None,
+            hl_tp_oid: None,
             sleeve_b_is_rollover: None,
             last_failed_orb_15m_close_sec: None,
             last_v1013_shave_15m_close_sec: None,
@@ -494,6 +518,11 @@ impl HftPosition {
             ("v1014_part18_o1", self.v1014_part18_o1),
             ("v1014_f_flip72_o1", self.v1014_f_flip72_o1),
             ("v1014_vov72_o1", self.v1014_vov72_o1),
+            ("v1015_clv_acc12_48_o1", self.v1015_clv_acc12_48_o1),
+            ("v1015_n_tail18_72_o1", self.v1015_n_tail18_72_o1),
+            ("v1015_r_ac1_24_72_o1", self.v1015_r_ac1_24_72_o1),
+            ("v1015_n_nt_ac1_72_o1", self.v1015_n_nt_ac1_72_o1),
+            ("v1015_n_p_imp12_72_o1", self.v1015_n_p_imp12_72_o1),
         ] {
             if value.is_some_and(|value| !value.is_finite()) {
                 return Err(format!("{name} must be finite when present"));
@@ -989,6 +1018,16 @@ pub struct HlCoinTelemetry {
     pub v1014_f_flip72_o1: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub v1014_vov72_o1: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub v1015_clv_acc12_48_o1: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub v1015_n_tail18_72_o1: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub v1015_r_ac1_24_72_o1: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub v1015_n_nt_ac1_72_o1: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub v1015_n_p_imp12_72_o1: Option<f64>,
     pub trend_15m: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub zarattini_upper: Option<f64>,
@@ -1079,6 +1118,33 @@ pub struct HlDashboardTelemetry {
     pub coins: Vec<HlCoinTelemetry>,
 }
 
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct HlLiveExecutionTelemetry {
+    pub requested_mode: String,
+    pub active_mode: String,
+    pub mainnet: bool,
+    pub api_base_url: String,
+    pub wallet_configured: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_address_masked: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_address: Option<String>,
+    pub kill_switch_active: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kill_switch_reason: Option<String>,
+    pub max_daily_loss_pct: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_clearinghouse_sync_epoch: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exchange_account_value_usd: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exchange_withdrawable_usd: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exchange_open_positions: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocker_reason: Option<String>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct PortfolioSummary {
     pub quant_scorecard: QuantScorecard,
@@ -1108,6 +1174,8 @@ pub struct PortfolioSummary {
     pub trade_log: Vec<TradeEvent>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hl_telemetry: Option<HlDashboardTelemetry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hl_live_execution: Option<HlLiveExecutionTelemetry>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub execution_blocked_reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

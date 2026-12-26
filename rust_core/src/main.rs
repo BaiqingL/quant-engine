@@ -84,14 +84,27 @@ fn main() {
     let live_base_cap: f64 = std::env::var("INITIAL_CAPITAL_USD")
         .ok()
         .and_then(|s| s.parse::<f64>().ok())
-        .filter(|v| v.is_finite() && *v >= 10_000.0)
+        .filter(|v| v.is_finite() && *v >= web3_quant_core::hl_perp::HL_CANARY_MIN_CAPITAL_USD)
         .unwrap_or(50_000.0);
     engine.configure_startup_metadata(
         fresh_state_init,
         live_base_cap,
-        "10.14.0",
-        "Hyperliquid Perp CLOB Tri-Alpha ($50k Base · 2.5x Iso Margin · C0 30bp DD Collar · AP-4TIER + GHM 0.30x Rollover + PS×LMSW×JKL-24h Tilt + ELPO×N91-72h 0.68x + JKL×P80×APRM-70h 0.50x + S_V1042_ADD-72h 0.46x Ramp + V10.7.0 Z4-72h Split-Clock FLR + V10.8.0 150h Log-EMA Curvature Shield + V10.9.0 Dual-Orthogonal Gram-Schmidt Z24 Taper & SC_DUAL_IGNITION Fade + V10.10.0 Post-w90 Z24 Shave, TR-Weighted 24h Wick-Supply Shield, 90m-150m Dual-Branch Progressive Stall Trim, Un-Carved SA48 Stage-1 Round-Trip Tightener & PSN×SACC×Z24O Stage-2 Ratchet + V10.11.0 Orthogonal VR6 Entry Cushion, Slot-Elapsed Progressive Stage-0 Failed-ORB Trim, 3-Way Orthogonal CLV Stage-1/2 Tighteners & Sleeve C Climax Profit Lock + V10.12.0 O(1) Rollover Stage-0/2 Tighteners, Sleeve C 45m-120m Progressive Stall Trim, Post-w11 Z4 Cushion & Orthogonal VR18/SV72 Stage-2 Profit Locks + V10.13.0 5-Leg Orthogonal O(1) Coupled BCA/BA Stage-0/1/2 Shave & Profit-Lock Stack [C18N + FB1C + KF48P + F_DISP + BRCP] + V10.14.0 4-Leg <=72h Ring-Exact O(1) Coupled BCA/CA Stage-0/1/2 Shave & Profit-Lock Stack [FP_RET_DIV + PART18 + F_FLIP72 + VOV72])",
+        "10.15.0",
+        "Hyperliquid Perp CLOB Tri-Alpha ($50k Base / $100+ Canary Live · 2.5x Iso Margin · C0 30bp DD Collar · AP-4TIER + GHM 0.30x Rollover + PS×LMSW×JKL-24h Tilt + ELPO×N91-72h 0.68x + JKL×P80×APRM-70h 0.50x + S_V1042_ADD-72h 0.46x Ramp + V10.7.0 Z4-72h Split-Clock FLR + V10.8.0 150h Log-EMA Curvature Shield + V10.9.0 Dual-Orthogonal Gram-Schmidt Z24 Taper & SC_DUAL_IGNITION Fade + V10.10.0 Post-w90 Z24 Shave, TR-Weighted 24h Wick-Supply Shield, 90m-150m Dual-Branch Progressive Stall Trim, Un-Carved SA48 Stage-1 Round-Trip Tightener & PSN×SACC×Z24O Stage-2 Ratchet + V10.11.0 Orthogonal VR6 Entry Cushion, Slot-Elapsed Progressive Stage-0 Failed-ORB Trim, 3-Way Orthogonal CLV Stage-1/2 Tighteners & Sleeve C Climax Profit Lock + V10.12.0 O(1) Rollover Stage-0/2 Tighteners, Sleeve C 45m-120m Progressive Stall Trim, Post-w11 Z4 Cushion & Orthogonal VR18/SV72 Stage-2 Profit Locks + V10.13.0 5-Leg Orthogonal O(1) Coupled BCA/BA Stage-0/1/2 Shave & Profit-Lock Stack [C18N + FB1C + KF48P + F_DISP + BRCP] + V10.14.0 4-Leg <=72h Ring-Exact O(1) Coupled BCA/CA Stage-0/1/2 Shave & Profit-Lock Stack [FP_RET_DIV + PART18 + F_FLIP72 + VOV72] + V10.15.0 5-Leg <=72h Ring-Exact O(1) Coupled C/CA/BCA Entry-Taper & Multi-Tier Shave/Profit-Lock Stack [CLV_ACC12_48 + N_TAIL18_72 + R_AC1_24_72 + N_NT_AC1_72 + N_P_IMP12_72] + Native EIP-712 Agent-Wallet Live Execution)",
     );
+    if engine.hl_live.is_live_active() {
+        if let Ok(cnt) = engine.hl_live.refresh_asset_universe() {
+            println!("[HlLiveExecutor] Loaded {cnt} Hyperliquid perp assets in LIVE mode");
+        }
+        if let Ok(snap) = engine.hl_live.sync_clearinghouse_state(now_epoch_seconds()) {
+            println!(
+                "[HlLiveExecutor] Live clearinghouse synced: accountValue=${:.2}, withdrawable=${:.2}, openPos={}",
+                snap.account_value_usd,
+                snap.withdrawable_usd,
+                snap.positions.len()
+            );
+        }
+    }
     let streamer = Arc::new(MultiChainPushStreamer::new(Arc::clone(&engine)));
     let _stream_handles = streamer.start_background_threads();
 
@@ -103,6 +116,9 @@ fn main() {
             let report_path = PathBuf::from("reports/latest_discovery_report.md");
             loop {
                 let now = now_epoch_seconds();
+                if engine_hb.hl_live.is_live_active() {
+                    let _ = engine_hb.hl_live.sync_clearinghouse_state(now);
+                }
                 let outcome = engine_hb.sync_portfolio_on_tick(now);
                 write_live_status_markdown(&engine_hb, &report_path);
                 let summary = engine_hb.get_portfolio_summary();

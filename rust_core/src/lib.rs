@@ -4,6 +4,7 @@ pub mod config;
 pub mod discovery;
 pub mod engine;
 pub mod hft_engine;
+pub mod hl_exchange;
 pub mod hl_perp;
 pub mod io_uring_writer;
 pub mod oracle;
