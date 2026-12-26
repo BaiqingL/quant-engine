@@ -39,6 +39,35 @@ pub fn format_utc_iso(epoch_secs: f64) -> String {
     format!("{year:04}-{m:02}-{d:02}T{hour:02}:{min:02}:{sec:02}Z")
 }
 
+/// Parse an ISO-8601 UTC timestamp (`YYYY-MM-DDTHH:MM:SS[.fff]Z`) into Unix epoch seconds.
+pub fn parse_utc_iso(ts: &str) -> Option<f64> {
+    let s = ts.trim().trim_end_matches('Z').trim_end_matches('z');
+    let (date_part, time_part) = s.split_once('T').or_else(|| s.split_once(' '))?;
+    let mut d_it = date_part.split('-');
+    let year: i64 = d_it.next()?.parse().ok()?;
+    let month: i64 = d_it.next()?.parse().ok()?;
+    let day: i64 = d_it.next()?.parse().ok()?;
+    if !(1970..=9999).contains(&year) || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    let mut t_it = time_part.split(':');
+    let hour: i64 = t_it.next()?.parse().ok()?;
+    let min: i64 = t_it.next()?.parse().ok()?;
+    let sec_f: f64 = t_it.next()?.parse().ok()?;
+    if !(0..=23).contains(&hour) || !(0..=59).contains(&min) || !sec_f.is_finite() || !(0.0..61.0).contains(&sec_f) {
+        return None;
+    }
+    // Howard Hinnant days_from_civil
+    let y = year - i64::from(month <= 2);
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64;
+    let m_adj = (if month > 2 { month - 3 } else { month + 9 }) as u64;
+    let doy = (153 * m_adj + 2) / 5 + (day as u64) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + (doe as i64) - 719_468;
+    Some((days as f64) * 86_400.0 + (hour as f64) * 3_600.0 + (min as f64) * 60.0 + sec_f)
+}
+
 pub(crate) fn load_dotenv_map() -> HashMap<String, String> {
     let mut out = HashMap::new();
     for path in [

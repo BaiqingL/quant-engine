@@ -1,7 +1,7 @@
 /**
  * Strict TypeScript interfaces for the Solana DEX + Jito Frankfurt HFT Dashboard.
  */
-export type ChartRange = '15M' | '1H' | '6H' | 'ALL';
+export type ChartRange = '15M' | '1H' | '6H' | '24H' | '7D' | 'ALL';
 export interface Balances {
     hft_cash_usd: number;
     hft_invested_usd: number;

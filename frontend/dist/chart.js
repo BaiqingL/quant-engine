@@ -31,6 +31,16 @@ function fmtTimeShort(ts) {
     const clean = String(ts).replace('T', ' ').replace('Z', '');
     return clean.length >= 19 ? clean.slice(11, 19) : clean;
 }
+function fmtAxisLabel(ts, spanSec) {
+    if (!ts)
+        return '';
+    const clean = String(ts).replace('T', ' ').replace('Z', '');
+    if (spanSec > 86400 && clean.length >= 16) {
+        // Multi-day ranges (7D / ALL): show MM-DD HH:MM (e.g. "12-09 21:00")
+        return clean.slice(5, 16);
+    }
+    return fmtTimeShort(ts);
+}
 function fmtTimeFull(ts) {
     if (!ts)
         return 'Live UTC';
@@ -39,7 +49,15 @@ function fmtTimeFull(ts) {
 function filterHistoryByRange(hist, range) {
     if (!Array.isArray(hist) || hist.length <= 2 || range === 'ALL')
         return hist || [];
-    const windowSec = range === '15M' ? 900 : range === '1H' ? 3600 : 21600;
+    const windowSec = range === '15M'
+        ? 900
+        : range === '1H'
+            ? 3600
+            : range === '6H'
+                ? 21600
+                : range === '24H'
+                    ? 86400
+                    : 7 * 86400;
     const lastEp = Number(hist[hist.length - 1]?.epoch || 0);
     if (!lastEp)
         return hist;
@@ -47,6 +65,42 @@ function filterHistoryByRange(hist, range) {
     if (filtered.length >= 2)
         return filtered;
     return hist.slice(-Math.min(hist.length, 2));
+}
+function downsampleForPlot(hist, maxBuckets = 320) {
+    if (hist.length <= maxBuckets * 2)
+        return hist;
+    const minEp = Number(hist[0].epoch || 0);
+    const maxEp = Number(hist[hist.length - 1].epoch || 0);
+    const span = maxEp - minEp;
+    if (!(span > 0))
+        return hist.slice(-maxBuckets);
+    const bucketWidth = span / maxBuckets;
+    const out = [hist[0]];
+    let i = 1;
+    while (i < hist.length - 1) {
+        const bId = Math.floor((Number(hist[i].epoch || 0) - minEp) / bucketWidth);
+        let j = i + 1;
+        while (j < hist.length - 1 &&
+            Math.floor((Number(hist[j].epoch || 0) - minEp) / bucketWidth) === bId) {
+            j++;
+        }
+        let minIdx = i;
+        let maxIdx = i;
+        for (let k = i; k < j; k++) {
+            const v = Number(hist[k].total_equity_usd ?? initialCapital);
+            if (v < Number(hist[minIdx].total_equity_usd ?? initialCapital))
+                minIdx = k;
+            if (v > Number(hist[maxIdx].total_equity_usd ?? initialCapital))
+                maxIdx = k;
+        }
+        const lastIdx = j - 1;
+        const picks = Array.from(new Set([minIdx, maxIdx, lastIdx])).sort((a, b) => a - b);
+        for (const pk of picks)
+            out.push(hist[pk]);
+        i = j;
+    }
+    out.push(hist[hist.length - 1]);
+    return out;
 }
 function buildSmoothPath(pts) {
     if (!pts.length)
@@ -62,10 +116,13 @@ function buildSmoothPath(pts) {
         const p1 = pts[i];
         const p2 = pts[i + 1];
         const p3 = pts[Math.min(pts.length - 1, i + 2)];
-        const cp1x = p1.x + (p2.x - p0.x) / 6;
+        const rawCp1x = p1.x + (p2.x - p0.x) / 6;
         const cp1y = p1.y + (p2.y - p0.y) / 6;
-        const cp2x = p2.x - (p3.x - p1.x) / 6;
+        const rawCp2x = p2.x - (p3.x - p1.x) / 6;
         const cp2y = p2.y - (p3.y - p1.y) / 6;
+        // Clamp X control points to [p1.x, p2.x] so irregular time spacing never loops backward in X
+        const cp1x = Math.min(p2.x, Math.max(p1.x, rawCp1x));
+        const cp2x = Math.min(p2.x, Math.max(p1.x, rawCp2x));
         d += ` C ${cp1x.toFixed(1)} ${cp1y.toFixed(1)}, ${cp2x.toFixed(1)} ${cp2y.toFixed(1)}, ${p2.x.toFixed(1)} ${p2.y.toFixed(1)}`;
     }
     return d;
@@ -99,7 +156,7 @@ export function renderChart(fullHist) {
             '<div style="color:#a1a1aa;padding:65px 0;text-align:center;">Collecting live equity data points...</div>';
         return;
     }
-    const hist = rawFiltered.map((p) => ({
+    const hist = downsampleForPlot(rawFiltered).map((p) => ({
         ...p,
         timestamp: p.timestamp || new Date(Number(p.epoch || 0) * 1000).toISOString(),
     }));
@@ -127,11 +184,22 @@ export function renderChart(fullHist) {
     const minV = rawMin - padVal;
     const maxV = rawMax + padVal;
     const span = Math.max(maxV - minV, 1);
+    const minEp = Number(hist[0]?.epoch ?? 0);
+    const maxEp = Number(hist[hist.length - 1]?.epoch ?? 0);
+    const spanEp = maxEp - minEp;
+    const useTimeX = Number.isFinite(spanEp) && spanEp > 1;
     const xStep = plotW / Math.max(hist.length - 1, 1);
+    const toX = (i) => {
+        if (useTimeX) {
+            const ep = Number(hist[i]?.epoch ?? minEp);
+            return padL + Math.min(1, Math.max(0, (ep - minEp) / spanEp)) * plotW;
+        }
+        return padL + i * xStep;
+    };
     const toY = (v) => padT + plotH - ((v - minV) / span) * plotH;
-    const ptsEq = eqs.map((v, i) => ({ x: padL + i * xStep, y: toY(v), v }));
+    const ptsEq = eqs.map((v, i) => ({ x: toX(i), y: toY(v), v }));
     const ptsBenchmark = benchmarks.map((v, i) => ({
-        x: padL + i * xStep,
+        x: toX(i),
         y: toY(v),
         v,
     }));
@@ -152,21 +220,38 @@ export function renderChart(fullHist) {
       <text x="${w - padR + 10}" y="${Number(gy) + 4}" text-anchor="start" fill="#a1a1aa" font-size="11" letter-spacing="0.2" font-family="JetBrains Mono, monospace">${escapeHtml(lbl)}</text>
     `;
     }
-    const xTickIndices = [];
-    const tickCount = Math.min(hist.length, 5);
-    for (let t = 0; t < tickCount; t++) {
-        const idx = Math.round((t / Math.max(tickCount - 1, 1)) * (hist.length - 1));
-        if (!xTickIndices.includes(idx))
-            xTickIndices.push(idx);
+    let xTicksSvg = '';
+    if (useTimeX && spanEp > 86400) {
+        const tickCount = 5;
+        const ticks = [];
+        for (let t = 0; t < tickCount; t++) {
+            const frac = t / (tickCount - 1);
+            const px = (padL + frac * plotW).toFixed(1);
+            const anchor = t === 0 ? 'start' : t === tickCount - 1 ? 'end' : 'middle';
+            const targetEp = minEp + frac * spanEp;
+            const iso = new Date(targetEp * 1000).toISOString();
+            const lbl = fmtAxisLabel(iso, spanEp);
+            ticks.push(`<text x="${px}" y="${h - 8}" text-anchor="${anchor}" fill="#71717a" font-size="10.5" font-family="JetBrains Mono, monospace">${escapeHtml(lbl)}</text>`);
+        }
+        xTicksSvg = ticks.join('');
     }
-    const xTicksSvg = xTickIndices
-        .map((idx, k) => {
-        const px = ptsEq[idx].x.toFixed(1);
-        const anchor = k === 0 ? 'start' : k === xTickIndices.length - 1 ? 'end' : 'middle';
-        const lbl = fmtTimeShort(hist[idx].timestamp) || `#${idx + 1}`;
-        return `<text x="${px}" y="${h - 8}" text-anchor="${anchor}" fill="#71717a" font-size="10.5" font-family="JetBrains Mono, monospace">${escapeHtml(lbl)}</text>`;
-    })
-        .join('');
+    else {
+        const xTickIndices = [];
+        const tickCount = Math.min(hist.length, 5);
+        for (let t = 0; t < tickCount; t++) {
+            const idx = Math.round((t / Math.max(tickCount - 1, 1)) * (hist.length - 1));
+            if (!xTickIndices.includes(idx))
+                xTickIndices.push(idx);
+        }
+        xTicksSvg = xTickIndices
+            .map((idx, k) => {
+            const px = ptsEq[idx].x.toFixed(1);
+            const anchor = k === 0 ? 'start' : k === xTickIndices.length - 1 ? 'end' : 'middle';
+            const lbl = fmtAxisLabel(hist[idx].timestamp, spanEp) || `#${idx + 1}`;
+            return `<text x="${px}" y="${h - 8}" text-anchor="${anchor}" fill="#71717a" font-size="10.5" font-family="JetBrains Mono, monospace">${escapeHtml(lbl)}</text>`;
+        })
+            .join('');
+    }
     activeChartGeom = {
         w,
         hist,

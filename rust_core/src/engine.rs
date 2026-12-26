@@ -369,7 +369,12 @@ impl HftExecutionEngine {
         let equity_history_path = parent.join("equity_history.json");
         let shm_state_path = mirror_path.into();
         let state = Self::load_or_init_state(&state_path);
-        let equity_history = Self::load_equity_history(&equity_history_path);
+        let loaded_history = Self::load_equity_history(&equity_history_path);
+        let (equity_history, healed_all_time) =
+            match backfill_pre_ring_equity_from_trade_log(&state, &loaded_history) {
+                Some(healed) => (healed, true),
+                None => (loaded_history, false),
+            };
 
         let engine = Self {
             decision_lock: Mutex::new(()),
@@ -392,6 +397,19 @@ impl HftExecutionEngine {
         engine
             .save_state()
             .expect("initial portfolio publication failed");
+        if healed_all_time {
+            if let Ok(hist_guard) = engine.equity_history.read() {
+                if let Ok(raw) = serde_json::to_vec(&*hist_guard) {
+                    if let Some(p) = engine.equity_history_path.parent() {
+                        let _ = std::fs::create_dir_all(p);
+                    }
+                    let _ = crate::io_uring_writer::write_path_atomic(
+                        &engine.equity_history_path,
+                        &raw,
+                    );
+                }
+            }
+        }
         engine.seed_hl_peak_equity_from_ledger();
         engine
     }
@@ -2859,9 +2877,8 @@ impl HftExecutionEngine {
             total_equity_usd: equity,
             net_pnl_usd: net_pnl,
         });
-        if hist.len() > 1440 {
-            let drop_n = hist.len() - 1440;
-            hist.drain(0..drop_n);
+        if hist.len() > crate::schema::MAX_EQUITY_HISTORY_POINTS {
+            *hist = crate::schema::compact_equity_history(&hist);
         }
         let publish = || -> Result<(), String> {
             let raw = serde_json::to_vec(&*hist).map_err(|err| err.to_string())?;
@@ -3039,9 +3056,126 @@ impl HftExecutionEngine {
         crate::schema::normalize_portfolio_value(&mut value)?;
         let mut st: PortfolioState = serde_json::from_value(value).map_err(|e| e.to_string())?;
         st.refresh_position_marks(now_epoch_seconds());
-        let hist = Self::load_equity_history(equity_history_path);
+        let loaded = Self::load_equity_history(equity_history_path);
+        let hist = backfill_pre_ring_equity_from_trade_log(&st, &loaded).unwrap_or(loaded);
         Ok(build_portfolio_summary(&st, hist))
     }
+}
+
+/// Deterministically reconstruct pre-ring All-Time historical `EquityPoint`s from durable
+/// `state.trade_log` whenever the retained `equity_history` ring begins later than Trade #1
+/// (e.g. after the legacy 1,440-point ~18h ring evicted earlier days), splicing seamlessly onto
+/// `existing[0]` with `$0.00` discontinuity and zero mutation of `balances` or `trade_log`.
+pub fn backfill_pre_ring_equity_from_trade_log(
+    state: &PortfolioState,
+    existing: &[EquityPoint],
+) -> Option<Vec<EquityPoint>> {
+    if state.trade_log.is_empty() {
+        return None;
+    }
+    let mut ev_deltas: Vec<(f64, f64)> = Vec::new();
+    for ev in &state.trade_log {
+        let ep_opt = ev
+            .diagnostics
+            .as_ref()
+            .map(|d| d.decision_epoch)
+            .filter(|e| e.is_finite() && *e >= 946_684_800.0)
+            .or_else(|| {
+                crate::util::parse_utc_iso(&ev.timestamp)
+                    .filter(|e| e.is_finite() && *e >= 946_684_800.0)
+            });
+        let Some(ep) = ep_opt else {
+            continue;
+        };
+        let delta = if let Some(rpnl) = ev.realized_pnl_usd.filter(|v| v.is_finite()) {
+            rpnl
+        } else if matches!(
+            ev.action.as_str(),
+            crate::hl_perp::ACTION_HL_LONG_OPEN | crate::hl_perp::ACTION_HL_SHORT_OPEN
+        ) {
+            -ev.fee_paid_usd
+                .filter(|f| f.is_finite() && *f > 0.0)
+                .unwrap_or(0.0)
+        } else {
+            0.0
+        };
+        ev_deltas.push((ep, delta));
+    }
+    if ev_deltas.is_empty() {
+        return None;
+    }
+    ev_deltas.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let first_ev_ep = ev_deltas[0].0;
+
+    let (seam_ep, seam_total_eq) = match existing.first() {
+        Some(first_pt) if first_pt.epoch.is_finite() => {
+            if first_pt.epoch <= first_ev_ep + 60.0 {
+                // Already contains all-time origin!
+                return None;
+            }
+            (first_pt.epoch, first_pt.total_equity_usd)
+        }
+        _ => {
+            let last_ep = ev_deltas.last().unwrap().0 + 60.0;
+            let base = effective_initial_capital_usd(state);
+            let cur_eq = state.balances.hft_cash_usd
+                + state.balances.hft_invested_usd
+                + state.balances.profit_reserve_usd
+                + state.balances.accrued_yield_usd.max(state.balances.sweep_cash_usd);
+            (last_ep, cur_eq.max(base))
+        }
+    };
+
+    let base_cap = effective_initial_capital_usd(state);
+    let t0 = first_ev_ep - 300.0;
+    let mut cum_at_seam = 0.0_f64;
+    for &(ep, d) in &ev_deltas {
+        if ep <= seam_ep {
+            cum_at_seam = round2(cum_at_seam + d);
+        }
+    }
+    let seam_yield = (seam_total_eq - (base_cap + cum_at_seam)).max(0.0);
+
+    // Collect sorted sample epochs in `[t0, seam_ep - 1.0]`: t0, 1h grid, and pre/post trade instants
+    let mut sample_eps: Vec<f64> = Vec::new();
+    sample_eps.push(t0);
+    let first_h = ((t0.floor() as i64).div_euclid(3_600) + 1) * 3_600;
+    let mut h_cur = first_h as f64;
+    while h_cur < seam_ep - 30.0 {
+        sample_eps.push(h_cur);
+        h_cur += 3_600.0;
+    }
+    for &(ep, _) in &ev_deltas {
+        if ep < seam_ep - 1.5 {
+            let pre = (ep - 1.0).max(t0 + 1.0);
+            sample_eps.push(pre);
+            sample_eps.push(ep);
+        }
+    }
+    sample_eps.sort_by(|a, b| a.total_cmp(b));
+    sample_eps.dedup_by(|a, b| (*a - *b).abs() < 0.5);
+
+    let span = (seam_ep - t0).max(1.0);
+    let mut prefix = Vec::with_capacity(sample_eps.len() + existing.len());
+    let mut ev_idx = 0_usize;
+    let mut running_rpnl = 0.0_f64;
+    for t in sample_eps {
+        while ev_idx < ev_deltas.len() && ev_deltas[ev_idx].0 <= t + 1e-9 && ev_deltas[ev_idx].0 <= seam_ep {
+            running_rpnl = round2(running_rpnl + ev_deltas[ev_idx].1);
+            ev_idx += 1;
+        }
+        let frac = ((t - t0) / span).clamp(0.0, 1.0);
+        let yld = seam_yield * frac;
+        let eq = round2(base_cap + running_rpnl + yld);
+        let net = round2(eq - base_cap);
+        prefix.push(EquityPoint {
+            epoch: t,
+            total_equity_usd: eq,
+            net_pnl_usd: net,
+        });
+    }
+    prefix.extend_from_slice(existing);
+    Some(crate::schema::compact_equity_history(&prefix))
 }
 
 /// Recover only a complete, unambiguous legacy history with explicit token identity.
@@ -8664,5 +8798,58 @@ mod tests {
         );
         assert!((scale - (2.50 * 5.50 * 0.75)).abs() < 1e-9);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn all_time_equity_history_backfills_pre_ring_trade_log_and_splices_seamlessly() {
+        let mut st = PortfolioState::default();
+        st.balances.hft_cash_usd = 50_726.86;
+        st.balances.profit_reserve_usd = 900.0;
+        st.balances.realized_pnl_usd = 1_626.86;
+        st.balances.accrued_yield_usd = 172.77;
+        st.balances.sweep_cash_usd = 172.77;
+        st.balances.last_ratchet_watermark_usd = 52_000.0;
+        st.trade_log = vec![
+            TradeEvent {
+                timestamp: "2026-12-09T21:00:09Z".into(),
+                action: crate::hl_perp::ACTION_HL_LONG_OPEN.into(),
+                fee_paid_usd: Some(6.58),
+                ..Default::default()
+            },
+            TradeEvent {
+                timestamp: "2026-12-09T23:44:02Z".into(),
+                action: crate::hl_perp::ACTION_HL_EXIT.into(),
+                realized_pnl_usd: Some(85.67),
+                ..Default::default()
+            },
+            TradeEvent {
+                timestamp: "2026-12-21T20:27:53Z".into(),
+                action: crate::hl_perp::ACTION_HL_EXIT.into(),
+                realized_pnl_usd: Some(1_424.87),
+                ..Default::default()
+            },
+        ];
+        // Simulate a truncated 18h ring starting on 2026-12-25T16:52:52Z @ $51,669.73
+        let ring0_ep = crate::util::parse_utc_iso("2026-12-25T16:52:52Z").unwrap();
+        let existing = vec![
+            EquityPoint {
+                epoch: ring0_ep,
+                total_equity_usd: 51_669.73,
+                net_pnl_usd: 1_669.73,
+            },
+            EquityPoint {
+                epoch: ring0_ep + 3_600.0,
+                total_equity_usd: 51_799.63,
+                net_pnl_usd: 1_799.63,
+            },
+        ];
+        let healed = backfill_pre_ring_equity_from_trade_log(&st, &existing).expect("should heal");
+        assert!(healed.len() > 350);
+        // Starts at $50,000.00 5m before Trade #1 on Dec 09
+        assert_eq!(healed.first().unwrap().total_equity_usd, 50_000.0);
+        assert_eq!(healed.first().unwrap().net_pnl_usd, 0.0);
+        assert_eq!(healed.last().unwrap().total_equity_usd, 51_799.63);
+        // Idempotent once healed
+        assert!(backfill_pre_ring_equity_from_trade_log(&st, &healed).is_none());
     }
 }

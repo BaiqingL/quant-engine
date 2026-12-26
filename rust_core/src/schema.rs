@@ -1368,10 +1368,85 @@ fn normalize_portfolio_value_inner(state: &mut Value) -> Result<(), String> {
     Ok(())
 }
 
-/// Retains at most the latest 1,440 equity history points (`epoch`, `total_equity_usd`, `net_pnl_usd`).
+/// Maximum retained equity-history points (`~2,160` full-resolution `40s` ticks in the trailing
+/// `24h` + `12,240` `15m`-compacted historical points = `125+` days of lossless All-Time history).
+pub const MAX_EQUITY_HISTORY_POINTS: usize = 14_400;
+
+/// Multi-resolution lossless-extrema equity history retention:
+/// - Keeps 100% of trailing `24h` points at raw sub-minute tick resolution.
+/// - When `history.len() > MAX_EQUITY_HISTORY_POINTS`, compacts points older than `24h` into
+///   `15m` (`900s`) buckets while preserving the all-time start anchor, bucket min/max extrema,
+///   and bucket close so multi-month All-Time curves never lose their origin or drawdowns.
+pub fn compact_equity_history(history: &[EquityPoint]) -> Vec<EquityPoint> {
+    if history.len() <= MAX_EQUITY_HISTORY_POINTS {
+        return history.to_vec();
+    }
+    let last_epoch = history.last().map_or(0.0, |p| p.epoch);
+    let recent_cutoff = last_epoch - 86_400.0;
+    let split_idx = history.partition_point(|p| p.epoch < recent_cutoff);
+    if split_idx <= 4 {
+        let start = history.len().saturating_sub(MAX_EQUITY_HISTORY_POINTS);
+        return history[start..].to_vec();
+    }
+    let older = &history[..split_idx];
+    let recent = &history[split_idx..];
+
+    // Determine bucket width (start at 900s = 15m, double if needed to fit budget)
+    let older_budget = MAX_EQUITY_HISTORY_POINTS
+        .saturating_sub(recent.len())
+        .max(256);
+    let span_older = (older.last().unwrap().epoch - older[0].epoch).max(1.0);
+    let min_bucket = ((span_older / ((older_budget / 3).max(1) as f64)).ceil() as i64).max(900);
+
+    let mut out = Vec::with_capacity(older_budget + recent.len());
+    out.push(older[0].clone());
+
+    let mut i = 1_usize;
+    while i < older.len() {
+        let b_id = (older[i].epoch.floor() as i64).div_euclid(min_bucket);
+        let mut j = i + 1;
+        while j < older.len()
+            && (older[j].epoch.floor() as i64).div_euclid(min_bucket) == b_id
+        {
+            j += 1;
+        }
+        let slice = &older[i..j];
+        let mut min_idx = 0_usize;
+        let mut max_idx = 0_usize;
+        for (k, pt) in slice.iter().enumerate() {
+            if pt.total_equity_usd < slice[min_idx].total_equity_usd {
+                min_idx = k;
+            }
+            if pt.total_equity_usd > slice[max_idx].total_equity_usd {
+                max_idx = k;
+            }
+        }
+        let last_idx = slice.len() - 1;
+        let mut picks = [min_idx, max_idx, last_idx];
+        picks.sort_unstable();
+        let mut prev_pick: Option<usize> = None;
+        for &pk in &picks {
+            if prev_pick != Some(pk) {
+                out.push(slice[pk].clone());
+                prev_pick = Some(pk);
+            }
+        }
+        i = j;
+    }
+    out.extend_from_slice(recent);
+    if out.len() > MAX_EQUITY_HISTORY_POINTS {
+        let keep_tail = MAX_EQUITY_HISTORY_POINTS - 1;
+        let mut trimmed = Vec::with_capacity(MAX_EQUITY_HISTORY_POINTS);
+        trimmed.push(out[0].clone());
+        trimmed.extend_from_slice(&out[(out.len() - keep_tail)..]);
+        return trimmed;
+    }
+    out
+}
+
+/// Retains multi-resolution all-time equity history points (`<= MAX_EQUITY_HISTORY_POINTS`).
 pub fn equity_history_points(history: &[EquityPoint]) -> Vec<EquityPoint> {
-    let start = history.len().saturating_sub(1440);
-    history[start..].to_vec()
+    compact_equity_history(history)
 }
 
 #[cfg(test)]
@@ -1459,16 +1534,17 @@ mod tests {
 
     #[test]
     fn equity_history_retention_bound() {
-        let pts: Vec<EquityPoint> = (0..1500)
+        let pts: Vec<EquityPoint> = (0..16_000)
             .map(|i| EquityPoint {
-                epoch: 1700000000.0 + (i as f64) * 60.0,
-                total_equity_usd: 10000.0 + (i as f64),
+                epoch: 1_700_000_000.0 + (i as f64) * 60.0,
+                total_equity_usd: 10_000.0 + (i as f64),
                 net_pnl_usd: i as f64,
             })
             .collect();
         let trimmed = equity_history_points(&pts);
-        assert_eq!(trimmed.len(), 1440);
-        assert_eq!(trimmed[0].net_pnl_usd, 60.0);
-        assert_eq!(trimmed[1439].net_pnl_usd, 1499.0);
+        assert!(trimmed.len() <= MAX_EQUITY_HISTORY_POINTS);
+        // Preserves all-time origin (index 0) AND latest point (index 15,999)!
+        assert_eq!(trimmed.first().unwrap().net_pnl_usd, 0.0);
+        assert_eq!(trimmed.last().unwrap().net_pnl_usd, 15_999.0);
     }
 }
