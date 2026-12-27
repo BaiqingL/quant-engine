@@ -1,4 +1,8 @@
-import type { LiveExecution } from './types.js';
+import type { EquityPoint, LiveExecution } from './types.js';
+export declare function currentBalance(t?: LiveExecution | null, now?: number): EquityPoint['exchange'];
+/** Only actual account observations belong on a LIVE curve. A transfer
+ * changes this series without necessarily changing the strategy's PnL. */
+export declare function balanceSeries(history: EquityPoint[], latest: EquityPoint['exchange'], base: number): EquityPoint[];
 export declare function readiness(t: LiveExecution, now?: number): {
     state: string;
     mode: "LIVE" | "PAPER";
@@ -9,6 +13,7 @@ export declare function readiness(t: LiveExecution, now?: number): {
     balances: string;
     wallet: string;
     breaker: string;
+    levels: string;
     loss: string;
     sync: string;
     note: string;

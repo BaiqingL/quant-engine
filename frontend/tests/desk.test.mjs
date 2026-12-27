@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { readiness, requestHalt, showExecution } from '../dist/live.js';
-import { chartScale, filterHistoryByRange, setChartRange, setRawEquityHistory } from '../dist/chart.js';
+import { balanceSeries, currentBalance, readiness, requestHalt, showExecution } from '../dist/live.js';
+import { chartScale, filterHistoryByRange, setChartContext, setChartRange, setRawEquityHistory } from '../dist/chart.js';
 import { legValues } from '../dist/legs.js';
 import { executionMetrics, exitMarkPrice, perpTradeDetail } from '../dist/trades.js';
 import { selectPill, updateMarkup } from '../dist/html.js';
@@ -38,6 +38,50 @@ test('Unified collateral distinguishes available USDC from held funds and ledger
   assert.doesNotMatch(readiness({ ...snapshot, exchange_withdrawable_usd: null }, 105).balances, /Available/);
 });
 
+test('the live curve uses only time-ordered exchange readings, including the latest sync', () => {
+  const snapshot = { ...live, exchange_account_value_usd: 501.09 };
+  const latest = currentBalance(snapshot, 160);
+  assert.deepEqual(latest, { epoch: 100, value_usd: 501.09 });
+  assert.equal(currentBalance(snapshot, 161), undefined);
+  assert.equal(currentBalance(snapshot, 99), undefined);
+  assert.equal(currentBalance({ ...snapshot, active_mode: 'PAPER' }, 110), undefined);
+  assert.equal(currentBalance({ ...snapshot, last_clearinghouse_sync_epoch: 86395 }, 86401), undefined);
+  const ledger = { epoch: 81, total_equity_usd: 800, trading_equity_usd: 600, net_pnl_usd: 300 };
+  const first = { ...ledger, exchange: { epoch: 80, value_usd: 498.25 } };
+  const series = balanceSeries([ledger, first, first, { exchange: { epoch: 91, value_usd: Infinity } }], latest, 500);
+  assert.deepEqual(series.map(p => [p.epoch, p.total_equity_usd]), [[80, 498.25], [100, 501.09]]);
+  assert.equal(series[0].net_pnl_usd, -1.75);
+  assert.equal(series[0].trading_equity_usd, undefined);
+  assert.deepEqual(balanceSeries([ledger], undefined, 500), []);
+});
+
+test('mainnet headline never falls back to simulated equity, even during a sync gap', () => {
+  const nodes = new Map(['equity-card-label', 'kpi-equity', 'kpi-pnl', 'chart-benchmark-title',
+    'kpi-reported-total', 'kpi-modeled-accrual'].map(id => [id, {}]));
+  globalThis.document = { getElementById: id => nodes.get(id) ?? null, querySelectorAll: () => [] };
+  try {
+    const execution = { ...live, mainnet: true, account_mode: 'UNIFIED', exchange_account_value_usd: 498.25,
+      exchange_withdrawable_usd: 300, last_clearinghouse_sync_epoch: Math.floor(Date.now() / 1000) };
+    const summary = { mode: 'LIVE', initial_capital_usd: 500.25, trading_equity_usd: 525,
+      total_equity_usd: 580, hl_live_execution: execution };
+    applySnapshot(summary);
+    assert.equal(nodes.get('equity-card-label').textContent, 'Mainnet · Unified USDC');
+    assert.equal(nodes.get('kpi-equity').textContent, '$498.25');
+    assert.equal(nodes.get('kpi-pnl').textContent, 'Available $300.00');
+    assert.equal(nodes.get('chart-benchmark-title').textContent, 'Mainnet balance · $500.25 base');
+    assert.equal(nodes.get('kpi-reported-total').textContent, 'Trading ledger $525.00 · excludes modeled sweep');
+    for (const broken of [undefined, { ...execution, last_clearinghouse_sync_epoch: 100 }]) {
+      applySnapshot({ ...summary, hl_live_execution: broken });
+      assert.equal(nodes.get('kpi-equity').textContent, '—');
+    }
+    applySnapshot({ ...summary, mode: 'PAPER', hl_live_execution: undefined });
+    assert.equal(nodes.get('kpi-equity').textContent, '$525.00');
+  } finally {
+    setChartContext({ initialCapital: 50_000 });
+    delete globalThis.document;
+  }
+});
+
 test('loss and balances require fresh exchange observations and a current UTC anchor', () => {
   const sample = {
     ...live, daily_loss_pct: 1.5, exchange_account_value_usd: 49250,
@@ -68,6 +112,21 @@ test('small live account warning is separate from mode, freshness and the emerge
   assert.equal(readiness({ ...small, exchange_account_value_usd: 10000 }, 102).state, 'Live');
   assert.equal(readiness(small, 161).state, 'Check sync');
   assert.equal(readiness({ ...small, kill_switch_active: true }, 102).state, 'Halted');
+});
+
+test('daily halt amount comes only from the live exchange reference for this UTC day', () => {
+  const snapshot = { ...live, ledger_capital_usd: 500, exchange_withdrawable_usd: 650,
+    daily_loss_pct: 0, daily_loss_reference_usd: 1842, daily_loss_trigger_usd: 1805.16 };
+  const actual = readiness(snapshot, 110).levels;
+  assert.equal(actual, 'UTC reference $1,842.00 · Halt at ≈$1,805.16');
+  assert.equal(readiness(snapshot, 161).levels, '');
+  assert.equal(readiness({ ...snapshot, last_clearinghouse_sync_epoch: 86399 }, 86401).levels, '');
+  for (const change of [
+    { active_mode: 'PAPER' }, { daily_loss_pct: null }, { daily_loss_trigger_usd: undefined },
+    { daily_loss_reference_usd: Infinity }, { daily_loss_trigger_usd: 0 }, { daily_loss_trigger_usd: 2000 },
+  ]) {
+    assert.equal(readiness({ ...snapshot, ...change }, 110).levels, '');
+  }
 });
 
 test('readiness writes text only and drops stale account details on failure', () => {

@@ -381,7 +381,7 @@ export function handleChartPointer(clientX: number): void {
   tt.innerHTML = `
     <div class="tt-time mono">${escapeHtml(fmtTimeFull(item.timestamp))}</div>
     <div class="tt-row">
-      <span class="tt-label"><span class="legend-dot" style="background:var(--green);"></span>Recorded Portfolio Equity</span>
+      <span class="tt-label"><span class="legend-dot" style="background:var(--green);"></span>${item.exchange ? 'Exchange balance' : 'Recorded Portfolio Equity'}</span>
       <span class="mono"><b>${fmtUsd(eqVal)}</b></span>
     </div>
     ${typeof trading === 'number' && Number.isFinite(trading) ? `
@@ -395,13 +395,13 @@ export function handleChartPointer(clientX: number): void {
     </div>
     <div class="tt-divider"></div>
     <div class="tt-row">
-      <span class="tt-label">Recorded Difference vs. Benchmark</span>
+      <span class="tt-label">${item.exchange ? 'Balance change vs. base' : 'Recorded Difference vs. Benchmark'}</span>
       <span class="mono ${netAlpha >= 0 ? 'pos' : 'neg'}"><b>${fmtUsd(netAlpha, true)}</b></span>
     </div>${openPnlRow}${realizedPnlRow}
-    <div class="tt-row">
+    ${item.exchange ? '' : `<div class="tt-row">
       <span class="tt-label">Recorded Total Net PnL</span>
       <span class="mono ${netPnl >= 0 ? 'pos' : 'neg'}"><b>${fmtUsd(netPnl, true)}</b></span>
-    </div>
+    </div>`}
   `;
   tt.classList.add('visible');
 

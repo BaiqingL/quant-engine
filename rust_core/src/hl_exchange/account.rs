@@ -3,8 +3,8 @@
 //! A named agent signs for the parent. Balances must be queried on the parent.
 
 use super::{
-    credentials, mask_eth_address, parse_eth_address, response, HlClearinghouseSnapshot,
-    HlLiveExecutor, HL_MAINNET_API_BASE, HL_TESTNET_API_BASE,
+    credentials, mask_eth_address, parse_eth_address, response, HlAgentSigner,
+    HlClearinghouseSnapshot, HlLiveExecutor, HL_MAINNET_API_BASE, HL_TESTNET_API_BASE,
 };
 use crate::util::{format_utc_iso, now_epoch_seconds, round2};
 use serde::Serialize;
@@ -31,6 +31,7 @@ pub struct AccountCheck {
     open_perp_orders: usize,
     fresh_ledger_base_usd: Option<f64>,
     daily_loss_limit_pct: f64,
+    trigger_if_first_observation_usd: Option<f64>,
     observed_utc: String,
 }
 
@@ -189,13 +190,36 @@ impl HlLiveExecutor {
     }
 
     fn validate_network(&self) -> Result<(), String> {
+        let network = crate::hl_network::configured();
         if !matches!(
             self.api_base_url.as_str(),
             HL_MAINNET_API_BASE | HL_TESTNET_API_BASE
-        ) || crate::hl_network::configured().socket_mismatch()
+        ) || !crate::hl_network::is_perp_socket(&network.socket)
+            || network.socket_mismatch()
         {
             return Err("Use matching official Hyperliquid endpoints for an agent file.".into());
         }
+        Ok(())
+    }
+
+    /// An explicit credential path is a separate opt-in from the environment
+    /// signer. A PAPER rehearsal never opens or installs the file signer.
+    pub(super) fn load_named_agent(&mut self, path: &Path) -> Result<(), String> {
+        if self.requested_mode != "LIVE" || !self.unified || self.vault_address.is_some() {
+            return Err("HL_AGENT_FILE requires LIVE and a direct Unified account.".into());
+        }
+        self.validate_network()?;
+        self.bind_named_agent(credentials::read_agent(path)?)
+    }
+
+    pub(super) fn bind_named_agent(&mut self, signer: HlAgentSigner) -> Result<(), String> {
+        let (parent, delegation) = self.identify_agent(signer.agent_address())?;
+        if self.account_address.as_deref() != Some(parent.as_str()) {
+            return Err("The named agent is delegated to a different parent.".into());
+        }
+        self.require_unified(&parent)?;
+        self.agent_valid_until_ms = Some(delegation.valid_until_ms);
+        self.signer = Some(signer);
         Ok(())
     }
 
@@ -231,6 +255,10 @@ impl HlLiveExecutor {
             open_perp_orders: orders,
             fresh_ledger_base_usd: snap.starting_capital(orders).ok(),
             daily_loss_limit_pct: self.max_daily_loss_pct,
+            trigger_if_first_observation_usd: (snap.account_value_usd > 0.0).then(|| {
+                self.daily_loss(snap.account_value_usd, snap.account_value_usd)
+                    .trigger
+            }),
             observed_utc: format_utc_iso(now),
         })
     }
@@ -323,6 +351,36 @@ mod tests {
         assert!(approval(&json!([other]), &addr, 100.0).is_err());
         assert!(approval(&json!([valid, valid]), &addr, 100.0).is_err());
         assert!(approval(&json!([valid]), &addr, 100.001).is_err());
+    }
+
+    #[test]
+    fn file_signers_cannot_implicitly_arm_paper_or_override_another_key() {
+        for (mode, account_mode, raw_key) in [
+            ("PAPER", "UNIFIED", None),
+            ("LIVE", "STANDARD", None),
+            (
+                "LIVE",
+                "UNIFIED",
+                Some(super::super::tests::SDK_TEST_PRIV_KEY),
+            ),
+        ] {
+            let exec = HlLiveExecutor::from_settings(|name| match name {
+                "EXECUTION_MODE" => Some(mode.into()),
+                "HL_ACCOUNT_MODE" => Some(account_mode.into()),
+                "HL_ACCOUNT_ADDRESS" => Some(format!("0x{}", "ab".repeat(20))),
+                "HL_AGENT_FILE" => Some("/unavailable/agent".into()),
+                "HL_AGENT_PRIVATE_KEY" => raw_key.map(str::to_owned),
+                _ => None,
+            });
+            assert!(!exec.wallet_configured());
+            assert!(exec.signer.is_none());
+            assert!(exec
+                .config_blocker
+                .as_deref()
+                .unwrap()
+                .contains("HL_AGENT_FILE"));
+            assert_eq!(exec.permits_paper_entries(), mode == "PAPER");
+        }
     }
 
     #[test]

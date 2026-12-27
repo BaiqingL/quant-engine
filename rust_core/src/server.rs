@@ -55,20 +55,26 @@ impl AuthManager {
     }
 
     fn load_credentials(&self) -> (String, String) {
-        let env_map = load_dotenv_map();
-        let mut username = std::env::var("DASHBOARD_USERNAME")
-            .ok()
-            .or_else(|| env_map.get("DASHBOARD_USERNAME").cloned())
-            .unwrap_or_else(|| "admin".to_string());
-        let mut password = std::env::var("DASHBOARD_PASSWORD")
-            .ok()
-            .or_else(|| env_map.get("DASHBOARD_PASSWORD").cloned())
-            .unwrap_or_default();
-
-        for path in [
-            self.credentials_path.as_path(),
-            Path::new(".dashboard_credentials"),
-        ] {
+        // A systemd credential is authoritative. Never fall back to the
+        // paper desk's file or process environment when it is unavailable.
+        let pinned = std::env::var_os("DASHBOARD_CREDENTIALS_FILE").map(PathBuf::from);
+        let local = Path::new(".dashboard_credentials");
+        let mut username = "admin".to_string();
+        let mut password = String::new();
+        let paths = if let Some(path) = pinned.as_deref() {
+            [Some(path), None]
+        } else {
+            let env_map = load_dotenv_map();
+            let setting = |name: &str| {
+                std::env::var(name)
+                    .ok()
+                    .or_else(|| env_map.get(name).cloned())
+            };
+            username = setting("DASHBOARD_USERNAME").unwrap_or(username);
+            password = setting("DASHBOARD_PASSWORD").unwrap_or(password);
+            [Some(self.credentials_path.as_path()), Some(local)]
+        };
+        for path in paths.into_iter().flatten() {
             if let Ok(content) = std::fs::read_to_string(path) {
                 let mut parsed = HashMap::new();
                 for raw_line in content.lines() {
@@ -101,6 +107,11 @@ impl AuthManager {
             }
         }
         (username, password)
+    }
+
+    /// File-managed LIVE startup needs an authenticated emergency control.
+    pub fn configured(&self) -> bool {
+        !self.load_credentials().1.is_empty()
     }
 
     fn secret_key_bytes(&self) -> [u8; 32] {
@@ -822,7 +833,7 @@ impl DashboardServer {
         self.serve_listener(listener)
     }
 
-    fn serve_listener(self: &Arc<Self>, listener: TcpListener) -> std::io::Result<()> {
+    pub fn serve_listener(self: &Arc<Self>, listener: TcpListener) -> std::io::Result<()> {
         for incoming in listener.incoming() {
             if self.stop_flag.load(Ordering::Relaxed) {
                 break;
@@ -1043,6 +1054,16 @@ impl DashboardServer {
                     "Unauthorized",
                     "application/json",
                     b"{\"error\":\"unauthorized\"}",
+                    &[],
+                );
+            }
+            if !operator_origin(headers) {
+                return write_http_response(
+                    stream,
+                    403,
+                    "Forbidden",
+                    "application/json",
+                    br#"{"error":"origin mismatch"}"#,
                     &[],
                 );
             }
@@ -1450,19 +1471,15 @@ impl DashboardServer {
             );
         }
 
-        if let Some(origin) = headers.get("origin") {
-            let origin_host = extract_url_host(origin);
-            let req_host = headers.get("host").map(String::as_str).unwrap_or_default();
-            if !origin_host.is_empty() && origin_host != req_host {
-                return write_http_response(
-                    &mut stream,
-                    403,
-                    "Forbidden",
-                    "text/plain",
-                    b"Origin mismatch",
-                    &[],
-                );
-            }
+        if !operator_origin(headers) {
+            return write_http_response(
+                &mut stream,
+                403,
+                "Forbidden",
+                "text/plain",
+                b"Origin mismatch",
+                &[],
+            );
         }
 
         let mut sha1 = Sha1::new();
@@ -1637,9 +1654,29 @@ fn url_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).to_string()
 }
 
-fn extract_url_host(url: &str) -> &str {
-    let after_scheme = url.split_once("://").map(|(_, rest)| rest).unwrap_or(url);
-    after_scheme.split('/').next().unwrap_or_default()
+// Browsers provide these headers. Authenticated command-line clients can
+// omit both. A reverse proxy must preserve the public Host, including port.
+fn operator_origin(headers: &HashMap<String, String>) -> bool {
+    if headers
+        .get("sec-fetch-site")
+        .is_some_and(|site| !matches!(site.as_str(), "same-origin" | "none"))
+    {
+        return false;
+    }
+    let Some(origin) = headers.get("origin") else {
+        return true;
+    };
+    let Some(authority) = origin
+        .strip_prefix("https://")
+        .or_else(|| origin.strip_prefix("http://"))
+    else {
+        return false;
+    };
+    !authority.is_empty()
+        && !authority.contains(['/', '?', '#', '@'])
+        && headers
+            .get("host")
+            .is_some_and(|host| authority.eq_ignore_ascii_case(host))
 }
 
 fn file_stamp(path: &Path) -> Option<(u128, u64)> {
@@ -1721,6 +1758,22 @@ mod tests {
         buf.push(b'h' ^ b'a');
         buf.push(b'i' ^ b'b');
         assert_eq!(pop_control(&mut buf), Ok(Some((9, b"hi".to_vec()))));
+    }
+
+    #[test]
+    fn emergency_control_and_stream_accept_matching_browser_and_native_clients() {
+        let mut headers = HashMap::from([("host".to_string(), "localhost:8080".to_string())]);
+        assert!(operator_origin(&headers));
+        headers.insert("origin".into(), "http://localhost:8080".into());
+        headers.insert("sec-fetch-site".into(), "same-origin".into());
+        assert!(operator_origin(&headers));
+        headers.insert("sec-fetch-site".into(), "same-site".into());
+        assert!(!operator_origin(&headers));
+        headers.remove("sec-fetch-site");
+        for value in ["null", "https://operator.example", "https://localhost:8081"] {
+            headers.insert("origin".into(), value.into());
+            assert!(!operator_origin(&headers));
+        }
     }
 
     #[test]

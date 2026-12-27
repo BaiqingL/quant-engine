@@ -1,5 +1,31 @@
 import { setText } from './html.js';
 const usd = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD' });
+export function currentBalance(t, now = Date.now() / 1000) {
+    const epoch = t?.last_clearinghouse_sync_epoch;
+    const value = t?.exchange_account_value_usd;
+    if (t?.active_mode !== 'LIVE' || typeof epoch !== 'number' || !Number.isFinite(epoch) ||
+        epoch <= 0 || now < epoch || now - epoch > 60 || Math.floor(epoch / 86400) !== Math.floor(now / 86400) ||
+        typeof value !== 'number' || !Number.isFinite(value))
+        return undefined;
+    return { epoch, value_usd: value };
+}
+/** Only actual account observations belong on a LIVE curve. A transfer
+ * changes this series without necessarily changing the strategy's PnL. */
+export function balanceSeries(history, latest, base) {
+    const series = [];
+    function append(mark) {
+        if (!mark || !Number.isFinite(mark.epoch) || mark.epoch <= 0 || mark.epoch > 253402300799 ||
+            !Number.isFinite(mark.value_usd) || mark.epoch <= (series.at(-1)?.epoch ?? 0))
+            return;
+        series.push({
+            epoch: mark.epoch, exchange: mark, total_equity_usd: mark.value_usd, net_pnl_usd: mark.value_usd - base,
+        });
+    }
+    for (const point of history)
+        append(point?.exchange);
+    append(latest);
+    return series;
+}
 function mask(value) {
     return typeof value === 'string' && /^0x[\da-f]{4}(?:[\da-f]{32}|\.\.\.)[\da-f]{4}$/i.test(value)
         ? value.slice(0, 6) + '…' + value.slice(-4) : '—';
@@ -19,6 +45,15 @@ export function readiness(t, now = Date.now() / 1000) {
     const sameDay = synced && Math.floor(sample / 86400) === Math.floor(now / 86400);
     const observedLoss = sameDay && typeof loss === 'number' && Number.isFinite(loss) && loss >= 0
         ? loss : null;
+    const reference = t.daily_loss_reference_usd;
+    const trigger = t.daily_loss_trigger_usd;
+    // Withdrawable cash and the ledger base can both differ from the day's
+    // first observation. Never infer this threshold from either one.
+    const levels = live && observedLoss !== null &&
+        typeof reference === 'number' && Number.isFinite(reference) &&
+        typeof trigger === 'number' && Number.isFinite(trigger) && trigger > 0 && trigger < reference
+        ? 'UTC reference ' + usd.format(reference) + ' · Halt at ≈' + usd.format(trigger)
+        : '';
     const value = t.exchange_account_value_usd;
     const available = t.exchange_withdrawable_usd;
     const unified = t.account_mode === 'UNIFIED';
@@ -42,6 +77,7 @@ export function readiness(t, now = Date.now() / 1000) {
         balances: [baseKnown && 'Ledger base ' + usd.format(base), balances].filter(Boolean).join(' · '),
         wallet: t.wallet_configured ? 'Configured' : 'Incomplete',
         breaker: t.max_daily_loss_pct.toFixed(2).replace(/0$/, '') + '% daily',
+        levels,
         loss: observedLoss === null ? 'No current reading' : observedLoss.toFixed(2) + '% loss',
         sync: synced ? Math.floor(age) + 's ago · ' + (t.exchange_open_positions ?? '—') + ' open'
             : t.last_clearinghouse_sync_epoch ? 'Stale' : 'No sync',
@@ -114,6 +150,7 @@ function renderExecution(data) {
     open.textContent = halted ? 'Halted' : pending ? 'Halting…' : 'Kill switch';
     setText('mode-badge', view?.mode ?? 'Unknown');
     setText('live-balances', view?.balances ?? '');
+    setText('live-levels', view?.levels ?? '');
     for (const key of ['state', 'network', 'account', 'agent', 'wallet', 'breaker', 'sync', 'loss']) {
         setText('live-' + key, view?.[key] ?? '—');
     }

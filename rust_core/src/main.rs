@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use web3_quant_core::engine::HftExecutionEngine;
 use web3_quant_core::schema::GLOBAL_TICK_TELEMETRY;
-use web3_quant_core::server::DashboardServer;
+use web3_quant_core::server::{AuthManager, DashboardServer};
 use web3_quant_core::streamer::MultiChainPushStreamer;
 use web3_quant_core::util::{format_utc_iso, now_epoch_seconds};
 
@@ -97,6 +97,18 @@ fn main() {
     let host = std::env::var("DASHBOARD_HOST").unwrap_or_else(|_| "127.0.0.1".to_string());
     let port = std::env::var("DASHBOARD_PORT").unwrap_or_else(|_| "8080".to_string());
     let bind_addr = format!("{host}:{port}");
+    // Do not start a second writer or submit exchange actions if the operator
+    // port is unavailable. Serve this same listener after initialization.
+    let listener = std::net::TcpListener::bind(&bind_addr).expect("cannot bind dashboard");
+    if std::env::var_os("HL_AGENT_FILE").is_some()
+        && std::env::var("EXECUTION_MODE")
+            .is_ok_and(|mode| mode.trim().eq_ignore_ascii_case("LIVE"))
+    {
+        assert!(
+            AuthManager::default().configured(),
+            "missing authenticated operator access"
+        );
+    }
 
     let initial_capital = match std::env::var("INITIAL_CAPITAL_USD") {
         Ok(value) => parse_initial_capital(&value).expect("invalid INITIAL_CAPITAL_USD"),
@@ -189,7 +201,7 @@ fn main() {
 
     let server = Arc::new(DashboardServer::new(Arc::clone(&engine), frontend_dir));
     println!("[RustHftDaemon] Listening on http://{bind_addr}");
-    if let Err(err) = server.bind_and_serve(&bind_addr) {
+    if let Err(err) = server.serve_listener(listener) {
         eprintln!("[RustHftDaemon] Server exited: {err}");
         std::process::exit(1);
     }

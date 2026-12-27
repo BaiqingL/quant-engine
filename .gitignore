@@ -13,6 +13,9 @@
 *.keystore
 *.jks
 *.p8
+*.cred
+*.env.*
+!*.env.example
 *.pkcs12
 /secrets/
 /keys/

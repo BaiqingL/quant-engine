@@ -1,7 +1,7 @@
 //! Restart-safe entry interlocks for the daemon. Risk reduction remains
 //! available while entries are blocked. No signing material is persisted.
 
-use super::HlLiveExecutor;
+use super::{HlClearinghouseSnapshot, HlLiveExecutor};
 use crate::io_uring_writer::write_path_atomic;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -16,7 +16,54 @@ struct Guard {
     halt: Option<String>,
 }
 
+/// One observation drives the order preflight, the emergency latch and the
+/// operator display. Keep the unrounded trigger independent of display cents.
+#[derive(Clone, Copy)]
+pub(super) struct DailyLoss {
+    pub reference: f64,
+    pub trigger: f64,
+    pub percent: f64,
+    pub breached: bool,
+}
+
 impl HlLiveExecutor {
+    pub(super) fn daily_loss(&self, reference: f64, value: f64) -> DailyLoss {
+        let limit = self.max_daily_loss_pct;
+        let trigger = reference.mul_add(-limit / 100.0, reference);
+        // Decimal balances are decoded separately. At the boundary, the
+        // balance can be one representable float above the calculated trigger
+        // (101.10 -> 99.078). This tolerance is far below one micro-USDC at
+        // the supported desk sizes. Do not compare rounded percentages.
+        let breached = value <= trigger.next_up();
+        let percent = ((reference - value) / reference * 100.0).max(0.0);
+        DailyLoss {
+            reference,
+            trigger,
+            percent: if breached {
+                percent.max(limit)
+            } else {
+                percent
+            },
+            breached,
+        }
+    }
+
+    /// Never initialize or advance the reference from a readiness read.
+    pub(super) fn observed_daily_loss(&self, snap: &HlClearinghouseSnapshot) -> Option<DailyLoss> {
+        let (day, start) = (*self.day_anchor.lock().ok()?)?;
+        let value = snap.account_value_usd;
+        if !snap.observed_at_epoch.is_finite()
+            || day != (snap.observed_at_epoch.floor() as i64).div_euclid(86_400)
+            || !start.is_finite()
+            || start <= 0.0
+            || !value.is_finite()
+            || value <= 0.0
+        {
+            return None;
+        }
+        Some(self.daily_loss(start, value))
+    }
+
     // Identify the trading account, not the replaceable agent. A ledger and its
     // day anchor cannot be transferred silently to another account or network.
     pub(super) fn account_tag(&self) -> Option<String> {
@@ -152,11 +199,11 @@ impl HlLiveExecutor {
                 "Cannot persist the daily-loss anchor. Check storage before restarting.",
             );
         }
-        let loss = (start - value) / start * 100.0;
-        if loss >= self.max_daily_loss_pct && !self.kill_switch_active() {
+        let loss = self.daily_loss(start, value);
+        if loss.breached && !self.kill_switch_active() {
             let reason = format!(
-                "Daily loss circuit breaker tripped ({loss:.2}% >= {:.2}% limit; dayStart=${start:.2}, cur=${value:.2})",
-                self.max_daily_loss_pct
+                "Daily loss circuit breaker tripped ({:.2}% >= {:.2}% limit; dayStart=${start:.2}, cur=${value:.2})",
+                loss.percent, self.max_daily_loss_pct
             );
             // Flattening refreshes the account. No anchor or snapshot lock is held here.
             let _ = self.activate_kill_switch(&reason);
@@ -167,6 +214,25 @@ impl HlLiveExecutor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_exact_decimal_limit_trips_but_one_micro_usdc_above_does_not() {
+        for (start, pct, threshold) in [
+            (1842.0, 2.0, 1805.16),
+            (101.10, 2.0, 99.078),
+            (2532.46, 0.25, 2526.12885),
+            (5000.0, 20.0, 4000.0),
+        ] {
+            let mut exec = HlLiveExecutor::paper_for_test();
+            exec.max_daily_loss_pct = pct;
+            exec.check_daily_loss(1.0, start);
+            exec.check_daily_loss(2.0, threshold + 0.000001);
+            assert!(!exec.kill_switch_active());
+            exec.check_daily_loss(3.0, threshold);
+            assert!(exec.kill_switch_active());
+            assert!(exec.daily_loss(start, threshold).percent >= pct);
+        }
+    }
 
     #[test]
     fn day_anchor_and_halt_survive_restart_and_damaged_guard_is_rejected() {

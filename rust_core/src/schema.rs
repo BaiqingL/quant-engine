@@ -881,8 +881,18 @@ impl PortfolioState {
     }
 }
 
+/// A direct balance reading. Its timestamp can precede the local ledger mark.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
+pub struct ExchangeMark {
+    pub epoch: f64,
+    pub value_usd: f64,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct EquityPoint {
+    /// Absent on PAPER, legacy history and during a live sync gap.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exchange: Option<ExchangeMark>,
     /// Trading mark before modeled sweep income. Missing on legacy and reconstructed samples.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trading_equity_usd: Option<f64>,
@@ -1157,6 +1167,12 @@ pub struct HlLiveExecutionTelemetry {
     /// Older executors and not-yet-synced accounts omit this field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub daily_loss_pct: Option<f64>,
+    /// First positive exchange balance for the snapshot's UTC day.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daily_loss_reference_usd: Option<f64>,
+    /// Balance at which the daily breaker latches, before display rounding.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daily_loss_trigger_usd: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_clearinghouse_sync_epoch: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1409,16 +1425,23 @@ pub fn compact_equity_history(history: &[EquityPoint]) -> Vec<EquityPoint> {
     let recent_cutoff = last_epoch - 86_400.0;
     // A dense import can itself exceed the budget in a single day. Reserve
     // one origin and at least one complete min / max / close bucket.
+    // LIVE also retains independently observed balance extremes. Keep the
+    // original three-point budget for histories without exchange marks.
+    let per_bucket = if history.iter().any(|point| point.exchange.is_some()) {
+        5
+    } else {
+        3
+    };
     let split_idx = history
         .partition_point(|p| p.epoch < recent_cutoff)
-        .max(history.len() - (MAX_EQUITY_HISTORY_POINTS - 4));
+        .max(history.len() - (MAX_EQUITY_HISTORY_POINTS - (1 + per_bucket)));
     let older = &history[..split_idx];
     let recent = &history[split_idx..];
 
     // Anchor at the first older point. Epoch-aligned buckets can spill an
     // extra partial bucket and force an early extreme out of the result.
     let older_budget = MAX_EQUITY_HISTORY_POINTS - recent.len();
-    let buckets = (older_budget - 1) / 3;
+    let buckets = (older_budget - 1) / per_bucket;
     let span = older.last().unwrap().epoch - older[0].epoch;
     let width = (span / buckets as f64).ceil().max(900.0);
     let bucket =
@@ -1446,7 +1469,19 @@ pub fn compact_equity_history(history: &[EquityPoint]) -> Vec<EquityPoint> {
             }
         }
         let last_idx = slice.len() - 1;
-        let mut picks = [min_idx, max_idx, last_idx];
+        let marks = slice
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, point)| point.exchange.map(|mark| (idx, mark.value_usd)));
+        let min_mark = marks.clone().min_by(|a, b| a.1.total_cmp(&b.1));
+        let max_mark = marks.max_by(|a, b| a.1.total_cmp(&b.1));
+        let mut picks = [
+            min_idx,
+            max_idx,
+            last_idx,
+            min_mark.map_or(last_idx, |m| m.0),
+            max_mark.map_or(last_idx, |m| m.0),
+        ];
         picks.sort_unstable();
         let mut prev_pick: Option<usize> = None;
         for &pk in &picks {
@@ -1555,6 +1590,7 @@ mod tests {
         for interval in [1.0, 40.0, 10_000.0] {
             let mut points: Vec<_> = (0..30_000)
                 .map(|i| EquityPoint {
+                    exchange: None,
                     trading_equity_usd: None,
                     epoch: 1_700_000_000.0 + (i as f64) * interval,
                     total_equity_usd: 10_000.0 + f64::from(i % 3),
@@ -1578,9 +1614,37 @@ mod tests {
     }
 
     #[test]
+    fn exchange_extremes_survive_independently_of_ledger_movements() {
+        let mut series: Vec<_> = (0..16_000)
+            .map(|i| {
+                let epoch = 1_700_000_000.0 + f64::from(i) * 45.0;
+                EquityPoint {
+                    epoch,
+                    total_equity_usd: 500.,
+                    trading_equity_usd: Some(500.),
+                    net_pnl_usd: 0.,
+                    exchange: Some(ExchangeMark {
+                        epoch,
+                        value_usd: 500.,
+                    }),
+                }
+            })
+            .collect();
+        series[1].total_equity_usd = 490.;
+        series[2].total_equity_usd = 510.;
+        series[3].exchange.as_mut().unwrap().value_usd = 488.;
+        series[4].exchange.as_mut().unwrap().value_usd = 511.;
+        let kept = compact_equity_history(&series);
+        assert!(kept.len() <= MAX_EQUITY_HISTORY_POINTS);
+        assert!(kept.starts_with(&series[..5]));
+        assert_eq!(kept.last(), series.last());
+    }
+
+    #[test]
     fn equity_history_retention_bound() {
         let pts: Vec<EquityPoint> = (0..16_000)
             .map(|i| EquityPoint {
+                exchange: None,
                 trading_equity_usd: None,
                 epoch: 1_700_000_000.0 + (i as f64) * 60.0,
                 total_equity_usd: 10_000.0 + (i as f64),

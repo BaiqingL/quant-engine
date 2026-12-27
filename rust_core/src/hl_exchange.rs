@@ -503,6 +503,8 @@ pub struct HlLiveExecutor {
     vault_address: Option<[u8; 20]>,
     vault_address_hex: Option<String>,
     signer: Option<HlAgentSigner>,
+    /// Named file signers are checked against the funded parent at startup.
+    agent_valid_until_ms: Option<u64>,
     unified: bool,
     max_daily_loss_pct: f64,
     config_blocker: Option<String>,
@@ -553,6 +555,7 @@ impl HlLiveExecutor {
         let raw_key = get("HL_AGENT_PRIVATE_KEY")
             .map(Zeroizing::new)
             .filter(|s| !s.trim().is_empty());
+        let agent_file = nonempty("HL_AGENT_FILE");
         let raw_vault = nonempty("HL_VAULT_ADDRESS");
 
         let mut blocker = (!matches!(requested_mode.as_str(), "PAPER" | "LIVE"))
@@ -598,6 +601,10 @@ impl HlLiveExecutor {
             None => (None, None),
         };
         let signer = match raw_key {
+            Some(_) if agent_file.is_some() => {
+                blocker = Some("Configure either HL_AGENT_FILE or HL_AGENT_PRIVATE_KEY.".into());
+                None
+            }
             Some(k) => match HlAgentSigner::from_hex_key(&k) {
                 Ok(sg) => Some(sg),
                 Err(e) => {
@@ -610,9 +617,11 @@ impl HlLiveExecutor {
             None => None,
         };
 
-        if blocker.is_none() && (account_address.is_none() || signer.is_none()) {
+        if blocker.is_none()
+            && (account_address.is_none() || (signer.is_none() && agent_file.is_none()))
+        {
             blocker = Some(
-                "Awaiting funded Hyperliquid HL_ACCOUNT_ADDRESS (0x...) + trade-only HL_AGENT_PRIVATE_KEY".into(),
+                "Awaiting funded Hyperliquid HL_ACCOUNT_ADDRESS and a delegated agent.".into(),
             );
         }
 
@@ -630,7 +639,7 @@ impl HlLiveExecutor {
             .timeout_write(Duration::from_secs(4))
             .build();
 
-        Self {
+        let mut executor = Self {
             requested_mode,
             api_base_url,
             is_mainnet,
@@ -638,6 +647,7 @@ impl HlLiveExecutor {
             vault_address,
             vault_address_hex,
             signer,
+            agent_valid_until_ms: None,
             unified,
             max_daily_loss_pct,
             config_blocker: blocker,
@@ -654,7 +664,13 @@ impl HlLiveExecutor {
             day_anchor: Mutex::new(None),
             fill_checks: Mutex::new(HashMap::new()),
             http,
+        };
+        if let Some(path) = agent_file.filter(|_| executor.config_blocker.is_none()) {
+            if let Err(reason) = executor.load_named_agent(path.as_ref()) {
+                executor.config_blocker = Some(reason);
+            }
         }
+        executor
     }
 
     #[inline]
@@ -697,25 +713,9 @@ impl HlLiveExecutor {
         }
     }
 
-    /// Read the breaker's existing anchor without initializing or advancing it.
-    /// A new day's snapshot may arrive just before its anchor is installed.
-    fn observed_daily_loss_pct(&self, snap: &HlClearinghouseSnapshot) -> Option<f64> {
-        let (day, start) = (*self.day_anchor.lock().ok()?)?;
-        let value = snap.account_value_usd;
-        if !snap.observed_at_epoch.is_finite()
-            || day != (snap.observed_at_epoch.floor() as i64).div_euclid(86_400)
-            || !start.is_finite()
-            || start <= 0.0
-            || !value.is_finite()
-            || value <= 0.0
-        {
-            return None;
-        }
-        Some(((start - value) / start * 100.0).max(0.0))
-    }
-
     pub fn build_telemetry(&self) -> HlLiveExecutionTelemetry {
         let snap = self.last_snapshot.read().ok().and_then(|g| g.clone());
+        let loss = snap.as_ref().and_then(|s| self.observed_daily_loss(s));
         let ks_active = self.kill_switch_active();
         let ks_reason = self.kill_switch_reason.read().ok().and_then(|g| g.clone());
         let active_mode = if self.is_live_active() {
@@ -742,7 +742,9 @@ impl HlLiveExecutor {
             kill_switch_active: ks_active,
             kill_switch_reason: ks_reason,
             max_daily_loss_pct: self.max_daily_loss_pct,
-            daily_loss_pct: snap.as_ref().and_then(|s| self.observed_daily_loss_pct(s)),
+            daily_loss_pct: loss.map(|d| d.percent),
+            daily_loss_reference_usd: loss.map(|d| d.reference),
+            daily_loss_trigger_usd: loss.map(|d| d.trigger),
             last_clearinghouse_sync_epoch: snap.as_ref().map(|s| s.observed_at_epoch),
             exchange_account_value_usd: snap.as_ref().map(|s| s.account_value_usd),
             exchange_withdrawable_usd: snap.as_ref().map(|s| s.withdrawable_usd),
@@ -1048,6 +1050,8 @@ mod tests {
         assert!(before.get("daily_loss_pct").is_none());
         let previous: HlLiveExecutionTelemetry = serde_json::from_value(before).unwrap();
         assert_eq!(previous.daily_loss_pct, None);
+        assert_eq!(previous.daily_loss_reference_usd, None);
+        assert_eq!(previous.daily_loss_trigger_usd, None);
 
         let observed_loss = |epoch, value| {
             *executor.last_snapshot.write().unwrap() = Some(HlClearinghouseSnapshot {
@@ -1063,6 +1067,9 @@ mod tests {
         executor.check_daily_loss(2.0, 50_000.0);
         assert_eq!(observed_loss(3.0, 50_200.0), Some(0.0));
         assert_eq!(observed_loss(4.0, 49_250.0), Some(1.5));
+        let view = executor.build_telemetry();
+        assert_eq!(view.daily_loss_reference_usd, Some(50_000.0));
+        assert_eq!(view.daily_loss_trigger_usd, Some(49_000.0));
         assert_eq!(observed_loss(5.0, 0.0), None);
         assert_eq!(observed_loss(86_400.0, 47_000.0), None);
         assert_eq!(*executor.day_anchor.lock().unwrap(), Some((0, 50_000.0)));

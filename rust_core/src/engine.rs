@@ -437,6 +437,18 @@ impl HftExecutionEngine {
         #[cfg(test)]
         let mut hl_live = crate::hl_exchange::HlLiveExecutor::paper_for_test();
         if startup.is_some() {
+            #[cfg(not(test))]
+            if std::env::var_os("HL_AGENT_FILE").is_some()
+                && hl_live.is_live_requested_but_blocked()
+            {
+                let view = hl_live.build_telemetry();
+                panic!(
+                    "Named agent startup blocked. {}",
+                    view.blocker_reason
+                        .as_deref()
+                        .unwrap_or("Check agent settings.")
+                );
+            }
             let restored = hl_live
                 .restore_guard(&state_path)
                 .expect("cannot restore execution guard");
@@ -2868,6 +2880,7 @@ impl HftExecutionEngine {
             }
         }
         hist.push(EquityPoint {
+            exchange: self.hl_live.exchange_mark(now_epoch),
             trading_equity_usd: Some(trading_equity),
             epoch: now_epoch,
             total_equity_usd: equity,
@@ -3176,6 +3189,7 @@ pub fn backfill_pre_ring_equity_from_trade_log(
         let eq = round2(base_cap + running_rpnl + yld);
         let net = round2(eq - base_cap);
         prefix.push(EquityPoint {
+            exchange: None,
             trading_equity_usd: None,
             epoch: t,
             total_equity_usd: eq,
@@ -3697,6 +3711,7 @@ mod tests {
         balances.insert("profit_reserve_usd".into(), serde_json::json!(50.0));
         balances.insert("realized_pnl_usd".into(), serde_json::json!(-100.0));
         let history = vec![EquityPoint {
+            exchange: None,
             trading_equity_usd: None,
             epoch: 1.0,
             total_equity_usd: 10_154.76,
@@ -4278,6 +4293,7 @@ mod tests {
             .into_iter()
             .enumerate()
             .map(|(i, equity)| EquityPoint {
+                exchange: None,
                 trading_equity_usd: None,
                 epoch: i as f64,
                 total_equity_usd: equity,
@@ -8977,6 +8993,7 @@ mod tests {
         engine.save_state().unwrap();
         engine
             .publish_equity_history(&[EquityPoint {
+                exchange: None,
                 trading_equity_usd: None,
                 epoch: 1_700_000_000.0,
                 total_equity_usd: 11_200.0,
@@ -9123,12 +9140,14 @@ mod tests {
         let ring0_ep = crate::util::parse_utc_iso("2026-12-25T16:52:52Z").unwrap();
         let existing = vec![
             EquityPoint {
+                exchange: None,
                 trading_equity_usd: None,
                 epoch: ring0_ep,
                 total_equity_usd: 51_669.73,
                 net_pnl_usd: 1_669.73,
             },
             EquityPoint {
+                exchange: None,
                 trading_equity_usd: None,
                 epoch: ring0_ep + 3_600.0,
                 total_equity_usd: 51_799.63,

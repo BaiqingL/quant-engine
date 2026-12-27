@@ -152,6 +152,10 @@ export interface PodMetrics {
 }
 export interface EquityPoint {
     epoch: number;
+    exchange?: {
+        epoch: number;
+        value_usd: number;
+    };
     trading_equity_usd?: number;
     timestamp?: string;
     total_equity_usd: number;
@@ -390,6 +394,8 @@ export interface LiveExecution {
     kill_switch_reason?: string | null;
     max_daily_loss_pct: number;
     daily_loss_pct?: number | null;
+    daily_loss_reference_usd?: number | null;
+    daily_loss_trigger_usd?: number | null;
     last_clearinghouse_sync_epoch?: number | null;
     exchange_account_value_usd?: number | null;
     exchange_withdrawable_usd?: number | null;

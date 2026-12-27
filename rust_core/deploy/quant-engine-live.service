@@ -1,0 +1,53 @@
+[Unit]
+Description=Hyperliquid Unified perpetuals desk
+Wants=network-online.target
+After=network-online.target
+StartLimitIntervalSec=300
+StartLimitBurst=8
+
+[Service]
+Type=exec
+DynamicUser=yes
+User=quant-live
+StateDirectory=quant-engine-live
+StateDirectoryMode=0700
+WorkingDirectory=/var/lib/quant-engine-live
+UMask=0077
+LimitCORE=0
+Environment=STATE_PATH=/var/lib/quant-engine-live/portfolio_state.json
+Environment=FRONTEND_DIR=/opt/quant-engine/current/frontend
+Environment=DASHBOARD_HOST=127.0.0.1
+Environment=DASHBOARD_PORT=18080
+Environment=HL_ACCOUNT_MODE=UNIFIED
+Environment=HL_MAX_DAILY_LOSS_PCT=2.0
+EnvironmentFile=/etc/quant-engine/desk.env
+LoadCredentialEncrypted=hl-agent:/etc/quant-engine/agent.cred
+LoadCredential=dashboard:/etc/quant-engine/dashboard
+Environment=HL_AGENT_FILE=%d/hl-agent
+Environment=DASHBOARD_CREDENTIALS_FILE=%d/dashboard
+ExecStartPre=/usr/bin/test "${EXECUTION_MODE}" = LIVE
+ExecStartPre=/usr/bin/test -n "${INITIAL_CAPITAL_USD}"
+ExecStart=/opt/quant-engine/current/bin/web3_quant_daemon
+Restart=on-failure
+RestartSec=10s
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+PrivateTmp=yes
+PrivateDevices=yes
+TemporaryFileSystem=/dev/shm:rw,nosuid,nodev,noexec,mode=1777,size=64M
+ProtectHome=yes
+ProtectSystem=strict
+InaccessiblePaths=-/opt/defi-copy-trader
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectProc=invisible
+LockPersonality=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+
+[Install]
+WantedBy=multi-user.target

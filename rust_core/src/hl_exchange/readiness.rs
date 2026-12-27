@@ -74,16 +74,36 @@ impl HlClearinghouseSnapshot {
 }
 
 impl HlLiveExecutor {
+    /// The exchange curve must never inherit paper accruals or a stale balance.
+    pub(crate) fn exchange_mark(&self, now: f64) -> Option<crate::schema::ExchangeMark> {
+        if !self.is_live_active() {
+            return None;
+        }
+        let guard = self.last_snapshot.read().ok()?;
+        let snap = guard.as_ref()?;
+        snap.validate_age(now).ok()?;
+        Some(crate::schema::ExchangeMark {
+            epoch: snap.observed_at_epoch,
+            value_usd: snap.account_value_usd,
+        })
+    }
+
     pub(crate) fn permits_paper_entries(&self) -> bool {
         self.requested_mode == "PAPER" && !self.kill_switch_active()
     }
 
-    fn check_opening_enabled(&self) -> Result<(), &'static str> {
+    fn check_opening_enabled(&self, now: f64) -> Result<(), &'static str> {
         if self.kill_switch_active() {
             return Err("Kill switch active.");
         }
         if !self.is_live_active() {
             return Err("Live execution is disabled or the agent wallet is unavailable.");
+        }
+        if self
+            .agent_valid_until_ms
+            .is_some_and(|until| now * 1000.0 >= until as f64)
+        {
+            return Err("Named agent approval expired. Check orders and positions on Hyperliquid.");
         }
         if self
             .entry_hold
@@ -100,8 +120,8 @@ impl HlLiveExecutor {
     // entry racing that sync must not use a new day or a breached account
     // during the interval before the anchor or halt is installed.
     fn check_breaker(&self, snapshot: &HlClearinghouseSnapshot) -> Result<(), &'static str> {
-        match self.observed_daily_loss_pct(snapshot) {
-            Some(loss) if loss < self.max_daily_loss_pct => Ok(()),
+        match self.observed_daily_loss(snapshot) {
+            Some(loss) if !loss.breached => Ok(()),
             Some(_) => Err("Daily loss limit reached."),
             None => Err("Waiting for a current, positive daily-loss reference."),
         }
@@ -114,7 +134,7 @@ impl HlLiveExecutor {
         cost: f64,
         now: f64,
     ) -> Result<(), &'static str> {
-        self.check_opening_enabled()?;
+        self.check_opening_enabled(now)?;
         let guard = self
             .last_snapshot
             .read()
@@ -167,7 +187,7 @@ impl HlLiveExecutor {
             }
             return Ok(budget);
         }
-        self.check_opening_enabled()?;
+        self.check_opening_enabled(now)?;
         if state.mode != "LIVE"
             && (state.mode != "PAPER"
                 || !state.trade_log.is_empty()

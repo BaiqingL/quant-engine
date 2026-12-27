@@ -47,7 +47,9 @@ This example creates a fresh temporary paper ledger. For a persistent run choose
 
 For a [public testnet rehearsal](docs/CODEBASE_AUDIT.md#public-testnet-rehearsal), set `HL_API_BASE_URL=https://api.hyperliquid-testnet.xyz` before starting the daemon and leave `HL_WS_URL` unset. Check the network in **Execution**. The scanner retains all 18 symbols and marks any markets unavailable on that network.
 
-**Before considering LIVE**, read the [canary limits and onboarding procedure](docs/ARCHITECTURE_AND_LIVE_DEPLOYMENT.md#agent-wallet-onboarding). The [read-only Unified account check](docs/ARCHITECTURE_AND_LIVE_DEPLOYMENT.md#read-only-unified-account-check) verifies an agent and available USDC without starting the daemon. A configured wallet can submit account-wide kill-switch actions even in PAPER mode. A halt persists across daemon restarts when guard storage succeeds. Always verify residual positions and orders at the venue.
+**Before considering LIVE**, read the [canary limits and onboarding procedure](docs/ARCHITECTURE_AND_LIVE_DEPLOYMENT.md#agent-wallet-onboarding). The [read-only Unified account check](docs/ARCHITECTURE_AND_LIVE_DEPLOYMENT.md#read-only-unified-account-check) verifies an agent and available USDC without starting the daemon. The [isolated systemd service](docs/ARCHITECTURE_AND_LIVE_DEPLOYMENT.md#isolated-systemd-service) loads a named delegated credential only in LIVE. The legacy environment signer can submit account-wide kill-switch actions even in PAPER mode. A halt persists across daemon restarts when guard storage succeeds. Always verify residual positions and orders at the venue.
+
+The mainnet balance card and LIVE curve show exchange observations. The strategy ledger tracks trading PnL separately. Deposits and withdrawals affect the venue balance and can affect the [daily circuit breaker](docs/ARCHITECTURE_AND_LIVE_DEPLOYMENT.md#daily-breaker-and-recovery). A stale feed hides the current exchange reading. The chart never substitutes modeled sweep income for missing venue data.
 
 ## Evidence at a glance
 

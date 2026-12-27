@@ -682,6 +682,7 @@ fn inspection_queries_funded_parent_and_returns_only_masked_identities() {
     assert_eq!(report["read_only"], true);
     assert_eq!(report["fresh_ledger_base_usd"], 1150.0);
     assert_eq!(report["total_usdc"], 1250.0);
+    assert_eq!(report["trigger_if_first_observation_usd"], 1225.0);
     assert!(!report.to_string().contains(&agent));
     assert!(!report.to_string().contains(&parent));
     assert!(exec.last_snapshot.read().unwrap().is_none());
@@ -700,6 +701,135 @@ fn inspection_queries_funded_parent_and_returns_only_masked_identities() {
     );
     assert_eq!(requests[0]["user"], agent);
     assert!(requests[1..].iter().all(|r| r["user"] == parent));
+}
+
+#[test]
+fn named_agent_must_match_the_parent_and_remain_current_to_open() {
+    let parent = format!("0x{}", "ab".repeat(20));
+    let signer = || HlAgentSigner::from_hex_key(tests::SDK_TEST_PRIV_KEY).unwrap();
+    let agent = signer().agent_address().to_string();
+    let expiry = 4_102_444_800_000u64;
+    for valid in [false, true] {
+        let (venue, mut exec) = Venue::start(vec![
+            json!({"role":"agent","data":{"user":parent}}),
+            json!([{"address":agent,"validUntil":expiry}]),
+            json!("unifiedAccount"),
+        ]);
+        exec.signer = None;
+        exec.unified = true;
+        if !valid {
+            exec.account_address = Some(format!("0x{}", "fe".repeat(20)));
+        }
+        assert_eq!(exec.bind_named_agent(signer()).is_ok(), valid);
+        assert_eq!(exec.wallet_configured(), valid);
+        if valid {
+            let at = expiry as f64 / 1_000.;
+            let snap = HlClearinghouseSnapshot::parse(&account(0.), at).unwrap();
+            *exec.last_snapshot.write().unwrap() = Some(snap);
+            exec.check_daily_loss(at, 500.);
+            assert!(exec
+                .check_order_budget("SOL", 10., at)
+                .unwrap_err()
+                .contains("expired"));
+        }
+        let requests = venue.requests();
+        assert_eq!(requests.len(), if valid { 3 } else { 2 });
+        assert_eq!(requests[0]["user"], agent);
+        assert!(requests[1..].iter().all(|r| r["user"] == parent));
+    }
+}
+
+#[test]
+fn unified_protected_entry_then_exact_limit_cancel_close_and_restart() {
+    let root = std::env::temp_dir().join(format!("unified-limit-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    for buy in [true, false] {
+        let ledger = root.join(if buy { "long.json" } else { "short.json" });
+        let (szi, stop, tighter, target) = if buy {
+            (1., 98., 99., 104.)
+        } else {
+            (-1., 102., 101., 96.)
+        };
+        let mode = json!("unifiedAccount");
+        let resting = |oid: u64| reply(json!([{"resting":{"oid":oid}}]));
+        let (venue, mut exec) = Venue::start(vec![
+            mode.clone(),
+            account(0.),
+            unified_usdc(1842., 0., 1842.),
+            json!({"status":"ok"}),
+            fill(1.),
+            resting(901),
+            json!({"status":"ok"}),
+            resting(902),
+            account(szi),
+            resting(903),
+            mode.clone(),
+            account(szi),
+            unified_usdc(1805.160001, 40., 1765.160001),
+            mode.clone(),
+            account(szi),
+            unified_usdc(1805.16, 40., 1765.16),
+            json!([{"coin":"SOL","oid":903},{"coin":"SOL","oid":902}]),
+            reply(json!(["success", "success"])),
+            account(szi),
+            json!({"SOL":"100"}),
+            fill(1.),
+            json!([]),
+            account(0.),
+            mode,
+            account(0.),
+            unified_usdc(1805., 0., 1805.),
+        ]);
+        exec.unified = true;
+        assert!(!exec.restore_guard(&ledger).unwrap());
+        let now = now_epoch_seconds();
+        exec.sync_clearinghouse_state(now).unwrap();
+        assert_eq!(exec.exchange_mark(now).unwrap().value_usd, 1842.);
+        assert!(exec.exchange_mark(now + 61.).is_none());
+        let entry = exec
+            .execute_live_entry("SOL", buy, 1., 100., 5., 40., stop, target)
+            .unwrap()
+            .unwrap();
+        assert_eq!((entry.sl_oid, entry.tp_oid), (Some(901), Some(902)));
+        assert_eq!(
+            exec.ratchet_live_stop("SOL", !buy, 1., stop, tighter, entry.sl_oid)
+                .unwrap(),
+            Some(903)
+        );
+        exec.sync_clearinghouse_state(now).unwrap();
+        assert!(!exec.kill_switch_active());
+        assert!(exec.check_order_budget("ETH", 10., now).is_ok());
+        assert_eq!(exec.build_telemetry().daily_loss_trigger_usd, Some(1805.16));
+        exec.sync_clearinghouse_state(now).unwrap();
+        assert!(exec.kill_switch_active());
+        assert!(exec.check_order_budget("ETH", 10., now).is_err());
+        // The reduce-only IOC invalidates the pre-fill balance. Only a full
+        // Unified refresh may republish the account and its reference.
+        assert_eq!(exec.build_telemetry().daily_loss_trigger_usd, None);
+        let flat = exec.sync_clearinghouse_state(now).unwrap();
+        assert!(flat.positions.is_empty());
+        assert_eq!(exec.build_telemetry().daily_loss_trigger_usd, Some(1805.16));
+        let mut restored = HlLiveExecutor::paper_for_test();
+        assert!(restored.restore_guard(&ledger).unwrap());
+        assert!(restored.kill_switch_active());
+        let sent = venue.requests();
+        assert_eq!(sent.len(), 26);
+        assert_eq!(sent[5]["orders"][0]["t"]["trigger"]["tpsl"], "sl");
+        assert_eq!(sent[7]["orders"][0]["t"]["limit"]["tif"], "Alo");
+        assert_eq!(sent[9]["modifies"][0]["oid"], 901);
+        assert_eq!(
+            sent[17]["cancels"],
+            json!([{"a":5,"o":903},{"a":5,"o":902}])
+        );
+        assert_eq!(sent[20]["orders"][0]["b"], !buy);
+        assert_eq!(sent[20]["orders"][0]["r"], true);
+        assert_eq!(&types(&sent)[21..23], &["openOrders", "clearinghouseState"]);
+        assert!(sent
+            .iter()
+            .filter_map(|r| r["user"].as_str())
+            .all(|user| Some(user) == exec.account_address.as_deref()));
+    }
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]

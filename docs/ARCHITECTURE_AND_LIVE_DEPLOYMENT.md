@@ -71,6 +71,10 @@ Peak recovery replays entry fees and realized results, anchoring a full 300-even
 
 The original 1,440-point rolling cap obscured the first sixteen days. [Compaction](../rust_core/src/schema.rs) budgets 14,400 points, keeps the latest day at normal raw cadence and initially groups earlier samples in 900-second buckets. The start, extrema and close are retained with wider buckets when necessary. The 125+ day target depends on cadence and compression. The browser samples again for plotting, uses elapsed epoch time for horizontal position and displays recorded equity against the benchmark. Historical unrealized and realized components require evidence at the selected point.
 
+**Live balance history.** A LIVE sample can include an optional `exchange` mark with `epoch` and `value_usd`. The value comes directly from a same-day account snapshot no older than 60 seconds. A missing reading leaves the field absent. The local trading and modeled totals retain their original definitions. Compaction additionally retains the low and high exchange observations in each historical bucket. Older ledgers load without these marks. The UI never fills gaps with local estimates or backfilled paper events.
+
+In LIVE the first card shows the current venue value and available funds. The curve combines recorded exchange marks with the latest fresh observation and deduplicates timestamps. Its change from base includes transfers. The separate ledger PnL represents the strategy's own accounting. A stale current reading blanks the balance card while previously recorded observations remain available.
+
 The [equity chart](../frontend/src/chart.ts) opens on **ALL** with the benchmark visible. **15M, 1H, 6H, 24H and 7D** end at the latest recorded sample. A narrow range automatically fits the equity series when a distant benchmark would compress it below one fifth of the combined scale. Toggle **Benchmark** to change that choice independently for each range until reload. Focus the chart and use the arrow keys to inspect plotted observations, Home or End for the endpoints and Escape to dismiss the tooltip.
 
 ## Agent-Wallet onboarding
@@ -104,7 +108,7 @@ For example, a fresh $500 canary starts at `2.50 × 500 / 10,000 = 0.125` before
 
 The [account checker](../rust_core/src/bin/hl_account_check.rs) verifies an existing named API wallet and prints a masked JSON report. It does not start the daemon, write state, sign requests or call `/exchange`. Use it only where Hyperliquid permits access. Keep any agent file outside source control.
 
-The checker accepts a private text file containing only `WALLET_ADDR` (the public **agent** address) and `PRIVATE_KEY` (its delegated key). It accepts quoted values, blank lines and comments on separate lines. On Unix the file must be a regular file owned by the invoking user with no group or other permissions. Never source the file as shell code or pass the key as an argument.
+The checker accepts a private text file containing only `WALLET_ADDR` (the public **agent** address) and `PRIVATE_KEY` (its delegated key). It accepts quoted values, blank lines and comments on separate lines. On Unix use a regular file owned by the invoking user with permissions 0400 or 0600. Linux systemd can also supply the private service credential described below. Never source the file as shell code or pass the key as an argument.
 
 From the repo root, after the release build, run the following with the path to that file.
 
@@ -116,7 +120,7 @@ The checker discards the signer before the public requests. It resolves the fund
 
 For [Unified accounts](https://hyperliquid.gitbook.io/hyperliquid-docs/trading/account-abstraction-modes), a perps-only summary can show zero even with available USDC. The [account reader](../rust_core/src/hl_exchange/account.rs) verifies `userAbstraction` and takes token 0 USDC from `spotClearinghouseState`. The daily reference uses total USDC. Available funds are capped by both total minus holds and the venue's amount available after maintenance. A hold by itself must not trip the breaker. The validator perp DEX supplies positions and open orders. Other tokens are excluded. This check does not inventory every spot or builder-deployed market.
 
-`fresh_ledger_base_usd` reports the available amount rounded down to cents for a flat account with no outstanding perp orders and at least $100 available. It is informational. Neither an existing ledger nor a service configuration is changed. A new ledger still uses its explicit capital setting. The daemon never loads the checker file automatically.
+`fresh_ledger_base_usd` reports the available amount rounded down to cents for a flat account with no outstanding perp orders and at least $100 available. It is informational. Neither an existing ledger nor a service configuration is changed. A new ledger still uses its explicit capital setting. The daemon only reads this format when the operator sets `HL_AGENT_FILE`. The optional `trigger_if_first_observation_usd` shows the threshold if the current total became the daily reference. A read-only check cannot install a reference or override an existing guard.
 
 ### 3. Configure the process
 
@@ -128,6 +132,7 @@ The executor reads the **process environment**. A local dotenv file used by dash
 | `HL_ACCOUNT_ADDRESS` | Funded parent Ethereum-style address, 20 bytes. |
 | `HL_ACCOUNT_MODE` | `STANDARD` by default. `UNIFIED` reads Unified USDC on a direct account. A mode mismatch, missing collateral data or an unsupported vault combination blocks entries. The durable guard distinguishes the two balance sources. |
 | `HL_AGENT_PRIVATE_KEY` | Delegated signing key, 32 bytes encoded as 64 hex characters, optional 0x prefix. Never use the owner key. |
+| `HL_AGENT_FILE` | Optional path to a private named agent file in the checker format. Only for LIVE, a direct Unified parent and the official matching HTTP and WebSocket endpoints. Mutually exclusive with `HL_AGENT_PRIVATE_KEY`. The daemon verifies the derived agent, parent, named approval and account mode at startup. Expiry blocks further entries. |
 | `HL_VAULT_ADDRESS` | Optional authorized vault address. Leave unset for a direct account. Verify the vault separately since the panel masks the parent identity. |
 | `HL_API_BASE_URL` | [Shared base](../rust_core/src/hl_network.rs) for `/info`, candles and `/exchange`. Defaults to `https://api.hyperliquid.xyz`. Use `https://api.hyperliquid-testnet.xyz` for testnet. The signer selects testnet when the base contains `testnet`. |
 | `HL_WS_URL` | Leave unset for the corresponding official WebSocket. A conflicting official socket blocks LIVE. Custom sockets use the legacy SOL-only feed. Check any dotenv override. |
@@ -136,11 +141,22 @@ The executor reads the **process environment**. A local dotenv file used by dash
 | `STATE_PATH`, `FRONTEND_DIR` | Durable ledger location and static asset directory. Defaults are `data/portfolio_state.json` and `frontend`. |
 | `DASHBOARD_HOST`, `DASHBOARD_PORT` | Default `127.0.0.1` and `8080`. |
 | `DASHBOARD_USERNAME`, `DASHBOARD_PASSWORD` | Operator login. Credential files can override these values. An empty password fails authentication. |
+| `DASHBOARD_CREDENTIALS_FILE` | Pin one operator login file with `USERNAME` and `PASSWORD`. When specified, a missing file cannot fall back to the old desk or environment. |
+
+#### Isolated systemd service
+
+The [service template](../rust_core/deploy/quant-engine-live.service) runs a single direct Unified account as a dynamic unprivileged user. It uses a private shared-memory mirror, a 0700 state directory and a loopback operator port. The service has no access to the legacy paper installation. It does not install itself or set an account or capital amount.
+
+1. Put the reviewed release binary at `/opt/quant-engine/current/bin/web3_quant_daemon` and its matching HTML and compiled modules under `/opt/quant-engine/current/frontend/`. Keep the directory read-only to the service user. Verify the build manifest before using a release.
+2. Provision `/etc/quant-engine/` as root-only. The service expects an operator login file named `dashboard` and an encrypted systemd credential named `agent.cred` bound to the credential ID `hl-agent`. Use a secret manager or systemd-creds with protected input. Keep the agent key out of unit text, command-line arguments and environment files. Host-key encryption still depends on the secrecy of the host key. It cannot protect a compromised root account or a disk image that contains both ciphertext and key.
+3. The service manager presents the credential at `%d/hl-agent`. On Linux a root-owned 0440 credential must be in that unit's credential directory with an access control list granting read only to the owner and the service UID. The owning group and everyone else must have zero permissions. [The loader](../rust_core/src/hl_exchange/credentials.rs) checks the opened descriptor. It rejects ordinary group-readable files.
+4. Store only non-secret settings in `desk.env`, including the funded `HL_ACCOUNT_ADDRESS`, explicit `INITIAL_CAPITAL_USD` and chosen network. The unit requires explicit `EXECUTION_MODE=LIVE` before it can run. The daemon binds the operator port first and refuses file-managed LIVE startup when authentication or agent verification fails. Keep PAPER on another ledger and port.
+5. Verify service state and authenticated readiness on loopback before routing HTTPS traffic. Preserve the original Host and WebSocket upgrade headers. Browser kill-switch calls must be same-origin. A change of upstream does not stop either service. Verify the displayed network, ledger and credentials before using emergency controls. Never allow a second writer for the live account.
 
 ### 4. Verify readiness and protection
 
 1. Rehearse on a dedicated testnet account. Confirm venue, agent, account or vault, asset index, lot precision and effective sizing independently. Reconcile local positions, exchange positions and resting orders. A clean start requires resolving any differences.
-2. A requested LIVE mode with invalid configuration reports active PAPER plus a blocker. The engine skips new entries in that condition. Configured means the account and signer parsed successfully. It says nothing about funding, approval expiry, API reachability or the correctness of sizing.
+2. For the legacy environment signer, an invalid LIVE request reports active PAPER plus a blocker and skips entries. The file-managed service stops on invalid setup. A configured wallet alone never establishes spendable funds, order acceptance or correct sizing.
 3. Only an operator deliberately enabling execution should set LIVE. There is no separate arming step after startup. Check the network and mode again, then verify a recent clearinghouse sync, withdrawals available, open positions, daily limit and kill latch. If sync fails, treat exposure as unknown.
 4. For any authorized test fill, reconcile filled quantity, average price, isolated margin, reduce-only stop ID, maker TP ID and remaining orders directly on Hyperliquid. Rehearse emergency handling on the isolated test account. Resolve every missing protection or partial close before further exposure.
 
@@ -168,7 +184,7 @@ The model applies 4.5 bp to ordinary IOC fills and models funding in the engine.
 | `POST /api/v5/kill_switch` | Authenticated, no payload. The dashboard requires a separate confirmation and suppresses duplicate submissions while pending. |
 | `GET /metrics` | Authenticated processing and persistence telemetry. A LIVE decision can include synchronous exchange time. Historical paper tick measurements are local processing times. |
 
-The [readiness panel](../frontend/src/live.ts) shows the configured threshold, latch reason and optional `daily_loss_pct`. The reading compares the latest positive exchange value to its matching UTC-day reference and floors gains at zero. Missing, previous-day and stale observations display **No current reading**. A missing or stale account sync prevents LIVE entries. The dashboard never substitutes paper balances for exchange evidence.
+The [readiness panel](../frontend/src/live.ts) shows the configured threshold, latch reason and optional `daily_loss_pct`. When present, `daily_loss_reference_usd` and `daily_loss_trigger_usd` give the exchange reference and cutoff before display rounding. The reading compares the latest positive exchange value to its matching UTC-day reference and floors gains at zero. Missing, previous-day and stale observations display **No current reading**. A missing or stale account sync prevents LIVE entries. The dashboard never substitutes paper balances for exchange evidence.
 
 | State | Operator interpretation |
 | --- | --- |
@@ -194,6 +210,8 @@ Links under **Positions** and **Blotter** show trade levels and recorded exit ma
 ### Daily breaker and recovery
 
 The [daily breaker](../rust_core/src/hl_exchange/risk.rs) uses the first positive account observation on the UTC day. A drop from $50,000 to $49,000 meets the default 2.0% threshold. A later zero or negative value also trips the breaker. The same emergency path handles manual and automatic halts. Midnight rolls the reference forward on a positive sample. It never clears a halt. Deposits and withdrawals affect the measurement and missed polls can conceal intervening losses.
+
+The order gate and emergency check both compare the balance with the unrounded trigger. The cutoff includes equality. For example, a $1,842.00 reference at 2% halts at $1,805.16. A reading one micro-USDC higher stays above the threshold. A 15-second supervisor interval, network latency, price movement and incomplete fills can produce larger losses.
 
 The daemon persists the account and network fingerprint, UTC day and value, `entry_hold` and `halt` in the guard. A non-emergency hold prevents additional entries without commanding an account-wide close. A restart restores these interlocks. A different trading account or network cannot reuse a bound guard in LIVE.
 

@@ -669,8 +669,11 @@
   #sec-live:has([data-tone="alert"]) { border-color: #804053; background: linear-gradient(105deg,#291620,var(--card) 38%); }
   #live-note, #kill-feedback { font-size: 12px; margin-top: 8px; color: var(--muted); overflow-wrap: anywhere; }
   #kill-feedback { color: var(--amber); }
-  #live-balances { color: var(--fg); margin-top: 8px; font-size: 12px; }
-  #kill-feedback:empty, #live-balances:empty { display: none; }
+  #live-balances, #live-levels { color: var(--fg); margin-top: 8px; font-size: 12px; overflow-wrap: anywhere; }
+  #kill-feedback:empty, #live-balances:empty, #live-levels:empty { display: none; }
+  .breaker-guide { color: var(--muted); font-size: 12px; margin-top: 8px; line-height: 1.55; }
+  .breaker-guide summary { color: var(--blue); cursor: pointer; width: fit-content; padding: 3px 0; }
+  .breaker-guide p { max-width: 90ch; margin: 4px 0; }
   .danger { color: #ff9aaa; border: 1px solid #a54156; background: #361924; border-radius: 6px;
     padding: 9px 15px; cursor: pointer; font-weight: 700; }
   .danger:enabled:hover, #kill-confirm { background: #af183c; color: white; }
@@ -807,8 +810,14 @@
         <button class="danger" id="kill-open" aria-haspopup="dialog" disabled>Kill switch</button>
       </div>
       <div id="live-balances" class="mono"></div>
+      <div id="live-levels" class="mono"></div>
       <div id="live-note" role="status">Checking agent-wallet readiness…</div>
       <div id="kill-feedback" role="alert"></div>
+      <details class="breaker-guide">
+        <summary>How the daily circuit breaker works</summary>
+        <p>In live mode the first positive exchange balance each UTC day sets the reference. Unified accounts use total USDC, including holds. Withdrawals can count as losses.</p>
+        <p>At the limit the engine blocks new entries and tries to cancel orders and close perpetual positions across the trading account. Prices can move between checks and fills can be partial. Verify exposure on Hyperliquid. A saved halt survives restarts and midnight.</p>
+      </details>
       <dialog id="kill-dialog" aria-labelledby="halt-title" aria-describedby="halt-description">
         <h2 id="halt-title">Halt trading?</h2>
         <p id="halt-description">This blocks new entries across restarts. With a configured wallet, even in PAPER mode, it also attempts to cancel all orders and close all perpetual positions on the account or vault, including positions opened elsewhere. Verify the outcome on Hyperliquid.</p>
@@ -873,7 +882,7 @@
           <div class="chart-legend">
             <span class="legend-item">
               <span class="legend-dot" style="background:var(--green);"></span>
-              <span>Recorded equity (<span class="mono" id="leg-eq">—</span>)</span>
+              <span><span id="chart-source">Recorded equity</span> (<span class="mono" id="leg-eq">—</span>)</span>
             </span>
             <label class="legend-item legend-toggle" title="Include the benchmark in the vertical scale">
               <input type="checkbox" id="chart-benchmark" checked disabled/>

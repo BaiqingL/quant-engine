@@ -1,7 +1,7 @@
 import { DashboardFeed } from './feed.js';
 import { finiteNumber, marketGate, nearestBand, scannerTags, unavailableMarket } from './scanner.js';
 import { renderLegs } from './legs.js';
-import { bindExecution, showExecution } from './live.js';
+import { balanceSeries, bindExecution, currentBalance, showExecution } from './live.js';
 import { escapeHtml, fmtPx, fmtShortUtc, selectPill, setText, updateMarkup } from './html.js';
 import { executionMetrics, enrichTradeHistory, isExecution, isPartialExit, perpTradeDetail } from './trades.js';
 import {
@@ -616,8 +616,13 @@ export function applySnapshot(d: PortfolioSummary): void {
   }
 
   setChartContext({ initialCapital });
-  const capFmt = `$${Math.round(initialCapital).toLocaleString('en-US')}`;
-  setText('chart-benchmark-title', 'Equity curve · ' + capFmt + ' base');
+  const execution = d.hl_live_execution;
+  const live = d.mode === 'LIVE' || execution?.active_mode === 'LIVE';
+  const balance = currentBalance(execution);
+  const network = execution?.mainnet === true ? 'Mainnet' : execution?.mainnet === false ? 'Testnet' : 'Exchange';
+  const capFmt = fmtUsd(initialCapital).replace(/\.00$/, '');
+  setText('chart-benchmark-title', (live ? network + ' balance' : 'Equity curve') + ' · ' + capFmt + ' base');
+  setText('chart-source', live ? 'Exchange' : 'Recorded equity');
 
   if (d.version) {
     setText('version-badge', `v${String(d.version)}`);
@@ -659,9 +664,16 @@ export function applySnapshot(d: PortfolioSummary): void {
     for (const id of ['pf', 'wr', 'payoff', 'wavetp', 'feedrag', 'dd']) setText(`sc-${id}`, '—');
   }
 
-  setText('kpi-equity', knownUsd(tradingEquity));
-  setText('kpi-pnl', `Cash ${knownUsd(cashUsd)} · Reserved ${knownUsd(reserve)}`);
-  setText('kpi-reported-total', `Reported total ${knownUsd(finiteNumber(d.total_equity_usd))} · includes modeled sweep`);
+  setText('equity-card-label', live
+    ? network + (execution?.account_mode === 'UNIFIED' ? ' · Unified USDC' : ' account value') : 'Trading equity');
+  setText('pnl-base-label', live ? 'Ledger trading PnL' : 'Net trading PnL');
+  setText('kpi-equity', knownUsd(live ? balance?.value_usd ?? null : tradingEquity));
+  setText('kpi-pnl', live
+    ? balance ? 'Available ' + knownUsd(finiteNumber(execution?.exchange_withdrawable_usd)) : 'Waiting for exchange sync'
+    : `Cash ${knownUsd(cashUsd)} · Reserved ${knownUsd(reserve)}`);
+  setText('kpi-reported-total', live
+    ? `Trading ledger ${knownUsd(tradingEquity)} · excludes modeled sweep`
+    : `Reported total ${knownUsd(finiteNumber(d.total_equity_usd))} · includes modeled sweep`);
 
   const desk = computeDeskNumbers(d);
   setText(
@@ -717,7 +729,8 @@ export function applySnapshot(d: PortfolioSummary): void {
   }
   setText('kpi-benchmark', `Realized ${knownUsd(combRpnl, true)} · Open ${knownUsd(combUpnl, true)}`);
   setText('kpi-trading-fees', `Retained fees ${knownUsd(finiteNumber(d.total_fees_paid_usd))}`);
-  setText('kpi-modeled-accrual', `Modeled carry accrual ${knownUsd(finiteNumber(b.accrued_yield_usd), true)}`);
+  setText('kpi-modeled-accrual', live ? 'Transfers affect the balance curve.'
+    : `Modeled carry accrual ${knownUsd(finiteNumber(b.accrued_yield_usd), true)}`);
 
   const executionStatus = document.getElementById('execution-status');
   if (executionStatus) {
@@ -881,9 +894,10 @@ export function applySnapshot(d: PortfolioSummary): void {
     blotter.avgHoldSec !== null ? fmtDuration(blotter.avgHoldSec) : '—'
   );
 
-  const chartSnapshot = JSON.stringify([initialCapital, d.equity_history || []]);
+  const history = d.equity_history || [];
+  const chartSnapshot = JSON.stringify([initialCapital, live, balance, history]);
   if (chartSnapshot !== lastChartSnapshot) {
-    const hist = d.equity_history || [];
+    const hist = live ? balanceSeries(history, balance, initialCapital) : history;
     setRawEquityHistory(hist);
     renderChart(hist);
     lastChartSnapshot = chartSnapshot;
