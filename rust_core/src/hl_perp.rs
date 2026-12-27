@@ -1906,7 +1906,9 @@ pub struct HlExitDecision {
 
 pub struct HlPerpStore {
     pub books: RwLock<HashMap<String, HlBookSnapshot>>,
-    last_l2_epoch: RwLock<HashMap<String, f64>>,
+    // Time of the last L2 snapshot or explicit withdrawal. After a withdrawal
+    // the book is absent and only strictly newer L2 depth can repopulate it.
+    depth_epoch: RwLock<HashMap<String, f64>>,
     book_ewma: RwLock<HashMap<String, (f64, f64, f64)>>,
     pub ctxs: RwLock<HashMap<String, HlCoinCtx>>,
     pub bars_5m: RwLock<HashMap<String, VecDeque<HlCandleBar>>>,
@@ -1935,7 +1937,7 @@ impl HlPerpStore {
     pub fn new() -> Self {
         Self {
             books: RwLock::new(HashMap::new()),
-            last_l2_epoch: RwLock::new(HashMap::new()),
+            depth_epoch: RwLock::new(HashMap::new()),
             book_ewma: RwLock::new(HashMap::new()),
             ctxs: RwLock::new(HashMap::new()),
             bars_5m: RwLock::new(HashMap::new()),
@@ -2067,6 +2069,20 @@ impl HlPerpStore {
             .count()
     }
 
+    /// Compare each scheduled coin with both settled rings. Old rows for a
+    /// delisted coin cannot make up for a new market's missing history.
+    pub(crate) fn needs_funding_backfill(&self, markets: &[&str], required: usize) -> bool {
+        [&self.settled_funding_72h, &self.settled_funding_rate_72h]
+            .iter()
+            .any(|ring| {
+                let Ok(rows) = ring.read() else { return true };
+                markets.iter().any(|&coin| {
+                    rows.get(coin)
+                        .is_none_or(|history| history.len() < required)
+                })
+            })
+    }
+
     /// Self-heal `premium_ring_72h` (`Signal 2B` 72h z-score) if startup warmup was
     /// rate-limited and left `< 16` samples in the ring after 1-2 live `update_coin_ctx` ticks:
     /// merges historical `72h` samples with any newer live ticks in sorted `>= 300s`-spaced order.
@@ -2112,6 +2128,26 @@ impl HlPerpStore {
         self.store_book(snap, true)
     }
 
+    /// A venue can explicitly withdraw either side. Forget the cached prices
+    /// but retain the exchange timestamp to reject delayed depth and BBOs.
+    pub(crate) fn withdraw_book(&self, coin: &str, observed: f64) {
+        let Ok(mut books) = self.books.write() else {
+            return;
+        };
+        let Ok(mut clock) = self.depth_epoch.write() else {
+            return;
+        };
+        if books
+            .get(coin)
+            .is_some_and(|b| b.updated_at_epoch > observed)
+            || clock.get(coin).is_some_and(|&t| t > observed)
+        {
+            return;
+        }
+        books.remove(coin);
+        clock.insert(coin.to_owned(), observed);
+    }
+
     fn store_book(&self, snap: HlBookSnapshot, require_monotone: bool) -> bool {
         if snap.coin.is_empty()
             || snap.mid_px <= 0.0
@@ -2123,12 +2159,19 @@ impl HlPerpStore {
         let Ok(mut books) = self.books.write() else {
             return false;
         };
-        if require_monotone
-            && books
-                .get(&snap.coin)
-                .is_some_and(|book| book.updated_at_epoch > snap.updated_at_epoch)
-        {
+        let Ok(mut clock) = self.depth_epoch.write() else {
             return false;
+        };
+        if require_monotone {
+            let delayed = match books.get(&snap.coin) {
+                Some(book) => book.updated_at_epoch > snap.updated_at_epoch,
+                None => clock
+                    .get(&snap.coin)
+                    .is_some_and(|&t| t >= snap.updated_at_epoch),
+            };
+            if delayed {
+                return false;
+            }
         }
         if snap.spread_bps.is_finite() && snap.spread_bps > 0.0 && snap.obi_5.is_finite() {
             if let Ok(mut ewma_map) = self.book_ewma.write() {
@@ -2148,9 +2191,7 @@ impl HlPerpStore {
                 ewma_map.insert(snap.coin.clone(), next);
             }
         }
-        if let Ok(mut l2_map) = self.last_l2_epoch.write() {
-            l2_map.insert(snap.coin.clone(), snap.updated_at_epoch);
-        }
+        clock.insert(snap.coin.clone(), snap.updated_at_epoch);
         books.insert(snap.coin.clone(), snap);
         true
     }
@@ -2174,7 +2215,7 @@ impl HlPerpStore {
             return false;
         }
         let l2_fresh = self
-            .last_l2_epoch
+            .depth_epoch
             .read()
             .ok()
             .and_then(|m| m.get(&bbo.coin).copied())
@@ -2269,6 +2310,43 @@ impl HlPerpStore {
         if ctx.coin.is_empty() {
             return;
         }
+        self.record_instant_premium(&ctx);
+        if let Ok(mut map) = self.ctxs.write() {
+            map.insert(ctx.coin.clone(), ctx);
+        }
+    }
+
+    /// Apply a complete, aligned metaAndAssetCtxs response as a single
+    /// generation. A symbol removed by the venue must not retain an old quote
+    /// context and appear eligible for new entries.
+    pub(crate) fn replace_venue_contexts(&self, contexts: Vec<HlCoinCtx>) {
+        let mut next = HashMap::with_capacity(contexts.len());
+        for ctx in contexts {
+            self.record_instant_premium(&ctx);
+            next.insert(ctx.coin.clone(), ctx);
+        }
+        if let Ok(mut map) = self.ctxs.write() {
+            *map = next;
+        }
+    }
+
+    /// Listed CS18 markets in feed order, or None before the first catalog.
+    /// The scanner and feature calculations retain the full CS18 universe.
+    pub fn feed_markets(&self) -> Option<Vec<&'static str>> {
+        let contexts = self.ctxs.read().ok()?;
+        if contexts.is_empty() {
+            return None;
+        }
+        Some(
+            HL_PERP_UNIVERSE
+                .iter()
+                .copied()
+                .filter(|&coin| contexts.get(coin).is_some_and(|ctx| !ctx.is_delisted))
+                .collect(),
+        )
+    }
+
+    fn record_instant_premium(&self, ctx: &HlCoinCtx) {
         let sec = ctx.updated_at_epoch.floor() as i64;
         if ctx.premium_bps.is_finite() && sec > 0 {
             if let Ok(mut ring_map) = self.premium_ring_72h.lock() {
@@ -2280,9 +2358,6 @@ impl HlPerpStore {
                     }
                 }
             }
-        }
-        if let Ok(mut map) = self.ctxs.write() {
-            map.insert(ctx.coin.clone(), ctx);
         }
     }
 
@@ -5215,10 +5290,6 @@ impl HlPerpStore {
         let bars5 = self.bars_5m.read().expect("hl 5m lock");
         let bars15 = self.bars_15m.read().expect("hl 15m lock");
 
-        let fresh_books_count = books.values().filter(|b| b.is_fresh_at(now_epoch)).count();
-        let warm_5m_count = bars5.values().filter(|dq| dq.len() >= 292).count();
-        let warm_15m_count = bars15.values().filter(|dq| dq.len() >= 672).count();
-
         let closed_5m_open = ((now_sec / 300) - 1) * 300;
         let closed_15m_open = ((now_sec / 900) - 1) * 900;
 
@@ -5343,7 +5414,11 @@ impl HlPerpStore {
                 )
             })
             .unwrap_or_default();
+        use crate::schema::{HlCoinTelemetry, HlListingStatus};
         let mut coins = Vec::with_capacity(HL_PERP_UNIVERSE.len());
+        let mut fresh_books_count = 0;
+        let mut warm_5m_count = 0;
+        let mut warm_15m_count = 0;
         let lead_side = if r_lead_15m_val >= 0.0 {
             PerpSide::Long
         } else {
@@ -5361,6 +5436,32 @@ impl HlPerpStore {
                 .map(|&exp| (exp - now_epoch).ceil().max(0.0) as u64)
                 .unwrap_or(0);
 
+            let ctx = ctxs.get(coin);
+            let listing_status = match ctx {
+                Some(c) if c.is_delisted => Some(HlListingStatus::Delisted),
+                Some(_) => Some(HlListingStatus::Active),
+                None if !ctxs.is_empty() => Some(HlListingStatus::Unlisted),
+                None => None,
+            };
+            // A listing can disappear between updates. Preserve exposure and
+            // cooldowns, but do not present cached quotes or bars as live.
+            if matches!(
+                listing_status,
+                Some(HlListingStatus::Delisted | HlListingStatus::Unlisted)
+            ) {
+                coins.push(HlCoinTelemetry {
+                    coin: coin.to_string(),
+                    listing_status,
+                    held_side: held.and_then(|p| p.side.clone()),
+                    held_strategy: held.map(|p| p.strategy_id.clone()),
+                    cooldown_rem_sec,
+                    sleeve_c_cooldown_rem_sec,
+                    ..Default::default()
+                });
+                continue;
+            }
+            warm_5m_count += usize::from(bars5.get(coin).is_some_and(|dq| dq.len() >= 292));
+            warm_15m_count += usize::from(bars15.get(coin).is_some_and(|dq| dq.len() >= 672));
             let bk = books.get(coin);
             let mid_px = bk.map(|b| b.mid_px).filter(|&v| v > 0.0);
             let spread_bps = bk.map(|b| b.spread_bps);
@@ -5376,7 +5477,6 @@ impl HlPerpStore {
             let top5_depth_usd = bk.map(|b| b.top5_depth_usd);
             let book_age_sec = bk.map(|b| (now_epoch - b.updated_at_epoch).max(0.0));
 
-            let ctx = ctxs.get(coin);
             let day_ntl_vlm_usd = ctx.map(|c| c.day_ntl_vlm);
             let open_interest_usd = ctx.map(|c| c.open_interest_usd);
             let funding_1h_bps = ctx.map(|c| c.funding_1h * 10_000.0);
@@ -5475,6 +5575,7 @@ impl HlPerpStore {
             let vol_ok =
                 ctx.is_some_and(|c| !c.is_delisted && c.day_ntl_vlm >= HL_MIN_24H_VOLUME_USD);
             let book_fresh = bk.is_some_and(|b| b.is_fresh_at(now_epoch));
+            fresh_books_count += usize::from(book_fresh);
             let sleeve_b_eligible = vol_ok
                 && book_fresh
                 && eff_spread_bps.is_some_and(|s| s <= 3.0)
@@ -5488,8 +5589,9 @@ impl HlPerpStore {
                 && beta_lead.is_some_and(|b| b >= 1.08)
                 && r2_lead.is_some_and(|r| r >= 0.55);
 
-            coins.push(crate::schema::HlCoinTelemetry {
+            coins.push(HlCoinTelemetry {
                 coin: coin.to_string(),
+                listing_status,
                 mid_px,
                 spread_bps,
                 eff_spread_bps,
@@ -8754,27 +8856,36 @@ pub fn fetch_hl_meta_and_ctxs(agent: &ureq::Agent, now_epoch: f64) -> Option<Vec
         .take(4 * 1024 * 1024)
         .read_to_end(&mut bytes)
         .ok()?;
-    let root: Value = serde_json::from_slice(&bytes).ok()?;
+    parse_hl_meta_and_ctxs(&bytes, now_epoch)
+}
+
+fn parse_hl_meta_and_ctxs(bytes: &[u8], now_epoch: f64) -> Option<Vec<HlCoinCtx>> {
+    let root: Value = serde_json::from_slice(bytes).ok()?;
     let arr = root.as_array()?;
     if arr.len() < 2 {
         return None;
     }
     let universe = arr[0].get("universe").and_then(Value::as_array)?;
     let ctxs = arr[1].as_array()?;
+    if universe.len() != ctxs.len() {
+        return None;
+    }
     let mut out = Vec::new();
     for (u, c) in universe.iter().zip(ctxs.iter()) {
-        let Some(name) = u.get("name").and_then(Value::as_str) else {
-            continue;
-        };
+        let name = u.get("name")?.as_str().filter(|s| !s.is_empty())?;
         if !HL_PERP_UNIVERSE.contains(&name) {
             continue;
         }
-        let sz_decimals = u.get("szDecimals").and_then(Value::as_u64).unwrap_or(2) as u32;
-        let max_leverage = u.get("maxLeverage").and_then(Value::as_u64).unwrap_or(5) as u32;
-        let is_delisted = u
-            .get("isDelisted")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
+        if !c.is_object() || out.iter().any(|ctx: &HlCoinCtx| ctx.coin == name) {
+            return None;
+        }
+        let sz_decimals = u.get("szDecimals")?.as_u64().filter(|&n| n <= 6)? as u32;
+        let max_leverage =
+            u32::try_from(u.get("maxLeverage")?.as_u64().filter(|&n| n > 0)?).ok()?;
+        let is_delisted = match u.get("isDelisted") {
+            Some(value) => value.as_bool()?,
+            None => false,
+        };
         let oracle_px = parse_f64(c.get("oraclePx"));
         let mark_px = parse_f64(c.get("markPx"));
         let oi_coins = parse_f64(c.get("openInterest"));
@@ -8810,7 +8921,7 @@ pub fn fetch_hl_meta_and_ctxs(agent: &ureq::Agent, now_epoch: f64) -> Option<Vec
             updated_at_epoch: now_epoch,
         });
     }
-    Some(out)
+    (!out.is_empty()).then_some(out)
 }
 
 pub fn parse_hl_candles_json(bytes: &[u8]) -> Option<Vec<HlCandleBar>> {
@@ -9013,6 +9124,143 @@ mod tests {
             .map(std::path::PathBuf::from)
             .unwrap_or_else(|| std::path::PathBuf::from("/tmp/opencode"))
             .join(name)
+    }
+
+    #[test]
+    fn venue_listings_filter_only_feed_requests_and_keep_cs18_visible() {
+        use crate::schema::HlListingStatus::{Active, Delisted, Unlisted};
+        let store = HlPerpStore::new();
+        assert!(store.feed_markets().is_none());
+        let snapshot = |markets: &[&str], delisted: &[&str]| {
+            let universe: Vec<_> = markets
+                .iter()
+                .map(|coin| {
+                    json!({
+                        "name":coin, "isDelisted":delisted.contains(coin),
+                        "szDecimals":2, "maxLeverage":10
+                    })
+                })
+                .collect();
+            let ctx = json!({"markPx":"100","oraclePx":"100","dayNtlVlm":"10000000"});
+            let input = json!([{"universe":universe},vec![ctx; markets.len()]]);
+            parse_hl_meta_and_ctxs(input.to_string().as_bytes(), 1_800_000_000.0).unwrap()
+        };
+        store.replace_venue_contexts(snapshot(HL_PERP_UNIVERSE, &[]));
+        assert_eq!(store.feed_markets().unwrap(), HL_PERP_UNIVERSE);
+        // All three symbols are fresh and warm before two listings disappear.
+        for c in ["ETH", "XRP", "ZEC"] {
+            store.update_book(sample_book(c, 100.0, 1_800_000_000.0));
+            for (is_15m, step, count) in [(false, 300, 292), (true, 900, 672)] {
+                let bars: Vec<_> = (1..=count)
+                    .rev()
+                    .map(|i| HlCandleBar {
+                        open_sec: 1_800_000_000 - i * step,
+                        open: 100.0,
+                        high: 101.0,
+                        low: 99.0,
+                        close: 100.0,
+                        volume_usd: 100.0,
+                        num_trades: 3,
+                    })
+                    .collect();
+                store.upsert_candles(c, is_15m, &bars);
+            }
+        }
+        let mut listed: Vec<_> = HL_PERP_UNIVERSE
+            .iter()
+            .copied()
+            .filter(|c| !matches!(*c, "XRP" | "LINK" | "ENA"))
+            .collect();
+        listed.reverse();
+        listed.push("OTHER");
+        store.replace_venue_contexts(snapshot(&listed, &["ZEC"]));
+        let markets = store.feed_markets().unwrap();
+        assert_eq!(
+            markets,
+            [
+                "BTC", "ETH", "SOL", "HYPE", "DOGE", "SUI", "NEAR", "AVAX", "ADA", "AAVE", "ARB",
+                "BNB", "PUMP", "kPEPE"
+            ]
+        );
+        let desk = store.build_dashboard_telemetry(
+            1_800_000_001.0,
+            500.0,
+            500.0,
+            &BTreeMap::from([(
+                hl_token_key("ZEC"),
+                HftPosition {
+                    side: Some("SHORT".into()),
+                    strategy_id: STRATEGY_SLEEVE_C.into(),
+                    ..Default::default()
+                },
+            )]),
+            &BTreeMap::from([(hl_token_key("XRP"), 1_800_000_061.0)]),
+        );
+        assert_eq!(desk.total_universe_count, 18);
+        assert_eq!(desk.coins.len(), 18);
+        assert_eq!(
+            (
+                desk.fresh_books_count,
+                desk.warm_5m_count,
+                desk.warm_15m_count
+            ),
+            (1, 1, 1)
+        );
+        for c in desk.coins {
+            let expected = match c.coin.as_str() {
+                "XRP" | "LINK" | "ENA" => Unlisted,
+                "ZEC" => Delisted,
+                _ => Active,
+            };
+            assert_eq!(c.listing_status, Some(expected));
+            if expected != Active {
+                assert!(!c.sleeve_a_eligible && !c.sleeve_b_eligible && !c.sleeve_c_eligible);
+                assert!(c.mid_px.is_none() && c.ema24_15m.is_none());
+            }
+            if c.coin == "ZEC" {
+                assert_eq!(c.held_side.as_deref(), Some("SHORT"));
+                assert_eq!(c.held_strategy.as_deref(), Some(STRATEGY_SLEEVE_C));
+            }
+            if c.coin == "XRP" {
+                assert_eq!(c.cooldown_rem_sec, 60);
+            }
+        }
+        store.replace_venue_contexts(snapshot(HL_PERP_UNIVERSE, &[]));
+        assert_eq!(store.feed_markets().unwrap(), HL_PERP_UNIVERSE);
+    }
+
+    #[test]
+    fn incomplete_or_duplicate_venue_metadata_cannot_replace_the_catalog() {
+        let a = json!({"name":"SOL","szDecimals":2,"maxLeverage":20});
+        for invalid in [
+            json!([{"universe":[a,a]},[{}]]),
+            json!([{"universe":[a,a]},[{},{}]]),
+            json!([{"universe":[a]},[null]]),
+            json!([{"universe":[{"name":"ETH"}]},[{}]]),
+            json!([{"universe":[{"name":"ETH","szDecimals":7,"maxLeverage":20}]},[{}]]),
+            json!([{"universe":[]},[]]),
+        ] {
+            assert!(
+                parse_hl_meta_and_ctxs(invalid.to_string().as_bytes(), 1_800_000_000.0).is_none()
+            );
+        }
+    }
+
+    #[test]
+    fn funding_backfill_tracks_both_rings_for_the_same_listed_markets() {
+        let store = HlPerpStore::new();
+        let rows: Vec<_> = (1..=72).map(|i| (3600 * i, 0.123)).collect();
+        for c in ["BTC", "XRP"] {
+            store.upsert_settled_funding_history(c, &rows);
+            store.upsert_settled_funding_rate_history(c, &rows);
+        }
+        assert!(!store.needs_funding_backfill(&["BTC"], 72));
+        assert!(store.needs_funding_backfill(&["BTC", "SOL"], 72));
+        store.upsert_settled_funding_history("SOL", &rows);
+        store.upsert_settled_funding_rate_history("SOL", &rows[..71]);
+        assert!(store.needs_funding_backfill(&["BTC", "SOL"], 72));
+        store.upsert_settled_funding_rate_history("SOL", &rows);
+        assert!(!store.needs_funding_backfill(&["BTC", "SOL"], 72));
     }
 
     fn sample_book(coin: &str, mid: f64, now: f64) -> HlBookSnapshot {

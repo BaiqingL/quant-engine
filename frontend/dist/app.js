@@ -1,5 +1,5 @@
 import { DashboardFeed } from './feed.js';
-import { finiteNumber, marketGate, nearestBand, scannerTags } from './scanner.js';
+import { finiteNumber, marketGate, nearestBand, scannerTags, unavailableMarket } from './scanner.js';
 import { renderLegs } from './legs.js';
 import { bindExecution, showExecution } from './live.js';
 import { escapeHtml, fmtPx, fmtShortUtc, selectPill, setText, updateMarkup } from './html.js';
@@ -92,11 +92,21 @@ function closestBandGapBps(c) {
     const band = nearestBand(c);
     return band ? Math.abs(band.gap) : Infinity;
 }
+function scannerGateBadge(c) {
+    const gate = marketGate(c);
+    const cCooldown = finiteNumber(c.sleeve_c_cooldown_rem_sec) ?? 0;
+    const cooldowns = [
+        c.cooldown_rem_sec > 0 ? 'A/B ' + fmtDuration(c.cooldown_rem_sec) : '',
+        cCooldown > 0 ? 'C ' + fmtDuration(cCooldown) : '',
+    ].filter(Boolean);
+    return `<span class="badge ${gate.tone} mono">${escapeHtml(gate.label)}</span>` +
+        (cooldowns.length ? `<br><small class="amber">Cooldown · ${cooldowns.join(' · ')}</small>` : '');
+}
 function renderHlScannerRows(coins) {
     const tbody = document.getElementById('hl-scanner-tbody');
     if (!tbody)
         return;
-    let list = coins.slice();
+    let list = currentScannerFilter === 'ALL' ? coins.slice() : coins.filter(c => !unavailableMarket(c));
     if (currentScannerFilter === 'SLEEVE_B') {
         list = list.filter((c) => c.sleeve_b_eligible);
     }
@@ -121,6 +131,13 @@ function renderHlScannerRows(coins) {
     }
     const rows = list
         .map((c) => {
+        const gateBadge = scannerGateBadge(c);
+        if (unavailableMarket(c)) {
+            // Keep the full CS18 row and any exposure warning. Old prices and
+            // indicators can remain in a snapshot during a listing change.
+            return `<tr><td class="mono">${escapeHtml(c.coin)}</td><td class="num">—</td>
+          <td>${gateBadge}</td>${'<td class="mono">—</td>'.repeat(8)}</tr>`;
+        }
         const symHtml = renderTokenLink({
             symbol: c.coin,
             chain: 'hyperliquid',
@@ -156,7 +173,9 @@ function renderHlScannerRows(coins) {
         const fundHtml = fund === null ? '—' :
             `<span class="${fund > 0.2 ? 'amber' : fund < -0.05 ? 'neg' : ''}">${fund >= 0 ? '+' : ''}${fund.toFixed(2)} bp/h</span>`;
         const basis = prem === null ? '—' : `${prem >= 0 ? '+' : ''}${prem.toFixed(1)} bp`;
-        let bandHtml = '<span style="color:var(--muted);">Warming 15m...</span>';
+        let bandHtml = c.listing_status === 'ACTIVE' && finiteNumber(c.mid_px) === null
+            ? '<small>Waiting for book</small>'
+            : '<span style="color:var(--muted);">Warming 15m...</span>';
         const du = finiteNumber(c.dist_upper_bps);
         const dl = finiteNumber(c.dist_lower_bps);
         if (du !== null && dl !== null &&
@@ -192,14 +211,6 @@ function renderHlScannerRows(coins) {
             : beta !== null && r2 !== null
                 ? `<span class="${c.sleeve_a_eligible ? 'pos' : ''}">${beta.toFixed(2)}&beta; · ${r2.toFixed(2)}</span>${lag !== null ? `<br><small>Lag ${lag >= 0 ? '+' : ''}${lag.toFixed(0)} bp</small>` : ''}`
                 : '—';
-        const gate = marketGate(c);
-        const cCooldown = finiteNumber(c.sleeve_c_cooldown_rem_sec) ?? 0;
-        const cooldowns = [
-            c.cooldown_rem_sec > 0 ? 'A/B ' + fmtDuration(c.cooldown_rem_sec) : '',
-            cCooldown > 0 ? 'C ' + fmtDuration(cCooldown) : '',
-        ].filter(Boolean);
-        const gateBadge = `<span class="badge ${gate.tone} mono">${escapeHtml(gate.label)}</span>` +
-            (cooldowns.length ? `<br><small class="amber">Cooldown · ${cooldowns.join(' · ')}</small>` : '');
         return `<tr>
         <td class="mono">${symHtml}</td>
         <td class="mono num">${escapeHtml(fmtPx(c.mid_px))}</td>
@@ -217,7 +228,7 @@ function renderHlScannerRows(coins) {
         .join('');
     updateMarkup(tbody, rows);
 }
-function renderHlStrategyPanels(hl) {
+function renderHlStrategyPanels(hl, listed) {
     const nowDate = new Date();
     const nowIso = nowDate.toISOString().slice(11, 19);
     const secIntoDay = nowDate.getUTCHours() * 3600 + nowDate.getUTCMinutes() * 60 + nowDate.getUTCSeconds();
@@ -242,8 +253,11 @@ function renderHlStrategyPanels(hl) {
     setText('sb-card-title', 'Sleeve B · 15m opening range' + riskLabel(hl.sleeve_b_slot_usd, hl.sleeve_b_risk_usd));
     setText('sc-card-title', 'Sleeve C · 15m climax fade' + riskLabel(hl.sleeve_c_slot_usd, hl.sleeve_c_risk_usd));
     const total = hl.total_universe_count ?? '—';
+    const coins = hl.coins ?? [];
+    const unavailable = coins.length - listed.length;
+    const listingNote = unavailable ? ` · ${unavailable} unavailable on this network` : '';
     setText('kpi-books-sub', hl.fresh_books_count == null ? 'Waiting for order books…' :
-        `Books ${hl.fresh_books_count}/${total} Live · Warm 5m ${hl.warm_5m_count ?? '—'}/${total} · 15m ${hl.warm_15m_count ?? '—'}/${total}`);
+        `Books ${hl.fresh_books_count}/${total} Live · Warm 5m ${hl.warm_5m_count ?? '—'}/${total} · 15m ${hl.warm_15m_count ?? '—'}/${total}${listingNote}`);
     // Macro BTC card
     const macroBadge = document.getElementById('macro-regime-badge');
     if (macroBadge) {
@@ -287,9 +301,13 @@ function renderHlStrategyPanels(hl) {
     const saBadge = document.getElementById('sleeve-a-badge');
     const zLead = finiteNumber(hl.lead_z_score);
     const volRatio = finiteNumber(hl.lead_vol_ratio);
-    const eligA = (hl.coins || []).filter((c) => c.sleeve_a_eligible).length;
+    const eligA = listed.filter(c => c.sleeve_a_eligible).length;
     if (saBadge) {
-        if (hl.lead_g1_pass && zLead !== null && Math.abs(zLead) >= 2.2) {
+        if (hl.warmup_ready && !eligA) {
+            saBadge.textContent = `NO FOLLOWERS · ${slotsA} Slots`;
+            saBadge.className = 'badge badge-amber mono';
+        }
+        else if (hl.warmup_ready && hl.lead_g1_pass && zLead !== null && Math.abs(zLead) >= 2.2) {
             saBadge.textContent = `IMPULSE ACTIVE · ${slotsA}`;
             saBadge.className = 'badge badge-green mono';
         }
@@ -323,15 +341,17 @@ function renderHlStrategyPanels(hl) {
     // Sleeve B card
     const sbBadge = document.getElementById('sleeve-b-badge');
     const isBActive = hl.utc_session_phase?.startsWith('ACTIVE');
+    const eligibleB = listed.filter(c => c.sleeve_b_eligible);
     if (sbBadge) {
-        sbBadge.textContent = `${isBActive && hl.warmup_ready ? 'ARMED' : 'STANDBY'} · ${slotsB} Slots`;
-        sbBadge.className = `badge ${isBActive && hl.warmup_ready ? 'badge-green' : 'badge-amber'} mono`;
+        const state = !hl.warmup_ready ? 'WARMING' : !isBActive ? 'STANDBY'
+            : !eligibleB.length ? 'NO ELIGIBLE MARKETS' : 'ARMED';
+        sbBadge.textContent = `${state} · ${slotsB} Slots`;
+        sbBadge.className = `badge ${state === 'ARMED' ? 'badge-green' : 'badge-amber'} mono`;
     }
     setText('sb-session-phase', hl.utc_session_phase || 'Waiting for session');
-    const eligB = (hl.coins || []).filter((c) => c.sleeve_b_eligible).length;
-    setText('sb-elig-count', `${eligB} / ${total} Perps`);
-    const closest = (hl.coins || [])
-        .filter(c => c.sleeve_b_eligible && nearestBand(c))
+    setText('sb-elig-count', `${eligibleB.length} / ${total} Perps`);
+    const closest = eligibleB
+        .filter(c => nearestBand(c))
         .sort((a, b) => closestBandGapBps(a) - closestBandGapBps(b))[0];
     const band = closest && nearestBand(closest);
     if (band) {
@@ -339,20 +359,23 @@ function renderHlStrategyPanels(hl) {
         setText('sb-closest-watch', `${closest.coin} (${distance} ${band.side})`);
     }
     else {
-        setText('sb-closest-watch', 'Warming bands…');
+        setText('sb-closest-watch', hl.warmup_ready && !eligibleB.length ? 'No eligible markets' : 'Warming bands…');
     }
     // Sleeve C card (15m Shooting-Star Climax Fade + R0.3x Rollover Count)
     const scBadge = document.getElementById('sleeve-c-badge');
     const openC = hl.sleeve_c_open_slots ?? 0;
-    const coins = hl.coins || [];
-    const eligC = coins.filter((c) => Boolean(c.sleeve_c_eligible));
+    const eligC = listed.filter(c => c.sleeve_c_eligible);
     const hotC = eligC.filter((c) => (finiteNumber(c.z_ema24) ?? 0) >= 0.85);
     if (scBadge) {
         if (openC > 0) {
             scBadge.textContent = `SHORT ACTIVE · ${slotsC}`;
             scBadge.className = 'badge badge-red mono';
         }
-        else if (hotC.length > 0) {
+        else if (hl.warmup_ready && !eligC.length) {
+            scBadge.textContent = `NO ELIGIBLE MARKETS · ${slotsC} Slot`;
+            scBadge.className = 'badge badge-amber mono';
+        }
+        else if (hl.warmup_ready && hotC.length > 0) {
             scBadge.textContent = `${hotC.length} OVEREXT · ${slotsC}`;
             scBadge.className = 'badge badge-amber mono';
         }
@@ -368,11 +391,12 @@ function renderHlStrategyPanels(hl) {
     setText('sc-top-zup', topZCoin && finiteNumber(topZCoin.z_ema24) !== null
         ? `${topZCoin.coin} (${Number(topZCoin.z_ema24).toFixed(2)} / 0.85)`
         : '— / 0.85');
-    const rollDamped = coins.filter((c) => (c.trend_15m === 'BULL' || c.trend_15m === 'BEAR') &&
+    const rollDamped = listed.filter((c) => (c.trend_15m === 'BULL' || c.trend_15m === 'BEAR') &&
         (finiteNumber(c.ema_acc_10h_bps) ?? 0) < -42.0);
     setText('sc-roll-count', rollDamped.length > 0
         ? `${rollDamped.length} Active (${rollDamped.slice(0, 2).map((c) => c.coin).join(', ')})`
         : `0 / ${total} Damped`);
+    renderLegs(listed);
     renderHlScannerRows(coins);
 }
 function renderTradeBlotterRows(allReversedTrades) {
@@ -613,23 +637,32 @@ export function applySnapshot(d) {
     const solObi = Number(sensor.sol_perp_l2_obi || 0);
     const solMid = Number(sensor.sol_mid_px_usd || 0);
     latestCoins = hl?.coins ?? [];
-    renderLegs(latestCoins);
-    renderHlStrategyPanels(hl ?? {});
+    const listed = latestCoins.filter(c => !unavailableMarket(c));
+    renderHlStrategyPanels(hl ?? {}, listed);
     const regBadge = document.getElementById('sensor-status-badge');
     if (regBadge) {
         if (isHlPerpMode && hl) {
             const btcStr = hl.btc_mid_px ? `BTC $${hl.btc_mid_px.toFixed(1)}` : 'BTC —';
             const solStr = solMid > 0 ? `SOL $${solMid.toFixed(2)}` : 'SOL —';
+            const expected = (hl.total_universe_count ?? latestCoins.length) - (latestCoins.length - listed.length);
             if (!hl.warmup_ready) {
                 regBadge.textContent = `Warming Candles (${hl.warm_5m_count ?? '—'}/${hl.total_universe_count ?? '—'}) · ${btcStr}`;
                 regBadge.className = 'badge badge-blue mono';
             }
+            else if (!expected || !Number.isFinite(hl.fresh_books_count)) {
+                regBadge.textContent = 'Waiting for listed books';
+                regBadge.className = 'badge badge-amber mono';
+            }
             else if (hl.fresh_books_count < 3) {
-                regBadge.textContent = `HL L2 Feed Stale (${hl.fresh_books_count}/${hl.total_universe_count} fresh)`;
+                regBadge.textContent = `HL L2 Feed Stale (${hl.fresh_books_count}/${expected} fresh)`;
                 regBadge.className = 'badge badge-red mono';
             }
+            else if (hl.fresh_books_count < expected) {
+                regBadge.textContent = `Partial feed · ${hl.fresh_books_count}/${expected} listed books fresh`;
+                regBadge.className = 'badge badge-amber mono';
+            }
             else {
-                regBadge.textContent = `${hl.fresh_books_count}/${hl.total_universe_count} Books Live · ${btcStr} · ${solStr}`;
+                regBadge.textContent = `${hl.fresh_books_count}/${expected} Books Live · ${btcStr} · ${solStr}`;
                 regBadge.className = 'badge badge-green mono';
             }
         }

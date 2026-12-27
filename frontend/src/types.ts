@@ -227,6 +227,7 @@ export interface QuantScorecard {
 
 export interface HlCoinTelemetry {
   coin: string;
+  listing_status?: 'ACTIVE' | 'DELISTED' | 'UNLISTED' | null;
   mid_px?: number | null;
   spread_bps?: number | null;
   eff_spread_bps?: number | null;

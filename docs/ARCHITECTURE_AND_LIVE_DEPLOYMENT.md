@@ -29,6 +29,14 @@ streamer.rs ──→ hl_perp.rs ──→ engine.rs ──→ paper fills
 * [hl_perp.rs](../rust_core/src/hl_perp.rs) owns market state and evaluation. [engine.rs](../rust_core/src/engine.rs) serializes portfolio decisions, applies cooldowns, cash and depth constraints, tracks partial and completed trades and publishes snapshots. Strategy code and ledger accounting stay server-side.
 * [hl_exchange.rs](../rust_core/src/hl_exchange.rs) derives the public agent identity and signs requests. Only the daemon needs access to agent key material. [server.rs](../rust_core/src/server.rs) serves the authenticated dashboard, status and emergency action. The TypeScript application displays telemetry and cannot enable LIVE.
 
+### Network listings and warmup
+
+CS18 defines the 18 scanner rows and the research universe. The venue determines which of them can actually stream. An aligned `metaAndAssetCtxs` response replaces the prior catalog as a unit. Missing and delisted markets drop out of candle, funding and book requests. The socket subscribes to `l2Book` and `bbo` for each listed symbol, starting with SOL when available, and reconnects when membership changes. During an initial REST outage the official mainnet socket can still request CS18 quotes for exits. Testnet waits for metadata because an absent symbol can interrupt subsequent subscriptions.
+
+`warmup_ready` marks completion of the initial history pass and startup watermark seeding. Check fresh books, 5m and 15m counts and each market's filters separately. A warm feed alone does not establish trade eligibility. The [public testnet rehearsal](CODEBASE_AUDIT.md#public-testnet-rehearsal) saw 14 listed symbols. All 14 had warm candles and none cleared the $5 million volume floor.
+
+The header compares fresh books with listed markets. **Market data** also reports coverage of the full CS18 universe. NO BOOK means there is no usable two-sided quote. A fresh L2 snapshot with an empty side or a BBO with a null side retires the previous quote immediately. The daemon waits for strictly newer two-sided depth. STALE BOOK means the last quote is outside the freshness window. A missing book can interrupt price-based local exit checks. Verify resting protection at the venue for any held symbol.
+
 ### Closed-bar and numerical contract
 
 | Input | Bound and treatment |
@@ -83,7 +91,7 @@ For example, a fresh $500 canary starts at `2.50 × 500 / 10,000 = 0.125` before
 
 1. Build and test using the [root instructions](../README.md#build-and-verify). Run from the repository root with a dedicated non-root service identity, a private writable state directory, accurate UTC clock and one writer per account and shared-memory namespace.
 2. Keep the HTTP listener on loopback. Use an authenticated HTTPS reverse proxy or private tunnel with WebSocket upgrade support. Restrict access to operators. Set a unique dashboard password and review any `.dashboard_credentials` overrides. A logged-in dashboard user can halt the entire configured account.
-3. Run PAPER first with no exchange credentials. Confirm the base, trading equity, warmup, 18 fresh books, closed-bar clocks, fee assumptions and persistence. Record a before/after ledger comparison during an isolated restart. Check that the current mode comes from the live executor.
+3. Run PAPER first with no exchange credentials. Confirm the network, base, trading equity, warmup, fresh two-sided coverage of the listed CS18 markets, closed-bar clocks, fee assumptions and persistence. Record a before/after ledger comparison during an isolated restart. Check that the current mode comes from the live executor.
 
 ### 2. Prepare a delegated signer
 
@@ -153,7 +161,9 @@ The [readiness panel](../frontend/src/live.ts) shows the configured threshold, l
 | **Live** | Exchange mode is active. Approval, liquidation risk, margin and protection still require independent checks. |
 | **Halted** | New entries are latched off. Exposure may remain. Verify the exchange immediately. |
 
-In **Scanner**, READY means the engine's market filters passed for those sleeves. A and B share a cooldown display. C has a separate clock. The selected instrument's 14 fields report current observations and a dash indicates missing data. A market link here opens session VWAP and breakout bands. Links under **Positions** and **Blotter** show trade levels and recorded exit marks where available. Perpetual `bullet_usd` is margin. `proceeds_usd` is returned cash, including released margin. The blotter uses the recorded exit price and leaves it blank when unavailable.
+In **Scanner**, the optional `listing_status` is `ACTIVE`, `UNLISTED` (absent from the catalog) or `DELISTED` (flagged by the venue). Unavailable rows retain any held side and cooldowns. Their cached quotes and features are hidden. READY means the engine's market filters passed for those sleeves. A and B share a cooldown display. C has a separate clock. The selected instrument's 14 fields report current observations and a dash indicates missing data. A market link here opens session VWAP and breakout bands.
+
+Links under **Positions** and **Blotter** show trade levels and recorded exit marks where available. Perpetual `bullet_usd` is margin. `proceeds_usd` is returned cash, including released margin. The blotter uses the recorded exit price and leaves it blank when unavailable.
 
 ## Emergency response
 

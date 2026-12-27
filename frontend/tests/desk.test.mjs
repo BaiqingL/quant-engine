@@ -7,7 +7,7 @@ import { executionMetrics, exitMarkPrice, perpTradeDetail } from '../dist/trades
 import { selectPill, updateMarkup } from '../dist/html.js';
 import { marketGate, nearestBand } from '../dist/scanner.js';
 import { renderFlatWatch } from '../dist/positions.js';
-import { applySnapshot, openTickerModal, closeTickerModal } from '../dist/app.js';
+import { applySnapshot, openTickerModal, closeTickerModal, setScannerFilter } from '../dist/app.js';
 
 const live = {
   active_mode: 'LIVE', requested_mode: 'LIVE', wallet_configured: true,
@@ -232,6 +232,139 @@ test('closest band uses signed measurements and never turns absent data into a h
   assert.deepEqual(nearestBand({ dist_upper_bps: -55, dist_lower_bps: 3 }), { side: 'Lower', gap: 3 });
 });
 
+test('venue listing status takes priority over old volume, spreads and signals', () => {
+  const halted = { listing_status: 'DELISTED', book_age_sec: 99, day_ntl_vlm_usd: 0, sleeve_b_eligible: true };
+  assert.equal(marketGate(halted).label, 'DELISTED');
+  assert.deepEqual(marketGate({ ...halted, held_side: 'LONG' }),
+    { label: 'HELD LONG · DELISTED', tone: 'badge-red' });
+  assert.equal(marketGate({ ...halted, listing_status: 'UNLISTED' }).label, 'NOT LISTED');
+  assert.equal(marketGate({ ...halted, listing_status: 'ACTIVE' }).label, 'STALE BOOK');
+});
+
+test('the full scanner explains unavailable markets and excludes them from signal filters', () => {
+  const ids = ['hl-scanner-tbody', 'tab-scanner-cnt', 'kpi-books-sub'];
+  const nodes = new Map(ids.map(id => [id, {}]));
+  globalThis.document = { getElementById: id => nodes.get(id), querySelectorAll: () => [] };
+  const coins = ['BTC', 'ETH', 'SOL', 'HYPE', 'XRP', 'DOGE', 'SUI', 'NEAR', 'AVAX', 'LINK',
+    'ADA', 'AAVE', 'ENA', 'ARB', 'BNB', 'ZEC', 'PUMP', 'kPEPE'].map(coin => ({
+    coin, listing_status: coin === 'ZEC' ? 'DELISTED' : ['XRP', 'LINK', 'ENA'].includes(coin) ? 'UNLISTED' : 'ACTIVE',
+    mid_px: 105, z_ema24: 0.91, dist_upper_bps: 7, sleeve_b_eligible: true,
+  }));
+  const rows = () => nodes.get('hl-scanner-tbody').innerHTML;
+  try {
+    applySnapshot({ hl_telemetry: { coins, total_universe_count: 18, fresh_books_count: 14,
+      warm_5m_count: 14, warm_15m_count: 14, warmup_ready: true } });
+    assert.equal(nodes.get('tab-scanner-cnt').textContent, '18');
+    assert.match(nodes.get('kpi-books-sub').textContent, /4 unavailable on this network/);
+    assert.equal(rows().match(/NOT LISTED/g)?.length, 3);
+    assert.equal(rows().match(/DELISTED/g)?.length, 1);
+    assert.equal(rows().match(/data-levels="bands"/g)?.length, 14);
+    assert.equal(rows().match(/Warming 15m/g)?.length, 14);
+    for (const filter of ['SLEEVE_B', 'SLEEVE_C', 'NEAR_BAND']) {
+      setScannerFilter(filter);
+      assert.equal(nodes.get('tab-scanner-cnt').textContent, '14');
+      assert.doesNotMatch(rows(), /XRP|LINK|ENA|ZEC/);
+    }
+  } finally {
+    setScannerFilter('ALL');
+    delete globalThis.document;
+  }
+});
+
+test('a listed coin without two-sided depth is missing from fresh coverage, independent of volume', () => {
+  const badge = {};
+  const table = {};
+  const nodes = new Map([['sensor-status-badge', badge], ['hl-scanner-tbody', table]]);
+  globalThis.document = { getElementById: id => nodes.get(id) };
+  const hype = { coin: 'HYPE', listing_status: 'ACTIVE', day_ntl_vlm_usd: 8000 };
+  assert.deepEqual(marketGate({ ...hype, held_side: 'LONG' }),
+    { label: 'HELD LONG · NO BOOK', tone: 'badge-red' });
+  const coins = [hype, { coin: 'ZEC', listing_status: 'DELISTED' }];
+  const render = count => applySnapshot({ hl_telemetry: {
+    warmup_ready: true, total_universe_count: 15, fresh_books_count: count, coins,
+  }});
+  try {
+    render(13);
+    assert.match(badge.textContent, /Partial feed · 13\/14 listed books fresh/);
+    assert.match(badge.className, /amber/);
+    assert.match(table.innerHTML, /NO BOOK/);
+    assert.match(table.innerHTML, /Waiting for book/);
+    assert.doesNotMatch(table.innerHTML, /VOL &lt;/);
+    Object.assign(hype, { mid_px: 68, book_age_sec: 0, spread_bps: 9 });
+    render(14);
+    assert.match(badge.textContent, /14\/14 Books Live/);
+    assert.match(badge.className, /green/);
+    assert.match(table.innerHTML, /VOL &lt; \$5M/);
+    assert.doesNotMatch(table.innerHTML, /NO BOOK/);
+  } finally {
+    delete globalThis.document;
+  }
+});
+
+test('a removed listing drops cached values and leg selection but keeps exposure and cooldowns', () => {
+  const nodes = new Map(['hl-scanner-tbody', 'leg-grid', 'leg-count', 'sc-roll-count'].map(id => [id, {}]));
+  const select = {
+    options: [], value: '', get length() { return this.options.length; },
+    replaceChildren(...options) { this.options = options; this.value = options[0]?.value ?? ''; },
+  };
+  nodes.set('leg-coin', select);
+  const previousOption = globalThis.Option;
+  globalThis.Option = class { constructor(_, value) { this.value = value; } };
+  globalThis.document = { getElementById: id => nodes.get(id) };
+  const coin = { coin: 'ZEC', held_side: 'SHORT', cooldown_rem_sec: 60, mid_px: 101,
+    trend_15m: 'BEAR', ema_acc_10h_bps: -45, v1013_c18n_o1: 1 };
+  const render = listing_status => applySnapshot({ hl_telemetry: {
+    coins: [{ ...coin, listing_status }, { coin: 'SOL', listing_status: 'ACTIVE' }],
+  }});
+  try {
+    render('ACTIVE');
+    assert.equal(select.value, 'ZEC');
+    assert.match(nodes.get('leg-count').textContent, /1\/14/);
+    render('DELISTED');
+    const row = nodes.get('hl-scanner-tbody').innerHTML.split('</tr>')[0];
+    assert.match(row, /HELD SHORT · DELISTED/);
+    assert.match(row, /Cooldown · A\/B 1m/);
+    assert.doesNotMatch(row, /101\.00|BEAR|WARM|Warming|data-levels/);
+    assert.equal(row.match(/<td\b/g)?.length, 11);
+    assert.doesNotMatch(nodes.get('sc-roll-count').textContent, /ZEC/);
+    assert.deepEqual(select.options.map(o => o.value), ['SOL']);
+    assert.match(nodes.get('leg-count').textContent, /0\/14/);
+    render('ACTIVE');
+    assert.equal(select.value, 'SOL');
+    assert.equal(select.length, 2);
+  } finally {
+    delete globalThis.document;
+    if (previousOption === undefined) delete globalThis.Option;
+    else globalThis.Option = previousOption;
+  }
+});
+
+test('a warm but illiquid feed leaves all sleeves without eligible entries', () => {
+  const ids = ['sleeve-a-badge', 'sleeve-b-badge', 'sleeve-c-badge', 'sb-closest-watch'];
+  const nodes = new Map(ids.map(id => [id, {}]));
+  globalThis.document = { getElementById: id => nodes.get(id) };
+  const telemetry = {
+    utc_session_phase: 'ACTIVE · ASIA', warmup_ready: true, lead_g1_pass: true, lead_z_score: 3,
+    coins: [
+      { coin: 'SOL', listing_status: 'ACTIVE', day_ntl_vlm_usd: 720000 },
+      { coin: 'ZEC', listing_status: 'DELISTED', sleeve_a_eligible: true, sleeve_b_eligible: true,
+        sleeve_c_eligible: true, z_ema24: 1, dist_upper_bps: 0 },
+    ],
+  };
+  try {
+    applySnapshot({ hl_telemetry: telemetry });
+    const label = id => nodes.get(id).textContent;
+    assert.match(label('sleeve-a-badge'), /NO FOLLOWERS/);
+    assert.match(label('sleeve-b-badge'), /NO ELIGIBLE MARKETS/);
+    assert.match(label('sleeve-c-badge'), /NO ELIGIBLE MARKETS/);
+    assert.equal(label('sb-closest-watch'), 'No eligible markets');
+    applySnapshot({ hl_telemetry: { ...telemetry, sleeve_c_open_slots: 1 } });
+    assert.match(label('sleeve-c-badge'), /SHORT ACTIVE/);
+  } finally {
+    delete globalThis.document;
+  }
+});
+
 test('scanner bands and session VWAP stay distinct from trade fills and protection orders', async () => {
   const ids = ['ticker-modal', 'modal-entry-chart', 'modal-entry-pill', 'modal-tp-pill',
     'modal-sl-pill', 'modal-cur-pill', 'modal-status', 'hl-scanner-tbody'];
@@ -274,6 +407,9 @@ test('a shared A/B cooldown leaves C visible, and partial capacity is never repo
     coins: [{ coin: 'DOGE', sleeve_c_eligible: true, z_ema24: 0.9, cooldown_rem_sec: 1200 }],
   };
   assert.match(renderFlatWatch(hl, 1), /DOGE C-FADE/);
+  assert.doesNotMatch(renderFlatWatch({ ...hl, coins: [
+    { ...hl.coins[0], listing_status: 'UNLISTED' },
+  ] }, 1), /DOGE C-FADE/);
   hl.coins[0].sleeve_c_cooldown_rem_sec = 120;
   assert.doesNotMatch(renderFlatWatch(hl, 1), /DOGE C-FADE/);
   assert.match(renderFlatWatch({ coins: [] }, 0), /Waiting for Hyperliquid sleeve capacity/);

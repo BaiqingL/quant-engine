@@ -526,6 +526,40 @@ impl MultiChainPushStreamer {
         true
     }
 
+    /// Empty L2 arrays and null BBO sides are explicit withdrawals. A parse
+    /// error alone carries no information about the current book.
+    fn handle_book_withdrawal(&self, msg: &Value, now_epoch: f64) {
+        let data = &msg["data"];
+        let missing_side = match msg["channel"].as_str() {
+            Some("l2Book") => matches!(
+                data["levels"].as_array().map(Vec::as_slice),
+                Some([Value::Array(bids), Value::Array(asks)]) if bids.is_empty() || asks.is_empty()
+            ),
+            Some("bbo") => matches!(
+                data["bbo"].as_array().map(Vec::as_slice),
+                Some(
+                    [Value::Null, Value::Object(_) | Value::Null] | [Value::Object(_), Value::Null]
+                )
+            ),
+            _ => false,
+        };
+        if !missing_side {
+            return;
+        }
+        let (Some(coin), Some(ms)) = (data["coin"].as_str().map(str::trim), data["time"].as_f64())
+        else {
+            return;
+        };
+        let observed = ms / 1_000.0;
+        if crate::hl_perp::HL_PERP_UNIVERSE.contains(&coin)
+            && observed > 0.0
+            && (-0.5..=crate::hl_perp::HL_MAX_BOOK_STALENESS_SECONDS)
+                .contains(&(now_epoch - observed))
+        {
+            self.engine.hl_perp.withdraw_book(coin, observed);
+        }
+    }
+
     /// Processes a Hyperliquid `l2Book` or `bbo` frame, keeps `HlPerpStore` books live at `~8 Hz`,
     /// updates `sol_perp_l2_obi` and `sol_perp_3s_impulse_pct` on both `SOL` `l2Book` and `SOL`
     /// `bbo` frames, and triggers `sync_portfolio_on_tick` on held perpetual positions.
@@ -536,6 +570,7 @@ impl MultiChainPushStreamer {
         let channel = msg.get("channel").and_then(Value::as_str);
         if channel == Some("bbo") {
             let Some(bbo) = crate::hl_perp::parse_hl_bbo_message(&msg) else {
+                self.handle_book_withdrawal(&msg, now_epoch);
                 return false;
             };
             if !(-0.5..=crate::hl_perp::HL_MAX_BOOK_STALENESS_SECONDS)
@@ -572,6 +607,7 @@ impl MultiChainPushStreamer {
             return false;
         };
         let Some(snap) = crate::hl_perp::parse_hl_l2_message(&msg) else {
+            self.handle_book_withdrawal(&msg, now_epoch);
             return false;
         };
         let observed_epoch = snap.updated_at_epoch;
@@ -1571,41 +1607,77 @@ impl MultiChainPushStreamer {
         handles
     }
 
+    fn subscription_markets(&self) -> Vec<&'static str> {
+        if !crate::hl_network::is_perp_socket(&self.hl_ws_url) {
+            return vec!["SOL"];
+        }
+        // A testnet listing can be much smaller than CS18. Subscribing to
+        // one absent symbol can break the stream for every following coin.
+        self.engine.hl_perp.feed_markets().unwrap_or_else(|| {
+            if crate::hl_network::configured().mainnet {
+                // Keep exit quotes flowing during an initial REST outage.
+                crate::hl_perp::HL_PERP_UNIVERSE.to_vec()
+            } else {
+                Vec::new()
+            }
+        })
+    }
+
+    fn subscribe_hl<S: Read + Write>(
+        ws: &mut WebSocket<S>,
+        socket: &str,
+        markets: &[&str],
+        stop: &AtomicBool,
+    ) -> bool {
+        if !crate::hl_network::is_perp_socket(socket) {
+            let sub = json!({"method":"subscribe","subscription":{"type":"l2Book","coin":"SOL","fast":true}});
+            return ws.send(Message::Text(sub.to_string())).is_ok();
+        }
+        // Preserve the low-latency SOL sensor's first subscription.
+        let ordered = markets
+            .iter()
+            .filter(|&&c| c == "SOL")
+            .chain(markets.iter().filter(|&&c| c != "SOL"));
+        for (index, &coin) in ordered.enumerate() {
+            if stop.load(Ordering::Relaxed) {
+                break;
+            }
+            if index != 0 {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            for kind in ["l2Book", "bbo"] {
+                let sub = json!({"method":"subscribe", "subscription":{"type":kind, "coin":coin}});
+                if ws.send(Message::Text(sub.to_string())).is_err() {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
     fn run_hyperliquid_ws_loop(&self) {
         while !self.stop_flag.load(Ordering::Relaxed) {
+            let markets = self.subscription_markets();
+            if markets.is_empty() {
+                std::thread::sleep(Duration::from_millis(250));
+                continue;
+            }
             if let Ok((mut ws, _)) = connect(self.hl_ws_url.as_str()) {
                 Self::set_tcp_nodelay(&mut ws);
-                if crate::hl_network::is_perp_socket(&self.hl_ws_url) {
-                    // Subscribe full 20-level `l2Book` + real-time `~8 Hz` `bbo` across all 18 Hyperliquid perps
-                    for sub_type in ["l2Book", "bbo"] {
-                        let sub_sol = json!({
-                            "method": "subscribe",
-                            "subscription": { "type": sub_type, "coin": "SOL" }
-                        });
-                        let _ = ws.send(Message::Text(sub_sol.to_string()));
-                    }
-                    for &coin in crate::hl_perp::HL_PERP_UNIVERSE {
-                        if coin == "SOL" || self.stop_flag.load(Ordering::Relaxed) {
-                            continue;
-                        }
-                        std::thread::sleep(Duration::from_millis(5));
-                        for sub_type in ["l2Book", "bbo"] {
-                            let sub_c = json!({
-                                "method": "subscribe",
-                                "subscription": { "type": sub_type, "coin": coin }
-                            });
-                            let _ = ws.send(Message::Text(sub_c.to_string()));
-                        }
-                    }
-                } else {
-                    let sub = json!({
-                        "method": "subscribe",
-                        "subscription": { "type": "l2Book", "coin": "SOL", "fast": true }
-                    });
-                    let _ = ws.send(Message::Text(sub.to_string()));
+                if !Self::subscribe_hl(&mut ws, &self.hl_ws_url, &markets, &self.stop_flag) {
+                    std::thread::sleep(Duration::from_millis(1500));
+                    continue;
                 }
+                let mut last_listing_check = Instant::now();
                 let mut last_hl_ping = Instant::now();
                 while !self.stop_flag.load(Ordering::Relaxed) {
+                    if last_listing_check.elapsed() >= Duration::from_secs(5) {
+                        if self.subscription_markets() != markets {
+                            let _ = ws.close(None);
+                            break;
+                        }
+                        last_listing_check = Instant::now();
+                    }
                     if last_hl_ping.elapsed() >= Duration::from_secs(25) {
                         last_hl_ping = Instant::now();
                         if ws
@@ -1652,13 +1724,20 @@ impl MultiChainPushStreamer {
             .timeout_write(Duration::from_secs(5))
             .build();
 
-        // 1. Initial metadata + historical 5m (320 bars) & 15m (1,480 bars = 15.4d) warmup
-        let init_now = now_epoch_seconds();
-        if let Some(ctxs) = crate::hl_perp::fetch_hl_meta_and_ctxs(&agent, init_now) {
-            for c in ctxs {
-                self.engine.hl_perp.update_coin_ctx(c);
+        // Require a complete venue listing before requesting historical
+        // candles or marking warmup complete. Open exits remain independent.
+        let init_now = loop {
+            if self.stop_flag.load(Ordering::Relaxed) {
+                return;
             }
-        }
+            let now = now_epoch_seconds();
+            if let Some(ctxs) = crate::hl_perp::fetch_hl_meta_and_ctxs(&agent, now) {
+                self.engine.hl_perp.replace_venue_contexts(ctxs);
+                break now;
+            }
+            std::thread::sleep(Duration::from_secs(5));
+        };
+        let mut universe = self.engine.hl_perp.feed_markets().unwrap_or_default();
         let init_sec = init_now.floor() as i64;
         let end_ms = (init_now * 1_000.0) as u64;
         let start_5m_ms = end_ms.saturating_sub(380 * 300 * 1_000);
@@ -1668,7 +1747,7 @@ impl MultiChainPushStreamer {
         // slice for `Signal 2B`'s `premium_ring_72h` startup seeding so `premium_zscore` stays bit-identical.
         let start_fund_76h_ms = end_ms.saturating_sub(76 * 3_600 * 1_000);
         let min_fund_72h_sec = init_sec - 72 * 3_600;
-        for &coin in crate::hl_perp::HL_PERP_UNIVERSE {
+        for &coin in &universe {
             if self.stop_flag.load(Ordering::Relaxed) {
                 return;
             }
@@ -1717,7 +1796,7 @@ impl MultiChainPushStreamer {
             let top_end_ms = (post_warmup * 1_000.0) as u64;
             let top_5m_ms = top_end_ms.saturating_sub(4 * 300 * 1_000);
             let top_15m_ms = top_end_ms.saturating_sub(3 * 900 * 1_000);
-            for &coin in crate::hl_perp::HL_PERP_UNIVERSE {
+            for &coin in &universe {
                 if self.stop_flag.load(Ordering::Relaxed) {
                     return;
                 }
@@ -1761,26 +1840,19 @@ impl MultiChainPushStreamer {
             if last_ctx_fetch.elapsed() >= Duration::from_secs(10) {
                 last_ctx_fetch = Instant::now();
                 if let Some(ctxs) = crate::hl_perp::fetch_hl_meta_and_ctxs(&agent, now) {
-                    for c in ctxs {
-                        self.engine.hl_perp.update_coin_ctx(c);
-                    }
+                    self.engine.hl_perp.replace_venue_contexts(ctxs);
+                    universe = self.engine.hl_perp.feed_markets().unwrap_or_default();
                 }
             }
 
             // Refresh settled hourly `:00:00Z` `fundingHistory` into `settled_funding_72h` after each
             // UTC hour boundary (`sec_into_1h >= 6`, 20s retry until `>= 12` coins publish the new
             // `:00:00Z` row), AND automatically self-heal with a full `76h` backfill whenever any
-            // universe coin holds `< 71` settled hourly rows. Note `t_cut_0 = tc - 1` only consumes
+            // listed market holds `< 72` settled hourly rows. Note `t_cut_0 = tc - 1` only consumes
             // `H:00:00Z` starting at `H:15:00Z`, giving ~14.9 minutes of causal margin.
             let cur_1h_slot = now_sec / 3_600;
             let sec_into_1h = now_sec.rem_euclid(3_600);
-            let ready_72h_prem_coins = self.engine.hl_perp.settled_funding_ready_coin_count(72);
-            let ready_72h_rate_coins = self
-                .engine
-                .hl_perp
-                .settled_funding_rate_ready_coin_count(72);
-            let needs_76h_backfill = ready_72h_prem_coins < crate::hl_perp::HL_PERP_UNIVERSE.len()
-                || ready_72h_rate_coins < crate::hl_perp::HL_PERP_UNIVERSE.len();
+            let needs_76h_backfill = self.engine.hl_perp.needs_funding_backfill(&universe, 72);
             if ((cur_1h_slot > last_synced_fund_hour && sec_into_1h >= 6) || needs_76h_backfill)
                 && last_fund_attempt.elapsed() >= Duration::from_secs(20)
             {
@@ -1798,6 +1870,7 @@ impl MultiChainPushStreamer {
                 };
                 let fresh_hour_coins = self.sync_hl_settled_funding_parallel(
                     &agent,
+                    &universe,
                     fund_start_ms,
                     target_hour_sec,
                     backfill_ring_min_sec,
@@ -1822,8 +1895,8 @@ impl MultiChainPushStreamer {
                 let sync_sec = sync_now.floor() as i64;
                 let end_ms = (sync_now * 1_000.0) as u64;
                 let start_ms = end_ms.saturating_sub(6 * 900 * 1_000);
-                let ok_count =
-                    self.sync_hl_candles_parallel(&agent, true, start_ms, end_ms, sync_sec);
+                let ok_count = self
+                    .sync_hl_candles_parallel(&agent, &universe, true, start_ms, end_ms, sync_sec);
                 if self.stop_flag.load(Ordering::Relaxed) {
                     return;
                 }
@@ -1841,8 +1914,8 @@ impl MultiChainPushStreamer {
                 let sync_sec = sync_now.floor() as i64;
                 let end_ms = (sync_now * 1_000.0) as u64;
                 let start_ms = end_ms.saturating_sub(8 * 300 * 1_000);
-                let ok_count =
-                    self.sync_hl_candles_parallel(&agent, false, start_ms, end_ms, sync_sec);
+                let ok_count = self
+                    .sync_hl_candles_parallel(&agent, &universe, false, start_ms, end_ms, sync_sec);
                 if self.stop_flag.load(Ordering::Relaxed) {
                     return;
                 }
@@ -1870,6 +1943,7 @@ impl MultiChainPushStreamer {
     fn sync_hl_candles_parallel(
         &self,
         agent: &ureq::Agent,
+        universe: &[&'static str],
         is_15m: bool,
         start_ms: u64,
         end_ms: u64,
@@ -1883,7 +1957,6 @@ impl MultiChainPushStreamer {
         } else {
             end_ms.saturating_sub(380 * 300 * 1_000)
         };
-        let universe = crate::hl_perp::HL_PERP_UNIVERSE;
         let underwarmed: std::collections::HashSet<&'static str> = {
             let store_lock = if is_15m {
                 &self.engine.hl_perp.bars_15m
@@ -1965,11 +2038,11 @@ impl MultiChainPushStreamer {
     fn sync_hl_settled_funding_parallel(
         &self,
         agent: &ureq::Agent,
+        universe: &[&'static str],
         start_ms: u64,
         target_hour_sec: i64,
         backfill_ring_min_sec: Option<i64>,
     ) -> usize {
-        let universe = crate::hl_perp::HL_PERP_UNIVERSE;
         let chunk_sz = universe.len().div_ceil(3).max(1);
         std::thread::scope(|s| {
             let mut handles = Vec::with_capacity(3);
@@ -2170,6 +2243,61 @@ fn mask_api_key(url: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn subscriptions_send_only_listed_book_pairs_with_sol_first_when_available() {
+        use std::io::Cursor;
+        use tungstenite::protocol::Role;
+
+        // Decode the actual client frames without a network connection.
+        let subscriptions = |socket: &str, markets: &[&str]| {
+            let mut bytes = Cursor::new(Vec::new());
+            let mut client = WebSocket::from_raw_socket(&mut bytes, Role::Client, None);
+            assert!(MultiChainPushStreamer::subscribe_hl(
+                &mut client,
+                socket,
+                markets,
+                &AtomicBool::new(false),
+            ));
+            client.close(None).unwrap();
+            bytes.set_position(0);
+            let mut server = WebSocket::from_raw_socket(bytes, Role::Server, None);
+            let mut result = Vec::new();
+            loop {
+                let message = server.read().unwrap();
+                if message.is_close() {
+                    return result;
+                }
+                let body: Value = serde_json::from_str(message.to_text().unwrap()).unwrap();
+                assert_eq!(body["method"], "subscribe");
+                result.push(body["subscription"].clone());
+            }
+        };
+        for (socket, markets, ordered) in [
+            (
+                "wss://api.hyperliquid-testnet.xyz/ws",
+                &["BTC", "SOL", "DOGE", "kPEPE"][..],
+                &["SOL", "BTC", "DOGE", "kPEPE"][..],
+            ),
+            (
+                "wss://api.hyperliquid.xyz/ws",
+                &["ETH", "DOGE"][..],
+                &["ETH", "DOGE"][..],
+            ),
+        ] {
+            let mut expected = Vec::new();
+            for coin in ordered {
+                for kind in ["l2Book", "bbo"] {
+                    expected.push(json!({"type": kind, "coin":coin}));
+                }
+            }
+            assert_eq!(subscriptions(socket, markets), expected);
+        }
+        assert_eq!(
+            subscriptions("ws://localhost/ws", &["SOL"]),
+            [json!({"type":"l2Book","coin":"SOL","fast":true})]
+        );
+    }
 
     #[test]
     fn quote_refresh_delay_respects_boundaries_and_preserves_held_interval() {
@@ -2858,6 +2986,55 @@ mod tests {
             assert_eq!(items[0].price_change_5m_pct, 0.0);
         }
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_withdrawn_book_side_expires_the_quote_until_new_depth_arrives() {
+        let dir = std::env::temp_dir().join(format!("hl_empty_side_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let engine = Arc::new(HftExecutionEngine::new_with_mirror(
+            dir.join("state.json"),
+            dir.join("mirror.json"),
+        ));
+        let streamer = MultiChainPushStreamer::new(Arc::clone(&engine));
+        let has_book = || engine.hl_perp.books.read().unwrap().contains_key("HYPE");
+        let send = |msg: &Value| streamer.handle_hyperliquid_l2_msg(&msg.to_string(), 101.0);
+        let bid = json!({"px":"68.307","sz":"4.02"});
+        let ask = json!({"px":"69.000","sz":"3"});
+        let depth = |time| {
+            json!({"channel":"l2Book","data":{"coin":"HYPE","time":time,
+            "levels":[[bid],[ask]]}})
+        };
+        let bbo =
+            |time| json!({"channel":"bbo","data":{"coin":"HYPE","time":time,"bbo":[bid,ask]}});
+        let mut gap = depth(100_900);
+        gap["data"]["levels"][1] = json!([]);
+        let mut withdrawn = bbo(101_000);
+        withdrawn["data"]["bbo"][0] = Value::Null;
+        for (mut msg, time_ms) in [(gap, 100_000), (withdrawn, 101_000)] {
+            assert!(send(&depth(time_ms - 500)));
+            for time in [time_ms - 600, 103_000] {
+                msg["data"]["time"] = json!(time);
+                assert!(!send(&msg));
+                assert!(
+                    has_book(),
+                    "older or future updates cannot withdraw fresh depth"
+                );
+            }
+            msg["data"]["time"] = json!(time_ms);
+            assert!(!send(&msg));
+            assert!(
+                !has_book(),
+                "explicitly missing side must retire the cached quote"
+            );
+            assert!(!send(&depth(time_ms - 10)));
+            assert!(!send(&depth(time_ms)));
+            assert!(!send(&bbo(time_ms + 100)));
+            assert!(!has_book());
+            assert!(send(&depth(time_ms + 200)));
+            assert!(has_book());
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

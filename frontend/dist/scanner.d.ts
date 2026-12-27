@@ -4,6 +4,8 @@ export declare function nearestBand(c: HlCoinTelemetry): {
     side: string;
     gap: number;
 } | null;
+/** Older daemons omit listing metadata. Preserve their scanner behavior. */
+export declare function unavailableMarket(c: HlCoinTelemetry): boolean;
 /** Report the exchange filters independently of entry signals and the portfolio latch. */
 export declare function marketGate(c: HlCoinTelemetry): {
     label: string;

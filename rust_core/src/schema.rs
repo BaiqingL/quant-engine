@@ -934,9 +934,20 @@ pub struct QuantScorecard {
     pub ema_tick_latency_us: f64,
 }
 
+/// Venue availability is separate from the strategy's volume and spread gates.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum HlListingStatus {
+    Active,
+    Delisted,
+    Unlisted,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct HlCoinTelemetry {
     pub coin: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub listing_status: Option<HlListingStatus>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mid_px: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

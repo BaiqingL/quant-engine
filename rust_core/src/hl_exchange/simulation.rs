@@ -19,6 +19,7 @@ impl Venue {
         let thread = spawn(move || {
             let mut replies = replies.into_iter();
             let mut requests = Vec::new();
+            let mut last_nonce = 0;
             for stream in server.incoming() {
                 let mut stream = stream.unwrap();
                 stream
@@ -30,6 +31,7 @@ impl Venue {
                     break;
                 }
                 assert!(header.starts_with("POST /info ") || header.starts_with("POST /exchange "));
+                let exchange = header.starts_with("POST /exchange ");
                 let mut length = 0;
                 loop {
                     header.clear();
@@ -44,6 +46,17 @@ impl Venue {
                 let mut body = vec![0; length];
                 input.read_exact(&mut body).unwrap();
                 let request: Value = serde_json::from_slice(&body).unwrap();
+                if exchange {
+                    assert!(request["action"].is_object());
+                    assert!(request["signature"]["r"].is_string());
+                    assert!(request["signature"]["s"].is_string());
+                    assert!(request["signature"]["v"].is_u64());
+                    let nonce = request["nonce"].as_u64().unwrap();
+                    assert!(nonce > last_nonce);
+                    last_nonce = nonce;
+                } else {
+                    assert!(request.get("signature").is_none());
+                }
                 requests.push(request.get("action").unwrap_or(&request).clone());
                 let reply = replies.next().unwrap_or(Value::Null).to_string();
                 write!(
@@ -122,6 +135,114 @@ fn types(requests: &[Value]) -> Vec<&str> {
         .iter()
         .map(|row| row["type"].as_str().unwrap())
         .collect()
+}
+
+#[test]
+fn signed_canary_round_trip_replaces_the_stop_then_cancels_only_current_protection() {
+    for buy in [true, false] {
+        let (szi, stop, tighter, target) = if buy {
+            (1., 98., 99., 104.)
+        } else {
+            (-1., 102., 101., 96.)
+        };
+        let resting = |oid: u64| reply(json!([{"resting":{"oid":oid}}]));
+        let (venue, exec) = Venue::start(vec![
+            account(0.0),
+            json!({"status":"ok"}),
+            fill(1.0),
+            resting(901),
+            json!({"status":"ok"}),
+            resting(902),
+            account(szi),
+            resting(903),
+            account(szi),
+            fill(1.0),
+            reply(json!(["success", "success"])),
+            account(0.0),
+        ]);
+        exec.sync_clearinghouse_state(now_epoch_seconds()).unwrap();
+        let entry = exec
+            .execute_live_entry("SOL", buy, 1., 100., 5., 40., stop, target)
+            .unwrap()
+            .unwrap();
+        assert_eq!(entry.entry_oid, Some(900));
+        assert_eq!(entry.sl_oid, Some(901));
+        assert_eq!(entry.tp_oid, Some(902));
+        assert!(exec
+            .check_order_budget("ETH", 10., now_epoch_seconds())
+            .is_err());
+        let new_stop = exec
+            .ratchet_live_stop("SOL", !buy, 1., stop, tighter, entry.sl_oid)
+            .unwrap();
+        assert_eq!(new_stop, Some(903));
+        let close = exec
+            .execute_live_exit(
+                "SOL",
+                !buy,
+                1.,
+                100.,
+                new_stop,
+                entry.tp_oid,
+                now_epoch_seconds(),
+            )
+            .unwrap();
+        assert_eq!(close.filled_sz, 1.);
+        assert!(!close.already_flat_on_exchange);
+        let final_state = exec.sync_clearinghouse_state(now_epoch_seconds()).unwrap();
+        assert!(final_state.positions.is_empty());
+        assert!(exec
+            .check_order_budget("ETH", 10., now_epoch_seconds())
+            .is_ok());
+
+        let actions = venue.requests();
+        assert_eq!(
+            types(&actions),
+            [
+                "clearinghouseState",
+                "updateLeverage",
+                "order",
+                "order",
+                "updateIsolatedMargin",
+                "order",
+                "clearinghouseState",
+                "batchModify",
+                "clearinghouseState",
+                "order",
+                "cancel",
+                "clearinghouseState"
+            ]
+        );
+        assert_eq!(actions[1]["isCross"], false);
+        assert_eq!(actions[1]["leverage"], 3);
+        assert_eq!(actions[2]["orders"][0]["t"]["limit"]["tif"], "Ioc");
+        assert_eq!(actions[2]["orders"][0]["b"], buy);
+        assert_eq!(actions[2]["orders"][0]["r"], false);
+        assert_eq!(
+            actions[3]["orders"][0]["t"]["trigger"]["triggerPx"],
+            stop.to_string()
+        );
+        assert_eq!(actions[5]["orders"][0]["t"]["limit"]["tif"], "Alo");
+        let change = &actions[7]["modifies"][0];
+        assert_eq!(change["oid"], 901);
+        assert_eq!(
+            change["order"]["t"]["trigger"]["triggerPx"],
+            tighter.to_string()
+        );
+        for order in [
+            &actions[3]["orders"][0],
+            &actions[5]["orders"][0],
+            &change["order"],
+            &actions[9]["orders"][0],
+        ] {
+            assert_eq!(order["b"], !buy);
+            assert_eq!(order["r"], true);
+            assert_eq!(order["s"], "1");
+        }
+        assert_eq!(
+            actions[10]["cancels"],
+            json!([{"a":5,"o":903},{"a":5,"o":902}])
+        );
+    }
 }
 
 #[test]

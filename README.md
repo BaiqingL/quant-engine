@@ -45,6 +45,8 @@ export DASHBOARD_HOST=127.0.0.1 DASHBOARD_PORT=8080
 
 This example creates a fresh temporary paper ledger. For a persistent run choose one private, durable directory and reuse the same path. Sign in at [localhost](http://127.0.0.1:8080/). Wait for warm candles and fresh books. Inspect trading equity separately from recorded equity, which can include modeled accrual. Use **ALL** to inspect the available history and select a coin under **Scanner** for all 14 feature values.
 
+For a [public testnet rehearsal](docs/CODEBASE_AUDIT.md#public-testnet-rehearsal), set `HL_API_BASE_URL=https://api.hyperliquid-testnet.xyz` before starting the daemon and leave `HL_WS_URL` unset. Check the network in **Execution**. The scanner retains all 18 symbols and marks any markets unavailable on that network.
+
 **Before considering LIVE**, read the [canary limits and onboarding procedure](docs/ARCHITECTURE_AND_LIVE_DEPLOYMENT.md#agent-wallet-onboarding). A configured wallet can submit account-wide kill-switch actions even in PAPER mode. A halt persists across daemon restarts when guard storage succeeds. Always verify residual positions and orders at the venue.
 
 ## Evidence at a glance

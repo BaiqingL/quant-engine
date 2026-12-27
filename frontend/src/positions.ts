@@ -1,6 +1,7 @@
 import { fmtUsd } from './chart.js';
 import { isExecution, isPartialExit } from './trades.js';
 import { escapeHtml } from './html.js';
+import { unavailableMarket } from './scanner.js';
 import type {
   Balances,
   EquityPoint,
@@ -684,7 +685,7 @@ export function renderFlatWatch(hl: HlDashboardTelemetry | null, openCount: numb
   const isBActive = hl.utc_session_phase?.startsWith('ACTIVE');
   const watchItems: Array<{ distAbs: number; text: string }> = [];
   for (const c of hl.coins || []) {
-    if (c.held_side) continue;
+    if (c.held_side || unavailableMarket(c)) continue;
     const z = finite(c.z_ema24);
     if (freeB > 0 && isBActive && c.sleeve_b_eligible && c.cooldown_rem_sec <= 0 && z !== null && z <= 0.75) {
       const du = finite(c.dist_upper_bps);

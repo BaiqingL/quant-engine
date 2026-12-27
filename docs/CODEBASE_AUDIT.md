@@ -2,7 +2,7 @@
 
 [Project](../README.md) · [Operations and recovery](ARCHITECTURE_AND_LIVE_DEPLOYMENT.md) · [Quantitative evidence](EXPERIMENT_HISTORY_AND_LEARNINGS.md)
 
-This review compares the local revision with `59ac13a`. It covers the daemon, exchange adapter, ledger, market data, dashboard, repository contents, Rust research binaries and separately archived studies. Verification used local files, captured prices and loopback services. No production service, funded wallet or exchange was used. These checks do not authorize live deployment.
+This review compares the local revision with `59ac13a`. It covers the daemon, exchange adapter, ledger, market data, dashboard, repository contents, Rust research binaries and separately archived studies. A [paper rehearsal](#public-testnet-rehearsal) also read public Hyperliquid testnet data. All signed order tests used a loopback simulator. No production service, funded wallet or external order endpoint was used. These checks do not authorize live deployment.
 
 ## Findings and changes
 
@@ -12,6 +12,8 @@ This review compares the local revision with `59ac13a`. It covers the daemon, ex
 | Data loss | Read failures could look like a missing ledger. A fresh ledger could be combined with the previous history. | [Snapshot reads](../rust_core/src/util.rs) distinguish absence from errors. Malformed, out-of-order and orphaned input fails closed. Disk and mirror paths must be distinct from the history. |
 | Drawdown and history | Subtracting modeled carry twice depressed reconstructed peaks. A truncated log could imply a false origin. | [History](../rust_core/src/schema.rs) records trading equity on new samples, retains extrema and limits the series to 14,400 points. Recovery anchors a retained suffix to posted PnL. Legacy data stays readable. |
 | Market consistency | Selecting testnet for orders could leave other feeds and links on mainnet. Older book frames could displace a fresher top. | [Network selection](../rust_core/src/hl_network.rs) routes official feeds and account requests together. [Streaming](../rust_core/src/streamer.rs) rejects regressing quotes and avoids treating lagging REST data as a fresh close. |
+| Market availability | Testnet delivered four fresh books even though 14 CS18 markets had candles. Missing or delisted markets also kept triggering historical funding requests. | [Venue metadata](../rust_core/src/hl_perp.rs) now determines subscription and backfill membership. Tests decode the WebSocket messages and check listing removal, stale quotes, retained exposure and restoration. The [scanner](../frontend/src/scanner.ts) still shows all 18 symbols. |
+| One-sided books | An explicit withdrawal of bids or asks could leave the previous two-sided quote usable for up to 25s. | The [stream handler](../rust_core/src/streamer.rs) now retires that quote immediately. A regression test withdraws a side over both L2 and BBO, rejects delayed depth and recovers only on a newer two-sided snapshot. |
 | Live admission | A configured signer could appear ready without usable balances or matching exposure. | [One admission check](../rust_core/src/hl_exchange/readiness.rs) backs the engine and panel. LIVE requires current UTC-day evidence, available funds, matching positions and recorded protection. Tests include a balance published just before the breaker check. |
 | Entry | Partial fills could inherit the requested margin or protection. A later request failure could hide exposure. | [Entry](../rust_core/src/hl_exchange/entry.rs) sizes protection from actual fills, places the stop first and holds entries on ambiguous responses. Tests check directional IOC caps, lot validation and rejected stops. |
 | Exit | A flat snapshot could lead to a modeled close, or a partial IOC could clear a whole position. Cancelling protection before an unsuccessful exit left a gap. | [Exchange close](../rust_core/src/hl_exchange/exit.rs) and [ledger settlement](../rust_core/src/engine/perp_exit.rs) require fill evidence, retain residual lots and allocate margin and funding proportionally. Tests reload a completed native close and reject incomplete evidence. |
@@ -25,14 +27,32 @@ The [build commands](../README.md#build-and-verify) cover the core checks. For a
 
 | Check | Evidence |
 | --- | --- |
-| Rust | 316 tests in both development and release. Formatting, all-target Clippy with warnings denied, documentation with warnings denied and the release build passed. The original native timing bound remains in place. |
+| Rust | 322 tests in both development and release. Formatting, all-target Clippy with warnings denied, documentation with warnings denied and the release build passed. The original native timing bound remains in place. |
 | Numerical parity | The required [CS18 fixture](../rust_core/tests/fixtures/cs18_o1.json) covers 954 comparisons at absolute error below 1e−12. EIP-712 SDK vectors pass. The action declarations and encoding region match the baseline byte for byte. |
-| Execution | [Twelve scripted loopback scenarios](../rust_core/src/hl_exchange/simulation.rs) exercise account reads, signed actions, partial and rejected results, native fills, interlocks and recovery. They use the existing public SDK fixture. |
-| Browser code | Strict TypeScript, production build and 48 Node tests passed. All 98 existing HTML IDs are retained. The HTTP test serves the compiled modules from disk. |
+| Execution | [Thirteen scripted loopback scenarios](../rust_core/src/hl_exchange/simulation.rs) exercise account reads, signed actions, partial and rejected results, native fills, interlocks and recovery. They use the existing public SDK fixture. |
+| Browser code | Strict TypeScript, production build and 53 Node tests passed. All 98 existing HTML IDs are retained. The HTTP test serves the compiled modules from disk. |
 | Browser behavior | Local Chromium checks at 320, 390, 540, 820, 1,061, 1,280 and 1,440 px exercised chart ranges, benchmark controls, scanner filters and 14-leg inspection. The frozen curve showed $50,000.00 and $51,800.09 at its endpoints. |
 | Operator controls | A local Rust server required authentication, exposed PAPER and blocked LIVE states and accepted a single confirmed halt per scenario. Escape and Cancel submitted nothing. Both the refreshed page and the socket reflected the halt. |
 | Frozen replay | The [171.50h replay](EXPERIMENT_HISTORY_AND_LEARNINGS.md#reproducing-the-checks) covered 2,058 five-minute and 686 fifteen-minute bars. All 24 comparisons tied each predecessor. |
 | Archived studies | 1,329 local tests passed, including 22 using the frozen validator described below. |
+
+### Public testnet rehearsal
+
+On **December 27, 2026 UTC** the release daemon used a new $500 PAPER ledger, a private shared-memory mount and an authenticated loopback dashboard. Its only venue inputs were the public testnet `/info` endpoint and WebSocket. The venue listed 14 of the 18 reference markets. XRP, LINK and ENA were absent. ZEC was marked delisted. Listings and volumes can change between runs.
+
+| Observation | Before, at `2b7a1af` | After filtering feed requests by listing |
+| --- | --- | --- |
+| Fresh books at the first 5s observation | 4, through HYPE | All 14 listed markets |
+| Warm 5m and 15m histories | 14 each at 35s | 14 each at 25s |
+| Scanner | No explanation for absent markets | 18 rows, 3 marked NOT LISTED and 1 DELISTED |
+
+These timings describe two runs. The regression check is coverage of the listed markets. A longer run kept **14 fresh books in all 35 post-warmup observations** from 03:58:13 through 04:00:45 UTC. The lead return and BTC 15m EMA both advanced by 04:00:05 UTC. No market cleared the $5 million trailing volume floor at the observation point. No paper trades occurred.
+
+A later run at 04:09 UTC had 14 warm histories and **13 fresh books**. HYPE was still listed. A public depth check at 04:09:46 showed 13 bid levels and no asks. This is a different condition from the subscription failure above. Chromium displayed both captures at seven widths each. The second shows a partial feed and NO BOOK for HYPE.
+
+An authenticated local halt reported zero attempted closes and cancellations, persisted the guard and blocked entries again after restart. Separately, the simulator exercised both long and short entries, stop placement, isolated margin adjustment, post-only target, stop replacement, reduce-only exit, cancellation of the current protection IDs and a final flat account snapshot. **Agent approval, venue acceptance of signed requests and real fills remain unverified.**
+
+To repeat the public-data check, use the [isolated PAPER setup](ARCHITECTURE_AND_LIVE_DEPLOYMENT.md#1-isolate-and-secure-the-operator-environment) with a fresh private state directory and shared-memory namespace. Set `HL_API_BASE_URL=https://api.hyperliquid-testnet.xyz`, `EXECUTION_MODE=PAPER` and `INITIAL_CAPITAL_USD=500`. Omit wallet, notification and socket overrides, including any dotenv file. Verify Testnet, PAPER, $500 and no configured wallet in readiness before testing the local halt. Compare fresh books and both candle counts with current listings across a quarter-hour boundary. Repeat the separate signed simulations offline from `rust_core/` with `cargo test --locked --offline --release --lib hl_exchange::simulation` after caching dependencies.
 
 ### A sizing boundary worth checking
 

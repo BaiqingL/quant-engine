@@ -112,9 +112,8 @@ fn main() {
     // Retire negative-expectancy 132 bps Solana CPMM memecoin taker entries; run the
     // Hyperliquid perpetual CLOB strategy (sleeves A, B and C).
     engine.set_solana_cpmm_entries_enabled(false);
-    // Block entry signal evaluation until all 18 HL perps' 5m/15m candles and 72h premium
-    // z-score rings are warmed and startup watermarks are seeded (`evaluate_open_position`
-    // remains active from t=0s).
+    // Hold entries through the initial history pass for listed markets
+    // and watermark seeding. Open positions can be evaluated immediately.
     engine.hl_perp.set_warmup_ready(false);
     if engine.hl_live.is_live_active() {
         if let Ok(cnt) = engine.hl_live.refresh_asset_universe() {
@@ -147,11 +146,13 @@ fn main() {
                 write_live_status_markdown(&engine_hb, &report_path);
                 let summary = engine_hb.get_portfolio_summary();
                 let (cands_cnt, tape_cnt, top_diag) = {
+                    let listed = engine_hb.hl_perp.feed_markets().unwrap_or_default();
                     let books = engine_hb.hl_perp.books.read().unwrap();
-                    let ctxs = engine_hb.hl_perp.ctxs.read().unwrap();
                     let bars5 = engine_hb.hl_perp.bars_5m.read().unwrap();
-                    let fresh_books = books.values().filter(|b| b.is_fresh_at(now)).count();
-                    let warmed_5m = bars5.values().filter(|dq| dq.len() >= 292).count();
+                    let fresh_books = listed.iter().filter_map(|&c| books.get(c))
+                        .filter(|b| b.is_fresh_at(now)).count();
+                    let warmed_5m = listed.iter().filter_map(|&c| bars5.get(c))
+                        .filter(|dq| dq.len() >= 292).count();
                     let btc_str = books
                         .get("BTC")
                         .map(|b| format!("BTC=${:.1}({:.2}bp)", b.mid_px, b.spread_bps))
@@ -162,9 +163,9 @@ fn main() {
                         .unwrap_or_else(|| "SOL=warming".into());
                     let diag = format!(
                         "HL[{btc_str},{sol_str},warm5m={warmed_5m}/{}]",
-                        web3_quant_core::hl_perp::HL_PERP_UNIVERSE.len()
+                        listed.len()
                     );
-                    (ctxs.len(), fresh_books, diag)
+                    (listed.len(), fresh_books, diag)
                 };
                 println!(
                     "[{}] Equity=${:.2} (Net=${:+.2} | uPnL=${:+.2} | rPnL=${:+.2} | Fees=-${:.2}) | HftPos={} | Cands={}/{} | Top={} | RustTick={}ns | Flush={}ns",

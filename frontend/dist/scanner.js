@@ -9,16 +9,29 @@ export function nearestBand(c) {
     }
     return lower === null ? null : { side: 'Lower', gap: lower };
 }
+/** Older daemons omit listing metadata. Preserve their scanner behavior. */
+export function unavailableMarket(c) {
+    return c.listing_status === 'DELISTED' || c.listing_status === 'UNLISTED';
+}
 /** Report the exchange filters independently of entry signals and the portfolio latch. */
 export function marketGate(c) {
+    const warning = (reason) => c.held_side
+        ? { label: `HELD ${c.held_side} · ${reason}`, tone: 'badge-red' }
+        : { label: reason, tone: 'badge-amber' };
+    if (unavailableMarket(c)) {
+        return warning(c.listing_status === 'DELISTED' ? 'DELISTED' : 'NOT LISTED');
+    }
+    const age = finiteNumber(c.book_age_sec);
+    if (age !== null && (age > 25 || age < -1))
+        return warning('STALE BOOK');
+    if (c.listing_status === 'ACTIVE' && age === null && finiteNumber(c.mid_px) === null) {
+        return warning('NO BOOK');
+    }
     if (c.held_side)
         return {
             label: 'HELD ' + c.held_side,
             tone: c.held_side === 'SHORT' ? 'badge-red' : 'badge-green',
         };
-    const age = finiteNumber(c.book_age_sec);
-    if (age !== null && (age > 25 || age < -1))
-        return { label: 'STALE BOOK', tone: 'badge-amber' };
     const volume = finiteNumber(c.day_ntl_vlm_usd);
     if (volume !== null && volume < 5_000_000)
         return { label: 'VOL < $5M', tone: '' };
