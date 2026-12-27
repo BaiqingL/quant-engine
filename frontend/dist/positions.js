@@ -1,4 +1,5 @@
 import { fmtUsd } from './chart.js';
+import { isExecution, isPartialExit } from './trades.js';
 import { escapeHtml } from './html.js';
 const DASH = '—';
 const DAY_MS = 86_400_000;
@@ -116,57 +117,54 @@ function fmtHold(sec) {
     const h = Math.floor(m / 60);
     return `${h}h ${m % 60}m`;
 }
-function computeTodayUtcTradingPnl(d, openUpnl, midnightMs, nowMs) {
-    if (Array.isArray(d.trade_log)) {
-        let dayRealized = 0;
-        for (const t of d.trade_log) {
-            if (t.engine && t.engine !== 'HFT_ENGINE')
-                continue;
-            const ts = t.timestamp ? Date.parse(t.timestamp) : NaN;
-            if (!Number.isFinite(ts) || ts < midnightMs || ts > nowMs + 60_000)
-                continue;
-            if (isEntryEvent(t.action)) {
-                // Legacy exits without position_realized_pnl_usd report exit-leg PnL separately from entry fee;
-                // we only deduct entry fee directly on entries if this trade has no position_realized_pnl_usd exit today.
-                continue;
-            }
-            const act = String(t.action || '').toUpperCase();
-            if (act.includes('WAVE_TP') && !act.endsWith('_EXIT')) {
-                // Partial wave exits are already folded into position_realized_pnl_usd on final close;
-                // count partial realized_pnl_usd only if position remains open.
-                const stillOpen = (d.hft_positions || []).some((p) => (p.token_address && p.token_address === t.token_address) || p.symbol === t.symbol);
-                if (stillOpen) {
-                    dayRealized += finite(t.realized_pnl_usd) ?? 0;
-                }
-                continue;
-            }
-            const posNet = finite(t.diagnostics?.position_realized_pnl_usd);
-            if (posNet !== null) {
-                dayRealized += posNet;
-            }
-            else {
-                const exitPnl = finite(t.realized_pnl_usd);
-                const entryFee = nonnegative(t.diagnostics?.entry_economics?.entry_fee_usd) ?? 0;
-                if (exitPnl !== null)
-                    dayRealized += exitPnl - entryFee;
-            }
+/** Prefer a recorded trading mark near midnight. On legacy ledgers sum the
+ * day's cash-flow legs once. A cumulative position PnL can span prior days. */
+function computeTodayUtcTradingPnl(d, tradingEquity, openUpnl, midnightMs, nowMs) {
+    const history = d.equity_history || [];
+    for (let i = history.length - 1; i >= 0; i--) {
+        const point = history[i];
+        if (point.epoch * 1000 > midnightMs)
+            continue;
+        if (point.epoch * 1000 < midnightMs - 120_000)
+            break;
+        const baseline = finite(point.trading_equity_usd);
+        if (baseline !== null && tradingEquity !== null) {
+            return { value: round2(tradingEquity - baseline), estimated: false };
         }
-        // Subtract entry fees of currently-open positions opened since 00:00 UTC
-        // only when openUpnl hasn't already netted them (Hyperliquid uPnL marks exit fee; entry fee was debited from cash).
-        let openTodayEntryFees = 0;
-        for (const p of d.hft_positions || []) {
-            const opMs = typeof p.opened_at_epoch === 'number' && Number.isFinite(p.opened_at_epoch)
-                ? p.opened_at_epoch * 1000
-                : p.opened_at
-                    ? Date.parse(p.opened_at)
-                    : NaN;
-            if (Number.isFinite(opMs) && opMs >= midnightMs) {
-                openTodayEntryFees += nonnegative(p.fees_paid_usd) ?? 0;
-            }
-        }
-        return round2(dayRealized - openTodayEntryFees + (openUpnl ?? 0));
     }
-    return computeEquityWindowDelta(d.equity_history || [], midnightMs, nowMs);
+    const unknown = { value: null, estimated: true };
+    if (!Array.isArray(d.trade_log))
+        return unknown;
+    if (d.trade_log.length >= 300 && !d.trade_log.some(t => Date.parse(t.timestamp) < midnightMs))
+        return unknown;
+    // An overnight position's opening mark is unknown without a midnight sample.
+    if ((d.hft_positions || []).some(p => {
+        const op = positive(p.opened_at_epoch);
+        const opened = op !== null ? op * 1000 : Date.parse(p.opened_at || '');
+        return Number.isFinite(opened) && opened < midnightMs;
+    }))
+        return unknown;
+    let realized = 0;
+    for (const t of d.trade_log) {
+        if (!isExecution(t))
+            continue;
+        const ts = Date.parse(t.timestamp);
+        if (!Number.isFinite(ts) || ts < midnightMs || ts > nowMs + 60_000)
+            continue;
+        if (isEntryEvent(t.action)) {
+            const fee = finite(t.fee_paid_usd) ?? finite(t.diagnostics?.entry_economics?.entry_fee_usd);
+            if (fee === null)
+                return unknown;
+            realized -= fee;
+        }
+        else {
+            const leg = finite(t.realized_pnl_usd);
+            if (leg === null)
+                return unknown;
+            realized += leg;
+        }
+    }
+    return { value: round2(realized + (openUpnl ?? 0)), estimated: true };
 }
 function computeEquityWindowDelta(history, cutoffMs, nowMs) {
     let baseline = null;
@@ -273,7 +271,7 @@ export function computeDeskNumbers(d) {
     const nowMs = Date.now();
     const midnightMs = Math.floor(nowMs / DAY_MS) * DAY_MS;
     const dailyTargetUsd = initialCapital !== null ? round2(initialCapital * 0.01) : null;
-    const todayUtcPnlUsd = computeTodayUtcTradingPnl(d, openUpnl, midnightMs, nowMs);
+    const { value: todayUtcPnlUsd, estimated: dailyPnlEstimated } = computeTodayUtcTradingPnl(d, tradingEquity, openUpnl, midnightMs, nowMs);
     const dailyTargetProgressPct = todayUtcPnlUsd !== null && dailyTargetUsd !== null && dailyTargetUsd > 0
         ? (todayUtcPnlUsd / dailyTargetUsd) * 100
         : null;
@@ -287,7 +285,7 @@ export function computeDeskNumbers(d) {
         for (const pt of d.equity_history || []) {
             const ptTot = finite(pt.total_equity_usd);
             if (ptTot !== null) {
-                peakTradingEquityUsd = Math.max(peakTradingEquityUsd, ptTot - sweepOffset);
+                peakTradingEquityUsd = Math.max(peakTradingEquityUsd, finite(pt.trading_equity_usd) ?? ptTot - sweepOffset);
             }
         }
         peakTradingEquityUsd = round2(peakTradingEquityUsd);
@@ -295,7 +293,12 @@ export function computeDeskNumbers(d) {
     const currentDdPct = peakTradingEquityUsd !== null && peakTradingEquityUsd > 0 && tradingEquity !== null
         ? Math.max(0, ((peakTradingEquityUsd - tradingEquity) / peakTradingEquityUsd) * 100)
         : null;
-    const ddGuardTriggerUsd = peakTradingEquityUsd !== null ? round2(peakTradingEquityUsd * 0.94) : null;
+    // In V10.15 only the canary tier uses a reference below $10k. This
+    // affects the risk collar, while observed drawdown uses the actual peak.
+    const guardReferenceUsd = peakTradingEquityUsd === null ? null
+        : initialCapital !== null && initialCapital >= 5000
+            ? Math.max(10_000, peakTradingEquityUsd) : peakTradingEquityUsd;
+    const ddGuardTriggerUsd = guardReferenceUsd !== null ? round2(guardReferenceUsd * 0.94) : null;
     const ddBufferUsd = tradingEquity !== null && ddGuardTriggerUsd !== null
         ? round2(tradingEquity - ddGuardTriggerUsd)
         : null;
@@ -327,10 +330,12 @@ export function computeDeskNumbers(d) {
         cumFundingUsd,
         dailyTargetUsd,
         todayUtcPnlUsd,
+        dailyPnlEstimated,
         dailyTargetProgressPct,
         rolling24hDeltaUsd,
         peakTradingEquityUsd,
         currentDdPct,
+        guardReferenceUsd,
         ddGuardTriggerUsd,
         ddBufferUsd,
     };
@@ -371,7 +376,7 @@ function renderBarrierGaugeSvg(m) {
 }
 export function renderPositionRows(hfts, tradingEquity, renderTokenLinkFn) {
     if (!hfts.length) {
-        return '<tr><td colspan="11" class="empty-row">0 open positions — capital 100% liquid, scanning 18 live Hyperliquid Perp CLOB order books</td></tr>';
+        return '<tr><td colspan="11" class="empty-row">0 open positions in the ledger · Check exchange sync for live exposure</td></tr>';
     }
     return hfts
         .map((h) => {
@@ -487,45 +492,48 @@ export function renderPositionRows(hfts, tradingEquity, renderTokenLinkFn) {
         .join('');
 }
 export function renderFlatWatch(hl, openCount) {
-    if (!hl)
-        return 'Armed Capacity · Waiting for live Hyperliquid Perp CLOB telemetry…';
+    if (!hl || ![
+        hl.sleeve_a_max_slots, hl.sleeve_a_open_slots, hl.sleeve_a_slot_usd, hl.sleeve_a_risk_usd,
+        hl.sleeve_b_max_slots, hl.sleeve_b_open_slots, hl.sleeve_b_slot_usd, hl.sleeve_b_risk_usd,
+    ].every(Number.isFinite))
+        return 'Waiting for Hyperliquid sleeve capacity…';
     const freeA = Math.max(0, hl.sleeve_a_max_slots - hl.sleeve_a_open_slots);
     const freeB = Math.max(0, hl.sleeve_b_max_slots - hl.sleeve_b_open_slots);
     const maxC = hl.sleeve_c_max_slots ?? 0;
-    const freeC = Math.max(0, maxC - (hl.sleeve_c_open_slots ?? 0));
+    const freeC = Math.max(0, maxC - (hl.sleeve_c_open_slots ?? maxC));
     const capParts = [
         `A ${freeA}/${hl.sleeve_a_max_slots} × ${fmtUsd(hl.sleeve_a_slot_usd)} Ntl (${fmtUsd(hl.sleeve_a_risk_usd)} risk)`,
         `B ${freeB}/${hl.sleeve_b_max_slots} × ${fmtUsd(hl.sleeve_b_slot_usd)} Ntl (${fmtUsd(hl.sleeve_b_risk_usd)} risk)`,
     ];
-    if (maxC > 0 && hl.sleeve_c_slot_usd) {
-        capParts.push(`C ${freeC}/${maxC} × ${fmtUsd(hl.sleeve_c_slot_usd)} Ntl (${fmtUsd(hl.sleeve_c_risk_usd ?? 0)} risk)`);
+    if (maxC > 0 && hl.sleeve_c_slot_usd && hl.sleeve_c_risk_usd != null && hl.sleeve_c_open_slots != null) {
+        capParts.push(`C ${freeC}/${maxC} × ${fmtUsd(hl.sleeve_c_slot_usd)} Ntl (${fmtUsd(hl.sleeve_c_risk_usd)} risk)`);
     }
     const macroSide = hl.macro_regime === 'BULL_ARMED'
         ? 'BULL'
         : hl.macro_regime === 'BEAR_ARMED'
             ? 'BEAR'
             : 'COIL';
-    const isBActive = hl.utc_session_phase.startsWith('ACTIVE');
+    const isBActive = hl.utc_session_phase?.startsWith('ACTIVE');
     const watchItems = [];
     for (const c of hl.coins || []) {
-        if (c.held_side || c.cooldown_rem_sec > 0)
+        if (c.held_side)
             continue;
         const z = finite(c.z_ema24);
-        if (freeB > 0 && isBActive && c.sleeve_b_eligible && (z === null || z <= 0.75)) {
+        if (freeB > 0 && isBActive && c.sleeve_b_eligible && c.cooldown_rem_sec <= 0 && z !== null && z <= 0.75) {
             const du = finite(c.dist_upper_bps);
             const dl = finite(c.dist_lower_bps);
             if (macroSide === 'BULL' && c.trend_15m === 'BULL' && du !== null && du <= 120) {
                 const rem = Math.max(0, 10 - du);
                 watchItems.push({
                     distAbs: rem,
-                    text: `${c.coin} B-LONG ${du >= 10 ? `+${du.toFixed(0)}bp IN ZONE` : `${rem.toFixed(0)}bp to trigger`} (z=${(z ?? 0).toFixed(2)})`,
+                    text: `${c.coin} B-LONG ${du >= 10 ? `+${du.toFixed(0)}bp IN ZONE` : `${rem.toFixed(0)}bp to trigger`} (z=${z.toFixed(2)})`,
                 });
             }
             else if (macroSide === 'BEAR' && c.trend_15m === 'BEAR' && dl !== null && dl <= 120) {
                 const rem = Math.max(0, 10 - dl);
                 watchItems.push({
                     distAbs: rem,
-                    text: `${c.coin} B-SHORT ${dl >= 10 ? `+${dl.toFixed(0)}bp IN ZONE` : `${rem.toFixed(0)}bp to trigger`} (z=${(z ?? 0).toFixed(2)})`,
+                    text: `${c.coin} B-SHORT ${dl >= 10 ? `+${dl.toFixed(0)}bp IN ZONE` : `${rem.toFixed(0)}bp to trigger`} (z=${z.toFixed(2)})`,
                 });
             }
         }
@@ -541,8 +549,9 @@ export function renderFlatWatch(hl, openCount) {
         .slice(0, 3)
         .map((w) => escapeHtml(w.text))
         .join(' · ');
-    const prefix = openCount > 0 ? 'Remaining Armed Capacity' : 'Armed Desk Capacity';
-    return `<span class="watch-cap"><b>${prefix}:</b> ${escapeHtml(capParts.join('  |  '))}</span><span class="watch-sep">·</span><span class="watch-trig"><b>Closest Triggers:</b> ${topWatch || 'Warming 15m bands…'}</span>`;
+    const prefix = openCount > 0 ? 'Remaining capacity' : 'Sleeve capacity';
+    const empty = hl.warmup_ready ? 'No nearby setups' : 'Warming 15m bands…';
+    return `<span class="watch-cap"><b>${prefix}</b> ${escapeHtml(capParts.join('  |  '))}</span><span class="watch-sep">·</span><span class="watch-trig"><b>Closest setups</b> ${topWatch || empty}</span>`;
 }
 export function computeTradeBlotterStats(trades) {
     let completedExits = 0;
@@ -558,9 +567,9 @@ export function computeTradeBlotterStats(trades) {
     let holdSum = 0;
     let holdCount = 0;
     for (const t of trades) {
-        if (t.engine && t.engine !== 'HFT_ENGINE')
+        if (!isExecution(t))
             continue;
-        const fee = nonnegative(t.fee_paid_usd);
+        const fee = finite(t.fee_paid_usd);
         if (fee !== null) {
             feesSum += fee;
             hasFees = true;
@@ -569,25 +578,21 @@ export function computeTradeBlotterStats(trades) {
             entriesCount++;
             continue;
         }
-        if (String(t.action || '').includes('WAVE_TP') && !String(t.action || '').endsWith('_EXIT')) {
+        if (isPartialExit(t.action))
             continue;
-        }
+        const roundTripPnl = finite(t.diagnostics?.position_realized_pnl_usd) ?? finite(t.round_trip_pnl_usd);
+        if (roundTripPnl === null)
+            continue;
         completedExits++;
-        const posNet = finite(t.diagnostics?.position_realized_pnl_usd);
-        const exitLeg = finite(t.realized_pnl_usd);
-        const entryFee = nonnegative(t.diagnostics?.entry_economics?.entry_fee_usd) ?? 0;
-        const roundTripPnl = posNet !== null ? posNet : exitLeg !== null ? exitLeg - entryFee : null;
-        if (roundTripPnl !== null) {
-            netRealizedSum += roundTripPnl;
-            hasRealized = true;
-            if (roundTripPnl > 0) {
-                wins++;
-                bestWin = bestWin === null ? roundTripPnl : Math.max(bestWin, roundTripPnl);
-            }
-            else if (roundTripPnl < 0) {
-                losses++;
-                worstLoss = worstLoss === null ? roundTripPnl : Math.min(worstLoss, roundTripPnl);
-            }
+        netRealizedSum += roundTripPnl;
+        hasRealized = true;
+        if (roundTripPnl > 0) {
+            wins++;
+            bestWin = bestWin === null ? roundTripPnl : Math.max(bestWin, roundTripPnl);
+        }
+        else if (roundTripPnl < 0) {
+            losses++;
+            worstLoss = worstLoss === null ? roundTripPnl : Math.min(worstLoss, roundTripPnl);
         }
         const h = nonnegative(t.hold_seconds);
         if (h !== null) {

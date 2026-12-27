@@ -1,0 +1,72 @@
+# V10.15.0 codebase audit
+
+[Project](../README.md) · [Operations and recovery](ARCHITECTURE_AND_LIVE_DEPLOYMENT.md) · [Quantitative evidence](EXPERIMENT_HISTORY_AND_LEARNINGS.md)
+
+This review compares the local revision with `59ac13a`. It covers the daemon, exchange adapter, ledger, market data, dashboard, repository contents, Rust research binaries and separately archived studies. Verification used local files, captured prices and loopback services. No production service, funded wallet or exchange was used. These checks do not authorize live deployment.
+
+## Findings and changes
+
+| Area | Failure observed or reproduced | Change and regression evidence |
+| --- | --- | --- |
+| Startup | A small ledger could inherit a $10,000 base and an artificial peak before startup metadata was applied. Invalid explicit capital could silently select $50,000. | [Startup and ledger](../rust_core/src/engine.rs) publish the real base first. Tests cover $100 through $50,000, both sides of the $5,000 boundary, restart and reserve transfers. Invalid input stops startup. The standard-tier drawdown reference stays at least $10,000. |
+| Data loss | Read failures could look like a missing ledger. A fresh ledger could be combined with the previous history. | [Snapshot reads](../rust_core/src/util.rs) distinguish absence from errors. Malformed, out-of-order and orphaned input fails closed. Disk and mirror paths must be distinct from the history. |
+| Drawdown and history | Subtracting modeled carry twice depressed reconstructed peaks. A truncated log could imply a false origin. | [History](../rust_core/src/schema.rs) records trading equity on new samples, retains extrema and limits the series to 14,400 points. Recovery anchors a retained suffix to posted PnL. Legacy data stays readable. |
+| Market consistency | Selecting testnet for orders could leave other feeds and links on mainnet. Older book frames could displace a fresher top. | [Network selection](../rust_core/src/hl_network.rs) routes official feeds and account requests together. [Streaming](../rust_core/src/streamer.rs) rejects regressing quotes and avoids treating lagging REST data as a fresh close. |
+| Live admission | A configured signer could appear ready without usable balances or matching exposure. | [One admission check](../rust_core/src/hl_exchange/readiness.rs) backs the engine and panel. LIVE requires current UTC-day evidence, available funds, matching positions and recorded protection. Tests include a balance published just before the breaker check. |
+| Entry | Partial fills could inherit the requested margin or protection. A later request failure could hide exposure. | [Entry](../rust_core/src/hl_exchange/entry.rs) sizes protection from actual fills, places the stop first and holds entries on ambiguous responses. Tests check directional IOC caps, lot validation and rejected stops. |
+| Exit | A flat snapshot could lead to a modeled close, or a partial IOC could clear a whole position. Cancelling protection before an unsuccessful exit left a gap. | [Exchange close](../rust_core/src/hl_exchange/exit.rs) and [ledger settlement](../rust_core/src/engine/perp_exit.rs) require fill evidence, retain residual lots and allocate margin and funding proportionally. Tests reload a completed native close and reject incomplete evidence. |
+| Emergency controls | Attempt counts could be mistaken for confirmed cancellations or fills. A restart lost the daily reference and halt state. | [Guard](../rust_core/src/hl_exchange/risk.rs) and [emergency handling](../rust_core/src/hl_exchange/emergency.rs) separate entry holds, manual halts, daily loss, confirmed actions and residual exposure. Tests include restart, account changes, zero equity and a failed or partial flatten. |
+| Frontend | A quiet socket could suppress polling indefinitely. Late replies, mode changes, unmatched exits and reserve transfers could misstate the desk. | [Feed](../frontend/src/feed.ts), [readiness](../frontend/src/live.ts), [accounting](../frontend/src/positions.ts) and [blotter](../frontend/src/trades.ts) handle stream silence, stale responses and missing evidence. The UTC calculation uses a nearby prior trading mark or labels a reconstructible fallback as estimated. |
+| Repository | Generated state and old deployment assumptions were mixed with source. | Runtime JSON files were removed from the index. [Ignore rules](../.gitignore) cover state, guards, credentials, caches and build outputs. The browser's compiled assets remain tracked. Production needs no Python. |
+
+## Verification record
+
+The [build commands](../README.md#build-and-verify) cover the core checks. For a clean review, export the Git index to a temporary directory, install from lockfiles, compile the frontend with an empty `dist/` and compare all generated files. Run Rust commands from `rust_core/` so Cargo loads the intended target flags.
+
+| Check | Evidence |
+| --- | --- |
+| Rust | 316 tests in both development and release. Formatting, all-target Clippy with warnings denied, documentation with warnings denied and the release build passed. The original native timing bound remains in place. |
+| Numerical parity | The required [CS18 fixture](../rust_core/tests/fixtures/cs18_o1.json) covers 954 comparisons at absolute error below 1e−12. EIP-712 SDK vectors pass. The action declarations and encoding region match the baseline byte for byte. |
+| Execution | [Twelve scripted loopback scenarios](../rust_core/src/hl_exchange/simulation.rs) exercise account reads, signed actions, partial and rejected results, native fills, interlocks and recovery. They use the existing public SDK fixture. |
+| Browser code | Strict TypeScript, production build and 48 Node tests passed. All 98 existing HTML IDs are retained. The HTTP test serves the compiled modules from disk. |
+| Browser behavior | Local Chromium checks at 320, 390, 540, 820, 1,061, 1,280 and 1,440 px exercised chart ranges, benchmark controls, scanner filters and 14-leg inspection. The frozen curve showed $50,000.00 and $51,800.09 at its endpoints. |
+| Operator controls | A local Rust server required authentication, exposed PAPER and blocked LIVE states and accepted a single confirmed halt per scenario. Escape and Cancel submitted nothing. Both the refreshed page and the socket reflected the halt. |
+| Frozen replay | The [171.50h replay](EXPERIMENT_HISTORY_AND_LEARNINGS.md#reproducing-the-checks) covered 2,058 five-minute and 686 fifteen-minute bars. All 24 comparisons tied each predecessor. |
+| Archived studies | 1,329 local tests passed, including 22 using the frozen validator described below. |
+
+### A sizing boundary worth checking
+
+`paper_ledger_applies_the_correct_capital_tier_before_and_after_restart` feeds the same synthetic SUI short to seven fresh ledgers. Each test saves a position, reloads it with a different startup capital setting and crosses the maker target. The original ledger base, margin and cent-level net result must survive. These are regression inputs and outputs, independent of the historical return estimates.
+
+| Starting cash | Margin on entry | Net after close |
+| ---: | ---: | ---: |
+| $100.00 | $23.97 | $1.00 |
+| $500.00 | $119.91 | $5.02 |
+| $4,999.99 | $1,199.84 | $50.15 |
+| $5,000.00 | $899.90 | $37.61 |
+| $7,500.00 | $1,349.82 | $56.41 |
+| $10,000.00 | $2,399.61 | $100.29 |
+| $50,000.00 | $5,610.48 | $234.48 |
+
+**A one-cent increase at $5,000 reduces this order.** The standard tier uses the $10,000 reference, so the existing 0.75 drawdown multiplier applies at that boundary. At $50,000 the synthetic book limits executable size. These effects explain why scaling a small fill linearly can overstate the margin on a larger account.
+
+### Reproducing the observer checks
+
+The archived observers have their own environment and no role in production. The Linux helper uses Bash, Git history, Bubblewrap, GNU utilities and a virtual environment based on the system Python under `/usr`. The reported run used Python 3.14.4. For example, from the repository root with `uv` installed, run
+
+```sh
+work=$(mktemp -d)
+uv venv --python /usr/bin/python3 "$work/observer"
+uv pip install --python "$work/observer/bin/python" -r research/kraken_source/requirements.txt
+./research/verify_offline.sh "$work/observer"
+```
+
+The [runner](../research/verify_offline.sh) mounts the research tree read-only with networking disabled. The November 11 fee study rejects a later revision of its input validator by design. For that test file alone, the runner reads the original validator from `08c09ac4abc0213c79c744d0524c5aa9685d0b39`, verifies its pinned SHA-256 and mounts it in the isolated process. The other 1,307 tests run against the current research tree. No archived manifest or test expectation was changed.
+
+## Operational limits
+
+- A **halt** stops new entries. It cannot guarantee cancellation, complete fills or an exchange-flat account. A configured wallet extends the halt to the whole trading account or vault even in PAPER. An entry hold requires reconciliation and leaves the emergency action available. Follow the [recovery procedure](ARCHITECTURE_AND_LIVE_DEPLOYMENT.md#emergency-response).
+- The daemon uses one writer and a shared mirror. Ledger, mirror, history and guard writes are separate. Back up all durable files before upgrading a checkout that still tracks state. Legacy daily anchors, missing positions and unrecorded intraday marks cannot be reconstructed from an aggregate balance.
+- LIVE order calls can wait on the exchange during a decision. Stop and target IDs alone do not prove protection remains active. Compare account transfers, partial fills, funding and fees to the actual venue history. The production paper audit supplies no evidence of agent approval or funded execution.
+- The native test measures one local entry and exit. A cold development run exceeded 50 µs during the audit. The test profile optimizes the core crate while retaining assertions. Repeated local runs passed with the same limit. Host load, architecture and exchange latency still matter.
+- The historical 195-day campaign and 8,516,736-cell rejection tally are sourced results. Their full research inputs are outside this repository. The [law register](RESEARCH_LAWS.md) preserves joint reports and identifies missing individual attributions for #13, #14 and #40. The $450 reserve per $1,000 watermark step remains part of the existing accounting policy.

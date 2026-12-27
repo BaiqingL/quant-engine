@@ -1,5 +1,6 @@
 import type { HftPosition, HlDashboardTelemetry, PortfolioSummary, TradeEvent } from './types.js';
 export interface TokenLinkInput {
+    levels?: 'bands' | 'trade';
     symbol?: string | null;
     chain?: string | null;
     side?: string | null;
@@ -39,10 +40,12 @@ export interface DeskNumbers {
     cumFundingUsd: number;
     dailyTargetUsd: number | null;
     todayUtcPnlUsd: number | null;
+    dailyPnlEstimated: boolean;
     dailyTargetProgressPct: number | null;
     rolling24hDeltaUsd: number | null;
     peakTradingEquityUsd: number | null;
     currentDdPct: number | null;
+    guardReferenceUsd: number | null;
     ddGuardTriggerUsd: number | null;
     ddBufferUsd: number | null;
 }

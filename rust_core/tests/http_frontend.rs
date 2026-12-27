@@ -72,7 +72,19 @@ fn actual_frontend_login_status_metrics_and_websocket() {
         .next()
         .unwrap()
         .to_string();
-    for name in ["app.js", "chart.js", "types.js"] {
+    for name in [
+        "app.js",
+        "chart.js",
+        "feed.js",
+        "html.js",
+        "legs.js",
+        "live.js",
+        "positions.js",
+        "scanner.js",
+        "ticker.js",
+        "trades.js",
+        "types.js",
+    ] {
         let response = request(
             &server,
             &format!("GET /dist/{name} HTTP/1.1\r\nHost: localhost\r\n\r\n"),
@@ -105,6 +117,17 @@ fn actual_frontend_login_status_metrics_and_websocket() {
     assert_eq!(value["mode"], "PAPER");
     assert_eq!(value["trading_equity_usd"], 10000.0);
     assert_eq!(value["trading_net_pnl_usd"], 0.0);
+    let response = request(
+        &server,
+        &format!(
+            "GET /api/v5/live_readiness HTTP/1.1\r\nHost: localhost\r\nCookie: {cookie}\r\n\r\n"
+        ),
+    );
+    assert!(response.starts_with("HTTP/1.1 200"));
+    let readiness: serde_json::Value =
+        serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap();
+    assert_eq!(readiness["active_mode"], "PAPER");
+    assert_eq!(value["hl_live_execution"], readiness);
     // An independent RFC 6455 client validates the server handshake and push framing.
     use tungstenite::client::IntoClientRequest;
     let (client, thread) = connection(server.clone());
@@ -117,6 +140,7 @@ fn actual_frontend_login_status_metrics_and_websocket() {
     assert_eq!(push["total_equity_usd"], value["total_equity_usd"]);
     assert_eq!(push["trading_equity_usd"], value["trading_equity_usd"]);
     assert_eq!(push["trading_net_pnl_usd"], value["trading_net_pnl_usd"]);
+    assert_eq!(push["hl_live_execution"], readiness);
     ws.send(tungstenite::Message::Ping(b"audit".to_vec()))
         .unwrap();
     loop {

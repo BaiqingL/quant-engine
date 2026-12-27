@@ -1,9 +1,5 @@
-//! Pure-Rust Daemon Entrypoint (`main.rs`):
-//!   - Initializes `HftExecutionEngine` (`data/portfolio_state.json`, `/dev/shm/q5_portfolio_state.json`,
-//!     `data/equity_history.json`).
-//!   - Starts `MultiChainPushStreamer` (Hyperliquid `SOL` `l2Book` WS + Helius Frankfurt Solana WS +
-//!     background 15-second pool discovery & security pre-caching).
-//!   - Runs multi-threaded HTTP/1.1 + RFC 6455 WebSocket push server (`127.0.0.1:8080`).
+//! Hyperliquid perpetuals daemon. Restore the ledger and guard, warm the
+//! CS18 market rings, then supervise account polling and the operator desk.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -13,6 +9,27 @@ use web3_quant_core::schema::GLOBAL_TICK_TELEMETRY;
 use web3_quant_core::server::DashboardServer;
 use web3_quant_core::streamer::MultiChainPushStreamer;
 use web3_quant_core::util::{format_utc_iso, now_epoch_seconds};
+
+const DESK_VERSION: &str = "10.15.0";
+// This complete label is part of the dashboard and persisted summary contract.
+const DESK_ARCHITECTURE: &str = concat!(
+    "Hyperliquid Perp CLOB Tri-Alpha ($50k Base / $100+ Canary Live · 2.5x Iso Margin · C0 30bp ",
+    "DD Collar · AP-4TIER + GHM 0.30x Rollover + PS×LMSW×JKL-24h Tilt + ELPO×N91-72h 0.68x + ",
+    "JKL×P80×APRM-70h 0.50x + S_V1042_ADD-72h 0.46x Ramp + V10.7.0 Z4-72h Split-Clock FLR ",
+    "+ V10.8.0 150h Log-EMA Curvature Shield + V10.9.0 Dual-Orthogonal Gram-Schmidt Z24 Taper & ",
+    "SC_DUAL_IGNITION Fade + V10.10.0 Post-w90 Z24 Shave, TR-Weighted 24h Wick-Supply Shield, ",
+    "90m-150m Dual-Branch Progressive Stall Trim, Un-Carved SA48 Stage-1 Round-Trip Tightener & ",
+    "PSN×SACC×Z24O Stage-2 Ratchet + V10.11.0 Orthogonal VR6 Entry Cushion, Slot-Elapsed ",
+    "Progressive Stage-0 Failed-ORB Trim, 3-Way Orthogonal CLV Stage-1/2 Tighteners & Sleeve C ",
+    "Climax Profit Lock + V10.12.0 O(1) Rollover Stage-0/2 Tighteners, Sleeve C 45m-120m ",
+    "Progressive Stall Trim, Post-w11 Z4 Cushion & Orthogonal VR18/SV72 Stage-2 Profit Locks ",
+    "+ V10.13.0 5-Leg Orthogonal O(1) Coupled BCA/BA Stage-0/1/2 Shave & Profit-Lock Stack [C18N ",
+    "+ FB1C + KF48P + F_DISP + BRCP] + V10.14.0 4-Leg <=72h Ring-Exact O(1) Coupled BCA/CA ",
+    "Stage-0/1/2 Shave & Profit-Lock Stack [FP_RET_DIV + PART18 + F_FLIP72 + VOV72] ",
+    "+ V10.15.0 5-Leg <=72h Ring-Exact O(1) Coupled C/CA/BCA Entry-Taper & Multi-Tier ",
+    "Shave/Profit-Lock Stack [CLV_ACC12_48 + N_TAIL18_72 + R_AC1_24_72 + N_NT_AC1_72 + ",
+    "N_P_IMP12_72] + Native EIP-712 Agent-Wallet Live Execution)",
+);
 
 fn write_live_status_markdown(engine: &HftExecutionEngine, report_path: &std::path::Path) {
     let summary = engine.get_portfolio_summary();
@@ -59,6 +76,15 @@ fn write_live_status_markdown(engine: &HftExecutionEngine, report_path: &std::pa
     let _ = std::fs::write(report_path, lines.join("\n") + "\n");
 }
 
+fn parse_initial_capital(value: &str) -> Result<f64, &'static str> {
+    value
+        .trim()
+        .parse::<f64>()
+        .ok()
+        .filter(|v| v.is_finite() && *v >= web3_quant_core::hl_perp::HL_CANARY_MIN_CAPITAL_USD)
+        .ok_or("expected a finite USD amount of at least 100")
+}
+
 fn main() {
     let state_path = std::env::var("STATE_PATH")
         .map(PathBuf::from)
@@ -72,26 +98,24 @@ fn main() {
     let port = std::env::var("DASHBOARD_PORT").unwrap_or_else(|_| "8080".to_string());
     let bind_addr = format!("{host}:{port}");
 
-    let fresh_state_init = !state_path.exists();
-    let engine = Arc::new(HftExecutionEngine::new(&state_path));
+    let initial_capital = match std::env::var("INITIAL_CAPITAL_USD") {
+        Ok(value) => parse_initial_capital(&value).expect("invalid INITIAL_CAPITAL_USD"),
+        Err(std::env::VarError::NotPresent) => 50_000.0,
+        Err(_) => panic!("invalid INITIAL_CAPITAL_USD encoding"),
+    };
+    let engine = Arc::new(HftExecutionEngine::new_for_daemon(
+        &state_path,
+        initial_capital,
+        DESK_VERSION,
+        DESK_ARCHITECTURE,
+    ));
     // Retire negative-expectancy 132 bps Solana CPMM memecoin taker entries; run the
-    // 9-split validated Hyperliquid Perpetual CLOB Multi-Alpha Engine (Sleeve A + Sleeve B).
+    // Hyperliquid perpetual CLOB strategy (sleeves A, B and C).
     engine.set_solana_cpmm_entries_enabled(false);
     // Block entry signal evaluation until all 18 HL perps' 5m/15m candles and 72h premium
     // z-score rings are warmed and startup watermarks are seeded (`evaluate_open_position`
     // remains active from t=0s).
     engine.hl_perp.set_warmup_ready(false);
-    let live_base_cap: f64 = std::env::var("INITIAL_CAPITAL_USD")
-        .ok()
-        .and_then(|s| s.parse::<f64>().ok())
-        .filter(|v| v.is_finite() && *v >= web3_quant_core::hl_perp::HL_CANARY_MIN_CAPITAL_USD)
-        .unwrap_or(50_000.0);
-    engine.configure_startup_metadata(
-        fresh_state_init,
-        live_base_cap,
-        "10.15.0",
-        "Hyperliquid Perp CLOB Tri-Alpha ($50k Base / $100+ Canary Live · 2.5x Iso Margin · C0 30bp DD Collar · AP-4TIER + GHM 0.30x Rollover + PS×LMSW×JKL-24h Tilt + ELPO×N91-72h 0.68x + JKL×P80×APRM-70h 0.50x + S_V1042_ADD-72h 0.46x Ramp + V10.7.0 Z4-72h Split-Clock FLR + V10.8.0 150h Log-EMA Curvature Shield + V10.9.0 Dual-Orthogonal Gram-Schmidt Z24 Taper & SC_DUAL_IGNITION Fade + V10.10.0 Post-w90 Z24 Shave, TR-Weighted 24h Wick-Supply Shield, 90m-150m Dual-Branch Progressive Stall Trim, Un-Carved SA48 Stage-1 Round-Trip Tightener & PSN×SACC×Z24O Stage-2 Ratchet + V10.11.0 Orthogonal VR6 Entry Cushion, Slot-Elapsed Progressive Stage-0 Failed-ORB Trim, 3-Way Orthogonal CLV Stage-1/2 Tighteners & Sleeve C Climax Profit Lock + V10.12.0 O(1) Rollover Stage-0/2 Tighteners, Sleeve C 45m-120m Progressive Stall Trim, Post-w11 Z4 Cushion & Orthogonal VR18/SV72 Stage-2 Profit Locks + V10.13.0 5-Leg Orthogonal O(1) Coupled BCA/BA Stage-0/1/2 Shave & Profit-Lock Stack [C18N + FB1C + KF48P + F_DISP + BRCP] + V10.14.0 4-Leg <=72h Ring-Exact O(1) Coupled BCA/CA Stage-0/1/2 Shave & Profit-Lock Stack [FP_RET_DIV + PART18 + F_FLIP72 + VOV72] + V10.15.0 5-Leg <=72h Ring-Exact O(1) Coupled C/CA/BCA Entry-Taper & Multi-Tier Shave/Profit-Lock Stack [CLV_ACC12_48 + N_TAIL18_72 + R_AC1_24_72 + N_NT_AC1_72 + N_P_IMP12_72] + Native EIP-712 Agent-Wallet Live Execution)",
-    );
     if engine.hl_live.is_live_active() {
         if let Ok(cnt) = engine.hl_live.refresh_asset_universe() {
             println!("[HlLiveExecutor] Loaded {cnt} Hyperliquid perp assets in LIVE mode");
@@ -173,6 +197,15 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn invalid_capital_never_falls_back_to_a_larger_account() {
+        for value in ["", "0", "99.99", "-100", "NaN", "inf", "500 USDC"] {
+            assert!(parse_initial_capital(value).is_err());
+        }
+        assert_eq!(parse_initial_capital(" 100 "), Ok(100.0));
+        assert_eq!(parse_initial_capital("50000"), Ok(50_000.0));
+    }
 
     #[test]
     fn live_status_report_labels_trading_and_modeled_performance() {

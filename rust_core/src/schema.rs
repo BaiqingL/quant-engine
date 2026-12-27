@@ -1,4 +1,4 @@
-//! Canonical Solana HFT portfolio schema, legacy snapshot migration, and
+//! Shared perpetuals and legacy spot portfolio schema, legacy snapshot migration, and
 //! LMAX-Disruptor 64-byte cache-line-aligned (`#[repr(C, align(64))]`) atomic tick telemetry (`schema.rs`).
 
 use crate::config::{DEFAULT_ARCHITECTURE, DEFAULT_JITO_BUNDLE_URL, DEFAULT_TOTAL_CAPITAL_USD};
@@ -883,6 +883,9 @@ impl PortfolioState {
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct EquityPoint {
+    /// Trading mark before modeled sweep income. Missing on legacy and reconstructed samples.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trading_equity_usd: Option<f64>,
     pub epoch: f64,
     pub total_equity_usd: f64,
     pub net_pnl_usd: f64,
@@ -1122,6 +1125,10 @@ pub struct HlDashboardTelemetry {
 pub struct HlLiveExecutionTelemetry {
     pub requested_mode: String,
     pub active_mode: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ledger_capital_usd: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entries_blocked: Option<bool>,
     pub mainnet: bool,
     pub api_base_url: String,
     pub wallet_configured: bool,
@@ -1133,6 +1140,10 @@ pub struct HlLiveExecutionTelemetry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kill_switch_reason: Option<String>,
     pub max_daily_loss_pct: f64,
+    /// Nonnegative percentage loss at the latest positive exchange observation.
+    /// Older executors and not-yet-synced accounts omit this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daily_loss_pct: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_clearinghouse_sync_epoch: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1368,8 +1379,8 @@ fn normalize_portfolio_value_inner(state: &mut Value) -> Result<(), String> {
     Ok(())
 }
 
-/// Maximum retained equity-history points (`~2,160` full-resolution `40s` ticks in the trailing
-/// `24h` + `12,240` `15m`-compacted historical points = `125+` days of lossless All-Time history).
+/// Maximum retained equity-history points. At the normal 40-second cadence
+/// one day takes about 2,160 points. Older buckets widen to retain the origin.
 pub const MAX_EQUITY_HISTORY_POINTS: usize = 14_400;
 
 /// Multi-resolution lossless-extrema equity history retention:
@@ -1383,31 +1394,31 @@ pub fn compact_equity_history(history: &[EquityPoint]) -> Vec<EquityPoint> {
     }
     let last_epoch = history.last().map_or(0.0, |p| p.epoch);
     let recent_cutoff = last_epoch - 86_400.0;
-    let split_idx = history.partition_point(|p| p.epoch < recent_cutoff);
-    if split_idx <= 4 {
-        let start = history.len().saturating_sub(MAX_EQUITY_HISTORY_POINTS);
-        return history[start..].to_vec();
-    }
+    // A dense import can itself exceed the budget in a single day. Reserve
+    // one origin and at least one complete min / max / close bucket.
+    let split_idx = history
+        .partition_point(|p| p.epoch < recent_cutoff)
+        .max(history.len() - (MAX_EQUITY_HISTORY_POINTS - 4));
     let older = &history[..split_idx];
     let recent = &history[split_idx..];
 
-    // Determine bucket width (start at 900s = 15m, double if needed to fit budget)
-    let older_budget = MAX_EQUITY_HISTORY_POINTS
-        .saturating_sub(recent.len())
-        .max(256);
-    let span_older = (older.last().unwrap().epoch - older[0].epoch).max(1.0);
-    let min_bucket = ((span_older / ((older_budget / 3).max(1) as f64)).ceil() as i64).max(900);
+    // Anchor at the first older point. Epoch-aligned buckets can spill an
+    // extra partial bucket and force an early extreme out of the result.
+    let older_budget = MAX_EQUITY_HISTORY_POINTS - recent.len();
+    let buckets = (older_budget - 1) / 3;
+    let span = older.last().unwrap().epoch - older[0].epoch;
+    let width = (span / buckets as f64).ceil().max(900.0);
+    let bucket =
+        |point: &EquityPoint| (((point.epoch - older[0].epoch) / width) as usize).min(buckets - 1);
 
     let mut out = Vec::with_capacity(older_budget + recent.len());
     out.push(older[0].clone());
 
     let mut i = 1_usize;
     while i < older.len() {
-        let b_id = (older[i].epoch.floor() as i64).div_euclid(min_bucket);
+        let b_id = bucket(&older[i]);
         let mut j = i + 1;
-        while j < older.len()
-            && (older[j].epoch.floor() as i64).div_euclid(min_bucket) == b_id
-        {
+        while j < older.len() && bucket(&older[j]) == b_id {
             j += 1;
         }
         let slice = &older[i..j];
@@ -1434,13 +1445,7 @@ pub fn compact_equity_history(history: &[EquityPoint]) -> Vec<EquityPoint> {
         i = j;
     }
     out.extend_from_slice(recent);
-    if out.len() > MAX_EQUITY_HISTORY_POINTS {
-        let keep_tail = MAX_EQUITY_HISTORY_POINTS - 1;
-        let mut trimmed = Vec::with_capacity(MAX_EQUITY_HISTORY_POINTS);
-        trimmed.push(out[0].clone());
-        trimmed.extend_from_slice(&out[(out.len() - keep_tail)..]);
-        return trimmed;
-    }
+    debug_assert!(out.len() <= MAX_EQUITY_HISTORY_POINTS);
     out
 }
 
@@ -1533,9 +1538,37 @@ mod tests {
     }
 
     #[test]
+    fn compacted_curve_preserves_origin_extremes_and_latest_even_on_dense_imports() {
+        for interval in [1.0, 40.0, 10_000.0] {
+            let mut points: Vec<_> = (0..30_000)
+                .map(|i| EquityPoint {
+                    trading_equity_usd: None,
+                    epoch: 1_700_000_000.0 + (i as f64) * interval,
+                    total_equity_usd: 10_000.0 + f64::from(i % 3),
+                    net_pnl_usd: f64::from(i % 3),
+                })
+                .collect();
+            points[1].total_equity_usd = 5_000.0;
+            points[2].total_equity_usd = 15_000.0;
+            let retained = compact_equity_history(&points);
+            assert!(retained.len() <= MAX_EQUITY_HISTORY_POINTS);
+            assert!(retained
+                .windows(2)
+                .all(|pair| pair[0].epoch < pair[1].epoch));
+            assert_eq!(retained.first(), points.first());
+            assert_eq!(retained.last(), points.last());
+            assert!(retained.contains(&points[1]) && retained.contains(&points[2]));
+            if interval >= 40.0 {
+                assert!(retained.ends_with(&points[points.len() - 9..]));
+            }
+        }
+    }
+
+    #[test]
     fn equity_history_retention_bound() {
         let pts: Vec<EquityPoint> = (0..16_000)
             .map(|i| EquityPoint {
+                trading_equity_usd: None,
                 epoch: 1_700_000_000.0 + (i as f64) * 60.0,
                 total_equity_usd: 10_000.0 + (i as f64),
                 net_pnl_usd: i as f64,

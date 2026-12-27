@@ -1,14 +1,8 @@
-//! Pure-Rust HFT Execution Engine (`engine.rs`):
-//!   - Manages `PortfolioState` and `Vec<EquityPoint>`, loading/saving `data/portfolio_state.json`
-//!     and `data/equity_history.json` (and mirroring `/dev/shm/q5_portfolio_state.json`).
-//!   - `sync_portfolio_on_tick`: Evaluates BOTH open Solana HFT position exits
-//!     (`crate::hft_engine::evaluate_hft_scalp_tick`) AND new Slot-0 Jito Frankfurt HFT entries
-//!     (`crate::hft_engine::evaluate_hft_slot0_entry`) immediately on every WebSocket push in
-//!     measured in-memory Rust processing time.
-//!   - Records exact in-memory Rust decision time in `GLOBAL_TICK_TELEMETRY.record_tick_processing_ns(ns)`.
-//!   - Accrues modeled 70% Kamino USDC (`8.45% APY`) + 30% JitoSOL (`4.86% APY`) yield on idle
-//!     `hft_cash_usd` and skims `$450` at each `+$1,000` watermark step.
-//!   - Sends non-blocking Telegram notifications via a bounded single-worker channel.
+//! Hyperliquid portfolio decisions, ledger publication and legacy spot exits.
+//! The daemon disables new CPMM entries. Paper and live executions share
+//! accounting, including the modeled sweep and watermark reserve. Decision
+//! latency includes any synchronous venue requests. Publication is timed
+//! separately, and notifications wait for a successful save.
 
 #[cfg(test)]
 use crate::config::DEX_LP_FEE_BPS;
@@ -22,7 +16,9 @@ use crate::config::{MAX_TAPE_STALENESS_SECONDS, SOLANA_BASE_AND_CU_FEE_USD};
 #[cfg(test)]
 use crate::hft_engine::estimate_net_liquidation_value_usd;
 use crate::hft_engine::estimate_net_liquidation_value_usd_with_fee;
-use crate::util::{format_utc_iso, load_dotenv_map, now_epoch_seconds, round1, round2, round4};
+use crate::util::{
+    format_utc_iso, load_dotenv_map, now_epoch_seconds, read_snapshot, round1, round2, round4,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -33,6 +29,10 @@ use std::time::Instant;
 use crate::config::DEFAULT_ARCHITECTURE as ARCHITECTURE_NAME;
 use crate::config::DEFAULT_JITO_BUNDLE_URL as JITO_BUNDLE_URL;
 use crate::config::DEFAULT_TOTAL_CAPITAL_USD as DEFAULT_INITIAL_CAPITAL_USD;
+
+mod perp_exit;
+
+const RETAINED_TRADE_EVENTS: usize = 300;
 
 use crate::schema::{
     CrossChainSensor, EquityPoint, HftPosition, PodMetrics, PortfolioState, PortfolioSummary,
@@ -350,6 +350,27 @@ fn default_mirror_path(state_path: &Path, shared_memory_dir: &Path) -> PathBuf {
     }
 }
 
+fn apply_startup_metadata(
+    state: &mut PortfolioState,
+    fresh: bool,
+    capital: f64,
+    version: &str,
+    architecture: &str,
+) {
+    if fresh {
+        let base = round2(capital);
+        assert!(
+            base.is_finite() && capital >= crate::hl_perp::HL_CANARY_MIN_CAPITAL_USD,
+            "invalid initial capital"
+        );
+        state.balances.hft_cash_usd = base;
+        state.balances.last_ratchet_watermark_usd = base;
+        state.yield_sweep_state.total_idle_cash_swept_usd = base;
+    }
+    state.version = version.to_string();
+    state.architecture = architecture.to_string();
+}
+
 impl HftExecutionEngine {
     pub fn new(state_path: impl Into<PathBuf>) -> Self {
         let state_path = state_path.into();
@@ -361,21 +382,72 @@ impl HftExecutionEngine {
         state_path: impl Into<PathBuf>,
         mirror_path: impl Into<PathBuf>,
     ) -> Self {
+        Self::open_ledger(state_path.into(), mirror_path.into(), None)
+    }
+
+    /// Install the intended capital before the first disk/mirror write and
+    /// before deriving any historical drawdown watermark. Restarts use disk.
+    pub fn new_for_daemon(
+        state_path: impl Into<PathBuf>,
+        capital: f64,
+        version: &str,
+        architecture: &str,
+    ) -> Self {
         let state_path = state_path.into();
+        let mirror = default_mirror_path(&state_path, Path::new("/dev/shm"));
+        Self::open_ledger(state_path, mirror, Some((capital, version, architecture)))
+    }
+
+    fn open_ledger(
+        state_path: PathBuf,
+        shm_state_path: PathBuf,
+        startup: Option<(f64, &str, &str)>,
+    ) -> Self {
         let parent = state_path
             .parent()
             .map(Path::to_path_buf)
             .unwrap_or_else(|| PathBuf::from("data"));
         let equity_history_path = parent.join("equity_history.json");
-        let shm_state_path = mirror_path.into();
-        let state = Self::load_or_init_state(&state_path);
-        let loaded_history = Self::load_equity_history(&equity_history_path);
+        assert!(
+            state_path != equity_history_path
+                && state_path != shm_state_path
+                && equity_history_path != shm_state_path,
+            "portfolio, mirror and equity history require distinct paths"
+        );
+        let loaded = Self::load_state(&state_path);
+        let fresh = loaded.is_none();
+        let mut state = loaded.unwrap_or_default();
+        let loaded_history =
+            Self::load_equity_history(&equity_history_path).expect("cannot restore equity history");
+        if let Some((capital, version, architecture)) = startup {
+            assert!(
+                !fresh || loaded_history.is_empty(),
+                "equity history exists without its ledger; restore the pair or use a fresh directory"
+            );
+            apply_startup_metadata(&mut state, fresh, capital, version, architecture);
+        }
         let (equity_history, healed_all_time) =
             match backfill_pre_ring_equity_from_trade_log(&state, &loaded_history) {
                 Some(healed) => (healed, true),
                 None => (loaded_history, false),
             };
 
+        #[cfg(not(test))]
+        let mut hl_live = crate::hl_exchange::HlLiveExecutor::from_env();
+        #[cfg(test)]
+        let mut hl_live = crate::hl_exchange::HlLiveExecutor::paper_for_test();
+        if startup.is_some() {
+            let restored = hl_live
+                .restore_guard(&state_path)
+                .expect("cannot restore execution guard");
+            assert!(
+                !fresh || !restored,
+                "execution guard exists without its ledger, restore the complete backup"
+            );
+            if fresh && hl_live.is_live_active() {
+                state.mode = "LIVE".into();
+            }
+        }
         let engine = Self {
             decision_lock: Mutex::new(()),
             publication_lock: Mutex::new(()),
@@ -390,7 +462,7 @@ impl HftExecutionEngine {
             security_cache: RwLock::new(HashMap::new()),
             live_tape: RwLock::new(HashMap::new()),
             hl_perp: Arc::new(crate::hl_perp::HlPerpStore::new()),
-            hl_live: Arc::new(crate::hl_exchange::HlLiveExecutor::from_env()),
+            hl_live: Arc::new(hl_live),
             solana_cpmm_entries_enabled: std::sync::atomic::AtomicBool::new(true),
             telegram: Arc::new(TelegramNotifier::new()),
         };
@@ -398,17 +470,13 @@ impl HftExecutionEngine {
             .save_state()
             .expect("initial portfolio publication failed");
         if healed_all_time {
-            if let Ok(hist_guard) = engine.equity_history.read() {
-                if let Ok(raw) = serde_json::to_vec(&*hist_guard) {
-                    if let Some(p) = engine.equity_history_path.parent() {
-                        let _ = std::fs::create_dir_all(p);
-                    }
-                    let _ = crate::io_uring_writer::write_path_atomic(
-                        &engine.equity_history_path,
-                        &raw,
-                    );
-                }
-            }
+            let history = engine
+                .equity_history
+                .read()
+                .expect("equity history lock poisoned");
+            engine
+                .publish_equity_history(&history)
+                .expect("cannot publish backfilled history");
         }
         engine.seed_hl_peak_equity_from_ledger();
         engine
@@ -422,8 +490,9 @@ impl HftExecutionEngine {
         let mut sweep_yield = 0.0_f64;
         if let Ok(st) = self.state.read() {
             let base_cap = effective_initial_capital_usd(&st);
-            sweep_yield =
-                (st.balances.accrued_yield_usd + st.balances.sweep_cash_usd).max(0.0);
+            // Total equity includes the sweep balance once. Accrued yield
+            // records the same accrual and is not an additional cash account.
+            sweep_yield = st.balances.sweep_cash_usd.max(0.0);
             let open_upnl: f64 = st
                 .hft_positions
                 .values()
@@ -436,27 +505,26 @@ impl HftExecutionEngine {
                 + st.balances.profit_reserve_usd;
             peak_eq = peak_eq.max(base_cap).max(cur_trading_eq);
 
+            // Once old events have rolled off, the first retained event need
+            // not start at initial capital. Anchor the suffix to posted PnL.
             let mut running = base_cap;
+            if st.trade_log.len() >= RETAINED_TRADE_EVENTS {
+                let retained = st.trade_log.iter().map(trading_delta).sum::<f64>();
+                running += st.balances.realized_pnl_usd - retained;
+                peak_eq = peak_eq.max(running);
+            }
             for ev in &st.trade_log {
-                if let Some(rpnl) = ev.realized_pnl_usd {
-                    if rpnl.is_finite() {
-                        running += rpnl;
-                        peak_eq = peak_eq.max(running);
-                    }
-                } else if matches!(
-                    ev.action.as_str(),
-                    crate::hl_perp::ACTION_HL_LONG_OPEN | crate::hl_perp::ACTION_HL_SHORT_OPEN
-                ) {
-                    if let Some(fee) = ev.fee_paid_usd.filter(|f| f.is_finite() && *f > 0.0) {
-                        running -= fee;
-                    }
-                }
+                running += trading_delta(ev);
+                peak_eq = peak_eq.max(running);
             }
         }
         if let Ok(hist) = self.equity_history.read() {
             for pt in hist.iter() {
                 if pt.total_equity_usd.is_finite() {
-                    peak_eq = peak_eq.max(pt.total_equity_usd - sweep_yield);
+                    peak_eq = peak_eq.max(
+                        pt.trading_equity_usd
+                            .unwrap_or(pt.total_equity_usd - sweep_yield),
+                    );
                 }
             }
         }
@@ -474,7 +542,13 @@ impl HftExecutionEngine {
     }
 
     pub fn load_or_init_state(state_path: &Path) -> PortfolioState {
-        if let Ok(raw) = std::fs::read_to_string(state_path) {
+        Self::load_state(state_path).unwrap_or_default()
+    }
+
+    fn load_state(state_path: &Path) -> Option<PortfolioState> {
+        if let Some(raw) =
+            read_snapshot(state_path).expect("portfolio unreadable; refusing to reset capital")
+        {
             let mut value: serde_json::Value = serde_json::from_str(&raw)
                 .expect("invalid portfolio JSON; refusing to reset capital");
             crate::schema::normalize_portfolio_value(&mut value)
@@ -498,24 +572,31 @@ impl HftExecutionEngine {
                     }
                 }
                 parsed.refresh_position_marks(now_epoch_seconds());
-                return parsed;
+                return Some(parsed);
             }
             panic!("invalid portfolio schema; refusing to reset capital");
         }
-        assert!(
-            !state_path.exists(),
-            "portfolio unreadable; refusing to reset capital"
-        );
-        PortfolioState::default()
+        None
     }
 
-    fn load_equity_history(history_path: &Path) -> Vec<EquityPoint> {
-        if let Ok(raw) = std::fs::read_to_string(history_path) {
-            if let Ok(points) = serde_json::from_str::<Vec<EquityPoint>>(&raw) {
-                return crate::schema::equity_history_points(&points);
-            }
+    fn load_equity_history(history_path: &Path) -> Result<Vec<EquityPoint>, String> {
+        let Some(raw) = read_snapshot(history_path)? else {
+            return Ok(Vec::new());
+        };
+        let points = serde_json::from_str::<Vec<EquityPoint>>(&raw).map_err(|err| {
+            format!(
+                "invalid equity history at {}: {err}",
+                history_path.display()
+            )
+        })?;
+        if points
+            .iter()
+            .any(|point| !(0.0..=253_402_300_799.0).contains(&point.epoch))
+            || points.windows(2).any(|pair| pair[0].epoch > pair[1].epoch)
+        {
+            return Err("equity history must have valid, ordered epoch seconds".into());
         }
-        Vec::new()
+        Ok(crate::schema::equity_history_points(&points))
     }
 
     pub fn update_cross_chain_sensor(
@@ -734,10 +815,9 @@ impl HftExecutionEngine {
         }
     }
 
-    /// Evaluates BOTH open Solana HFT position exits (`evaluate_hft_scalp_tick`) AND
-    /// new Slot-0 Jito Frankfurt HFT entries (`evaluate_hft_slot0_entry`) plus modeled
-    /// Kamino/JitoSOL yield sweep & profit ratchet. Timing excludes lock acquisition,
-    /// timestamps, notifications, serialization, network and persistence.
+    /// Evaluate exits, then eligible entries, modeled cash carry and the reserve.
+    /// The daemon disables new CPMM entries but can still read legacy positions.
+    /// Timing starts after lock acquisition and includes synchronous LIVE requests.
     pub fn sync_portfolio_on_tick(&self, now_epoch: f64) -> TickSyncOutcome {
         if !now_epoch.is_finite() {
             return TickSyncOutcome::default();
@@ -846,98 +926,31 @@ impl HftExecutionEngine {
         // ---------------------------------------------------------------------
         let open_addrs: Vec<String> = state.hft_positions.keys().cloned().collect();
         for t_addr in open_addrs {
+            // A mode change must never simulate a close of a real trade, or
+            // submit exchange actions for a position created by the simulator.
+            if state.hft_positions.get(&t_addr).is_some_and(|p| {
+                (p.execution_mode == "LIVE") != self.hl_live.is_live_active()
+                    || (state.mode == "LIVE" && p.execution_mode != "LIVE")
+            }) {
+                continue;
+            }
             if state
                 .hft_positions
                 .get(&t_addr)
                 .is_some_and(|p| p.chain == "hyperliquid")
             {
-                let hl_outcome = {
-                    let pos = match state.hft_positions.get_mut(&t_addr) {
-                        Some(p) => p,
-                        None => continue,
-                    };
-                    let stop_before = pos.stop_loss_px_usd;
-                    self.hl_perp
-                        .evaluate_open_position(pos, now_epoch)
-                        .map(|dec| (dec, stop_before))
-                };
-                let Some((mut dec, stop_before)) = hl_outcome else {
+                let Some(pos) = state.hft_positions.get_mut(&t_addr) else {
                     continue;
                 };
-                if !dec.should_exit {
-                    if self.hl_live.is_live_active()
-                        && (dec.new_stop_px_usd - stop_before).abs() > 1e-12
-                    {
-                        if let Some(pos_live) = state.hft_positions.get_mut(&t_addr) {
-                            let sz_live = pos_live
-                                .size_coins
-                                .unwrap_or_else(|| {
-                                    pos_live.remaining_cost_usd / pos_live.entry_px_usd.max(1e-12)
-                                });
-                            if let Ok(new_oid) = self.hl_live.ratchet_live_stop(
-                                &pos_live.symbol,
-                                pos_live.is_short(),
-                                sz_live,
-                                stop_before,
-                                dec.new_stop_px_usd,
-                                pos_live.hl_sl_oid,
-                            ) {
-                                pos_live.hl_sl_oid = new_oid;
-                            }
-                        }
-                    }
+                let stop_before = pos.stop_loss_px_usd;
+                let Some(settlement) = self.evaluate_perp_exit(pos, now_epoch) else {
                     continue;
-                }
-                if self.hl_live.is_live_active() {
-                    if let Some(pos_preview) = state.hft_positions.get(&t_addr) {
-                        let sz_live = pos_preview
-                            .size_coins
-                            .unwrap_or_else(|| {
-                                pos_preview.remaining_cost_usd
-                                    / pos_preview.entry_px_usd.max(1e-12)
-                            });
-                        match self.hl_live.execute_live_exit(
-                            &pos_preview.symbol,
-                            pos_preview.is_short(),
-                            sz_live,
-                            dec.mark_mid_px,
-                            pos_preview.hl_sl_oid,
-                            pos_preview.hl_tp_oid,
-                            now_epoch,
-                        ) {
-                            Ok(live_ex) => {
-                                if let Some(real_px) = live_ex.avg_px {
-                                    let sign = if pos_preview.is_short() { -1.0 } else { 1.0 };
-                                    let fee_real = round2(
-                                        live_ex.filled_sz
-                                            * real_px
-                                            * crate::hl_perp::HL_TAKER_FEE_RATE,
-                                    );
-                                    let pnl_real = round2(
-                                        (sign * live_ex.filled_sz * (real_px - pos_preview.entry_px_usd)
-                                            + pos_preview.cum_funding_pnl_usd.unwrap_or(0.0)
-                                            - fee_real)
-                                            .max(-pos_preview.remaining_cost_usd),
-                                    );
-                                    dec.exit_px_usd = real_px;
-                                    dec.exit_fee_usd = fee_real;
-                                    dec.net_pnl_usd = pnl_real;
-                                    dec.proceeds_usd = round2(
-                                        (pos_preview.remaining_cost_usd + pnl_real).max(0.0),
-                                    );
-                                }
-                            }
-                            Err(e) => {
-                                eprintln!("[HlLiveExecutor] exit retry deferred on {}: {e}", pos_preview.symbol);
-                                continue;
-                            }
-                        }
-                    }
-                }
+                };
+                let dec = &settlement.decision;
                 let Some(mut closed_pos) = state.hft_positions.remove(&t_addr) else {
                     continue;
                 };
-                let cost_sold = closed_pos.remaining_cost_usd;
+                let cost_sold = settlement.cost_sold;
                 let pnl = dec.net_pnl_usd;
                 let proceeds = dec.proceeds_usd;
                 let fee_u = dec.exit_fee_usd;
@@ -948,6 +961,12 @@ impl HftExecutionEngine {
                 state.balances.hft_invested_usd =
                     round2((state.balances.hft_invested_usd - cost_sold).max(0.0));
                 state.balances.realized_pnl_usd = round2(state.balances.realized_pnl_usd + pnl);
+                let action = if let Some(remaining) = settlement.residual(&closed_pos) {
+                    state.hft_positions.insert(t_addr.clone(), remaining);
+                    crate::hl_perp::ACTION_HL_PARTIAL_EXIT
+                } else {
+                    crate::hl_perp::ACTION_HL_EXIT
+                };
                 let (exit_cd_key, exit_cd) =
                     if closed_pos.strategy_id == crate::hl_perp::STRATEGY_SLEEVE_C {
                         (
@@ -955,10 +974,7 @@ impl HftExecutionEngine {
                             crate::hl_perp::HL_SLEEVE_C_COOLDOWN_SECONDS,
                         )
                     } else if closed_pos.strategy_id == crate::hl_perp::STRATEGY_SLEEVE_B {
-                        (
-                            t_addr.clone(),
-                            crate::hl_perp::HL_SLEEVE_B_COOLDOWN_SECONDS,
-                        )
+                        (t_addr.clone(), crate::hl_perp::HL_SLEEVE_B_COOLDOWN_SECONDS)
                     } else {
                         (t_addr.clone(), crate::hl_perp::HL_COOLDOWN_SECONDS)
                     };
@@ -974,7 +990,12 @@ impl HftExecutionEngine {
                     quote_observed_at_epoch: dec.quote_observed_at_epoch,
                     quote_age_seconds: (now_epoch - dec.quote_observed_at_epoch).max(0.0),
                     quote_slot: 0,
-                    quote_source: "HYPERLIQUID_L2_BOOK".to_string(),
+                    quote_source: if settlement.native {
+                        "HYPERLIQUID_USER_FILLS"
+                    } else {
+                        "HYPERLIQUID_L2_BOOK"
+                    }
+                    .into(),
                     liquidity_usd: dec.depth_usd,
                     trade_fee_bps: Some(dec.fee_bps),
                     momentum_10s: None,
@@ -990,15 +1011,15 @@ impl HftExecutionEngine {
                     cross_chain_sensor: current_sensor.clone(),
                     cross_chain_trigger: None,
                     side: closed_pos.side.clone(),
-                    spread_bps: Some(dec.spread_bps),
-                    funding_rate_1h_bps: Some(dec.funding_1h_bps),
-                    premium_bps: Some(dec.premium_bps),
+                    spread_bps: (!settlement.native).then_some(dec.spread_bps),
+                    funding_rate_1h_bps: (!settlement.native).then_some(dec.funding_1h_bps),
+                    premium_bps: (!settlement.native).then_some(dec.premium_bps),
                 };
                 pending_events.push(TradeEvent {
                     timestamp: String::new(),
                     mode: state.mode.clone(),
                     engine: "HFT_ENGINE".to_string(),
-                    action: crate::hl_perp::ACTION_HL_EXIT.to_string(),
+                    action: action.to_string(),
                     side: closed_pos.side,
                     chain: Some("hyperliquid".to_string()),
                     symbol: Some(closed_pos.symbol),
@@ -1398,264 +1419,229 @@ impl HftExecutionEngine {
             })
         {
             let initial_cap = effective_initial_capital_usd(&state);
-            let open_upnl = round2(
-                state
-                    .hft_positions
-                    .values()
-                    .map(|p| p.unrealized_pnl_usd)
-                    .sum::<f64>(),
-            );
-            let trading_equity_usd = round2(
-                state.balances.hft_cash_usd
-                    + state.balances.hft_invested_usd
-                    + open_upnl
-                    + state.balances.profit_reserve_usd,
-            );
-            if self.hl_live.kill_switch_active() || self.hl_live.is_live_requested_but_blocked() {
-                // Fail-closed: never place or simulate new entries when kill-switch is tripped
-                // or when EXECUTION_MODE=LIVE is awaiting Agent Wallet credentials.
-            } else {
-            let hl_signals = self.hl_perp.evaluate_entry_signals_scaled(
-                now_epoch,
-                trading_equity_usd,
-                initial_cap,
-                &state.hft_positions,
-                &state.hft_token_cooldowns,
-            );
-            for sig in hl_signals {
-                if state.hft_positions.len() >= MAX_CONCURRENT_SCALPS {
-                    break;
-                }
-                let tok_key = crate::hl_perp::hl_token_key(&sig.coin);
-                if state.hft_positions.contains_key(&tok_key) {
-                    continue;
-                }
-                let avail_cash = (state.balances.hft_cash_usd - MIN_CASH_RESERVE_USD).max(0.0);
-                let Some(mut fill) = self
-                    .hl_perp
-                    .plan_hl_entry_for_capital(&sig, avail_cash, initial_cap, now_epoch)
-                else {
-                    continue;
-                };
-                let mut live_oids: (Option<u64>, Option<u64>, Option<u64>) = (None, None, None);
-                if self.hl_live.is_live_active() {
-                    let max_slip = if sig.strategy_id == crate::hl_perp::STRATEGY_SLEEVE_A {
-                        crate::hl_perp::HL_SLEEVE_A_ADAPTIVE_L2_CAP_BPS + fill.spread_bps * 0.5
-                    } else {
-                        crate::hl_perp::HL_SLEEVE_B_ADAPTIVE_L2_CAP_BPS + fill.spread_bps * 0.5
+            if let Ok(budget) = self.hl_live.entry_budget(&state, initial_cap, now_epoch) {
+                let hl_signals = self.hl_perp.evaluate_entry_signals_scaled(
+                    now_epoch,
+                    budget.equity,
+                    initial_cap,
+                    &state.hft_positions,
+                    &state.hft_token_cooldowns,
+                );
+                for sig in hl_signals {
+                    if state.hft_positions.len() >= MAX_CONCURRENT_SCALPS {
+                        break;
+                    }
+                    let tok_key = crate::hl_perp::hl_token_key(&sig.coin);
+                    if state.hft_positions.contains_key(&tok_key) {
+                        continue;
+                    }
+                    let avail_cash = (state.balances.hft_cash_usd.min(budget.cash)
+                        - MIN_CASH_RESERVE_USD)
+                        .max(0.0);
+                    let Some(mut fill) = self.hl_perp.plan_hl_entry_for_capital(
+                        &sig,
+                        avail_cash,
+                        initial_cap,
+                        now_epoch,
+                    ) else {
+                        continue;
                     };
-                    match self.hl_live.execute_live_entry(
-                        &sig.coin,
-                        sig.side == crate::hl_perp::PerpSide::Long,
-                        fill.size_coins,
-                        fill.mark_mid_px,
-                        max_slip.max(5.0),
-                        fill.margin_usd,
-                        fill.stop_px_usd,
-                        fill.tp_px_usd,
-                    ) {
-                        Ok(Some(exec)) => {
-                            fill.size_coins = exec.filled_sz;
-                            fill.fill_vwap_px = exec.avg_px;
-                            fill.notional_usd = round2(exec.filled_sz * exec.avg_px);
-                            fill.margin_usd = round2(
-                                (fill.notional_usd / crate::hl_perp::HL_ISO_MARGIN_DIVISOR)
-                                    .clamp(4.50, fill.notional_usd),
-                            );
-                            fill.entry_fee_usd =
-                                round2(fill.notional_usd * crate::hl_perp::HL_TAKER_FEE_RATE);
-                            fill.stop_px_usd = match sig.side {
-                                crate::hl_perp::PerpSide::Long => {
-                                    exec.avg_px * (1.0 - sig.sl_dist_pct)
-                                }
-                                crate::hl_perp::PerpSide::Short => {
-                                    exec.avg_px * (1.0 + sig.sl_dist_pct)
-                                }
-                            };
-                            fill.tp_px_usd = match sig.side {
-                                crate::hl_perp::PerpSide::Long => {
-                                    exec.avg_px * (1.0 + sig.tp_dist_pct)
-                                }
-                                crate::hl_perp::PerpSide::Short => {
-                                    exec.avg_px * (1.0 - sig.tp_dist_pct)
-                                }
-                            };
-                            live_oids = (exec.entry_oid, exec.sl_oid, exec.tp_oid);
-                            state.mode = "LIVE".to_string();
-                        }
-                        Ok(None) => continue,
-                        Err(e) => {
-                            eprintln!("[HlLiveExecutor] entry skipped on {}: {e}", sig.coin);
-                            continue;
+                    let mut live_oids: (Option<u64>, Option<u64>, Option<u64>) = (None, None, None);
+                    if self.hl_live.is_live_active() {
+                        let max_slip = if sig.strategy_id == crate::hl_perp::STRATEGY_SLEEVE_A {
+                            crate::hl_perp::HL_SLEEVE_A_ADAPTIVE_L2_CAP_BPS + fill.spread_bps * 0.5
+                        } else {
+                            crate::hl_perp::HL_SLEEVE_B_ADAPTIVE_L2_CAP_BPS + fill.spread_bps * 0.5
+                        };
+                        match self.hl_live.execute_planned_entry(
+                            &sig,
+                            &mut fill,
+                            max_slip.max(5.0),
+                            avail_cash,
+                        ) {
+                            Ok(Some(exec)) => {
+                                live_oids = (exec.entry_oid, exec.sl_oid, exec.tp_oid);
+                                state.mode = "LIVE".to_string();
+                            }
+                            Ok(None) => continue,
+                            Err(e) => {
+                                eprintln!("[HlLiveExecutor] entry skipped on {}: {e}", sig.coin);
+                                continue;
+                            }
                         }
                     }
-                }
-                let pool_key = crate::hl_perp::hl_pool_key(&sig.coin);
-                let cur_hour = now_epoch.floor() as i64 / 3_600;
-                let mut pos = HftPosition {
-                    execution_mode: state.mode.clone(),
-                    execution_endpoint: crate::hl_perp::HL_TRADE_ENDPOINT.to_string(),
-                    strategy_id: sig.strategy_id.to_string(),
-                    chain: "hyperliquid".to_string(),
-                    symbol: sig.coin.clone(),
-                    token_address: tok_key.clone(),
-                    pool_address: pool_key.clone(),
-                    side: Some(sig.side.as_str().to_string()),
-                    size_coins: Some(fill.size_coins),
-                    sz_decimals: Some(fill.sz_decimals),
-                    oracle_px_usd: Some(fill.oracle_px),
-                    last_funding_hour: Some(cur_hour),
-                    cum_funding_pnl_usd: Some(0.0),
-                    resting_tp_px_usd: None,
-                    dynamic_band_px_usd: sig.dynamic_band_px_usd,
-                    initial_sl_dist_pct: Some(sig.sl_dist_pct),
-                    sleeve_b_whip_comb: sig.sleeve_b_whip_comb,
-                    sleeve_b_z4_72h: sig.sleeve_b_z4_72h,
-                    sleeve_b_ps_24h: sig.sleeve_b_ps_24h,
-                    sleeve_b_s_acc_72h: sig.sleeve_b_s_acc_72h,
-                    sleeve_b_z24_orth: sig.sleeve_b_z24_orth,
-                    sleeve_b_clv_orth3: sig.sleeve_b_clv_orth3,
-                    sleeve_b_vr18_o1: sig.sleeve_b_vr18_o1,
-                    sleeve_b_sv72_o1: sig.sleeve_b_sv72_o1,
-                    v1013_c18n_o1: sig.v1013_c18n_o1,
-                    v1013_fb1c_o1: sig.v1013_fb1c_o1,
-                    v1013_kf48p_o1: sig.v1013_kf48p_o1,
-                    v1013_f_disp_o1: sig.v1013_f_disp_o1,
-                    v1013_brcp_o1: sig.v1013_brcp_o1,
-                    v1014_fp_ret_div_o1: sig.v1014_fp_ret_div_o1,
-                    v1014_part18_o1: sig.v1014_part18_o1,
-                    v1014_f_flip72_o1: sig.v1014_f_flip72_o1,
-                    v1014_vov72_o1: sig.v1014_vov72_o1,
-                    v1015_clv_acc12_48_o1: sig.v1015_clv_acc12_48_o1,
-                    v1015_n_tail18_72_o1: sig.v1015_n_tail18_72_o1,
-                    v1015_r_ac1_24_72_o1: sig.v1015_r_ac1_24_72_o1,
-                    v1015_n_nt_ac1_72_o1: sig.v1015_n_nt_ac1_72_o1,
-                    v1015_n_p_imp12_72_o1: sig.v1015_n_p_imp12_72_o1,
-                    hl_entry_oid: live_oids.0,
-                    hl_sl_oid: live_oids.1,
-                    hl_tp_oid: live_oids.2,
-                    sleeve_b_is_rollover: (sig.strategy_id == crate::hl_perp::STRATEGY_SLEEVE_B)
-                        .then_some(sig.sleeve_b_is_rollover),
-                    last_failed_orb_15m_close_sec: None,
-                    last_v1013_shave_15m_close_sec: None,
-                    entry_px_usd: fill.fill_vwap_px,
-                    current_px_usd: fill.mark_mid_px,
-                    peak_px_usd: fill.fill_vwap_px,
-                    initial_cost_usd: fill.margin_usd,
-                    remaining_cost_usd: fill.margin_usd,
-                    current_value_usd: fill.margin_usd,
-                    fees_paid_usd: fill.entry_fee_usd,
-                    realized_pnl_usd: Some(-fill.entry_fee_usd),
-                    unrealized_pnl_usd: 0.0,
-                    gain_pct: 0.0,
-                    peak_gain_pct: 0.0,
-                    liquidity_usd: fill.depth_usd.max(10_000.0),
-                    trade_fee_bps: Some(fill.fee_bps),
-                    target_wave_tp_px_usd: fill.tp_px_usd,
-                    stop_loss_px_usd: fill.stop_px_usd,
-                    impulse_score: round1(sig.score),
-                    max_hold_seconds: sig.max_hold_seconds,
-                    hold_seconds: 0.0,
-                    wave_tp_triggered: false,
-                    opened_at_epoch: now_epoch,
-                    opened_at: String::new(),
-                    quote_stale: false,
-                    quote_age_seconds: Some((now_epoch - fill.quote_observed_at_epoch).max(0.0)),
-                    security_exit_pending: false,
-                    pending_security_check: None,
-                    pending_cross_chain_exit: None,
-                    execution_blocked_reason: None,
-                };
-                let (val0, upnl0) = crate::hl_perp::estimate_hl_liquidation(&pos, fill.mark_mid_px);
-                pos.current_value_usd = val0;
-                pos.unrealized_pnl_usd = upnl0;
-
-                let (open_cd_key, open_cd) =
-                    if sig.strategy_id == crate::hl_perp::STRATEGY_SLEEVE_C {
-                        (
-                            crate::hl_perp::hl_sleeve_c_cooldown_key(&sig.coin),
-                            crate::hl_perp::HL_SLEEVE_C_COOLDOWN_SECONDS,
-                        )
-                    } else if sig.strategy_id == crate::hl_perp::STRATEGY_SLEEVE_B {
-                        (
-                            tok_key.clone(),
-                            crate::hl_perp::HL_SLEEVE_B_COOLDOWN_SECONDS,
-                        )
-                    } else {
-                        (tok_key.clone(), crate::hl_perp::HL_COOLDOWN_SECONDS)
-                    };
-                let open_cd_exp = now_epoch + open_cd;
-                state
-                    .hft_token_cooldowns
-                    .entry(open_cd_key)
-                    .and_modify(|exp| *exp = exp.max(open_cd_exp))
-                    .or_insert(open_cd_exp);
-                state.hft_positions.insert(tok_key.clone(), pos);
-                state.balances.hft_cash_usd =
-                    round2(state.balances.hft_cash_usd - fill.margin_usd - fill.entry_fee_usd);
-                state.balances.hft_invested_usd =
-                    round2(state.balances.hft_invested_usd + fill.margin_usd);
-                state.balances.realized_pnl_usd =
-                    round2(state.balances.realized_pnl_usd - fill.entry_fee_usd);
-                opened.push(tok_key.clone());
-
-                let econ = crate::hft_engine::CostAwareEntryPlan {
-                    notional_usd: fill.notional_usd,
-                    entry_fee_usd: fill.entry_fee_usd,
-                    effective_entry_px_usd: fill.fill_vwap_px,
-                    effective_stop_px_usd: fill.stop_px_usd,
-                    modeled_stop_loss_usd: fill.modeled_stop_loss_usd,
-                    modeled_profit_floor_pnl_usd: round2(fill.notional_usd * 0.0020),
-                    modeled_target_pnl_usd: fill.modeled_target_pnl_usd,
-                };
-                pending_events.push(TradeEvent {
-                    timestamp: String::new(),
-                    mode: state.mode.clone(),
-                    engine: "HFT_ENGINE".to_string(),
-                    action: sig.side.open_action().to_string(),
-                    side: Some(sig.side.as_str().to_string()),
-                    chain: Some("hyperliquid".to_string()),
-                    symbol: Some(sig.coin),
-                    token_address: Some(tok_key),
-                    pool_address: Some(pool_key),
-                    bullet_usd: Some(fill.margin_usd),
-                    entry_px_usd: Some(fill.fill_vwap_px),
-                    impulse_score: Some(round1(sig.score)),
-                    fee_paid_usd: Some(fill.entry_fee_usd),
-                    reason: Some(sig.reason),
-                    diagnostics: Some(TradeDiagnostics {
-                        decision_epoch: now_epoch,
-                        mark_px_usd: fill.mark_mid_px,
-                        quote_observed_at_epoch: fill.quote_observed_at_epoch,
-                        quote_age_seconds: (now_epoch - fill.quote_observed_at_epoch).max(0.0),
-                        quote_slot: 0,
-                        quote_source: "HYPERLIQUID_L2_BOOK".to_string(),
-                        liquidity_usd: fill.depth_usd,
-                        trade_fee_bps: Some(fill.fee_bps),
-                        momentum_10s: None,
-                        entry_flow_confirmed: Some(true),
-                        whale_flow: None,
-                        entry_economics: Some(econ),
-                        stop_before_px_usd: fill.stop_px_usd,
-                        stop_after_px_usd: fill.stop_px_usd,
-                        stop_overshoot_bps: None,
-                        cost_sold_usd: None,
-                        position_realized_pnl_usd: None,
-                        security_check: None,
-                        cross_chain_sensor: current_sensor.clone(),
-                        cross_chain_trigger: None,
+                    let pool_key = crate::hl_perp::hl_pool_key(&sig.coin);
+                    let cur_hour = now_epoch.floor() as i64 / 3_600;
+                    let mut pos = HftPosition {
+                        execution_mode: state.mode.clone(),
+                        execution_endpoint: crate::hl_network::configured().exchange.clone(),
+                        strategy_id: sig.strategy_id.to_string(),
+                        chain: "hyperliquid".to_string(),
+                        symbol: sig.coin.clone(),
+                        token_address: tok_key.clone(),
+                        pool_address: pool_key.clone(),
                         side: Some(sig.side.as_str().to_string()),
-                        spread_bps: Some(fill.spread_bps),
-                        funding_rate_1h_bps: Some(fill.funding_1h_bps),
-                        premium_bps: Some(fill.premium_bps),
-                    }),
-                    ..Default::default()
-                });
-            }
+                        size_coins: Some(fill.size_coins),
+                        sz_decimals: Some(fill.sz_decimals),
+                        oracle_px_usd: Some(fill.oracle_px),
+                        last_funding_hour: Some(cur_hour),
+                        cum_funding_pnl_usd: Some(0.0),
+                        resting_tp_px_usd: None,
+                        dynamic_band_px_usd: sig.dynamic_band_px_usd,
+                        initial_sl_dist_pct: Some(sig.sl_dist_pct),
+                        sleeve_b_whip_comb: sig.sleeve_b_whip_comb,
+                        sleeve_b_z4_72h: sig.sleeve_b_z4_72h,
+                        sleeve_b_ps_24h: sig.sleeve_b_ps_24h,
+                        sleeve_b_s_acc_72h: sig.sleeve_b_s_acc_72h,
+                        sleeve_b_z24_orth: sig.sleeve_b_z24_orth,
+                        sleeve_b_clv_orth3: sig.sleeve_b_clv_orth3,
+                        sleeve_b_vr18_o1: sig.sleeve_b_vr18_o1,
+                        sleeve_b_sv72_o1: sig.sleeve_b_sv72_o1,
+                        v1013_c18n_o1: sig.v1013_c18n_o1,
+                        v1013_fb1c_o1: sig.v1013_fb1c_o1,
+                        v1013_kf48p_o1: sig.v1013_kf48p_o1,
+                        v1013_f_disp_o1: sig.v1013_f_disp_o1,
+                        v1013_brcp_o1: sig.v1013_brcp_o1,
+                        v1014_fp_ret_div_o1: sig.v1014_fp_ret_div_o1,
+                        v1014_part18_o1: sig.v1014_part18_o1,
+                        v1014_f_flip72_o1: sig.v1014_f_flip72_o1,
+                        v1014_vov72_o1: sig.v1014_vov72_o1,
+                        v1015_clv_acc12_48_o1: sig.v1015_clv_acc12_48_o1,
+                        v1015_n_tail18_72_o1: sig.v1015_n_tail18_72_o1,
+                        v1015_r_ac1_24_72_o1: sig.v1015_r_ac1_24_72_o1,
+                        v1015_n_nt_ac1_72_o1: sig.v1015_n_nt_ac1_72_o1,
+                        v1015_n_p_imp12_72_o1: sig.v1015_n_p_imp12_72_o1,
+                        hl_entry_oid: live_oids.0,
+                        hl_sl_oid: live_oids.1,
+                        hl_tp_oid: live_oids.2,
+                        sleeve_b_is_rollover: (sig.strategy_id
+                            == crate::hl_perp::STRATEGY_SLEEVE_B)
+                            .then_some(sig.sleeve_b_is_rollover),
+                        last_failed_orb_15m_close_sec: None,
+                        last_v1013_shave_15m_close_sec: None,
+                        entry_px_usd: fill.fill_vwap_px,
+                        current_px_usd: fill.mark_mid_px,
+                        peak_px_usd: fill.fill_vwap_px,
+                        initial_cost_usd: fill.margin_usd,
+                        remaining_cost_usd: fill.margin_usd,
+                        current_value_usd: fill.margin_usd,
+                        fees_paid_usd: fill.entry_fee_usd,
+                        realized_pnl_usd: Some(-fill.entry_fee_usd),
+                        unrealized_pnl_usd: 0.0,
+                        gain_pct: 0.0,
+                        peak_gain_pct: 0.0,
+                        liquidity_usd: fill.depth_usd.max(10_000.0),
+                        trade_fee_bps: Some(fill.fee_bps),
+                        target_wave_tp_px_usd: fill.tp_px_usd,
+                        stop_loss_px_usd: fill.stop_px_usd,
+                        impulse_score: round1(sig.score),
+                        max_hold_seconds: sig.max_hold_seconds,
+                        hold_seconds: 0.0,
+                        wave_tp_triggered: false,
+                        opened_at_epoch: now_epoch,
+                        opened_at: String::new(),
+                        quote_stale: false,
+                        quote_age_seconds: Some(
+                            (now_epoch - fill.quote_observed_at_epoch).max(0.0),
+                        ),
+                        security_exit_pending: false,
+                        pending_security_check: None,
+                        pending_cross_chain_exit: None,
+                        execution_blocked_reason: None,
+                    };
+                    let (val0, upnl0) =
+                        crate::hl_perp::estimate_hl_liquidation(&pos, fill.mark_mid_px);
+                    pos.current_value_usd = val0;
+                    pos.unrealized_pnl_usd = upnl0;
+
+                    let (open_cd_key, open_cd) =
+                        if sig.strategy_id == crate::hl_perp::STRATEGY_SLEEVE_C {
+                            (
+                                crate::hl_perp::hl_sleeve_c_cooldown_key(&sig.coin),
+                                crate::hl_perp::HL_SLEEVE_C_COOLDOWN_SECONDS,
+                            )
+                        } else if sig.strategy_id == crate::hl_perp::STRATEGY_SLEEVE_B {
+                            (
+                                tok_key.clone(),
+                                crate::hl_perp::HL_SLEEVE_B_COOLDOWN_SECONDS,
+                            )
+                        } else {
+                            (tok_key.clone(), crate::hl_perp::HL_COOLDOWN_SECONDS)
+                        };
+                    let open_cd_exp = now_epoch + open_cd;
+                    state
+                        .hft_token_cooldowns
+                        .entry(open_cd_key)
+                        .and_modify(|exp| *exp = exp.max(open_cd_exp))
+                        .or_insert(open_cd_exp);
+                    state.hft_positions.insert(tok_key.clone(), pos);
+                    state.balances.hft_cash_usd =
+                        round2(state.balances.hft_cash_usd - fill.margin_usd - fill.entry_fee_usd);
+                    state.balances.hft_invested_usd =
+                        round2(state.balances.hft_invested_usd + fill.margin_usd);
+                    state.balances.realized_pnl_usd =
+                        round2(state.balances.realized_pnl_usd - fill.entry_fee_usd);
+                    opened.push(tok_key.clone());
+
+                    let econ = crate::hft_engine::CostAwareEntryPlan {
+                        notional_usd: fill.notional_usd,
+                        entry_fee_usd: fill.entry_fee_usd,
+                        effective_entry_px_usd: fill.fill_vwap_px,
+                        effective_stop_px_usd: fill.stop_px_usd,
+                        modeled_stop_loss_usd: fill.modeled_stop_loss_usd,
+                        modeled_profit_floor_pnl_usd: round2(fill.notional_usd * 0.0020),
+                        modeled_target_pnl_usd: fill.modeled_target_pnl_usd,
+                    };
+                    pending_events.push(TradeEvent {
+                        timestamp: String::new(),
+                        mode: state.mode.clone(),
+                        engine: "HFT_ENGINE".to_string(),
+                        action: sig.side.open_action().to_string(),
+                        side: Some(sig.side.as_str().to_string()),
+                        chain: Some("hyperliquid".to_string()),
+                        symbol: Some(sig.coin),
+                        token_address: Some(tok_key),
+                        pool_address: Some(pool_key),
+                        bullet_usd: Some(fill.margin_usd),
+                        entry_px_usd: Some(fill.fill_vwap_px),
+                        impulse_score: Some(round1(sig.score)),
+                        fee_paid_usd: Some(fill.entry_fee_usd),
+                        reason: Some(sig.reason),
+                        diagnostics: Some(TradeDiagnostics {
+                            decision_epoch: now_epoch,
+                            mark_px_usd: fill.mark_mid_px,
+                            quote_observed_at_epoch: fill.quote_observed_at_epoch,
+                            quote_age_seconds: (now_epoch - fill.quote_observed_at_epoch).max(0.0),
+                            quote_slot: 0,
+                            quote_source: "HYPERLIQUID_L2_BOOK".to_string(),
+                            liquidity_usd: fill.depth_usd,
+                            trade_fee_bps: Some(fill.fee_bps),
+                            momentum_10s: None,
+                            entry_flow_confirmed: Some(true),
+                            whale_flow: None,
+                            entry_economics: Some(econ),
+                            stop_before_px_usd: fill.stop_px_usd,
+                            stop_after_px_usd: fill.stop_px_usd,
+                            stop_overshoot_bps: None,
+                            cost_sold_usd: None,
+                            position_realized_pnl_usd: None,
+                            security_check: None,
+                            cross_chain_sensor: current_sensor.clone(),
+                            cross_chain_trigger: None,
+                            side: Some(sig.side.as_str().to_string()),
+                            spread_bps: Some(fill.spread_bps),
+                            funding_rate_1h_bps: Some(fill.funding_1h_bps),
+                            premium_bps: Some(fill.premium_bps),
+                        }),
+                        ..Default::default()
+                    });
+                }
             }
         }
 
         if self.solana_cpmm_entries_enabled()
+            && self.hl_live.permits_paper_entries()
+            && state.mode == "PAPER"
             && sensor_fresh
             && state.hft_positions.len() < MAX_CONCURRENT_SCALPS
             && !state.hft_positions.values().any(|pos| {
@@ -2805,8 +2791,8 @@ impl HftExecutionEngine {
             notifications.push(ev.clone());
             state.trade_log.push(ev);
         }
-        if state.trade_log.len() > 300 {
-            let drain_n = state.trade_log.len() - 300;
+        if state.trade_log.len() > RETAINED_TRADE_EVENTS {
+            let drain_n = state.trade_log.len() - RETAINED_TRADE_EVENTS;
             state.trade_log.drain(0..drain_n);
         }
         // Readers must see the durability barrier as soon as financial state
@@ -2841,7 +2827,7 @@ impl HftExecutionEngine {
     }
 
     fn maybe_record_equity_point(&self, now_epoch: f64) {
-        let (equity, net_pnl) = {
+        let (equity, net_pnl, trading_equity) = {
             let st = self.state.read().expect("state lock poisoned");
             if st.validate_financial_state().is_err() {
                 return;
@@ -2860,7 +2846,16 @@ impl HftExecutionEngine {
                     + st.balances.profit_reserve_usd,
             );
             let init_cap = effective_initial_capital_usd(&st);
-            (eq, round2(eq - init_cap))
+            (
+                eq,
+                round2(eq - init_cap),
+                round2(
+                    st.balances.hft_cash_usd
+                        + st.balances.hft_invested_usd
+                        + upnl
+                        + st.balances.profit_reserve_usd,
+                ),
+            )
         };
 
         let mut hist = self
@@ -2873,6 +2868,7 @@ impl HftExecutionEngine {
             }
         }
         hist.push(EquityPoint {
+            trading_equity_usd: Some(trading_equity),
             epoch: now_epoch,
             total_equity_usd: equity,
             net_pnl_usd: net_pnl,
@@ -2880,18 +2876,19 @@ impl HftExecutionEngine {
         if hist.len() > crate::schema::MAX_EQUITY_HISTORY_POINTS {
             *hist = crate::schema::compact_equity_history(&hist);
         }
-        let publish = || -> Result<(), String> {
-            let raw = serde_json::to_vec(&*hist).map_err(|err| err.to_string())?;
-            if let Some(parent) = self.equity_history_path.parent() {
-                std::fs::create_dir_all(parent).map_err(|err| err.to_string())?;
-            }
-            crate::io_uring_writer::write_path_atomic(&self.equity_history_path, &raw)
-                .map_err(|err| format!("atomic write failed ({err})"))?;
-            Ok(())
-        };
-        if let Err(err) = publish() {
+        if let Err(err) = self.publish_equity_history(&hist) {
             eprintln!("equity history publication failed: {err}");
         }
+    }
+
+    fn publish_equity_history(&self, history: &[EquityPoint]) -> Result<(), String> {
+        let raw = serde_json::to_vec(history).map_err(|err| err.to_string())?;
+        if let Some(parent) = self.equity_history_path.parent() {
+            std::fs::create_dir_all(parent).map_err(|err| err.to_string())?;
+        }
+        crate::io_uring_writer::write_path_atomic(&self.equity_history_path, &raw)
+            .map(|_| ())
+            .map_err(|err| format!("atomic write failed ({err})"))
     }
 
     pub fn configure_startup_metadata(
@@ -2901,20 +2898,22 @@ impl HftExecutionEngine {
         version: &str,
         architecture: &str,
     ) {
-        if let Ok(mut st) = self.state.write() {
-            if fresh_state_init
-                && base_capital_usd.is_finite()
-                && base_capital_usd >= crate::hl_perp::HL_CANARY_MIN_CAPITAL_USD
-            {
-                st.balances.hft_cash_usd = round2(base_capital_usd);
-                st.balances.last_ratchet_watermark_usd = round2(base_capital_usd);
-                st.yield_sweep_state.total_idle_cash_swept_usd = round2(base_capital_usd);
+        {
+            let mut st = self.state.write().expect("state lock poisoned");
+            apply_startup_metadata(
+                &mut st,
+                fresh_state_init,
+                base_capital_usd,
+                version,
+                architecture,
+            );
+            if fresh_state_init {
+                self.hl_perp
+                    .initialize_equity_peak(st.balances.hft_cash_usd);
             }
-            st.version = version.to_string();
-            st.architecture = architecture.to_string();
         }
         self.seed_hl_peak_equity_from_ledger();
-        let _ = self.save_state();
+        self.save_state().expect("cannot publish startup metadata");
     }
 
     fn save_state(&self) -> Result<u64, String> {
@@ -2987,6 +2986,15 @@ impl HftExecutionEngine {
         }
     }
 
+    pub fn live_readiness(&self) -> crate::schema::HlLiveExecutionTelemetry {
+        let state = self.state.read().expect("state lock poisoned");
+        self.hl_live.readiness_for(
+            &state,
+            effective_initial_capital_usd(&state),
+            now_epoch_seconds(),
+        )
+    }
+
     pub fn get_portfolio_summary(&self) -> PortfolioSummary {
         let mut st = self.state.read().expect("state lock poisoned").clone();
         let invalid_financials = st.validate_financial_state().err();
@@ -3043,7 +3051,7 @@ impl HftExecutionEngine {
                 &st.hft_token_cooldowns,
             ));
         }
-        summary.hl_live_execution = Some(self.hl_live.build_telemetry());
+        summary.hl_live_execution = Some(self.live_readiness());
         summary
     }
 
@@ -3056,7 +3064,7 @@ impl HftExecutionEngine {
         crate::schema::normalize_portfolio_value(&mut value)?;
         let mut st: PortfolioState = serde_json::from_value(value).map_err(|e| e.to_string())?;
         st.refresh_position_marks(now_epoch_seconds());
-        let loaded = Self::load_equity_history(equity_history_path);
+        let loaded = Self::load_equity_history(equity_history_path)?;
         let hist = backfill_pre_ring_equity_from_trade_log(&st, &loaded).unwrap_or(loaded);
         Ok(build_portfolio_summary(&st, hist))
     }
@@ -3070,7 +3078,9 @@ pub fn backfill_pre_ring_equity_from_trade_log(
     state: &PortfolioState,
     existing: &[EquityPoint],
 ) -> Option<Vec<EquityPoint>> {
-    if state.trade_log.is_empty() {
+    // A full log may already have evicted the original entry. Never present
+    // a partial suffix as an all-time curve starting at initial capital.
+    if state.trade_log.is_empty() || state.trade_log.len() >= RETAINED_TRADE_EVENTS {
         return None;
     }
     let mut ev_deltas: Vec<(f64, f64)> = Vec::new();
@@ -3084,22 +3094,8 @@ pub fn backfill_pre_ring_equity_from_trade_log(
                 crate::util::parse_utc_iso(&ev.timestamp)
                     .filter(|e| e.is_finite() && *e >= 946_684_800.0)
             });
-        let Some(ep) = ep_opt else {
-            continue;
-        };
-        let delta = if let Some(rpnl) = ev.realized_pnl_usd.filter(|v| v.is_finite()) {
-            rpnl
-        } else if matches!(
-            ev.action.as_str(),
-            crate::hl_perp::ACTION_HL_LONG_OPEN | crate::hl_perp::ACTION_HL_SHORT_OPEN
-        ) {
-            -ev.fee_paid_usd
-                .filter(|f| f.is_finite() && *f > 0.0)
-                .unwrap_or(0.0)
-        } else {
-            0.0
-        };
-        ev_deltas.push((ep, delta));
+        let ep = ep_opt.filter(|ep| *ep <= 253_402_300_799.0)?;
+        ev_deltas.push((ep, trading_delta(ev)));
     }
     if ev_deltas.is_empty() {
         return None;
@@ -3107,23 +3103,18 @@ pub fn backfill_pre_ring_equity_from_trade_log(
     ev_deltas.sort_by(|a, b| a.0.total_cmp(&b.0));
     let first_ev_ep = ev_deltas[0].0;
 
-    let (seam_ep, seam_total_eq) = match existing.first() {
-        Some(first_pt) if first_pt.epoch.is_finite() => {
+    let seam_ep = match existing.first() {
+        Some(first_pt) => {
+            if !(0.0..=253_402_300_799.0).contains(&first_pt.epoch) {
+                return None;
+            }
             if first_pt.epoch <= first_ev_ep + 60.0 {
                 // Already contains all-time origin!
                 return None;
             }
-            (first_pt.epoch, first_pt.total_equity_usd)
+            first_pt.epoch
         }
-        _ => {
-            let last_ep = ev_deltas.last().unwrap().0 + 60.0;
-            let base = effective_initial_capital_usd(state);
-            let cur_eq = state.balances.hft_cash_usd
-                + state.balances.hft_invested_usd
-                + state.balances.profit_reserve_usd
-                + state.balances.accrued_yield_usd.max(state.balances.sweep_cash_usd);
-            (last_ep, cur_eq.max(base))
-        }
+        None => ev_deltas.last()?.0 + 60.0,
     };
 
     let base_cap = effective_initial_capital_usd(state);
@@ -3134,16 +3125,29 @@ pub fn backfill_pre_ring_equity_from_trade_log(
             cum_at_seam = round2(cum_at_seam + d);
         }
     }
-    let seam_yield = (seam_total_eq - (base_cap + cum_at_seam)).max(0.0);
+    // Without a retained mark, only the recorded sweep can contribute
+    // carry. Flooring a losing account at its base manufactures income.
+    let seam_yield = existing
+        .first()
+        .map_or(state.balances.sweep_cash_usd, |first| {
+            (first.total_equity_usd - (base_cap + cum_at_seam)).max(0.0)
+        });
 
     // Collect sorted sample epochs in `[t0, seam_ep - 1.0]`: t0, 1h grid, and pre/post trade instants
     let mut sample_eps: Vec<f64> = Vec::new();
     sample_eps.push(t0);
-    let first_h = ((t0.floor() as i64).div_euclid(3_600) + 1) * 3_600;
+    let grid_hours = ((seam_ep - t0) / 3_600.0 / crate::schema::MAX_EQUITY_HISTORY_POINTS as f64)
+        .ceil()
+        .max(1.0) as i64;
+    let step = grid_hours * 3_600;
+    let first_h = ((t0.floor() as i64).div_euclid(step) + 1) * step;
     let mut h_cur = first_h as f64;
     while h_cur < seam_ep - 30.0 {
         sample_eps.push(h_cur);
-        h_cur += 3_600.0;
+        h_cur += step as f64;
+    }
+    if existing.is_empty() {
+        sample_eps.push(seam_ep);
     }
     for &(ep, _) in &ev_deltas {
         if ep < seam_ep - 1.5 {
@@ -3160,7 +3164,10 @@ pub fn backfill_pre_ring_equity_from_trade_log(
     let mut ev_idx = 0_usize;
     let mut running_rpnl = 0.0_f64;
     for t in sample_eps {
-        while ev_idx < ev_deltas.len() && ev_deltas[ev_idx].0 <= t + 1e-9 && ev_deltas[ev_idx].0 <= seam_ep {
+        while ev_idx < ev_deltas.len()
+            && ev_deltas[ev_idx].0 <= t + 1e-9
+            && ev_deltas[ev_idx].0 <= seam_ep
+        {
             running_rpnl = round2(running_rpnl + ev_deltas[ev_idx].1);
             ev_idx += 1;
         }
@@ -3169,6 +3176,7 @@ pub fn backfill_pre_ring_equity_from_trade_log(
         let eq = round2(base_cap + running_rpnl + yld);
         let net = round2(eq - base_cap);
         prefix.push(EquityPoint {
+            trading_equity_usd: None,
             epoch: t,
             total_equity_usd: eq,
             net_pnl_usd: net,
@@ -3213,7 +3221,10 @@ fn recover_position_pnl(pos: &HftPosition, log: &[TradeEvent]) -> Option<f64> {
         .filter(|fee| fee.is_finite() && *fee >= 0.0)?;
     let mut sold = 0.0;
     for event in events.into_iter().skip(1) {
-        if event.action != "HFT_WAVE_TP_60PCT_AT_8_5PCT" {
+        if !matches!(
+            event.action.as_str(),
+            "HFT_WAVE_TP_60PCT_AT_8_5PCT" | crate::hl_perp::ACTION_HL_PARTIAL_EXIT
+        ) {
             return None;
         }
         let realized = event.realized_pnl_usd.filter(|v| v.is_finite())?;
@@ -3258,7 +3269,8 @@ fn completed_hft_trades(log: &[TradeEvent]) -> Vec<CompletedHftTrade> {
             }
             continue;
         }
-        let partial = event.action == "HFT_WAVE_TP_60PCT_AT_8_5PCT";
+        let wave = event.action == "HFT_WAVE_TP_60PCT_AT_8_5PCT";
+        let partial = wave || event.action == crate::hl_perp::ACTION_HL_PARTIAL_EXIT;
         if !partial
             && !matches!(
                 event.action.as_str(),
@@ -3306,7 +3318,7 @@ fn completed_hft_trades(log: &[TradeEvent]) -> Vec<CompletedHftTrade> {
         };
         open[i].1.net_pnl_usd += pnl;
         open[i].1.wave_tp_hit |=
-            partial || event.reason.as_deref() == Some("Wave take-profit (full close)");
+            wave || event.reason.as_deref() == Some("Wave take-profit (full close)");
         if !partial {
             let (_, mut trade) = open.remove(i);
             trade.net_pnl_usd = round2(trade.net_pnl_usd);
@@ -3314,6 +3326,23 @@ fn completed_hft_trades(log: &[TradeEvent]) -> Vec<CompletedHftTrade> {
         }
     }
     completed
+}
+
+/// Ledger entries debit fees once, exits carry realized PnL, and reserve
+/// transfers do not change trading equity.
+fn trading_delta(ev: &TradeEvent) -> f64 {
+    if let Some(rpnl) = ev.realized_pnl_usd.filter(|v| v.is_finite()) {
+        rpnl
+    } else if matches!(
+        ev.action.as_str(),
+        crate::hl_perp::ACTION_HL_LONG_OPEN | crate::hl_perp::ACTION_HL_SHORT_OPEN
+    ) {
+        -ev.fee_paid_usd
+            .filter(|f| f.is_finite() && *f > 0.0)
+            .unwrap_or(0.0)
+    } else {
+        0.0
+    }
 }
 
 pub fn effective_initial_capital_usd(state: &PortfolioState) -> f64 {
@@ -3326,7 +3355,7 @@ pub fn effective_initial_capital_usd(state: &PortfolioState) -> f64 {
         0.0
     };
     let base_from_wm = round2(b.last_ratchet_watermark_usd - skim_steps * WATERMARK_STEP_USD);
-    if base_from_wm.is_finite() && base_from_wm >= DEFAULT_INITIAL_CAPITAL_USD {
+    if base_from_wm.is_finite() && base_from_wm >= crate::hl_perp::HL_CANARY_MIN_CAPITAL_USD {
         base_from_wm
     } else {
         DEFAULT_INITIAL_CAPITAL_USD
@@ -3480,11 +3509,16 @@ fn compute_all_pod_metrics(
         0.0
     };
     let initial_capital = effective_initial_capital_usd(state);
+    let (short_name, market) = if state.architecture.starts_with("Hyperliquid Perp CLOB") {
+        ("Hyperliquid Tri-Alpha", "Hyperliquid Perpetual CLOB")
+    } else {
+        ("Solana DEX HFT Engine", "Solana DEX Pools + Jito Frankfurt")
+    };
     pods.push(PodMetrics {
         pod_id: "HFT_ENGINE".to_string(),
-        short_name: "Solana DEX HFT Engine".to_string(),
+        short_name: short_name.to_string(),
         engine_tag: "HFT".to_string(),
-        market: "Solana DEX Pools + Jito Frankfurt".to_string(),
+        market: market.to_string(),
         allocated_capital_usd: initial_capital,
         target_weight_pct: 100.0,
         status: "ACTIVE".to_string(),
@@ -3663,6 +3697,7 @@ mod tests {
         balances.insert("profit_reserve_usd".into(), serde_json::json!(50.0));
         balances.insert("realized_pnl_usd".into(), serde_json::json!(-100.0));
         let history = vec![EquityPoint {
+            trading_equity_usd: None,
             epoch: 1.0,
             total_equity_usd: 10_154.76,
             net_pnl_usd: 154.76,
@@ -4243,6 +4278,7 @@ mod tests {
             .into_iter()
             .enumerate()
             .map(|(i, equity)| EquityPoint {
+                trading_equity_usd: None,
                 epoch: i as f64,
                 total_equity_usd: equity,
                 net_pnl_usd: equity - 10000.0,
@@ -8518,10 +8554,24 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    #[test]
-    fn v10_hyperliquid_perp_short_roundtrip_preserves_exact_cent_balances_and_scorecard() {
-        use crate::hl_perp::{HlBookSnapshot, HlCandleBar, HlCoinCtx, HL_MAKER_FEE_BPS};
-        let (engine, dir) = execution_test_engine("v10-hl-perp-short-roundtrip");
+    fn lead_lag_book(coin: &str, mid: f64, ts: f64) -> crate::hl_perp::HlBookSnapshot {
+        use crate::hl_perp::HlBookSnapshot;
+        let hs = mid * 0.0001;
+        HlBookSnapshot {
+            coin: coin.into(),
+            bids: vec![(mid - hs, 2_000.0), (mid - 2.0 * hs, 5_000.0)],
+            asks: vec![(mid + hs, 2_000.0), (mid + 2.0 * hs, 5_000.0)],
+            updated_at_epoch: ts,
+            mid_px: mid,
+            spread_bps: 2.0,
+            half_spread_px: hs,
+            top5_depth_usd: mid * 14_000.0,
+            obi_5: 0.0,
+        }
+    }
+
+    fn seed_lead_lag_short(engine: &HftExecutionEngine) -> (f64, f64) {
+        use crate::hl_perp::{HlCandleBar, HlCoinCtx};
         engine.set_solana_cpmm_entries_enabled(false);
 
         let base_t = 1_760_000_100_i64 - 295 * 300;
@@ -8559,23 +8609,9 @@ mod tests {
         engine.hl_perp.upsert_candles("SOL", false, &sol);
         engine.hl_perp.upsert_candles("SUI", false, &sui);
 
-        let mk_book = |coin: &str, mid: f64, ts: f64| {
-            let hs = mid * 0.0001;
-            HlBookSnapshot {
-                coin: coin.into(),
-                bids: vec![(mid - hs, 2_000.0), (mid - 2.0 * hs, 5_000.0)],
-                asks: vec![(mid + hs, 2_000.0), (mid + 2.0 * hs, 5_000.0)],
-                updated_at_epoch: ts,
-                mid_px: mid,
-                spread_bps: 2.0,
-                half_spread_px: hs,
-                top5_depth_usd: mid * 14_000.0,
-                obi_5: 0.0,
-            }
-        };
         let eval_t = (btc.last().unwrap().open_sec + 305) as f64;
         for (c, px) in [("BTC", p_btc), ("SOL", p_sol), ("SUI", p_sui)] {
-            engine.hl_perp.update_book(mk_book(c, px, eval_t));
+            engine.hl_perp.update_book(lead_lag_book(c, px, eval_t));
             engine.hl_perp.update_coin_ctx(HlCoinCtx {
                 coin: c.into(),
                 sz_decimals: 1,
@@ -8591,6 +8627,14 @@ mod tests {
             });
         }
 
+        (eval_t, p_sui)
+    }
+
+    #[test]
+    fn v10_hyperliquid_perp_short_roundtrip_preserves_exact_cent_balances_and_scorecard() {
+        use crate::hl_perp::HL_MAKER_FEE_BPS;
+        let (engine, dir) = execution_test_engine("v10-hl-perp-short-roundtrip");
+        let (eval_t, p_sui) = seed_lead_lag_short(&engine);
         // 1. Opens SHORT HL:SUI
         let out_open = engine.sync_portfolio_on_tick(eval_t);
         assert_eq!(out_open.opened, vec!["HL:SUI".to_string()]);
@@ -8604,7 +8648,9 @@ mod tests {
 
         // 2. Next tick arms resting Maker-TP and verifies persisted reload preserves HL position
         let t_arm = eval_t + 2.0;
-        engine.hl_perp.update_book(mk_book("SUI", p_sui, t_arm));
+        engine
+            .hl_perp
+            .update_book(lead_lag_book("SUI", p_sui, t_arm));
         assert!(engine
             .sync_portfolio_on_tick(t_arm)
             .closed_or_trimmed
@@ -8616,7 +8662,7 @@ mod tests {
         let t_tp = eval_t + 3_700.0;
         engine
             .hl_perp
-            .update_book(mk_book("SUI", tp_px * 0.996, t_tp));
+            .update_book(lead_lag_book("SUI", tp_px * 0.996, t_tp));
         let out_close = engine.sync_portfolio_on_tick(t_tp);
         assert_eq!(out_close.closed_or_trimmed, vec!["HL:SUI".to_string()]);
 
@@ -8636,6 +8682,65 @@ mod tests {
             Some(HL_MAKER_FEE_BPS)
         );
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn paper_ledger_applies_the_correct_capital_tier_before_and_after_restart() {
+        // Same signal and depth across the canary boundary, the standard
+        // reference and the depth-limited $50k portfolio.
+        for (base, margin, net) in [
+            (100.0, 23.97, 1.00),
+            (500.0, 119.91, 5.02),
+            (4_999.99, 1_199.84, 50.15),
+            (5_000.0, 899.90, 37.61),
+            (7_500.0, 1_349.82, 56.41),
+            (10_000.0, 2_399.61, 100.29),
+            (50_000.0, 5_610.48, 234.48),
+        ] {
+            let dir = std::env::temp_dir().join(format!("q5-scale-{}-{base}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let open = |capital| {
+                HftExecutionEngine::open_ledger(
+                    dir.join("ledger.json"),
+                    dir.join("mirror.json"),
+                    Some((capital, "10.15.0", "test")),
+                )
+            };
+            let engine = open(base);
+            let (now, mid) = seed_lead_lag_short(&engine);
+            assert_eq!(engine.sync_portfolio_on_tick(now).opened, ["HL:SUI"]);
+            engine
+                .hl_perp
+                .update_book(lead_lag_book("SUI", mid, now + 2.0));
+            assert!(engine
+                .sync_portfolio_on_tick(now + 2.0)
+                .closed_or_trimmed
+                .is_empty());
+            drop(engine);
+
+            let restored = open(90_000.0);
+            restored.set_solana_cpmm_entries_enabled(false);
+            let target = {
+                let state = restored.state.read().unwrap();
+                assert_eq!(effective_initial_capital_usd(&state), base);
+                let pos = &state.hft_positions["HL:SUI"];
+                assert_eq!(pos.remaining_cost_usd, margin);
+                pos.target_wave_tp_px_usd
+            };
+            let end = now + 3_700.0;
+            restored
+                .hl_perp
+                .update_book(lead_lag_book("SUI", target * 0.996, end));
+            assert_eq!(
+                restored.sync_portfolio_on_tick(end).closed_or_trimmed,
+                ["HL:SUI"]
+            );
+            let summary = restored.get_portfolio_summary();
+            assert_eq!(summary.quant_scorecard.completed_round_trips, 1);
+            assert_eq!(summary.balances.realized_pnl_usd, net);
+            assert_eq!(summary.trading_equity_usd, Some(round2(base + net)));
+            std::fs::remove_dir_all(dir).unwrap();
+        }
     }
 
     #[test]
@@ -8736,7 +8841,9 @@ mod tests {
             assert_eq!(pos.side.as_deref(), Some("SHORT"));
             assert!(!st.hft_token_cooldowns.contains_key(&hl_token_key("HYPE")));
             assert_eq!(
-                st.hft_token_cooldowns.get(&hl_sleeve_c_cooldown_key("HYPE")).copied(),
+                st.hft_token_cooldowns
+                    .get(&hl_sleeve_c_cooldown_key("HYPE"))
+                    .copied(),
                 Some(eval_t + HL_SLEEVE_C_COOLDOWN_SECONDS)
             );
             pos.target_wave_tp_px_usd
@@ -8757,7 +8864,9 @@ mod tests {
             let st = engine.state.read().unwrap();
             assert!(!st.hft_token_cooldowns.contains_key(&hl_token_key("HYPE")));
             assert_eq!(
-                st.hft_token_cooldowns.get(&hl_sleeve_c_cooldown_key("HYPE")).copied(),
+                st.hft_token_cooldowns
+                    .get(&hl_sleeve_c_cooldown_key("HYPE"))
+                    .copied(),
                 Some(t_tp + HL_SLEEVE_C_COOLDOWN_SECONDS)
             );
         }
@@ -8783,7 +8892,9 @@ mod tests {
                 ..Default::default()
             });
         }
-        engine.save_state().expect("persist $55k post-$60k-hwm ledger");
+        engine
+            .save_state()
+            .expect("persist $55k post-$60k-hwm ledger");
 
         let reloaded = HftExecutionEngine::new_with_mirror(
             engine.state_path.clone(),
@@ -8798,6 +8909,185 @@ mod tests {
         );
         assert!((scale - (2.50 * 5.50 * 0.75)).abs() < 1e-9);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn daemon_uses_ledger_capital_on_first_publication_and_restart() {
+        for base in [100.0, 500.0, 4_999.99, 5_000.0, 7_500.0, 10_000.0, 50_000.0] {
+            let dir =
+                std::env::temp_dir().join(format!("q5-capital-{}-{base}", std::process::id()));
+            let disk = dir.join("state.json");
+            let mirror = dir.join("mirror.json");
+            for configured in [base, 80_000.0] {
+                let engine = HftExecutionEngine::open_ledger(
+                    disk.clone(),
+                    mirror.clone(),
+                    Some((configured, "10.15.0", "test")),
+                );
+                let summary = engine.get_portfolio_summary();
+                assert_eq!(summary.initial_capital_usd, base);
+                assert_eq!(summary.trading_equity_usd, Some(base));
+                assert_eq!(summary.net_pnl_usd, 0.0);
+                let (scale, guarded) =
+                    engine
+                        .hl_perp
+                        .compute_sizing_scale(base, summary.initial_capital_usd, true);
+                let (direct_scale, direct_guard) =
+                    crate::hl_perp::HlPerpStore::new().compute_sizing_scale(base, base, false);
+                assert_eq!((scale, guarded), (direct_scale, direct_guard));
+                if !(5000.0..10000.0).contains(&base) {
+                    assert!(!guarded);
+                    assert!((scale - 2.5 * base / 10_000.0).abs() < 1e-12);
+                }
+                for file in [&disk, &mirror] {
+                    let saved = HftExecutionEngine::load_or_init_state(file);
+                    assert_eq!(saved.balances.hft_cash_usd, base);
+                    assert_eq!(effective_initial_capital_usd(&saved), base);
+                }
+            }
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn two_step_startup_and_reserve_transfers_preserve_the_capital_anchor() {
+        let (engine, dir) = execution_test_engine("fresh-canary");
+        engine.configure_startup_metadata(true, 500.0, "10.15.0", "test");
+        assert_eq!(
+            engine.hl_perp.compute_sizing_scale(500.0, 500.0, true),
+            (0.125, false)
+        );
+        for base in [500.0, 50_000.0] {
+            let mut st = PortfolioState::default();
+            st.balances.last_ratchet_watermark_usd = base + 2_000.0;
+            st.balances.profit_reserve_usd = 900.0;
+            assert_eq!(effective_initial_capital_usd(&st), base);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn restart_removes_modeled_yield_once_from_historical_peaks() {
+        let (engine, dir) = execution_test_engine("sweep-peak");
+        {
+            let mut st = engine.state.write().unwrap();
+            st.balances.accrued_yield_usd = 200.0;
+            st.balances.sweep_cash_usd = 200.0;
+        }
+        engine.save_state().unwrap();
+        engine
+            .publish_equity_history(&[EquityPoint {
+                trading_equity_usd: None,
+                epoch: 1_700_000_000.0,
+                total_equity_usd: 11_200.0,
+                net_pnl_usd: 1_200.0,
+            }])
+            .unwrap();
+        let loaded =
+            HftExecutionEngine::new_with_mirror(&engine.state_path, &engine.shm_state_path);
+        // 10,300 / 11,000 triggers the collar, 10,300 / 10,800 would not.
+        assert!(
+            loaded
+                .hl_perp
+                .compute_sizing_scale(10_300.0, 10_000.0, false)
+                .1
+        );
+        assert!(
+            !loaded
+                .hl_perp
+                .compute_sizing_scale(10_400.0, 10_000.0, false)
+                .1
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn rolled_trade_suffix_is_anchored_to_the_posted_balance() {
+        let (engine, dir) = execution_test_engine("peak-suffix");
+        {
+            let mut st = engine.state.write().unwrap();
+            st.balances.hft_cash_usd = 12_000.0;
+            st.balances.realized_pnl_usd = 2_000.0;
+            st.trade_log = vec![TradeEvent::default(); RETAINED_TRADE_EVENTS];
+            st.trade_log.last_mut().unwrap().realized_pnl_usd = Some(-1_000.0);
+        }
+        engine.save_state().unwrap();
+        let restored =
+            HftExecutionEngine::new_with_mirror(&engine.state_path, &engine.shm_state_path);
+        // Opening balance for the retained window was $13k, not $10k.
+        assert!(
+            restored
+                .hl_perp
+                .compute_sizing_scale(12_000.0, 10_000.0, false)
+                .1
+        );
+        assert!(
+            !restored
+                .hl_perp
+                .compute_sizing_scale(12_300.0, 10_000.0, false)
+                .1
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn damaged_or_orphaned_history_cannot_be_overwritten_on_startup() {
+        let dir = std::env::temp_dir().join(format!("q5-history-guard-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let history = dir.join("equity_history.json");
+        let disk = dir.join("state.json");
+        let guard = dir.join("state.json.live-risk");
+        std::fs::write(&guard, r#"{"version":1,"halt":"stopped"}"#).unwrap();
+        assert!(std::panic::catch_unwind(|| {
+            HftExecutionEngine::open_ledger(
+                disk.clone(),
+                dir.join("mirror.json"),
+                Some((500.0, "10.15.0", "test")),
+            )
+        })
+        .is_err());
+        assert!(!disk.exists());
+        std::fs::remove_file(guard).unwrap();
+        for bytes in [
+            "{incomplete",
+            r#"[{"epoch":1,"total_equity_usd":500,"net_pnl_usd":0}]"#,
+        ] {
+            std::fs::write(&history, bytes).unwrap();
+            let result = std::panic::catch_unwind(|| {
+                HftExecutionEngine::open_ledger(
+                    disk.clone(),
+                    dir.join("mirror.json"),
+                    Some((500.0, "10.15.0", "test")),
+                )
+            });
+            assert!(result.is_err());
+            assert!(!disk.exists());
+            assert_eq!(std::fs::read_to_string(&history).unwrap(), bytes);
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(dir.join("missing"), &disk).unwrap();
+            assert!(read_snapshot(&disk).is_err());
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn backfill_without_marks_preserves_losses_and_skips_truncated_logs() {
+        let mut st = PortfolioState::default();
+        st.balances.hft_cash_usd = 9_900.0;
+        st.balances.sweep_cash_usd = 2.50;
+        st.trade_log.push(TradeEvent {
+            timestamp: "2026-12-21T20:27:53Z".into(),
+            action: crate::hl_perp::ACTION_HL_EXIT.into(),
+            realized_pnl_usd: Some(-100.0),
+            ..Default::default()
+        });
+        let healed = backfill_pre_ring_equity_from_trade_log(&st, &[]).unwrap();
+        assert_eq!(healed.last().unwrap().net_pnl_usd, -97.50);
+        st.trade_log
+            .resize(RETAINED_TRADE_EVENTS, st.trade_log[0].clone());
+        assert!(backfill_pre_ring_equity_from_trade_log(&st, &[]).is_none());
     }
 
     #[test]
@@ -8833,11 +9123,13 @@ mod tests {
         let ring0_ep = crate::util::parse_utc_iso("2026-12-25T16:52:52Z").unwrap();
         let existing = vec![
             EquityPoint {
+                trading_equity_usd: None,
                 epoch: ring0_ep,
                 total_equity_usd: 51_669.73,
                 net_pnl_usd: 1_669.73,
             },
             EquityPoint {
+                trading_equity_usd: None,
                 epoch: ring0_ep + 3_600.0,
                 total_equity_usd: 51_799.63,
                 net_pnl_usd: 1_799.63,

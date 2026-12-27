@@ -1,0 +1,171 @@
+# Architecture and live deployment · V10.15.0
+
+[Overview](../README.md) · [Research and promotion gates](EXPERIMENT_HISTORY_AND_LEARNINGS.md) · [Onboarding](#agent-wallet-onboarding) · [Emergency response](#emergency-response)
+
+The December audit observed a production PAPER service with live market data. Agent-Wallet support shipped in `92a27dc` and the curve repair in `59ac13a`. This guide describes the [audited local revision](CODEBASE_AUDIT.md) and its additional interlocks. No funded order or remote deployment is necessary to verify the checkout.
+
+## Process and data flow
+
+```text
+Hyperliquid /info, l2Book, bbo, allMids
+        ↓
+streamer.rs ──→ hl_perp.rs ──→ engine.rs ──→ paper fills
+                     ↑             │    └──→ hl_exchange.rs → /exchange
+              closed rings         │                ↑
+                                   │       clearinghouseState
+                                   ↓
+                schema.rs + io_uring_writer.rs
+                        ↓               ↓
+              portfolio and log     equity history
+                        └───────┬───────┘
+                         server.rs
+                     /ws and /api/v5
+                              ↓
+                 frontend/dist/*.js
+```
+
+* [main.rs](../rust_core/src/main.rs) loads the ledger, disables new Solana CPMM trades, sets version metadata and gates new signals during warmup. Open-position risk evaluation can run immediately. Live mode attempts asset metadata and account sync at startup, then polls account state on the 15s supervisor loop.
+* [streamer.rs](../rust_core/src/streamer.rs) maintains CLOB feeds and candle/context refresh. A BBO patch replaces top size and removes crossed deeper levels. The streaming path rejects invalid or older books. Late REST batches cannot advance the synchronized close clock. A feed restart must warm the closed windows before the next opportunity.
+* [hl_perp.rs](../rust_core/src/hl_perp.rs) owns market state and evaluation. [engine.rs](../rust_core/src/engine.rs) serializes portfolio decisions, applies cooldowns, cash and depth constraints, tracks partial and completed trades and publishes snapshots. Strategy code and ledger accounting stay server-side.
+* [hl_exchange.rs](../rust_core/src/hl_exchange.rs) derives the public agent identity and signs requests. Only the daemon needs access to agent key material. [server.rs](../rust_core/src/server.rs) serves the authenticated dashboard, status and emergency action. The TypeScript application displays telemetry and cannot enable LIVE.
+
+### Closed-bar and numerical contract
+
+| Input | Bound and treatment |
+| --- | --- |
+| 15m candle deque | ≤ 1,520 bars. Used for the UTC opening range, ATR, trend, 150h warmup and hourly composites. |
+| 5m candle deque | ≤ 380 bars. Lead-lag and T90 ATR use closed prefixes. |
+| Settled `fundingHistory` | ≤ 96 rows per rate/premium ring. At lag m take the most recent row with timestamp ≤ `tc − 1 − m × 3600`, subject to the feature’s staleness bound. |
+| Live premium | Separate instantaneous samples for crowding checks. Never seed a settled row from an instantaneous observation. |
+| Depth | 20 levels per side with quantized size. Entry walk budget A ≤ 7.0 bp, B/C ≤ 5.0 bp. A stale book blocks a fill. |
+
+At :00Z the composite high, low, final close and trade count must match across source frequencies. `HlCandleBar` retains an open for other uses. Open-free features do not read it. A 72-hour difference needs the preceding boundary close. Preserve `round2`, `round4p`, `r4p_flr` and the order of floors, clipping and rounding. The [leg table](EXPERIMENT_HISTORY_AND_LEARNINGS.md#reading-the-14-legs) distinguishes the hold timers from Stage-2 tightening. The scanner reports a current observation. Open positions retain their own entry-time feature values.
+
+### Capital and persistence
+
+The daemon defaults to $50,000 for a **new** state. The $10,000 reference block is used in sizing and legacy migration. At reference scale A uses $2,400 notional / $48 risk, B $1,800 / $33.50, and C starts at 0.45 of B. At $50,000 and 2.50× the scalar is 12.5 before drawdown, session, signal and depth adjustments. A therefore starts at $30,000 / $600. Margin and notional are distinct.
+
+Trading equity sums available cash, invested capital, open PnL and profit reserve. Modeled idle-cash income adds separately to reported equity. Each $1,000 watermark step moves $450 from available cash into reserve without changing trading equity. The drawdown collar uses the trading-equity peak. The exchange daily breaker uses its own UTC-day reference.
+
+| File | Role and recovery |
+| --- | --- |
+| `data/portfolio_state.json` or `STATE_PATH` | Durable state, balances, trade log, position protections and cooldowns. Startup reuses an existing portfolio. Changing the capital variable does not reset it. |
+| `/dev/shm/q5_portfolio_state.json` | Shared mirror where available, otherwise a sibling `.mirror`. Even distinct disk paths can share this name. |
+| `equity_history.json` alongside state | Recorded total and, on new samples, `trading_equity_usd`. A backfill uses realized events when the retained log supports an origin. |
+| `<STATE_PATH>.live-risk` | Daemon guard for the day anchor, account/network fingerprint, entry hold and kill latch. Contains no signing key. Created on the first anchor, hold or halt. |
+| `reports/latest_discovery_report.md` | Regenerated supervisor report. Exclude it from version control. |
+
+[Atomic publication](../rust_core/src/io_uring_writer.rs) uses temporary files and rename with a standard filesystem fallback. File renames are individually atomic. A crash between writes can leave different generations on disk and in the mirror. A failed portfolio publication pauses decisions until a retry succeeds. Preserve the files and compare ledger and venue before resuming.
+
+Use a dedicated directory per ledger. A failed read, malformed state, damaged guard, invalid history or an orphaned guard or history aborts daemon startup. Changing capital in the environment cannot reset an existing ledger. Make a consistent backup of the ledger, history and guard while the writer is stopped. A legacy ledger can lack the guard and trading-equity samples. On first upgrade reconcile exposure and the intended daily-loss reference before running with credentials.
+
+Peak recovery replays entry fees and realized results, anchoring a full 300-event suffix to posted PnL. New marks record trading equity directly. Older marks can only estimate it by subtracting the current sweep balance once. Missing earlier marks, intra-sample highs and history beyond the retained log limit precision. The backfill skips a full log to avoid inventing an inception date.
+
+The original 1,440-point rolling cap obscured the first sixteen days. [Compaction](../rust_core/src/schema.rs) budgets 14,400 points, keeps the latest day at normal raw cadence and initially groups earlier samples in 900-second buckets. The start, extrema and close are retained with wider buckets when necessary. The 125+ day target depends on cadence and compression. The browser samples again for plotting, uses elapsed epoch time for horizontal position and displays recorded equity against the benchmark. Historical unrealized and realized components require evidence at the selected point.
+
+The [equity chart](../frontend/src/chart.ts) opens on **ALL** with the benchmark visible. **15M, 1H, 6H, 24H and 7D** end at the latest recorded sample. A narrow range automatically fits the equity series when a distant benchmark would compress it below one fifth of the combined scale. Toggle **Benchmark** to change that choice independently for each range until reload. Focus the chart and use the arrow keys to inspect plotted observations, Home or End for the endpoints and Escape to dismiss the tooltip.
+
+## Agent-Wallet onboarding
+
+### Capital tiers
+
+The daemon publishes the configured base on first startup. On restart it recovers the base from the last ratchet watermark less $1,000 per $450 already reserved. The **ledger base** selects the planner tier. The **exchange observation** can only constrain the budget.
+
+| Initial base | Existing V10.15 planner behavior |
+| --- | --- |
+| $100 to less than $5,000 | Proportional canary with 0.01 minimum equity units, $11 minimum notional and $4.50 minimum planned margin. A partial fill can be smaller. |
+| $5,000 to less than $10,000 | Standard tier with a $10,000 drawdown reference and 0.50 minimum units. The collar can be active at inception. |
+| $10,000 and above | Standard tier using the ledger base and historical peak. $50,000 remains the research reference portfolio. |
+
+For example, a fresh $500 canary starts at `2.50 × 500 / 10,000 = 0.125` before other adjustments. A $5,000 ledger is outside that branch. The engine caps LIVE sizing inputs at the lesser of ledger trading equity and exchange value, and the lesser of spendable cash and withdrawable margin. A fresh account must cover the selected base. A standard ledger cannot trade on a sub-$5,000 equity observation. A base is a sizing input, never a guaranteed limit on trading losses.
+
+### 1. Isolate and secure the operator environment
+
+1. Build and test using the [root instructions](../README.md#build-and-verify). Run from the repository root with a dedicated non-root service identity, a private writable state directory, accurate UTC clock and one writer per account and shared-memory namespace.
+2. Keep the HTTP listener on loopback. Use an authenticated HTTPS reverse proxy or private tunnel with WebSocket upgrade support. Restrict access to operators. Set a unique dashboard password and review any `.dashboard_credentials` overrides. A logged-in dashboard user can halt the entire configured account.
+3. Run PAPER first with no exchange credentials. Confirm the base, trading equity, warmup, 18 fresh books, closed-bar clocks, fee assumptions and persistence. Record a before/after ledger comparison during an isolated restart. Check that the current mode comes from the live executor.
+
+### 2. Prepare a delegated signer
+
+1. In the official Hyperliquid interface select the intended network and a dedicated trading account. Fund only the account intended for the exercise with USDC and confirm the balance and available margin in the venue UI. Record the parent public address. A dedicated account limits the scope of emergency cancellation.
+2. In the [API wallets page](https://app.hyperliquid.xyz/API), create a separate named agent for this process. Verify the approval network, address, permissions and expiration. Approve the delegation with the owner wallet in the official interface. Keep the owner key and seed phrase off the server.
+3. Provision only the agent key through a secret manager or a service environment file restricted to its service user. Avoid shell history, command-line arguments, screenshots, browser storage, repository files and logs. Use a separate agent for each writer so independent nonce streams cannot collide.
+4. Record the agent’s public address for comparison. The agent is delegated trading power and can create losses. The executor has no withdrawal workflow. Revoke an obsolete or compromised delegation at the venue and reconcile all exposure before replacing it.
+
+### 3. Configure the process
+
+The executor reads the **process environment**. A local dotenv file used by dashboard authentication is insufficient to configure the executor.
+
+| Name | Meaning |
+| --- | --- |
+| `EXECUTION_MODE` | PAPER by default. LIVE requests exchange trading when wallet configuration passes. |
+| `HL_ACCOUNT_ADDRESS` | Funded parent Ethereum-style address, 20 bytes. |
+| `HL_AGENT_PRIVATE_KEY` | Delegated signing key, 32 bytes encoded as 64 hex characters, optional 0x prefix. Never use the owner key. |
+| `HL_VAULT_ADDRESS` | Optional authorized vault address. Leave unset for a direct account. Verify the vault separately since the panel masks the parent identity. |
+| `HL_API_BASE_URL` | [Shared base](../rust_core/src/hl_network.rs) for `/info`, candles and `/exchange`. Defaults to `https://api.hyperliquid.xyz`. Use `https://api.hyperliquid-testnet.xyz` for testnet. The signer selects testnet when the base contains `testnet`. |
+| `HL_WS_URL` | Leave unset for the corresponding official WebSocket. A conflicting official socket blocks LIVE. Custom sockets use the legacy SOL-only feed. Check any dotenv override. |
+| `HL_MAX_DAILY_LOSS_PCT` | Percent, default 2.0. Finite values 0.25 through 20.0 accepted. Invalid values fall back to 2.0. |
+| `INITIAL_CAPITAL_USD` | Defaults to $50,000 when absent. Explicit invalid, nonfinite or sub-$100 values abort startup. Applied only when creating state. |
+| `STATE_PATH`, `FRONTEND_DIR` | Durable ledger location and static asset directory. Defaults are `data/portfolio_state.json` and `frontend`. |
+| `DASHBOARD_HOST`, `DASHBOARD_PORT` | Default `127.0.0.1` and `8080`. |
+| `DASHBOARD_USERNAME`, `DASHBOARD_PASSWORD` | Operator login. Credential files can override these values. An empty password fails authentication. |
+
+### 4. Verify readiness and protection
+
+1. Rehearse on a dedicated testnet account. Confirm venue, agent, account or vault, asset index, lot precision and effective sizing independently. Reconcile local positions, exchange positions and resting orders. A clean start requires resolving any differences.
+2. A requested LIVE mode with invalid configuration reports active PAPER plus a blocker. The engine skips new entries in that condition. Configured means the account and signer parsed successfully. It says nothing about funding, approval expiry, API reachability or the correctness of sizing.
+3. Only an operator deliberately enabling execution should set LIVE. There is no separate arming step after startup. Check the network and mode again, then verify a recent clearinghouse sync, withdrawals available, open positions, daily limit and kill latch. If sync fails, treat exposure as unknown.
+4. For any authorized test fill, reconcile filled quantity, average price, isolated margin, reduce-only stop ID, maker TP ID and remaining orders directly on Hyperliquid. Rehearse emergency handling on the isolated test account. Resolve every missing protection or partial close before further exposure.
+
+## Exchange lifecycle and signing contract
+
+1. Load `meta` and map each coin to its asset index, leverage limit and `szDecimals`. The native signer uses `rmp-serde` named MsgPack, Keccak256 and `k256`. Preserve `HlOrderWire` order **a, b, p, s, r, t, c** and `HlTriggerWire` order **isMarket, triggerPx, tpsl**. Reordering fields changes the hash.
+2. Append the monotone millisecond nonce in big-endian order, vault marker and optional address, then optional expiry marker and timestamp. Hash the bytes into `connectionId`. EIP-712 uses domain Exchange, version 1, chain ID 1337, zero verifying contract and Agent source a for mainnet or b for testnet. Existing SDK vectors check the exact 65-byte signature on both networks.
+3. [Verify the opening budget](../rust_core/src/hl_exchange/readiness.rs) against both ledger and venue. The snapshot must be ≤60 seconds old, on the current UTC day, with a matching positive day reference and loss below the limit. A failed account read invalidates it. A live ledger must match every exchange position by coin, side and size, with both local protection IDs. Those IDs alone cannot establish that the orders remain open. A paper ledger with activity cannot be reused for LIVE.
+4. [Submit an entry](../rust_core/src/hl_exchange/entry.rs) using isolated `updateLeverage` up to integer leverage 3. Recheck the cash cost and breaker immediately before the IOC. Round the cap toward the permitted side of the bound. Invalidate the account observation after submission. An ambiguous fill acknowledgment suspends new entries for reconciliation.
+5. After a confirmed fill, recompute size, notional, estimated fees and protection levels from executed quantity and price. Place a reduce-only market-trigger stop first. Attempt `updateIsolatedMargin` when the positive top-up toward target leverage is at least $0.50, then post a reduce-only `Alo` target. Failure in this sequence retains the fill and latches an entry hold. Inspect the actual protection and margin immediately.
+6. Use `BatchModify` to tighten a known stop on a matching position. A rejected change leaves the existing trigger in place if still working and calls for operator verification. The executor does not blindly cancel or resubmit an unidentified stop.
+7. [Close using a reduce-only IOC](../rust_core/src/hl_exchange/exit.rs) after checking the current venue position. Preserve protection through failed or partial exits. A partial close releases proportional cost and funding and records `HL_PERP_PARTIAL_EXIT`. Count a completed round-trip only on the final sale. After a full fill, cancel remaining protection and check open orders if cancellation is uncertain.
+8. If the position has disappeared, require complete `userFillsByTime` evidence for the stored order IDs, symbol, direction, time, quantity, unique trade IDs and USDC fees. [Settlement](../rust_core/src/engine/perp_exit.rs) uses the fill-weighted price. A flat snapshot alone produces no realized PnL. Missing evidence or a size mismatch requires reconciliation.
+
+The model applies 4.5 bp to ordinary IOC fills and models funding in the engine. Native close evidence carries the reported fee. Account polling and order acknowledgments do not constitute a complete exchange accounting feed. Compare fills, funding, margin changes, fees and transfers to the venue ledger before relying on realized LIVE figures.
+
+## Dashboard protocol
+
+| Interface | Contract |
+| --- | --- |
+| `POST /api/login` and `POST /api/logout` | Establish and clear the HTTP-only, SameSite=Lax operator session. |
+| `GET /api/v5/status` and `/ws` | Portfolio snapshots include `hl_telemetry` and `hl_live_execution`. The [feed](../frontend/src/feed.ts) verifies a quiet stream over HTTP after 10s and replaces a stalled socket after 30s. |
+| `GET /api/v5/live_readiness` | Authenticated, direct telemetry object. Includes `ledger_capital_usd`, `entries_blocked`, reason, active mode, network, configured status, daily loss threshold, sync time and exchange position count. The UI masks account and agent addresses. |
+| `GET /api/v5/candles` | Ticker inspection with interval and end timestamp. |
+| `POST /api/v5/kill_switch` | Authenticated, no payload. The dashboard requires a separate confirmation and suppresses duplicate submissions while pending. |
+| `GET /metrics` | Authenticated processing and persistence telemetry. A LIVE decision can include synchronous exchange time. Historical paper tick measurements are local processing times. |
+
+The [readiness panel](../frontend/src/live.ts) shows the configured threshold, latch reason and optional `daily_loss_pct`. The reading compares the latest positive exchange value to its matching UTC-day reference and floors gains at zero. Missing, previous-day and stale observations display **No current reading**. A missing or stale account sync prevents LIVE entries. The dashboard never substitutes paper balances for exchange evidence.
+
+| State | Operator interpretation |
+| --- | --- |
+| **Paper** | The portfolio is simulated. A configured wallet still affects the scope of an emergency halt. |
+| **Live blocked** | The operator requested LIVE but configuration could not activate the signer. The engine skips new entries. |
+| **Check sync** | Obtain fresh account evidence and verify exposure independently. |
+| **Entries paused** | Read the blocker. A persistent reconciliation hold or ledger problem may need intervention. Emergency halt remains available. |
+| **Check sizing** | Compatibility warning for an older daemon with no reported base and a balance below $10,000. |
+| **Live** | Exchange mode is active. Approval, liquidation risk, margin and protection still require independent checks. |
+| **Halted** | New entries are latched off. Exposure may remain. Verify the exchange immediately. |
+
+In **Scanner**, READY means the engine's market filters passed for those sleeves. A and B share a cooldown display. C has a separate clock. The selected instrument's 14 fields report current observations and a dash indicates missing data. A market link here opens session VWAP and breakout bands. Links under **Positions** and **Blotter** show trade levels and recorded exit marks where available. Perpetual `bullet_usd` is margin. `proceeds_usd` is returned cash, including released margin. The blotter uses the recorded exit price and leaves it blank when unavailable.
+
+## Emergency response
+
+1. Open **Execution → Kill switch**. Review the scope. Escape or Cancel sends no request. **Activate kill switch** submits one same-origin POST using the operator session. Authentication failure requires a fresh login. Never treat a browser timeout as proof that the action failed.
+2. The [emergency path](../rust_core/src/hl_exchange/emergency.rs) latches immediately, attempts to persist the halt, then waits for an in-flight entry to finish. With no configured wallet it returns without exchange actions. **With a configured wallet, even in PAPER**, it attempts account-wide cancellation and reduce-only IOC closes for observed perpetual positions on the account or vault. The emergency price limit is approximately ±4% from its reference. Partial or rejected IOC fills can leave unprotected residuals.
+3. `kill_switch_active: true` acknowledges the latch. `halt_persisted: false` means the halt is process-local. Do not restart in that state. `attempted_cancellations` and `attempted_closes` count requests. `canceled_orders` counts acknowledged cancellations. `flattened_positions` counts full closes confirmed absent on follow-up. Unknown residual counts are `null`. `exchange_clear` requires both follow-up reads to report zero.
+4. Verify orders, fills, net size and remaining margin at the venue, including manual trades. Use independent venue controls for residual exposure or an unreachable daemon. Preserve a timestamped copy of the ledger, history, guard, mirror and logs. Compare every local position with exchange evidence. An emergency flatten does not invent ledger exit prices.
+
+### Daily breaker and recovery
+
+The [daily breaker](../rust_core/src/hl_exchange/risk.rs) uses the first positive account observation on the UTC day. A drop from $50,000 to $49,000 meets the default 2.0% threshold. A later zero or negative value also trips the breaker. The same emergency path handles manual and automatic halts. Midnight rolls the reference forward on a positive sample. It never clears a halt. Deposits and withdrawals affect the measurement and missed polls can conceal intervening losses.
+
+The daemon persists the account and network fingerprint, UTC day and value, `entry_hold` and `halt` in the guard. A non-emergency hold prevents additional entries without commanding an account-wide close. A restart restores these interlocks. A different trading account or network cannot reuse a bound guard in LIVE.
+
+There is **no HTTP reset**. Keep the writer isolated and reconcile the cause, remaining orders, fills, ledger and margin before any authorized recovery. Preserve the account binding and same-day loss reference. Never discard or regenerate the guard to resume trading. Clearing a hold or halt is an offline, operator-reviewed state change with the writer stopped and a verified backup. Verify the resulting state in isolation before authorizing any exchange execution. Use a separate uncredentialed PAPER directory for investigation.

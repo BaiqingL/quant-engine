@@ -4,7 +4,8 @@
 //!   - Serves `/` (`frontend/index.html`), `/dist/*`
 //!     (`frontend/dist/*.js` with `application/javascript`), `/login`
 //!     (`frontend/login.html`), `/api/login`, `/api/logout`,
-//!     `/api/v5/status` & `/api/status`, `/ws`
+//!     `/api/v5/status` & `/api/status`, authenticated `GET /api/v5/live_readiness`
+//!     and `POST /api/v5/kill_switch`, `/api/v5/candles`, `/ws`
 //!     (RFC 6455 WebSocket pushing JSON frames every 250ms on state change or 1.0s tick),
 //!     and `/metrics` & `/api/metrics` (Prometheus metrics including
 //!     `q5_rust_tick_processing_ns` and `q5_io_uring_flush_ns`).
@@ -66,8 +67,7 @@ impl AuthManager {
 
         for path in [
             self.credentials_path.as_path(),
-            Path::new(DEFAULT_CREDENTIALS_PATH),
-            Path::new("/home/seed/defi-copy-trader/.dashboard_credentials"),
+            Path::new(".dashboard_credentials"),
         ] {
             if let Ok(content) = std::fs::read_to_string(path) {
                 let mut parsed = HashMap::new();
@@ -1177,7 +1177,7 @@ impl DashboardServer {
         }
 
         if path == "/api/v5/live_readiness" {
-            let tel = self.engine.hl_live.build_telemetry();
+            let tel = self.engine.live_readiness();
             let body = serde_json::to_vec(&tel).unwrap_or_else(|_| b"{}".to_vec());
             return write_http_response(
                 &mut stream,
@@ -1367,7 +1367,8 @@ impl DashboardServer {
             if live_sensor.updated_at_epoch >= summary.cross_chain_sensor.updated_at_epoch {
                 summary.cross_chain_sensor = live_sensor;
             }
-            if live_ws.l2_book_updates_received >= summary.ws_stream_telemetry.l2_book_updates_received
+            if live_ws.l2_book_updates_received
+                >= summary.ws_stream_telemetry.l2_book_updates_received
             {
                 summary.ws_stream_telemetry.status = live_ws.status;
                 summary.ws_stream_telemetry.endpoints = live_ws.endpoints;
@@ -1397,7 +1398,7 @@ impl DashboardServer {
                 ));
             }
         }
-        summary.hl_live_execution = Some(self.engine.hl_live.build_telemetry());
+        summary.hl_live_execution = Some(self.engine.live_readiness());
         summary.execution_blocked_reason = blocked;
         summary.persistence_error = persistence_error;
         summary
@@ -1864,10 +1865,12 @@ mod tests {
         std::fs::write(tmp_dir.join("login.html"), "<html>LOGIN</html>").unwrap();
         std::fs::write(tmp_dir.join("dist/app.js"), "console.log('ok');").unwrap();
 
-        let engine = Arc::new(HftExecutionEngine::new_with_mirror(
+        let mut engine = HftExecutionEngine::new_with_mirror(
             tmp_dir.join("portfolio_state.json"),
             tmp_dir.join("mirror.json"),
-        ));
+        );
+        engine.hl_live = Arc::new(crate::hl_exchange::HlLiveExecutor::paper_for_test());
+        let engine = Arc::new(engine);
         let mut server = DashboardServer::new(Arc::clone(&engine), &tmp_dir);
         std::fs::write(
             tmp_dir.join("credentials"),
@@ -1925,6 +1928,41 @@ mod tests {
             assert!(resp.contains("application/javascript"));
             assert!(resp.contains("console.log('ok');"));
         }
+
+        // Exercise the dashboard protocol with an explicitly disconnected executor.
+        let control = |method: &str, route: &str, authenticated: bool| {
+            let mut stream = TcpStream::connect(addr).unwrap();
+            let session = if authenticated {
+                format!("Cookie: {cookie}\r\n")
+            } else {
+                String::new()
+            };
+            write!(
+                stream,
+                "{method} /api/v5/{route} HTTP/1.1\r\nHost: localhost\r\n{session}Content-Length: 0\r\n\r\n"
+            )
+            .unwrap();
+            let mut response = String::new();
+            stream.read_to_string(&mut response).unwrap();
+            let expected = if authenticated { "200" } else { "401" };
+            assert!(response.starts_with(&format!("HTTP/1.1 {expected}")));
+            serde_json::from_str::<serde_json::Value>(response.split_once("\r\n\r\n").unwrap().1)
+                .unwrap()
+        };
+        control("GET", "live_readiness", false);
+        control("POST", "kill_switch", false);
+        let before = control("GET", "live_readiness", true);
+        assert_eq!(before["active_mode"], "PAPER");
+        assert_eq!(before["kill_switch_active"], false);
+        assert_eq!(before["wallet_configured"], false);
+        assert_eq!(
+            control("POST", "kill_switch", true)["kill_switch_active"],
+            true
+        );
+        assert_eq!(
+            control("GET", "live_readiness", true)["kill_switch_active"],
+            true
+        );
 
         // 2. Authenticated status and metrics endpoints
         for authenticated in [false, true] {

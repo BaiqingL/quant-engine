@@ -1,5 +1,5 @@
 /**
- * Strict TypeScript interfaces for the Solana DEX + Jito Frankfurt HFT Dashboard.
+ * Hyperliquid desk API, recorded ledger and legacy snapshot types.
  */
 export type ChartRange = '15M' | '1H' | '6H' | '24H' | '7D' | 'ALL';
 export interface Balances {
@@ -116,6 +116,8 @@ export interface TradeEvent {
     token_address?: string;
     pool_address?: string;
     entry_timestamp?: string;
+    /** Calculated only for a complete, unambiguously matched trade. */
+    round_trip_pnl_usd?: number;
     bullet_usd?: number;
     entry_px_usd?: number;
     impulse_score?: number;
@@ -150,6 +152,7 @@ export interface PodMetrics {
 }
 export interface EquityPoint {
     epoch: number;
+    trading_equity_usd?: number;
     timestamp?: string;
     total_equity_usd: number;
     net_pnl_usd: number;
@@ -317,6 +320,7 @@ export interface HlDashboardTelemetry {
 export type ScannerFilter = 'ALL' | 'SLEEVE_B' | 'SLEEVE_A' | 'SLEEVE_C' | 'NEAR_BAND';
 export type TradeFilter = 'ALL' | 'EXITS' | 'ENTRIES';
 export interface PortfolioSummary {
+    hl_live_execution?: LiveExecution | null;
     execution_blocked_reason?: string | null;
     persistence_error?: string | null;
     quant_scorecard: QuantScorecard;
@@ -350,6 +354,7 @@ export interface ChartPoint {
 }
 export interface ChartGeometry {
     w: number;
+    compare: boolean;
     hist: EquityPoint[];
     ptsEq: ChartPoint[];
     ptsBenchmark: ChartPoint[];
@@ -368,4 +373,24 @@ declare global {
         panModalChart: (deltaBars: number) => void;
         resetModalZoom: () => void;
     }
+}
+/** Fields used from both /live_readiness and the summary stream. */
+export interface LiveExecution {
+    requested_mode: string;
+    active_mode: 'LIVE' | 'PAPER';
+    ledger_capital_usd?: number;
+    entries_blocked?: boolean;
+    mainnet: boolean;
+    wallet_configured: boolean;
+    account_address_masked?: string | null;
+    agent_address?: string | null;
+    kill_switch_active: boolean;
+    kill_switch_reason?: string | null;
+    max_daily_loss_pct: number;
+    daily_loss_pct?: number | null;
+    last_clearinghouse_sync_epoch?: number | null;
+    exchange_account_value_usd?: number | null;
+    exchange_withdrawable_usd?: number | null;
+    exchange_open_positions?: number | null;
+    blocker_reason?: string | null;
 }

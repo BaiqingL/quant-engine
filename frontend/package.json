@@ -1,12 +1,13 @@
 {
-  "name": "solana-hft-dashboard-frontend",
-  "version": "6.0.0",
-  "description": "TypeScript Frontend for Solana DEX + Jito Frankfurt HFT Dashboard (shadcn/ui Dark Mode)",
+  "name": "hyperliquid-perp-desk",
+  "version": "10.15.0",
+  "description": "Hyperliquid perpetuals execution and risk dashboard",
   "private": true,
   "type": "module",
   "scripts": {
     "build": "tsc",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "test": "npm run build && node --test tests/*.test.mjs"
   },
   "devDependencies": {
     "typescript": "^5.6.3"

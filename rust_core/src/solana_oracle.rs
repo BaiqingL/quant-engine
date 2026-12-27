@@ -175,7 +175,7 @@ pub struct PumpReserveAdjustment {
 
 /// Pump's pinned public IDL (8cda1fa30ea658b20909d8aedf002047119388d2)
 /// appends signed virtual reserves at 245 and fee counters at 271/279.
-/// https://github.com/pump-fun/pump-public-docs/blob/main/docs/VIRTUAL_QUOTE_RESERVES_FEE_ADJUSTMENT.md
+/// <https://github.com/pump-fun/pump-public-docs/blob/main/docs/VIRTUAL_QUOTE_RESERVES_FEE_ADJUSTMENT.md>
 /// Missing trailing fields on legacy pools are zero; partial fields are invalid.
 pub fn pump_reserve_adjustment(raw: &[u8]) -> Option<PumpReserveAdjustment> {
     if decode_pool(raw, 1).status != 0 {

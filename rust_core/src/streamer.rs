@@ -1,12 +1,5 @@
-//! Pure-Rust Multi-Chain WebSocket Push Streamer & On-Chain Solana Vault Oracle (`streamer.rs`):
-//!   1. Hyperliquid `SOL` `l2Book` WebSocket stream (`wss://api.hyperliquid.xyz/ws`, `TCP_NODELAY`)
-//!      updating `sol_perp_l2_obi` and `sol_perp_3s_impulse_pct` via `crate::hft_engine::evaluate_sol_l2_sensor`.
-//!   2. Helius Frankfurt Solana WebSocket stream (`wss://mainnet.helius-rpc.com/?api-key=...` with failover
-//!      to `wss://solana-rpc.publicnode.com`, `TCP_NODELAY`) subscribing to `slotSubscribe` and `logsSubscribe`
-//!      (`commitment: "processed"`) on tracked Cabal wallets and discovered pools, immediately triggering
-//!      `SolanaOnChainOracle` + `HftExecutionEngine::sync_portfolio_on_tick`.
-//!   3. Background 15-second Solana pool discovery & security pre-caching loop so the WebSocket push path
-//!      has zero discovery/security latency.
+//! Market data workers for the Hyperliquid perpetuals desk and SOL risk sensor.
+//! Retains the Solana vault and discovery adapters for legacy portfolios.
 
 use crate::engine::{DiscoveredTokenCandidate, HftExecutionEngine};
 use crate::schema::GLOBAL_TICK_TELEMETRY;
@@ -23,7 +16,6 @@ use std::time::{Duration, Instant};
 use tungstenite::stream::MaybeTlsStream;
 use tungstenite::{connect, Message, WebSocket};
 
-const DEFAULT_HL_WS_URL: &str = "wss://api.hyperliquid.xyz/ws";
 const DEFAULT_SOLANA_PUBLICNODE_WS_URL: &str = "wss://solana-rpc.publicnode.com";
 const DEFAULT_SOLANA_FALLBACK_WS_URL: &str = "wss://api.mainnet-beta.solana.com";
 
@@ -288,10 +280,7 @@ pub struct MultiChainPushStreamer {
 impl MultiChainPushStreamer {
     pub fn new(engine: Arc<HftExecutionEngine>) -> Self {
         let env_map = load_dotenv_map();
-        let hl_ws_url = std::env::var("HL_WS_URL")
-            .ok()
-            .or_else(|| env_map.get("HL_WS_URL").cloned())
-            .unwrap_or_else(|| DEFAULT_HL_WS_URL.to_string());
+        let hl_ws_url = crate::hl_network::configured().socket.clone();
         let yellowstone_grpc_url = std::env::var("YELLOWSTONE_GRPC_URL")
             .ok()
             .or_else(|| env_map.get("YELLOWSTONE_GRPC_URL").cloned())
@@ -517,10 +506,7 @@ impl MultiChainPushStreamer {
                         sol_1h_chg_pct = Some((mid / ref_1h - 1.0) * 100.0);
                     }
                 }
-                let peak_6h = macro_hist
-                    .iter()
-                    .map(|(_, _, hi)| *hi)
-                    .fold(mid, f64::max);
+                let peak_6h = macro_hist.iter().map(|(_, _, hi)| *hi).fold(mid, f64::max);
                 if peak_6h > 0.0 {
                     sol_drawdown_6h_pct = Some((mid / peak_6h - 1.0) * 100.0);
                 }
@@ -549,7 +535,7 @@ impl MultiChainPushStreamer {
         };
         let channel = msg.get("channel").and_then(Value::as_str);
         if channel == Some("bbo") {
-            let Some(bbo) = crate::hl_perp::parse_hl_bbo_ws_frame(raw_json) else {
+            let Some(bbo) = crate::hl_perp::parse_hl_bbo_message(&msg) else {
                 return false;
             };
             if !(-0.5..=crate::hl_perp::HL_MAX_BOOK_STALENESS_SECONDS)
@@ -585,65 +571,28 @@ impl MultiChainPushStreamer {
         let Some(data) = msg.get("data") else {
             return false;
         };
-        if let Some(hl_snap) = crate::hl_perp::parse_hl_l2_ws_frame(raw_json, now_epoch) {
-            if (-0.5..=crate::hl_perp::HL_MAX_BOOK_STALENESS_SECONDS)
-                .contains(&(now_epoch - hl_snap.updated_at_epoch))
-            {
-                let coin_name = hl_snap.coin.clone();
-                self.engine.hl_perp.update_book(hl_snap);
-                if coin_name != "SOL" {
-                    self.l2_updates_received.fetch_add(1, Ordering::Relaxed);
-                    self.maybe_refresh_ws_telemetry(now_epoch);
-                    self.maybe_sync_held_hl_position(&coin_name, now_epoch);
-                    return true;
-                }
-            }
-        }
-        if data.get("coin").and_then(Value::as_str) != Some("SOL") {
-            return false;
-        }
-        let Some(levels) = data.get("levels").and_then(Value::as_array) else {
+        let Some(snap) = crate::hl_perp::parse_hl_l2_message(&msg) else {
             return false;
         };
-        if levels.len() < 2 {
+        let observed_epoch = snap.updated_at_epoch;
+        if !(-0.5..=crate::hl_perp::HL_MAX_BOOK_STALENESS_SECONDS)
+            .contains(&(now_epoch - observed_epoch))
+        {
             return false;
         }
-        let (Some(bids_arr), Some(asks_arr)) = (levels[0].as_array(), levels[1].as_array()) else {
-            return false;
-        };
-
-        let mut bp = Vec::with_capacity(5);
-        let mut bs = Vec::with_capacity(5);
-        for b in bids_arr.iter().take(5) {
-            let px = parse_f64(b.get("px"));
-            let sz = parse_f64(b.get("sz"));
-            if !px.is_finite() || !sz.is_finite() || px <= 0.0 || sz <= 0.0 {
+        if snap.coin != "SOL" {
+            let coin = snap.coin.clone();
+            if !self.engine.hl_perp.try_update_book(snap) {
                 return false;
             }
-            bp.push(px);
-            bs.push(sz);
+            self.l2_updates_received.fetch_add(1, Ordering::Relaxed);
+            self.maybe_refresh_ws_telemetry(now_epoch);
+            self.maybe_sync_held_hl_position(&coin, now_epoch);
+            return true;
         }
-        let mut ap = Vec::with_capacity(5);
-        let mut az = Vec::with_capacity(5);
-        for a in asks_arr.iter().take(5) {
-            let px = parse_f64(a.get("px"));
-            let sz = parse_f64(a.get("sz"));
-            if !px.is_finite() || !sz.is_finite() || px <= 0.0 || sz <= 0.0 {
-                return false;
-            }
-            ap.push(px);
-            az.push(sz);
-        }
-        if bp.is_empty() || ap.is_empty() || bp.len() != bs.len() || ap.len() != az.len() {
-            return false;
-        }
-
-        let Some(observed_ms) = data.get("time").and_then(Value::as_f64) else {
-            return false;
-        };
-        let observed_epoch = observed_ms / 1000.0;
-        if !observed_epoch.is_finite()
-            || observed_epoch <= 0.0
+        let (bp, bs): (Vec<_>, Vec<_>) = snap.bids.iter().take(5).copied().unzip();
+        let (ap, az): (Vec<_>, Vec<_>) = snap.asks.iter().take(5).copied().unzip();
+        if !self.engine.hl_perp.try_update_book(snap)
             || !(-0.5..=crate::config::MAX_TAPE_STALENESS_SECONDS)
                 .contains(&(now_epoch - observed_epoch))
         {
@@ -1265,7 +1214,7 @@ impl MultiChainPushStreamer {
     }
 
     fn maybe_bootstrap_sol_macro_history(&self) {
-        if self.hl_ws_url != DEFAULT_HL_WS_URL {
+        if !crate::hl_network::is_perp_socket(&self.hl_ws_url) {
             return;
         }
         let now_sec = now_epoch_seconds();
@@ -1295,7 +1244,7 @@ impl MultiChainPushStreamer {
         let Ok(resp) = self
             .discovery
             .agent
-            .post("https://api.hyperliquid.xyz/info")
+            .post(&crate::hl_network::configured().info)
             .set("Content-Type", "application/json")
             .send_string(&payload.to_string())
         else {
@@ -1568,7 +1517,7 @@ impl MultiChainPushStreamer {
                 .expect("spawn q5-hl-l2-ws"),
         );
 
-        if self.hl_ws_url == DEFAULT_HL_WS_URL {
+        if crate::hl_network::is_perp_socket(&self.hl_ws_url) {
             let s_hl_ctx = Arc::clone(self);
             handles.push(
                 std::thread::Builder::new()
@@ -1626,7 +1575,7 @@ impl MultiChainPushStreamer {
         while !self.stop_flag.load(Ordering::Relaxed) {
             if let Ok((mut ws, _)) = connect(self.hl_ws_url.as_str()) {
                 Self::set_tcp_nodelay(&mut ws);
-                if self.hl_ws_url == DEFAULT_HL_WS_URL {
+                if crate::hl_network::is_perp_socket(&self.hl_ws_url) {
                     // Subscribe full 20-level `l2Book` + real-time `~8 Hz` `bbo` across all 18 Hyperliquid perps
                     for sub_type in ["l2Book", "bbo"] {
                         let sub_sol = json!({
@@ -1826,8 +1775,10 @@ impl MultiChainPushStreamer {
             let cur_1h_slot = now_sec / 3_600;
             let sec_into_1h = now_sec.rem_euclid(3_600);
             let ready_72h_prem_coins = self.engine.hl_perp.settled_funding_ready_coin_count(72);
-            let ready_72h_rate_coins =
-                self.engine.hl_perp.settled_funding_rate_ready_coin_count(72);
+            let ready_72h_rate_coins = self
+                .engine
+                .hl_perp
+                .settled_funding_rate_ready_coin_count(72);
             let needs_76h_backfill = ready_72h_prem_coins < crate::hl_perp::HL_PERP_UNIVERSE.len()
                 || ready_72h_rate_coins < crate::hl_perp::HL_PERP_UNIVERSE.len();
             if ((cur_1h_slot > last_synced_fund_hour && sec_into_1h >= 6) || needs_76h_backfill)
@@ -1991,7 +1942,15 @@ impl MultiChainPushStreamer {
                     all_rows.extend(rows);
                 }
             }
-            let ok_count = all_rows.len();
+            // An empty or lagging REST reply must not advance the sync clock.
+            let ok_count = all_rows
+                .iter()
+                .filter(|(_, bars)| {
+                    bars.last().is_some_and(|bar| {
+                        bar.open_sec + period_sec == cutoff_sec.div_euclid(period_sec) * period_sec
+                    })
+                })
+                .count();
             let batch_refs: Vec<(&str, &[crate::hl_perp::HlCandleBar])> = all_rows
                 .iter()
                 .map(|(coin, bars)| (*coin, bars.as_slice()))
@@ -2986,8 +2945,7 @@ mod tests {
 
     #[test]
     fn bbo_ws_frame_immediately_triggers_held_hl_maker_tp_without_modulo_delay() {
-        let tmp_dir =
-            std::env::temp_dir().join(format!("hl-bbo-maker-tp-{}", std::process::id()));
+        let tmp_dir = std::env::temp_dir().join(format!("hl-bbo-maker-tp-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&tmp_dir);
         let engine = Arc::new(HftExecutionEngine::new_with_mirror(
             tmp_dir.join("state.json"),
@@ -3152,7 +3110,9 @@ mod tests {
         assert!(streamer.handle_hyperliquid_l2_msg(&bbo_sol, t1));
 
         let summary = engine.get_portfolio_summary();
-        assert!((summary.cross_chain_sensor.updated_at_epoch - (t1_ms as f64 / 1000.0)).abs() < 1e-3);
+        assert!(
+            (summary.cross_chain_sensor.updated_at_epoch - (t1_ms as f64 / 1000.0)).abs() < 1e-3
+        );
         assert!(summary.cross_chain_sensor.impulse_window_seconds.is_some());
         let hl_tel = summary.hl_telemetry.expect("hl_telemetry populated");
         assert_eq!(hl_tel.total_universe_count, 18);

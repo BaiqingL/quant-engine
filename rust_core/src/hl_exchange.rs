@@ -1,12 +1,9 @@
-//! Native Rust Hyperliquid L1 `/exchange` EIP-712 + MsgPack Agent-Wallet Live Execution,
-//! Exchange-Native Trigger Stop-Loss / Post-Only `Alo` Maker-TP, `clearinghouseState`
-//! Reconciliation, and Hard Circuit-Breaker Kill-Switch (`hl_exchange.rs`).
+//! Hyperliquid L1 execution, protection orders and account reconciliation.
 //!
-//! Security & Custody Architecture:
-//! - Uses a trade-only Hyperliquid **API / Agent Wallet** (`HL_AGENT_PRIVATE_KEY`) authorized
-//!   for `HL_ACCOUNT_ADDRESS` (`0x...`).
-//! - An Agent Wallet can ONLY place/modify/cancel orders and set isolated leverage; it
-//!   cryptographically CANNOT withdraw or transfer USDC out of the user's account.
+//! Only the delegated agent signs exchange requests. The executor has no withdrawal path.
+//! Named MsgPack field order is part of the EIP-712 signing contract.
+//! Manual and daily-loss halts share a latch persisted by the daemon. Both attempt to cancel
+//! orders and flatten the configured account, including positions opened elsewhere.
 
 use k256::ecdsa::SigningKey;
 use serde::{Deserialize, Serialize};
@@ -19,6 +16,16 @@ use std::sync::{Mutex, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::schema::HlLiveExecutionTelemetry;
+
+mod emergency;
+mod entry;
+mod exit;
+mod readiness;
+mod response;
+mod risk;
+#[cfg(test)]
+mod simulation;
+use response::{order_status, resting_order, OrderStatus};
 
 pub const HL_MAINNET_API_BASE: &str = "https://api.hyperliquid.xyz";
 pub const HL_TESTNET_API_BASE: &str = "https://api.hyperliquid-testnet.xyz";
@@ -37,9 +44,15 @@ pub fn keccak256(data: &[u8]) -> [u8; 32] {
 /// Parse a `0x`-prefixed or raw 40-char hex Ethereum address into 20 bytes.
 pub fn parse_eth_address(addr: &str) -> Result<[u8; 20], String> {
     let s = addr.trim();
-    let hex_part = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")).unwrap_or(s);
+    let hex_part = s
+        .strip_prefix("0x")
+        .or_else(|| s.strip_prefix("0X"))
+        .unwrap_or(s);
     if hex_part.len() != 40 {
-        return Err(format!("invalid Ethereum address length: expected 40 hex chars, got {}", hex_part.len()));
+        return Err(format!(
+            "invalid Ethereum address length: expected 40 hex chars, got {}",
+            hex_part.len()
+        ));
     }
     let bytes = hex::decode(hex_part).map_err(|e| format!("invalid Ethereum address hex: {e}"))?;
     let mut out = [0_u8; 20];
@@ -50,9 +63,16 @@ pub fn parse_eth_address(addr: &str) -> Result<[u8; 20], String> {
 /// Mask an Ethereum address (`0x1234...abcd`) for safe dashboard telemetry.
 pub fn mask_eth_address(addr: &str) -> String {
     let s = addr.trim();
-    let hex_part = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")).unwrap_or(s);
+    let hex_part = s
+        .strip_prefix("0x")
+        .or_else(|| s.strip_prefix("0X"))
+        .unwrap_or(s);
     if hex_part.len() == 40 {
-        format!("0x{}...{}", &hex_part[..4].to_lowercase(), &hex_part[36..].to_lowercase())
+        format!(
+            "0x{}...{}",
+            hex_part[..4].to_lowercase(),
+            hex_part[36..].to_lowercase()
+        )
     } else {
         "unconfigured".to_string()
     }
@@ -144,7 +164,12 @@ impl HlSignatureWire {
     /// Full 65-byte `0x` + 64-char `r` + 64-char `s` + 2-char `v` hex representation
     /// (matches `alloy::primitives::Signature::to_string()` in `hyperliquid-rust-sdk` tests).
     pub fn to_65byte_hex(&self, r_raw: &[u8; 32], s_raw: &[u8; 32]) -> String {
-        format!("0x{}{}{:02x}", hex::encode(r_raw), hex::encode(s_raw), self.v)
+        format!(
+            "0x{}{}{:02x}",
+            hex::encode(r_raw),
+            hex::encode(s_raw),
+            self.v
+        )
     }
 }
 
@@ -354,14 +379,18 @@ pub struct HlAgentSigner {
 impl HlAgentSigner {
     pub fn from_hex_key(priv_hex: &str) -> Result<Self, String> {
         let s = priv_hex.trim();
-        let hex_part = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")).unwrap_or(s);
+        let hex_part = s
+            .strip_prefix("0x")
+            .or_else(|| s.strip_prefix("0X"))
+            .unwrap_or(s);
         if hex_part.len() != 64 {
             return Err(format!(
                 "invalid Agent private key length: expected 64 hex chars, got {}",
                 hex_part.len()
             ));
         }
-        let raw = hex::decode(hex_part).map_err(|e| format!("invalid Agent private key hex: {e}"))?;
+        let raw =
+            hex::decode(hex_part).map_err(|e| format!("invalid Agent private key hex: {e}"))?;
         let signing_key = SigningKey::from_slice(&raw)
             .map_err(|e| format!("invalid secp256k1 private key: {e}"))?;
         let verify_key = signing_key.verifying_key();
@@ -473,45 +502,56 @@ pub struct HlLiveExecutor {
     config_blocker: Option<String>,
     kill_switch_active: AtomicBool,
     kill_switch_reason: RwLock<Option<String>>,
+    guard_path: Option<std::path::PathBuf>,
+    guard_account: Option<String>,
+    guard_io: Mutex<()>,
+    entry_hold: RwLock<Option<String>>,
+    opening_order: Mutex<()>,
     last_nonce_ms: AtomicU64,
     asset_map: RwLock<HashMap<String, HlAssetMeta>>,
     last_snapshot: RwLock<Option<HlClearinghouseSnapshot>>,
     day_anchor: Mutex<Option<(i64, f64)>>,
+    fill_checks: Mutex<HashMap<String, f64>>,
     http: ureq::Agent,
 }
 
 impl HlLiveExecutor {
+    #[cfg(test)]
+    pub(crate) fn paper_for_test() -> Self {
+        Self::from_settings(|_| None)
+    }
+
     pub fn from_env() -> Self {
-        let requested_mode = std::env::var("EXECUTION_MODE")
-            .unwrap_or_else(|_| "PAPER".to_string())
+        Self::from_settings(|name| std::env::var(name).ok())
+    }
+
+    fn from_settings(get: impl Fn(&str) -> Option<String>) -> Self {
+        let requested_mode = get("EXECUTION_MODE")
+            .unwrap_or_else(|| "PAPER".to_string())
             .trim()
             .to_uppercase();
-        let api_base_url = std::env::var("HL_API_BASE_URL")
-            .unwrap_or_else(|_| HL_MAINNET_API_BASE.to_string())
-            .trim()
-            .trim_end_matches('/')
-            .to_string();
-        let is_mainnet = !api_base_url.contains("testnet");
-        let max_daily_loss_pct = std::env::var("HL_MAX_DAILY_LOSS_PCT")
-            .ok()
+        let network = crate::hl_network::configured();
+        let api_base_url = network.base.clone();
+        let is_mainnet = network.mainnet;
+        let max_daily_loss_pct = get("HL_MAX_DAILY_LOSS_PCT")
             .and_then(|s| s.parse::<f64>().ok())
             .filter(|v| v.is_finite() && *v >= 0.25 && *v <= 20.0)
             .unwrap_or(HL_DEFAULT_MAX_DAILY_LOSS_PCT);
 
-        let raw_acct = std::env::var("HL_ACCOUNT_ADDRESS")
-            .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
-        let raw_key = std::env::var("HL_AGENT_PRIVATE_KEY")
-            .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
-        let raw_vault = std::env::var("HL_VAULT_ADDRESS")
-            .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
+        let nonempty = |name: &str| {
+            get(name)
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        };
+        let raw_acct = nonempty("HL_ACCOUNT_ADDRESS");
+        let raw_key = nonempty("HL_AGENT_PRIVATE_KEY");
+        let raw_vault = nonempty("HL_VAULT_ADDRESS");
 
-        let mut blocker = None;
+        let mut blocker = (!matches!(requested_mode.as_str(), "PAPER" | "LIVE"))
+            .then(|| "EXECUTION_MODE must be PAPER or LIVE".to_string());
+        if network.socket_mismatch() {
+            blocker = Some("HL_WS_URL and HL_API_BASE_URL select different networks".into());
+        }
         let account_address = match raw_acct {
             Some(a) => match parse_eth_address(&a) {
                 Ok(bytes) => Some(format!("0x{}", hex::encode(bytes))),
@@ -553,6 +593,14 @@ impl HlLiveExecutor {
             );
         }
 
+        if signer
+            .as_ref()
+            .zip(account_address.as_deref())
+            .is_some_and(|(agent, account)| agent.agent_address().eq_ignore_ascii_case(account))
+        {
+            blocker = Some("Configure a separate delegated agent for the trading account".into());
+        }
+
         let http = ureq::AgentBuilder::new()
             .timeout_connect(Duration::from_secs(4))
             .timeout_read(Duration::from_secs(8))
@@ -571,10 +619,16 @@ impl HlLiveExecutor {
             config_blocker: blocker,
             kill_switch_active: AtomicBool::new(false),
             kill_switch_reason: RwLock::new(None),
+            guard_path: None,
+            guard_account: None,
+            guard_io: Mutex::new(()),
+            entry_hold: RwLock::new(None),
+            opening_order: Mutex::new(()),
             last_nonce_ms: AtomicU64::new(0),
             asset_map: RwLock::new(HashMap::new()),
             last_snapshot: RwLock::new(None),
             day_anchor: Mutex::new(None),
+            fill_checks: Mutex::new(HashMap::new()),
             http,
         }
     }
@@ -619,6 +673,23 @@ impl HlLiveExecutor {
         }
     }
 
+    /// Read the breaker's existing anchor without initializing or advancing it.
+    /// A new day's snapshot may arrive just before its anchor is installed.
+    fn observed_daily_loss_pct(&self, snap: &HlClearinghouseSnapshot) -> Option<f64> {
+        let (day, start) = (*self.day_anchor.lock().ok()?)?;
+        let value = snap.account_value_usd;
+        if !snap.observed_at_epoch.is_finite()
+            || day != (snap.observed_at_epoch.floor() as i64).div_euclid(86_400)
+            || !start.is_finite()
+            || start <= 0.0
+            || !value.is_finite()
+            || value <= 0.0
+        {
+            return None;
+        }
+        Some(((start - value) / start * 100.0).max(0.0))
+    }
+
     pub fn build_telemetry(&self) -> HlLiveExecutionTelemetry {
         let snap = self.last_snapshot.read().ok().and_then(|g| g.clone());
         let ks_active = self.kill_switch_active();
@@ -636,6 +707,8 @@ impl HlLiveExecutor {
         HlLiveExecutionTelemetry {
             requested_mode: self.requested_mode.clone(),
             active_mode,
+            ledger_capital_usd: None,
+            entries_blocked: Some(ks_active || self.is_live_requested_but_blocked()),
             mainnet: self.is_mainnet,
             api_base_url: self.api_base_url.clone(),
             wallet_configured: self.wallet_configured(),
@@ -644,6 +717,7 @@ impl HlLiveExecutor {
             kill_switch_active: ks_active,
             kill_switch_reason: ks_reason,
             max_daily_loss_pct: self.max_daily_loss_pct,
+            daily_loss_pct: snap.as_ref().and_then(|s| self.observed_daily_loss_pct(s)),
             last_clearinghouse_sync_epoch: snap.as_ref().map(|s| s.observed_at_epoch),
             exchange_account_value_usd: snap.as_ref().map(|s| s.account_value_usd),
             exchange_withdrawable_usd: snap.as_ref().map(|s| s.withdrawable_usd),
@@ -696,8 +770,8 @@ impl HlLiveExecutor {
             .take(2 * 1024 * 1024)
             .read_to_end(&mut buf)
             .map_err(|e| format!("read /exchange failed: {e}"))?;
-        let parsed: Value =
-            serde_json::from_slice(&buf).map_err(|e| format!("parse /exchange JSON failed: {e}"))?;
+        let parsed: Value = serde_json::from_slice(&buf)
+            .map_err(|e| format!("parse /exchange JSON failed: {e}"))?;
         if parsed.get("status").and_then(Value::as_str) != Some("ok") {
             return Err(format!("Hyperliquid /exchange rejected action: {parsed}"));
         }
@@ -706,30 +780,12 @@ impl HlLiveExecutor {
 
     pub fn refresh_asset_universe(&self) -> Result<usize, String> {
         let meta = self.post_info(&json!({ "type": "meta" }))?;
-        let arr = meta
-            .get("universe")
-            .and_then(Value::as_array)
-            .ok_or_else(|| "missing universe in /info meta".to_string())?;
-        let mut map = HashMap::with_capacity(arr.len());
-        for (idx, item) in arr.iter().enumerate() {
-            if let Some(name) = item.get("name").and_then(Value::as_str) {
-                let sz_decimals = item.get("szDecimals").and_then(Value::as_u64).unwrap_or(2) as u32;
-                let max_leverage =
-                    item.get("maxLeverage").and_then(Value::as_u64).unwrap_or(5) as u32;
-                map.insert(
-                    name.to_string(),
-                    HlAssetMeta {
-                        asset_index: idx as u32,
-                        sz_decimals,
-                        max_leverage,
-                    },
-                );
-            }
-        }
+        let map = response::asset_map(&meta)?;
         let cnt = map.len();
-        if let Ok(mut guard) = self.asset_map.write() {
-            *guard = map;
-        }
+        *self
+            .asset_map
+            .write()
+            .map_err(|_| "asset_map lock poisoned")? = map;
         Ok(cnt)
     }
 
@@ -758,202 +814,37 @@ impl HlLiveExecutor {
             .as_deref()
             .or(self.account_address.as_deref())
             .ok_or_else(|| "HL_ACCOUNT_ADDRESS not configured".to_string())?;
-        let val = self.post_info(&json!({
-            "type": "clearinghouseState",
-            "user": user,
-        }))?;
-        let parse_s = |v: Option<&Value>| -> f64 {
-            v.and_then(|x| x.as_str().and_then(|s| s.parse::<f64>().ok()).or_else(|| x.as_f64()))
-                .unwrap_or(0.0)
-        };
-        let ms = val.get("marginSummary").unwrap_or(&Value::Null);
-        let account_value_usd = parse_s(ms.get("accountValue"));
-        let total_margin_used_usd = parse_s(ms.get("totalMarginUsed"));
-        let withdrawable_usd = parse_s(val.get("withdrawable"));
-        let mut positions = HashMap::new();
-        if let Some(arr) = val.get("assetPositions").and_then(Value::as_array) {
-            for row in arr {
-                let p = row.get("position").unwrap_or(&Value::Null);
-                let Some(coin) = p.get("coin").and_then(Value::as_str) else {
-                    continue;
-                };
-                let szi = parse_s(p.get("szi"));
-                if szi.abs() <= 1e-12 {
-                    continue;
-                }
-                positions.insert(
-                    coin.to_string(),
-                    HlRemotePosition {
-                        coin: coin.to_string(),
-                        szi,
-                        entry_px: parse_s(p.get("entryPx")),
-                        position_value_usd: parse_s(p.get("positionValue")),
-                        unrealized_pnl_usd: parse_s(p.get("unrealizedPnl")),
-                        margin_used_usd: parse_s(p.get("marginUsed")),
-                    },
-                );
+        let result = self
+            .post_info(&json!({"type": "clearinghouseState", "user": user}))
+            .and_then(|val| HlClearinghouseSnapshot::parse(&val, now_epoch));
+        let snap = match result {
+            Ok(snap) => snap,
+            Err(err) => {
+                self.invalidate_account();
+                return Err(err);
             }
-        }
-        let snap = HlClearinghouseSnapshot {
-            observed_at_epoch: now_epoch,
-            account_value_usd,
-            total_margin_used_usd,
-            withdrawable_usd,
-            positions,
         };
-        if let Ok(mut g) = self.last_snapshot.write() {
-            *g = Some(snap.clone());
-        }
-
-        // Daily circuit breaker check (UTC day boundary)
-        if account_value_usd > 0.0 {
-            let utc_day = (now_epoch.floor() as i64).div_euclid(86_400);
-            if let Ok(mut anchor) = self.day_anchor.lock() {
-                let day_start_eq = match *anchor {
-                    Some((d, eq)) if d == utc_day && eq > 0.0 => eq,
-                    _ => {
-                        *anchor = Some((utc_day, account_value_usd));
-                        account_value_usd
-                    }
-                };
-                let dd_pct = ((day_start_eq - account_value_usd) / day_start_eq) * 100.0;
-                if dd_pct >= self.max_daily_loss_pct && !self.kill_switch_active() {
-                    let reason = format!(
-                        "Daily loss circuit breaker tripped ({dd_pct:.2}% >= {:.2}% limit; dayStart=${day_start_eq:.2}, cur=${account_value_usd:.2})",
-                        self.max_daily_loss_pct
-                    );
-                    let _ = self.activate_kill_switch(&reason);
-                }
+        {
+            let mut current = self
+                .last_snapshot
+                .write()
+                .map_err(|_| "account lock poisoned")?;
+            if current
+                .as_ref()
+                .is_some_and(|s| s.observed_at_epoch > now_epoch)
+            {
+                return Err("superseded clearinghouse response".into());
             }
+            *current = Some(snap.clone());
         }
+        self.check_daily_loss(now_epoch, snap.account_value_usd);
         Ok(snap)
     }
 
-    fn extract_order_status(resp: &Value) -> Result<(Option<u64>, Option<(f64, f64)>), String> {
-        let st = resp
-            .get("response")
-            .and_then(|r| r.get("data"))
-            .and_then(|d| d.get("statuses"))
-            .and_then(Value::as_array)
-            .and_then(|a| a.first())
-            .ok_or_else(|| format!("missing order status in /exchange response: {resp}"))?;
-        if let Some(err) = st.get("error").and_then(Value::as_str) {
-            return Err(format!("Hyperliquid order error: {err}"));
+    fn invalidate_account(&self) {
+        if let Ok(mut current) = self.last_snapshot.write() {
+            *current = None;
         }
-        if let Some(filled) = st.get("filled") {
-            let oid = filled.get("oid").and_then(Value::as_u64);
-            let sz = filled
-                .get("totalSz")
-                .and_then(Value::as_str)
-                .and_then(|s| s.parse::<f64>().ok())
-                .unwrap_or(0.0);
-            let px = filled
-                .get("avgPx")
-                .and_then(Value::as_str)
-                .and_then(|s| s.parse::<f64>().ok())
-                .unwrap_or(0.0);
-            return Ok((oid, (sz > 0.0 && px > 0.0).then_some((sz, px))));
-        }
-        if let Some(resting) = st.get("resting") {
-            let oid = resting.get("oid").and_then(Value::as_u64);
-            return Ok((oid, None));
-        }
-        Ok((None, None))
-    }
-
-    /// Execute a live isolated-margin entry (`IOC` slippage-capped order) and immediately arm
-    /// exchange-native `reduce_only` Trigger Stop-Loss (`tpsl: "sl"`) + post-only `Alo` Maker-TP.
-    #[allow(clippy::too_many_arguments)]
-    pub fn execute_live_entry(
-        &self,
-        coin: &str,
-        is_buy: bool,
-        desired_sz: f64,
-        ref_mid_px: f64,
-        max_slip_bps: f64,
-        target_margin_usd: f64,
-        sl_px: f64,
-        tp_px: f64,
-    ) -> Result<Option<HlLiveEntryExecution>, String> {
-        if self.kill_switch_active() {
-            return Err("kill switch active — refusing new live entry".into());
-        }
-        let meta = self.get_asset_meta(coin)?;
-        let sz = quantize_hl_perp_sz(desired_sz, meta.sz_decimals);
-        if sz <= 0.0 {
-            return Ok(None);
-        }
-        // Set isolated leverage to 3x (clamped to asset max_leverage), then top up to 2.50x isolated margin
-        let lev_int = 3_u32.min(meta.max_leverage.max(1));
-        let _ = self.post_exchange(&HlL1Action::UpdateLeverage(HlUpdateLeverage {
-            asset: meta.asset_index,
-            is_cross: false,
-            leverage: lev_int,
-        }))?;
-
-        let slip_frac = (max_slip_bps / 10_000.0).clamp(0.0002, 0.01);
-        let raw_cap_px = if is_buy {
-            ref_mid_px * (1.0 + slip_frac)
-        } else {
-            ref_mid_px * (1.0 - slip_frac)
-        };
-        let cap_px = quantize_hl_perp_px(raw_cap_px, meta.sz_decimals);
-        if cap_px <= 0.0 || sz * cap_px < 10.2 {
-            return Ok(None);
-        }
-
-        let entry_order = HlOrderWire {
-            asset: meta.asset_index,
-            is_buy,
-            limit_px: float_to_wire(cap_px)?,
-            sz: float_to_wire(sz)?,
-            reduce_only: false,
-            order_type: HlOrderTypeWire::Limit(HlLimitWire {
-                tif: "Ioc".to_string(),
-            }),
-            cloid: None,
-        };
-        let resp = self.post_exchange(&HlL1Action::Order(HlBulkOrder {
-            orders: vec![entry_order],
-            grouping: "na".to_string(),
-            builder: None,
-        }))?;
-        let (entry_oid, Some((filled_sz, avg_px))) = Self::extract_order_status(&resp)? else {
-            // IOC expired unfilled inside strict slippage ceiling -> zero phantom position
-            return Ok(None);
-        };
-
-        // Top up isolated margin from 3x (`notional / 3`) to exact `2.50x` (`target_margin_usd`) if positive delta
-        let posted_3x_mgn = (filled_sz * avg_px) / (lev_int as f64);
-        let mgn_topup = target_margin_usd - posted_3x_mgn;
-        if mgn_topup >= 0.50 {
-            let ntli = (mgn_topup * 1_000_000.0).round() as i64;
-            let _ = self.post_exchange(&HlL1Action::UpdateIsolatedMargin(
-                HlUpdateIsolatedMargin {
-                    asset: meta.asset_index,
-                    is_buy: true,
-                    ntli,
-                },
-            ));
-        }
-
-        // Place exchange-native reduce-only Trigger Stop-Loss & post-only Alo Maker Take-Profit
-        let sl_oid = self
-            .place_trigger_sl(meta.asset_index, meta.sz_decimals, !is_buy, filled_sz, sl_px)
-            .ok()
-            .flatten();
-        let tp_oid = self
-            .place_alo_maker_tp(meta.asset_index, meta.sz_decimals, !is_buy, filled_sz, tp_px)
-            .ok()
-            .flatten();
-
-        Ok(Some(HlLiveEntryExecution {
-            filled_sz,
-            avg_px,
-            entry_oid,
-            sl_oid,
-            tp_oid,
-        }))
     }
 
     fn place_trigger_sl(
@@ -966,7 +857,11 @@ impl HlLiveExecutor {
     ) -> Result<Option<u64>, String> {
         let q_sl = quantize_hl_perp_px(sl_px, sz_decimals);
         let q_lim = quantize_hl_perp_px(
-            if close_is_buy { q_sl * 1.03 } else { q_sl * 0.97 },
+            if close_is_buy {
+                q_sl * 1.03
+            } else {
+                q_sl * 0.97
+            },
             sz_decimals,
         );
         let q_sz = quantize_hl_perp_sz(sz, sz_decimals);
@@ -991,8 +886,7 @@ impl HlLiveExecutor {
             grouping: "na".to_string(),
             builder: None,
         }))?;
-        let (oid, _) = Self::extract_order_status(&resp)?;
-        Ok(oid)
+        resting_order(&resp).map(Some)
     }
 
     fn place_alo_maker_tp(
@@ -1024,8 +918,7 @@ impl HlLiveExecutor {
             grouping: "na".to_string(),
             builder: None,
         }))?;
-        let (oid, _) = Self::extract_order_status(&resp)?;
-        Ok(oid)
+        resting_order(&resp).map(Some)
     }
 
     /// Update exchange-native Trigger Stop-Loss whenever V10.15.0 shaves or ratchets `stop_loss_px_usd`
@@ -1039,227 +932,81 @@ impl HlLiveExecutor {
         new_sl_px: f64,
         old_sl_oid: Option<u64>,
     ) -> Result<Option<u64>, String> {
+        if !self.is_live_active() {
+            return Err("Live execution disabled".into());
+        }
+        let oid = old_sl_oid.ok_or("cannot modify an unconfirmed stop")?;
+        if self.kill_switch_active() {
+            return Err("kill switch is active".into());
+        }
         let meta = self.get_asset_meta(coin)?;
         let q_old = quantize_hl_perp_px(old_sl_px, meta.sz_decimals);
         let q_new = quantize_hl_perp_px(new_sl_px, meta.sz_decimals);
-        if (q_new - q_old).abs() <= 1e-12 || q_new <= 0.0 {
+        if q_new <= 0.0 || quantize_hl_perp_sz(sz, meta.sz_decimals) <= 0.0 {
+            return Err("invalid stop price or size".into());
+        }
+        if (q_new - q_old).abs() <= 1e-12 {
             return Ok(old_sl_oid);
         }
-        let close_is_buy = is_short_pos;
-        if let Some(oid) = old_sl_oid {
-            let q_lim = quantize_hl_perp_px(
-                if close_is_buy { q_new * 1.03 } else { q_new * 0.97 },
-                meta.sz_decimals,
-            );
-            let q_sz = quantize_hl_perp_sz(sz, meta.sz_decimals);
-            let mod_wire = HlModifyWire {
-                oid,
-                order: HlOrderWire {
-                    asset: meta.asset_index,
-                    is_buy: close_is_buy,
-                    limit_px: float_to_wire(q_lim)?,
-                    sz: float_to_wire(q_sz)?,
-                    reduce_only: true,
-                    order_type: HlOrderTypeWire::Trigger(HlTriggerWire {
-                        is_market: true,
-                        trigger_px: float_to_wire(q_new)?,
-                        tpsl: "sl".to_string(),
-                    }),
-                    cloid: None,
-                },
-            };
-            if let Ok(resp) = self.post_exchange(&HlL1Action::BatchModify(HlBulkModify {
-                modifies: vec![mod_wire],
-            })) {
-                if let Ok((new_oid, _)) = Self::extract_order_status(&resp) {
-                    return Ok(new_oid.or(Some(oid)));
-                }
-            }
-            let _ = self.post_exchange(&HlL1Action::Cancel(HlBulkCancel {
-                cancels: vec![HlCancelWire {
-                    asset: meta.asset_index,
-                    oid,
-                }],
-            }));
-        }
-        self.place_trigger_sl(meta.asset_index, meta.sz_decimals, close_is_buy, sz, q_new)
-    }
-
-    /// Close a live Hyperliquid position (`reduce_only: true` `IOC`), canceling resting SL/TP orders first.
-    pub fn execute_live_exit(
-        &self,
-        coin: &str,
-        is_short_pos: bool,
-        sz: f64,
-        ref_mid_px: f64,
-        sl_oid: Option<u64>,
-        tp_oid: Option<u64>,
-        now_epoch: f64,
-    ) -> Result<HlLiveExitExecution, String> {
-        let meta = self.get_asset_meta(coin)?;
-        let mut cancels = Vec::new();
-        if let Some(oid) = sl_oid {
-            cancels.push(HlCancelWire {
-                asset: meta.asset_index,
-                oid,
-            });
-        }
-        if let Some(oid) = tp_oid {
-            cancels.push(HlCancelWire {
-                asset: meta.asset_index,
-                oid,
-            });
-        }
-        if !cancels.is_empty() {
-            let _ = self.post_exchange(&HlL1Action::Cancel(HlBulkCancel { cancels }));
-        }
-
-        let snap = self.sync_clearinghouse_state(now_epoch)?;
-        let Some(rem) = snap.positions.get(coin) else {
-            return Ok(HlLiveExitExecution {
-                filled_sz: sz,
-                avg_px: None,
-                already_flat_on_exchange: true,
-            });
+        let now = crate::util::now_epoch_seconds();
+        let observed = self
+            .last_snapshot
+            .read()
+            .map_err(|_| "account lock poisoned")?
+            .as_ref()
+            .filter(|snap| snap.validate_age(now).is_ok())
+            .cloned();
+        let snapshot = match observed {
+            Some(current) => current,
+            None => self.sync_clearinghouse_state(now)?,
         };
-        let close_sz = quantize_hl_perp_sz(rem.szi.abs().min(sz * 1.0001), meta.sz_decimals);
-        if close_sz <= 0.0 {
-            return Ok(HlLiveExitExecution {
-                filled_sz: sz,
-                avg_px: None,
-                already_flat_on_exchange: true,
-            });
+        if !snapshot
+            .positions
+            .get(coin)
+            .is_some_and(|p| p.matches(is_short_pos, sz))
+        {
+            return Err("stop change requires a matching exchange position".into());
         }
-        let close_is_buy = rem.szi < 0.0 || is_short_pos;
-        let lim_px = quantize_hl_perp_px(
+        // Sync may trip the breaker and flatten the account. Serialize stop
+        // changes with the halt, after any potentially recursive sync.
+        let _orders = self
+            .opening_order
+            .lock()
+            .map_err(|_| "order lock poisoned")?;
+        if self.kill_switch_active() {
+            return Err("kill switch is active".into());
+        }
+        let close_is_buy = is_short_pos;
+        let q_lim = quantize_hl_perp_px(
             if close_is_buy {
-                ref_mid_px * 1.025
+                q_new * 1.03
             } else {
-                ref_mid_px * 0.975
+                q_new * 0.97
             },
             meta.sz_decimals,
         );
-        let close_order = HlOrderWire {
-            asset: meta.asset_index,
-            is_buy: close_is_buy,
-            limit_px: float_to_wire(lim_px)?,
-            sz: float_to_wire(close_sz)?,
-            reduce_only: true,
-            order_type: HlOrderTypeWire::Limit(HlLimitWire {
-                tif: "Ioc".to_string(),
-            }),
-            cloid: None,
+        let q_sz = quantize_hl_perp_sz(sz, meta.sz_decimals);
+        let mod_wire = HlModifyWire {
+            oid,
+            order: HlOrderWire {
+                asset: meta.asset_index,
+                is_buy: close_is_buy,
+                limit_px: float_to_wire(q_lim)?,
+                sz: float_to_wire(q_sz)?,
+                reduce_only: true,
+                order_type: HlOrderTypeWire::Trigger(HlTriggerWire {
+                    is_market: true,
+                    trigger_px: float_to_wire(q_new)?,
+                    tpsl: "sl".to_string(),
+                }),
+                cloid: None,
+            },
         };
-        let resp = self.post_exchange(&HlL1Action::Order(HlBulkOrder {
-            orders: vec![close_order],
-            grouping: "na".to_string(),
-            builder: None,
+        // A rejected modification must not remove the last working stop.
+        let resp = self.post_exchange(&HlL1Action::BatchModify(HlBulkModify {
+            modifies: vec![mod_wire],
         }))?;
-        let (_, fill_opt) = Self::extract_order_status(&resp)?;
-        Ok(HlLiveExitExecution {
-            filled_sz: fill_opt.map_or(close_sz, |(s, _)| s),
-            avg_px: fill_opt.map(|(_, p)| p),
-            already_flat_on_exchange: false,
-        })
-    }
-
-    /// Emergency circuit breaker: latch `kill_switch_active = true`, cancel all resting open orders,
-    /// and flatten all open Hyperliquid perpetual positions via `reduce_only` `IOC`.
-    pub fn activate_kill_switch(&self, reason: &str) -> Result<Value, String> {
-        self.kill_switch_active.store(true, Ordering::Release);
-        if let Ok(mut g) = self.kill_switch_reason.write() {
-            *g = Some(reason.to_string());
-        }
-        if !self.wallet_configured() {
-            return Ok(json!({
-                "kill_switch_active": true,
-                "reason": reason,
-                "wallet_configured": false,
-                "canceled_orders": 0,
-                "flattened_positions": 0,
-            }));
-        }
-        let user = self
-            .vault_address_hex
-            .as_deref()
-            .or(self.account_address.as_deref())
-            .unwrap_or_default();
-
-        let mut canceled_cnt = 0_usize;
-        if let Ok(open_orders) = self.post_info(&json!({ "type": "openOrders", "user": user })) {
-            if let Some(arr) = open_orders.as_array() {
-                let mut cancels = Vec::new();
-                for o in arr {
-                    if let (Some(coin), Some(oid)) = (
-                        o.get("coin").and_then(Value::as_str),
-                        o.get("oid").and_then(Value::as_u64),
-                    ) {
-                        if let Ok(meta) = self.get_asset_meta(coin) {
-                            cancels.push(HlCancelWire {
-                                asset: meta.asset_index,
-                                oid,
-                            });
-                        }
-                    }
-                }
-                canceled_cnt = cancels.len();
-                if !cancels.is_empty() {
-                    let _ = self.post_exchange(&HlL1Action::Cancel(HlBulkCancel { cancels }));
-                }
-            }
-        }
-
-        let mut flattened_cnt = 0_usize;
-        let all_mids = self.post_info(&json!({ "type": "allMids" })).unwrap_or(Value::Null);
-        if let Ok(snap) = self.sync_clearinghouse_state(
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_or(0.0, |d| d.as_secs_f64()),
-        ) {
-            for (coin, pos) in snap.positions {
-                let Ok(meta) = self.get_asset_meta(&coin) else {
-                    continue;
-                };
-                let mid = all_mids
-                    .get(&coin)
-                    .and_then(Value::as_str)
-                    .and_then(|s| s.parse::<f64>().ok())
-                    .unwrap_or(pos.entry_px);
-                let close_is_buy = pos.szi < 0.0;
-                let lim_px = quantize_hl_perp_px(
-                    if close_is_buy { mid * 1.04 } else { mid * 0.96 },
-                    meta.sz_decimals,
-                );
-                let sz = quantize_hl_perp_sz(pos.szi.abs(), meta.sz_decimals);
-                if sz > 0.0 && lim_px > 0.0 {
-                    if let (Ok(p_str), Ok(s_str)) = (float_to_wire(lim_px), float_to_wire(sz)) {
-                        let _ = self.post_exchange(&HlL1Action::Order(HlBulkOrder {
-                            orders: vec![HlOrderWire {
-                                asset: meta.asset_index,
-                                is_buy: close_is_buy,
-                                limit_px: p_str,
-                                sz: s_str,
-                                reduce_only: true,
-                                order_type: HlOrderTypeWire::Limit(HlLimitWire {
-                                    tif: "Ioc".to_string(),
-                                }),
-                                cloid: None,
-                            }],
-                            grouping: "na".to_string(),
-                            builder: None,
-                        }));
-                        flattened_cnt += 1;
-                    }
-                }
-            }
-        }
-        Ok(json!({
-            "kill_switch_active": true,
-            "reason": reason,
-            "wallet_configured": true,
-            "canceled_orders": canceled_cnt,
-            "flattened_positions": flattened_cnt,
-        }))
+        resting_order(&resp).map(Some)
     }
 }
 
@@ -1267,7 +1014,49 @@ impl HlLiveExecutor {
 mod tests {
     use super::*;
 
-    const SDK_TEST_PRIV_KEY: &str =
+    #[test]
+    fn telemetry_only_reports_a_loss_from_matching_exchange_observations() {
+        let executor = HlLiveExecutor::paper_for_test();
+        let before = serde_json::to_value(executor.build_telemetry()).unwrap();
+        assert!(before.get("daily_loss_pct").is_none());
+        let previous: HlLiveExecutionTelemetry = serde_json::from_value(before).unwrap();
+        assert_eq!(previous.daily_loss_pct, None);
+
+        let observed_loss = |epoch, value| {
+            *executor.last_snapshot.write().unwrap() = Some(HlClearinghouseSnapshot {
+                observed_at_epoch: epoch,
+                account_value_usd: value,
+                total_margin_used_usd: 0.0,
+                withdrawable_usd: value,
+                positions: HashMap::new(),
+            });
+            executor.build_telemetry().daily_loss_pct
+        };
+        assert_eq!(observed_loss(1.0, 80.0), None);
+        executor.check_daily_loss(2.0, 50_000.0);
+        assert_eq!(observed_loss(3.0, 50_200.0), Some(0.0));
+        assert_eq!(observed_loss(4.0, 49_250.0), Some(1.5));
+        assert_eq!(observed_loss(5.0, 0.0), None);
+        assert_eq!(observed_loss(86_400.0, 47_000.0), None);
+        assert_eq!(*executor.day_anchor.lock().unwrap(), Some((0, 50_000.0)));
+        assert!(!executor.kill_switch_active());
+    }
+
+    #[test]
+    fn daily_breaker_resets_anchor_at_midnight_and_latches_at_limit() {
+        let executor = HlLiveExecutor::paper_for_test();
+        executor.check_daily_loss(86_399.0, 110.0);
+        executor.check_daily_loss(86_400.0, 100.0);
+        executor.check_daily_loss(86_401.0, 98.01);
+        assert!(!executor.kill_switch_active());
+        executor.check_daily_loss(86_402.0, 98.0);
+        assert!(executor.kill_switch_active());
+        assert!(executor.day_anchor.try_lock().is_ok());
+        executor.check_daily_loss(172_800.0, 120.0);
+        assert!(executor.build_telemetry().kill_switch_active);
+    }
+
+    pub(super) const SDK_TEST_PRIV_KEY: &str =
         "e908f86dbb4d55ac876378565aafeabc187f6690f046459397b17d9b9a19688e";
 
     #[test]
@@ -1289,13 +1078,17 @@ mod tests {
             builder: None,
         });
 
-        let (sig_main, r_m, s_m) = signer.sign_l1_action(&action, 1_583_838, None, None, true).unwrap();
+        let (sig_main, r_m, s_m) = signer
+            .sign_l1_action(&action, 1_583_838, None, None, true)
+            .unwrap();
         assert_eq!(
             sig_main.to_65byte_hex(&r_m, &s_m),
             "0x77957e58e70f43b6b68581f2dc42011fc384538a2e5b7bf42d5b936f19fbb67360721a8598727230f67080efee48c812a6a4442013fd3b0eed509171bef9f23f1c"
         );
 
-        let (sig_test, r_t, s_t) = signer.sign_l1_action(&action, 1_583_838, None, None, false).unwrap();
+        let (sig_test, r_t, s_t) = signer
+            .sign_l1_action(&action, 1_583_838, None, None, false)
+            .unwrap();
         assert_eq!(
             sig_test.to_65byte_hex(&r_t, &s_t),
             "0xcd0925372ff1ed499e54883e9a6205ecfadec748f80ec463fe2f84f1209648776377961965cb7b12414186b1ea291e95fd512722427efcbcfb3b0b2bcd4d79d01c"

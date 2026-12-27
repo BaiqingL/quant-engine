@@ -51,14 +51,6 @@
     font-weight: 700;
     letter-spacing: -0.01em;
   }
-  .brand-dot {
-    width: 8px;
-    height: 8px;
-    border-radius: 999px;
-    background: var(--green);
-    box-shadow: 0 0 10px rgba(16, 185, 129, 0.85);
-    display: inline-block;
-  }
   .login-body { padding: 22px 20px 24px; }
   h1 { margin: 0 0 6px; font-size: 20px; font-weight: 700; letter-spacing: -0.02em; }
   p { margin: 0 0 18px; font-size: 12.5px; color: var(--muted); }
@@ -114,18 +106,21 @@
   <main>
     <form class="login-card" onsubmit="doLogin(event)">
       <div class="login-head">
-        <span class="brand-dot" aria-hidden="true"></span>
-        <span>Hyperliquid Perp Desk · Quant Terminal</span>
+        <svg aria-hidden="true" width="24" height="24" viewBox="0 0 28 28" fill="none">
+          <rect width="28" height="28" rx="8" fill="#54e3bc"/>
+          <path d="M5 17h4l3-10 4 14 3-10h4" stroke="#07211c" stroke-width="2.5" stroke-linejoin="round"/>
+        </svg>
+        <span>Hyperliquid Perp Desk</span>
       </div>
       <div class="login-body">
-        <h1>Desk Sign In</h1>
-        <p>Authenticate to access live positions, CLOB depth &amp; execution blotter.</p>
+        <h1>Operator sign in</h1>
+        <p>Review positions, market depth and execution controls.</p>
         <div id="err" class="err" role="alert">Invalid username or password.</div>
         <label for="u">Operator ID</label>
         <input id="u" type="text" value="admin" required autocomplete="username"/>
-        <label for="p">Passkey</label>
+        <label for="p">Password</label>
         <input id="p" type="password" required autocomplete="current-password" autofocus/>
-        <button type="submit">Open Terminal →</button>
+        <button type="submit">Sign in →</button>
       </div>
     </form>
   </main>

@@ -1,5 +1,5 @@
 /**
- * Strict TypeScript interfaces for the Solana DEX + Jito Frankfurt HFT Dashboard.
+ * Hyperliquid desk API, recorded ledger and legacy snapshot types.
  */
 export {};
 //# sourceMappingURL=types.js.map

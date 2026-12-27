@@ -1,9 +1,7 @@
 //! Centralized configuration & academic research provenance (`config.rs`).
 //!
-//! Architecture ($10,000 base capital):
-//!   - 100% Solana DEX pool HFT (`SOLANA_JITO_SUBSLOT_HFT_ENGINE`); Hyperliquid L2 is a sensor only.
-//!   - Idle HFT cash: 70% Kamino USDC (`8.45% APY`) / 30% JitoSOL (`4.86% APY`) modeled sweep
-//!     plus 45% (`$450` per `+$1,000`) profit ratchet watermark overlay.
+//! V10.15.0 startup overrides the legacy snapshot defaults below. Keep those
+//! defaults stable for older portfolios and archived Solana positions.
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};

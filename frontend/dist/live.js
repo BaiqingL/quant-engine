@@ -1,0 +1,178 @@
+import { setText } from './html.js';
+const usd = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD' });
+function mask(value) {
+    return typeof value === 'string' && /^0x[\da-f]{4}(?:[\da-f]{32}|\.\.\.)[\da-f]{4}$/i.test(value)
+        ? value.slice(0, 6) + '…' + value.slice(-4) : '—';
+}
+export function readiness(t, now = Date.now() / 1000) {
+    if (!['PAPER', 'LIVE'].includes(t.active_mode) || typeof t.requested_mode !== 'string' ||
+        typeof t.mainnet !== 'boolean' || typeof t.wallet_configured !== 'boolean' ||
+        typeof t.kill_switch_active !== 'boolean' || !Number.isFinite(t.max_daily_loss_pct)) {
+        throw new Error('Incomplete readiness response');
+    }
+    const live = t.active_mode === 'LIVE';
+    const blocked = t.requested_mode === 'LIVE' && !live;
+    const sample = t.last_clearinghouse_sync_epoch;
+    const age = now - (sample ?? 0);
+    const synced = !!sample && Number.isFinite(sample) && age >= 0 && age <= 60;
+    const loss = t.daily_loss_pct;
+    const sameDay = synced && Math.floor(sample / 86400) === Math.floor(now / 86400);
+    const observedLoss = sameDay && typeof loss === 'number' && Number.isFinite(loss) && loss >= 0
+        ? loss : null;
+    const value = t.exchange_account_value_usd;
+    const available = t.exchange_withdrawable_usd;
+    const balances = synced && typeof value === 'number' && Number.isFinite(value)
+        ? 'Exchange value ' + usd.format(value) +
+            (typeof available === 'number' && Number.isFinite(available) ? ' · Withdrawable ' + usd.format(available) : '')
+        : '';
+    const base = t.ledger_capital_usd;
+    const baseKnown = typeof base === 'number' && Number.isFinite(base) && base >= 100;
+    // The previous daemon does not report the base and may floor it at $10k.
+    const checkSizing = live && synced && !baseKnown && typeof value === 'number' && Number.isFinite(value) && value < 10_000;
+    const state = t.kill_switch_active ? 'Halted' : blocked ? 'Live blocked'
+        : live && (!sameDay || !t.wallet_configured) ? 'Check sync'
+            : t.entries_blocked ? 'Entries paused'
+                : checkSizing ? 'Check sizing' : live ? 'Live' : 'Paper';
+    return {
+        state, mode: t.active_mode, halted: t.kill_switch_active,
+        network: t.mainnet ? 'Mainnet' : 'Testnet',
+        account: mask(t.account_address_masked), agent: mask(t.agent_address),
+        balances: [baseKnown && 'Ledger base ' + usd.format(base), balances].filter(Boolean).join(' · '),
+        wallet: t.wallet_configured ? 'Configured' : 'Incomplete',
+        breaker: t.max_daily_loss_pct.toFixed(2).replace(/0$/, '') + '% daily',
+        loss: observedLoss === null ? 'No current reading' : observedLoss.toFixed(2) + '% loss',
+        sync: synced ? Math.floor(age) + 's ago · ' + (t.exchange_open_positions ?? '—') + ' open'
+            : t.last_clearinghouse_sync_epoch ? 'Stale' : 'No sync',
+        note: t.kill_switch_active ? t.kill_switch_reason || 'Entries halted. Verify orders and positions.'
+            : state === 'Check sizing' ? 'This executor may use a $10,000 ledger floor. Verify the order size before trading.'
+                : state === 'Check sync' ? t.blocker_reason || 'No current account confirmation. Verify exposure on Hyperliquid.'
+                    : state === 'Entries paused' ? t.blocker_reason || 'Reconcile the ledger and exchange before resuming entries.'
+                        : t.blocker_reason?.startsWith('Awaiting funded') ? 'Live execution needs a funded account and an approved agent wallet.'
+                            : t.blocker_reason || (live ? 'Verify balances and protection on Hyperliquid.' : 'Live entries disabled.'),
+    };
+}
+export function haltFeedback(report) {
+    const durable = report.halt_persisted === false ? ' Halt is process-local. Do not restart.' : '';
+    if (report.wallet_configured === false)
+        return 'Halted. No wallet configured. No exchange actions sent.' + durable;
+    if (report.exchange_clear === true)
+        return 'Halted. Exchange reported no open orders or positions. Verify on Hyperliquid.' + durable;
+    if (report.exchange_clear === false) {
+        const count = (n) => typeof n === 'number' && Number.isSafeInteger(n) && n >= 0 ? n : 'unknown';
+        return `Halted. Remaining orders ${count(report.remaining_orders)} · positions ${count(report.remaining_positions)}. Check Hyperliquid immediately.` + durable;
+    }
+    return 'Halt acknowledged. Verify cancellations and fills on Hyperliquid.' + durable;
+}
+export async function requestHalt(confirmed, send = fetch, acknowledge) {
+    if (!confirmed)
+        return false;
+    const response = await send('/api/v5/kill_switch', {
+        method: 'POST', credentials: 'same-origin', redirect: 'error', signal: AbortSignal.timeout(30000),
+    });
+    if (response.status === 401)
+        throw new Error('Sign in again to use the kill switch.');
+    const report = response.ok ? await response.json() : null;
+    if (report?.kill_switch_active !== true) {
+        throw new Error('Halt unconfirmed. Check Hyperliquid immediately.');
+    }
+    acknowledge?.(report);
+    return true;
+}
+let revision = 0;
+let pending = false;
+let halted = false;
+export function showExecution(data) {
+    // A buffered summary may predate the POST. Only a fresh direct read can
+    // confirm that an operator has cleared a previously observed latch.
+    if (halted && data?.kill_switch_active === false)
+        return;
+    renderExecution(data);
+}
+function renderExecution(data) {
+    const open = document.getElementById('kill-open');
+    if (!open)
+        return;
+    ++revision;
+    let view;
+    try {
+        view = data && readiness(data);
+    }
+    catch {
+        view = null;
+    }
+    if (view) {
+        if (halted && !view.halted)
+            setText('kill-feedback', 'The executor no longer reports a halt. Verify its mode and exposure.');
+        halted = view.halted;
+    }
+    const state = document.getElementById('live-state');
+    if (state)
+        state.dataset.tone = !view || !['Paper', 'Live'].includes(view.state) ? 'alert' : 'normal';
+    open.disabled = pending || halted;
+    open.textContent = halted ? 'Halted' : pending ? 'Halting…' : 'Kill switch';
+    setText('mode-badge', view?.mode ?? 'Unknown');
+    setText('live-balances', view?.balances ?? '');
+    for (const key of ['state', 'network', 'account', 'agent', 'wallet', 'breaker', 'sync', 'loss']) {
+        setText('live-' + key, view?.[key] ?? '—');
+    }
+    setText('live-note', view?.note ?? 'Readiness unavailable. Check your session and exchange account.');
+}
+async function refreshReadiness() {
+    const start = revision;
+    try {
+        const res = await fetch('/api/v5/live_readiness', {
+            credentials: 'same-origin', cache: 'no-store', signal: AbortSignal.timeout(6000),
+        });
+        if (!res.ok)
+            throw new Error();
+        const data = await res.json();
+        if (revision === start)
+            renderExecution(data);
+    }
+    catch {
+        if (revision === start)
+            showExecution(null);
+    }
+}
+export function bindExecution() {
+    const open = document.querySelector('#kill-open');
+    const dialog = document.querySelector('#kill-dialog');
+    if (!open || !dialog)
+        return;
+    open.onclick = () => {
+        if (!pending && !halted)
+            dialog.showModal();
+    };
+    dialog.querySelector('#kill-cancel').onclick = () => dialog.close();
+    dialog.querySelector('#kill-confirm').onclick = async () => {
+        if (!dialog.open || pending)
+            return;
+        if (halted)
+            return dialog.close();
+        dialog.close();
+        pending = true;
+        open.disabled = true;
+        setText('kill-feedback', 'Waiting for the executor…');
+        try {
+            await requestHalt(true, fetch, report => {
+                ++revision;
+                halted = true;
+                setText('live-state', 'Halted');
+                setText('kill-feedback', haltFeedback(report));
+            });
+        }
+        catch (err) {
+            setText('kill-feedback', err instanceof Error && err.message.startsWith('Sign in')
+                ? err.message : 'Halt unconfirmed. Check Hyperliquid immediately.');
+        }
+        finally {
+            pending = false;
+            open.disabled = halted;
+            open.textContent = halted ? 'Halted' : 'Kill switch';
+            void refreshReadiness();
+        }
+    };
+    void refreshReadiness();
+    window.setInterval(refreshReadiness, 15000);
+}
+//# sourceMappingURL=live.js.map

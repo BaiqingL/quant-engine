@@ -1,11 +1,12 @@
-import { escapeHtml } from './html.js';
+import { escapeHtml, selectPill } from './html.js';
 import type { ChartGeometry, ChartPoint, ChartRange, EquityPoint } from './types.js';
 
-let initialCapital = 10000;
+let initialCapital = 50000;
 let currentChartRange: ChartRange = 'ALL';
 let rawEquityHistory: EquityPoint[] = [];
 let activeChartGeom: ChartGeometry | null = null;
 let lastHoverClientX: number | null = null;
+const benchmarkChoices = new Map<ChartRange, boolean>();
 
 export function setChartContext(ctx: {
   initialCapital?: number;
@@ -55,8 +56,8 @@ function fmtTimeFull(ts?: string | null): string {
   return String(ts).replace('T', ' ').replace('Z', '') + ' UTC';
 }
 
-function filterHistoryByRange(hist: EquityPoint[], range: ChartRange): EquityPoint[] {
-  if (!Array.isArray(hist) || hist.length <= 2 || range === 'ALL') return hist || [];
+export function filterHistoryByRange(hist: EquityPoint[], range: ChartRange): EquityPoint[] {
+  if (!Array.isArray(hist) || range === 'ALL') return hist || [];
   const windowSec =
     range === '15M'
       ? 900
@@ -70,8 +71,18 @@ function filterHistoryByRange(hist: EquityPoint[], range: ChartRange): EquityPoi
   const lastEp = Number(hist[hist.length - 1]?.epoch || 0);
   if (!lastEp) return hist;
   const filtered = hist.filter((p) => lastEp - Number(p.epoch || 0) <= windowSec);
-  if (filtered.length >= 2) return filtered;
-  return hist.slice(-Math.min(hist.length, 2));
+  return filtered;
+}
+
+/** Round the vertical scale to readable dollar or cent increments. */
+export function chartScale(min: number, max: number) {
+  const target = Math.max((max - min) / 5, 0.01);
+  const magnitude = 10 ** Math.floor(Math.log10(target));
+  const multiple = [1, 2, 5, 10].find(m => m * magnitude >= target) ?? 10;
+  const step = multiple * magnitude;
+  const bottom = Math.floor(min / step - 0.15);
+  const top = Math.max(bottom + 2, Math.ceil(max / step + 0.15));
+  return { min: bottom * step, max: top * step, levels: top - bottom, step };
 }
 
 function downsampleForPlot(hist: EquityPoint[], maxBuckets = 320): EquityPoint[] {
@@ -121,9 +132,11 @@ function buildSmoothPath(pts: ChartPoint[]): string {
     const p2 = pts[i + 1];
     const p3 = pts[Math.min(pts.length - 1, i + 2)];
     const rawCp1x = p1.x + (p2.x - p0.x) / 6;
-    const cp1y = p1.y + (p2.y - p0.y) / 6;
+    // A spline may not introduce highs or lows between recorded samples.
+    const clampY = (y: number) => Math.max(Math.min(p1.y, p2.y), Math.min(Math.max(p1.y, p2.y), y));
+    const cp1y = clampY(p1.y + (p2.y - p0.y) / 6);
     const rawCp2x = p2.x - (p3.x - p1.x) / 6;
-    const cp2y = p2.y - (p3.y - p1.y) / 6;
+    const cp2y = clampY(p2.y - (p3.y - p1.y) / 6);
     // Clamp X control points to [p1.x, p2.x] so irregular time spacing never loops backward in X
     const cp1x = Math.min(p2.x, Math.max(p1.x, rawCp1x));
     const cp2x = Math.min(p2.x, Math.max(p1.x, rawCp2x));
@@ -134,13 +147,8 @@ function buildSmoothPath(pts: ChartPoint[]): string {
 
 export function setChartRange(range: ChartRange, btn?: HTMLElement | null): void {
   currentChartRange = range;
-  if (btn && btn.parentElement) {
-    btn.parentElement.querySelectorAll('.range-pill').forEach((el) => el.classList.remove('active'));
-    btn.classList.add('active');
-  } else if (typeof document !== 'undefined') {
-    document.querySelectorAll('[aria-label="Chart Time Range"] .range-pill, [aria-label="Chart range"] .range-pill').forEach((el) => el.classList.remove('active'));
-    if (btn) btn.classList.add('active');
-  }
+  lastHoverClientX = null;
+  selectPill(btn);
   renderChart(rawEquityHistory);
 }
 
@@ -149,15 +157,23 @@ export function renderChart(fullHist: EquityPoint[]): void {
   if (!box) return;
 
   const validPoints = (fullHist || []).filter((p) => {
-    const ep = Number(p?.epoch ?? 0);
-    const eq = Number(p?.total_equity_usd ?? initialCapital);
+    const ep = p?.epoch;
+    const eq = p?.total_equity_usd;
     return Number.isFinite(ep) && ep >= 0 && ep <= 253402300799 && Number.isFinite(eq);
   });
   const rawFiltered = filterHistoryByRange(validPoints, currentChartRange);
-  if (!rawFiltered || rawFiltered.length < 2) {
+  const summary = document.getElementById('chart-summary');
+  if (summary) summary.textContent = '';
+  const toggle = document.getElementById('chart-benchmark') as HTMLInputElement | null;
+  if (toggle) toggle.disabled = rawFiltered.length < 2;
+  if (rawFiltered.length < 2) {
     activeChartGeom = null;
-    box.innerHTML =
-      '<div style="color:#a1a1aa;padding:65px 0;text-align:center;">Collecting live equity data points...</div>';
+    lastHoverClientX = null;
+    const eq = document.getElementById('leg-eq');
+    const benchmark = document.getElementById('leg-benchmark');
+    if (eq) eq.textContent = rawFiltered.length ? fmtUsd(rawFiltered[0].total_equity_usd) : '—';
+    if (benchmark) benchmark.textContent = '—';
+    box.innerHTML = '<div class="chart-empty">Waiting for two equity samples in this range…</div>';
     return;
   }
 
@@ -166,31 +182,43 @@ export function renderChart(fullHist: EquityPoint[]): void {
     timestamp: p.timestamp || new Date(Number(p.epoch || 0) * 1000).toISOString(),
   }));
 
-  const w = Math.max(box.clientWidth || 920, 320);
+  const w = Math.max(box.clientWidth || 920, 240);
   const h = 270;
-  const padL = 82;
-  const padR = 82;
+  const compact = w < 600;
+  const padR = 12;
   const padT = 20;
   const padB = 34;
-  const plotW = Math.max(w - padL - padR, 100);
   const plotH = h - padT - padB;
   const bottomY = padT + plotH;
 
   const eqs = hist.map((p) => Number(p.total_equity_usd ?? initialCapital));
-  const benchmarks = hist.map((p) => Number(p.btc_benchmark_usd ?? initialCapital));
+  const benchmarks = hist.map(p =>
+    typeof p.btc_benchmark_usd === 'number' && Number.isFinite(p.btc_benchmark_usd)
+      ? p.btc_benchmark_usd : initialCapital);
 
   const legEq = document.getElementById('leg-eq');
   if (legEq) legEq.textContent = fmtUsd(eqs[eqs.length - 1]);
   const legBenchmark = document.getElementById('leg-benchmark');
   if (legBenchmark) legBenchmark.textContent = fmtUsd(benchmarks[benchmarks.length - 1]);
 
-  const all = eqs.concat(benchmarks);
-  const rawMin = Math.min(...all);
-  const rawMax = Math.max(...all);
-  const padVal = Math.max((rawMax - rawMin) * 0.18, 12);
-  const minV = rawMin - padVal;
-  const maxV = rawMax + padVal;
-  const span = Math.max(maxV - minV, 1);
+  const delta = eqs[eqs.length - 1] - eqs[0];
+  const change = eqs[0] > 0 ? ` (${(delta / eqs[0] * 100).toFixed(2)}%)` : '';
+  const caption = currentChartRange + ' · ' + fmtUsd(delta, true) + change + ' · UTC';
+  if (summary) summary.textContent = caption;
+  const low = Math.min(...eqs);
+  const high = Math.max(...eqs);
+  const combinedLow = Math.min(low, ...benchmarks);
+  const combinedHigh = Math.max(high, ...benchmarks);
+  // Keep ALL comparable to the base. A distant benchmark can obscure every
+  // intraday move, so default to equity-only when it spans under 20% of the axis.
+  const compare = benchmarkChoices.get(currentChartRange) ??
+    (currentChartRange === 'ALL' || combinedHigh - combinedLow <= 5 * Math.max(0.01, high - low));
+  if (toggle) toggle.checked = compare;
+  const axis = chartScale(compare ? combinedLow : low, compare ? combinedHigh : high);
+  const minV = axis.min;
+  const span = axis.max - axis.min;
+  const padL = axis.step >= 1 ? 65 : 83;
+  const plotW = Math.max(w - padL - padR, 100);
   const minEp = Number(hist[0]?.epoch ?? 0);
   const maxEp = Number(hist[hist.length - 1]?.epoch ?? 0);
   const spanEp = maxEp - minEp;
@@ -215,53 +243,31 @@ export function renderChart(fullHist: EquityPoint[]): void {
   const pathEq = buildSmoothPath(ptsEq);
   const pathBenchmark = buildSmoothPath(ptsBenchmark);
   const areaEq = `${pathEq} L ${ptsEq[ptsEq.length - 1].x.toFixed(1)} ${bottomY} L ${ptsEq[0].x.toFixed(1)} ${bottomY} Z`;
-  const areaBenchmark = `${pathBenchmark} L ${ptsBenchmark[ptsBenchmark.length - 1].x.toFixed(1)} ${bottomY} L ${ptsBenchmark[0].x.toFixed(1)} ${bottomY} Z`;
-
-  const gridLevels = 4;
+  const endPoint = ptsEq.at(-1)!;
+  const tickFormat = new Intl.NumberFormat('en-US', {
+    style: 'currency', currency: 'USD',
+    minimumFractionDigits: axis.step < 1 ? 2 : 0,
+    maximumFractionDigits: axis.step < 1 ? 2 : 0,
+  });
   let gridSvg = '';
-  for (let g = 0; g <= gridLevels; g++) {
-    const frac = g / gridLevels;
-    const gy = (padT + frac * plotH).toFixed(1);
-    const gVal = maxV - frac * span;
-    const lbl = fmtUsd(gVal);
+  for (let i = 0; i <= axis.levels; i++) {
+    const val = axis.min + i * axis.step;
+    const y = toY(val);
     gridSvg += `
-      <line x1="${padL}" y1="${gy}" x2="${w - padR}" y2="${gy}" stroke="#27272a" stroke-width="1" stroke-dasharray="3 3" />
-      <text x="${padL - 10}" y="${Number(gy) + 4}" text-anchor="end" fill="#a1a1aa" font-size="11" letter-spacing="0.2" font-family="JetBrains Mono, monospace">${escapeHtml(lbl)}</text>
-      <text x="${w - padR + 10}" y="${Number(gy) + 4}" text-anchor="start" fill="#a1a1aa" font-size="11" letter-spacing="0.2" font-family="JetBrains Mono, monospace">${escapeHtml(lbl)}</text>
-    `;
+      <line x1="${padL}" y1="${y}" x2="${w - padR}" y2="${y}" stroke="#1c2735"/>
+      <text x="${padL - 10}" y="${y + 4}" text-anchor="end">${tickFormat.format(val)}</text>`;
   }
 
+  // Label equal intervals even when archived observations cluster near the end.
+  const tickCount = compact || spanEp < 4 ? 2 : 5;
   let xTicksSvg = '';
-  if (useTimeX && spanEp > 86400) {
-    const tickCount = 5;
-    const ticks: string[] = [];
-    for (let t = 0; t < tickCount; t++) {
-      const frac = t / (tickCount - 1);
-      const px = (padL + frac * plotW).toFixed(1);
-      const anchor = t === 0 ? 'start' : t === tickCount - 1 ? 'end' : 'middle';
-      const targetEp = minEp + frac * spanEp;
-      const iso = new Date(targetEp * 1000).toISOString();
-      const lbl = fmtAxisLabel(iso, spanEp);
-      ticks.push(
-        `<text x="${px}" y="${h - 8}" text-anchor="${anchor}" fill="#71717a" font-size="10.5" font-family="JetBrains Mono, monospace">${escapeHtml(lbl)}</text>`
-      );
-    }
-    xTicksSvg = ticks.join('');
-  } else {
-    const xTickIndices: number[] = [];
-    const tickCount = Math.min(hist.length, 5);
-    for (let t = 0; t < tickCount; t++) {
-      const idx = Math.round((t / Math.max(tickCount - 1, 1)) * (hist.length - 1));
-      if (!xTickIndices.includes(idx)) xTickIndices.push(idx);
-    }
-    xTicksSvg = xTickIndices
-      .map((idx, k) => {
-        const px = ptsEq[idx].x.toFixed(1);
-        const anchor = k === 0 ? 'start' : k === xTickIndices.length - 1 ? 'end' : 'middle';
-        const lbl = fmtAxisLabel(hist[idx].timestamp, spanEp) || `#${idx + 1}`;
-        return `<text x="${px}" y="${h - 8}" text-anchor="${anchor}" fill="#71717a" font-size="10.5" font-family="JetBrains Mono, monospace">${escapeHtml(lbl)}</text>`;
-      })
-      .join('');
+  for (let i = 0; i < tickCount; i++) {
+    const frac = i / (tickCount - 1);
+    const anchor = i === 0 ? 'start' : i === tickCount - 1 ? 'end' : 'middle';
+    const timestamp = i === 0 ? hist[0].timestamp : i === tickCount - 1 ? hist.at(-1)?.timestamp
+      : new Date((minEp + frac * spanEp) * 1000).toISOString();
+    const label = escapeHtml(fmtAxisLabel(timestamp, spanEp));
+    xTicksSvg += `<text x="${padL + frac * plotW}" y="${h - 10}" text-anchor="${anchor}">${label}</text>`;
   }
 
   activeChartGeom = {
@@ -269,31 +275,29 @@ export function renderChart(fullHist: EquityPoint[]): void {
     hist,
     ptsEq,
     ptsBenchmark,
+    compare,
   };
 
   box.innerHTML = `
-    <svg id="equity-svg" width="100%" height="${h}" viewBox="0 0 ${w} ${h}" style="display:block;overflow:visible;">
+    <svg role="img" aria-label="Recorded equity change ${escapeHtml(caption)}" id="equity-svg" width="100%" height="${h}" viewBox="0 0 ${w} ${h}" style="display:block;overflow:visible;">
       <defs>
         <linearGradient id="eq-grad" x1="0" y1="0" x2="0" y2="1">
-          <stop offset="0%" stop-color="#10b981" stop-opacity="0.24"/>
-          <stop offset="100%" stop-color="#10b981" stop-opacity="0.0"/>
-        </linearGradient>
-        <linearGradient id="benchmark-grad" x1="0" y1="0" x2="0" y2="1">
-          <stop offset="0%" stop-color="#71717a" stop-opacity="0.12"/>
-          <stop offset="100%" stop-color="#71717a" stop-opacity="0.0"/>
+          <stop offset="0%" stop-color="#24cf9b" stop-opacity="0.24"/>
+          <stop offset="100%" stop-color="#24cf9b" stop-opacity="0.0"/>
         </linearGradient>
       </defs>
       ${gridSvg}
-      <path d="${areaBenchmark}" fill="url(#benchmark-grad)" />
       <path d="${areaEq}" fill="url(#eq-grad)" />
-      <path d="${pathBenchmark}" fill="none" stroke="#71717a" stroke-width="1.6" stroke-dasharray="4 4" />
-      <path d="${pathEq}" fill="none" stroke="#10b981" stroke-width="2.25" />
+      ${compare ? `<path d="${pathBenchmark}" fill="none" stroke="#a0b3cc" stroke-width="1.6" stroke-dasharray="5 5" />` : ''}
+      <path d="${pathEq}" fill="none" stroke="#24cf9b" stroke-width="2.25" stroke-linejoin="round" />
+      <circle cx="${endPoint.x}" cy="${endPoint.y}" r="6" fill="#24cf9b" fill-opacity="0.18"/>
+      <circle cx="${endPoint.x}" cy="${endPoint.y}" r="3.5" fill="#24cf9b" stroke="#0b0f17"/>
       ${xTicksSvg}
       <line id="chart-crosshair" x1="0" y1="${padT}" x2="0" y2="${bottomY}" stroke="#52525b" stroke-width="1" stroke-dasharray="3 3" visibility="hidden" />
       <circle id="chart-halo-benchmark" cx="0" cy="0" r="8" fill="rgba(161, 161, 170, 0.18)" visibility="hidden" />
       <circle id="chart-halo-eq" cx="0" cy="0" r="9" fill="rgba(16, 185, 129, 0.22)" visibility="hidden" />
       <circle id="chart-dot-benchmark" cx="0" cy="0" r="4" fill="#a1a1aa" stroke="#09090b" stroke-width="2" visibility="hidden" />
-      <circle id="chart-dot-eq" cx="0" cy="0" r="4.5" fill="#10b981" stroke="#09090b" stroke-width="2" visibility="hidden" />
+      <circle id="chart-dot-eq" cx="0" cy="0" r="4.5" fill="#24cf9b" stroke="#09090b" stroke-width="2" visibility="hidden" />
     </svg>
     <div id="chart-tooltip" class="chart-tooltip"></div>
   `;
@@ -317,7 +321,7 @@ export function handleChartPointer(clientX: number): void {
 
   const rect = box.getBoundingClientRect();
   const relX = ((clientX - rect.left) / Math.max(rect.width, 1)) * activeChartGeom.w;
-  const { ptsEq, ptsBenchmark, hist, w } = activeChartGeom;
+  const { ptsEq, ptsBenchmark, hist, w, compare } = activeChartGeom;
 
   let bestIdx = 0;
   let bestDist = Infinity;
@@ -333,10 +337,11 @@ export function handleChartPointer(clientX: number): void {
   const pBenchmark = ptsBenchmark[bestIdx];
   const item = hist[bestIdx] || ({} as EquityPoint);
   const eqVal = Number(item.total_equity_usd ?? pEq.v);
-  const benchmarkVal = Number(item.btc_benchmark_usd ?? pBenchmark.v);
+  const benchmarkVal = pBenchmark.v;
   const netPnl = item.net_pnl_usd != null ? Number(item.net_pnl_usd) : eqVal - initialCapital;
   const upnlVal = item.unrealized_pnl_usd;
   const rpnlVal = item.realized_pnl_usd;
+  const trading = item.trading_equity_usd;
   const netAlpha = eqVal - benchmarkVal;
 
   cross.setAttribute('x1', pEq.x.toFixed(1));
@@ -351,7 +356,7 @@ export function handleChartPointer(clientX: number): void {
   if (haloBenchmark) {
     haloBenchmark.setAttribute('cx', pBenchmark.x.toFixed(1));
     haloBenchmark.setAttribute('cy', pBenchmark.y.toFixed(1));
-    haloBenchmark.setAttribute('visibility', 'visible');
+    haloBenchmark.setAttribute('visibility', compare ? 'visible' : 'hidden');
   }
 
   dotEq.setAttribute('cx', pEq.x.toFixed(1));
@@ -360,7 +365,7 @@ export function handleChartPointer(clientX: number): void {
 
   dotBenchmark.setAttribute('cx', pBenchmark.x.toFixed(1));
   dotBenchmark.setAttribute('cy', pBenchmark.y.toFixed(1));
-  dotBenchmark.setAttribute('visibility', 'visible');
+  dotBenchmark.setAttribute('visibility', compare ? 'visible' : 'hidden');
 
   const openPnlRow = typeof upnlVal === 'number' && Number.isFinite(upnlVal) ? `
     <div class="tt-row">
@@ -379,6 +384,11 @@ export function handleChartPointer(clientX: number): void {
       <span class="tt-label"><span class="legend-dot" style="background:var(--green);"></span>Recorded Portfolio Equity</span>
       <span class="mono"><b>${fmtUsd(eqVal)}</b></span>
     </div>
+    ${typeof trading === 'number' && Number.isFinite(trading) ? `
+    <div class="tt-row">
+      <span class="tt-label">Trading equity</span>
+      <span class="mono">${fmtUsd(trading)}</span>
+    </div>` : ''}
     <div class="tt-row">
       <span class="tt-label"><span class="legend-dot" style="background:#a1a1aa;"></span>Benchmark (${fmtUsd(initialCapital)})</span>
       <span class="mono">${fmtUsd(benchmarkVal)}</span>
@@ -423,6 +433,27 @@ function hideChartPointer(): void {
 export function bindChartEvents(): void {
   const box = document.getElementById('chart-box');
   if (!box) return;
+  const toggle = document.getElementById('chart-benchmark') as HTMLInputElement | null;
+  toggle?.addEventListener('change', () => {
+    benchmarkChoices.set(currentChartRange, toggle.checked);
+    renderChart(rawEquityHistory);
+  });
+  box.tabIndex = 0;
+  box.setAttribute('role', 'group');
+  box.setAttribute('aria-label', 'Equity history. Use arrow keys to inspect samples, Home or End to jump.');
+  box.addEventListener('keydown', event => {
+    if (event.key === 'Escape') return hideChartPointer();
+    if (!activeChartGeom || !['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
+    event.preventDefault();
+    const { ptsEq, w } = activeChartGeom;
+    const rect = box.getBoundingClientRect();
+    const x = ((lastHoverClientX ?? rect.right) - rect.left) * w / rect.width;
+    const next = event.key === 'Home' ? ptsEq[0] : event.key === 'End' ? ptsEq.at(-1)
+      : event.key === 'ArrowRight' ? ptsEq.find(p => p.x > x + 1e-6)
+      : [...ptsEq].reverse().find(p => p.x < x - 1e-6);
+    if (next) handleChartPointer(rect.left + next.x * rect.width / w);
+  });
+  box.addEventListener('blur', hideChartPointer);
   box.addEventListener('mousemove', (e: MouseEvent) => handleChartPointer(e.clientX));
   box.addEventListener(
     'touchmove',
