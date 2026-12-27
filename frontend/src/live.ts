@@ -95,6 +95,7 @@ export function readiness(t: LiveExecution, now = Date.now() / 1000) {
 
 interface HaltReport {
   kill_switch_active: boolean;
+  reason?: string;
   halt_persisted?: boolean;
   wallet_configured?: boolean;
   exchange_clear?: boolean;
@@ -135,6 +136,31 @@ let revision = 0;
 let pending = false;
 let halted = false;
 
+// A halt is an entry latch. Only venue reconciliation can confirm that the
+// position and order book are clear. Keep the last confirmed halt on screen
+// through a disconnect, including when a POST succeeds before the next poll.
+function markHalt(active: boolean, reason?: string | null): void {
+  if (halted && !active) {
+    setText('kill-feedback', 'Kill switch was engaged. The executor now reports it clear. Verify mode and exposure.');
+  }
+  halted = active;
+  const banner = document.getElementById('kill-banner');
+  const link = document.getElementById('execution-link');
+  const cause = typeof reason === 'string' ? reason : '';
+  setText('kill-cause', !active ? '' : cause.startsWith('Daily loss circuit breaker')
+    ? 'Daily loss limit reached. ' : cause.startsWith('Manual') ? 'Manual halt. ' : '');
+  if (banner) banner.hidden = !active;
+  if (link && link.dataset.halted !== String(active)) {
+    link.dataset.halted = String(active);
+    link.title = active ? 'Kill switch engaged. View execution details.' : '';
+    setText('execution-link', active ? 'Halted' : 'Execution');
+  }
+  if (active) {
+    const dialog = document.getElementById('kill-dialog') as HTMLDialogElement | null;
+    if (dialog?.open) dialog.close();
+  }
+}
+
 export function showExecution(data: LiveExecution | null): void {
   // A buffered summary may predate the POST. Only a fresh direct read can
   // confirm that an operator has cleared a previously observed latch.
@@ -152,10 +178,7 @@ function renderExecution(data: LiveExecution | null): void {
   } catch {
     view = null;
   }
-  if (view) {
-    if (halted && !view.halted) setText('kill-feedback', 'The executor no longer reports a halt. Verify its mode and exposure.');
-    halted = view.halted;
-  }
+  if (view) markHalt(view.halted, data?.kill_switch_reason);
   const state = document.getElementById('live-state');
   if (state) state.dataset.tone = !view || !['Paper', 'Live'].includes(view.state) ? 'alert' : 'normal';
   open.disabled = pending || halted;
@@ -201,7 +224,7 @@ export function bindExecution(): void {
     try {
       await requestHalt(true, fetch, report => {
         ++revision;
-        halted = true;
+        markHalt(true, report.reason ?? 'Manual');
         setText('live-state', 'Halted');
         setText('kill-feedback', haltFeedback(report));
       });

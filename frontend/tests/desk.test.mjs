@@ -147,6 +147,55 @@ test('readiness writes text only and drops stale account details on failure', ()
   }
 });
 
+test('a daily halt stays visible on stale data until direct readiness confirms recovery', async () => {
+  const { bindExecution, showExecution } = await import('../dist/live.js?halt-notice');
+  const nodes = new Map(['kill-open', 'kill-confirm', 'kill-cancel', 'kill-feedback', 'kill-banner',
+    'kill-cause', 'execution-link'].map(id => [id, { dataset: {} }]));
+  const select = selector => nodes.get(selector.slice(1));
+  const dialog = { open: true, querySelector: select, close() { this.open = false; } };
+  nodes.set('kill-dialog', dialog);
+  globalThis.document = { querySelector: select, getElementById: id => nodes.get(id) };
+  let refresh;
+  globalThis.window = { setInterval(fn) { refresh = fn; } };
+  const originalFetch = globalThis.fetch;
+  const automatic = { ...live, kill_switch_active: true,
+    kill_switch_reason: 'Daily loss circuit breaker tripped (2.10% >= 2.00% limit)' };
+  let current = automatic;
+  let requests = 0;
+  globalThis.fetch = async path => {
+    requests++;
+    assert.equal(path, '/api/v5/live_readiness');
+    return Response.json(current);
+  };
+  try {
+    showExecution({ ...live, entries_blocked: true });
+    assert.equal(select('#kill-banner').hidden, true, 'a paused entry alone is not a halt');
+    bindExecution();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(dialog.open, false);
+    assert.equal(select('#kill-banner').hidden, false);
+    assert.match(select('#kill-cause').textContent, /Daily loss limit reached/);
+    assert.equal(select('#execution-link').textContent, 'Halted');
+    assert.equal(select('#execution-link').dataset.halted, 'true');
+    showExecution(live);
+    showExecution(null);
+    assert.equal(select('#kill-banner').hidden, false);
+    assert.equal(select('#kill-open').disabled, true);
+    current = live;
+    await refresh();
+    assert.equal(select('#kill-banner').hidden, true);
+    assert.equal(select('#execution-link').textContent, 'Execution');
+    assert.equal(select('#execution-link').dataset.halted, 'false');
+    assert.equal(select('#kill-open').disabled, false);
+    assert.match(select('#kill-feedback').textContent, /Kill switch was engaged/);
+    assert.equal(requests, 2);
+  } finally {
+    globalThis.fetch = originalFetch;
+    delete globalThis.document;
+    delete globalThis.window;
+  }
+});
+
 test('halt needs confirmation, sends a single session POST and requires an explicit latch', async () => {
   let calls = 0;
   const send = async (path, opts) => {
@@ -167,7 +216,8 @@ test('halt needs confirmation, sends a single session POST and requires an expli
 
 test('dialog cancel and duplicate confirmation cannot issue a second halt', async () => {
   const { bindExecution } = await import('../dist/live.js?confirmation');
-  const nodes = new Map(['kill-open', 'kill-confirm', 'kill-cancel', 'kill-feedback', 'live-state']
+  const nodes = new Map(['kill-open', 'kill-confirm', 'kill-cancel', 'kill-feedback', 'live-state',
+    'kill-banner', 'kill-cause', 'execution-link']
     .map(id => [id, { dataset: {} }]));
   const select = selector => nodes.get(selector.slice(1));
   const dialog = { open: false, querySelector: select, showModal() { this.open = true; }, close() { this.open = false; } };
@@ -181,7 +231,8 @@ test('dialog cancel and duplicate confirmation cannot issue a second halt', asyn
     if (path === '/api/v5/live_readiness') {
       assert.equal(opts.credentials, 'same-origin');
       assert.equal(opts.cache, 'no-store');
-      return Response.json({ ...live, kill_switch_active: posts > 0 });
+      return Response.json({ ...live, kill_switch_active: posts > 0,
+        kill_switch_reason: posts > 0 ? 'Manual authenticated POST /api/v5/kill_switch' : null });
     }
     assert.equal(path, '/api/v5/kill_switch');
     posts++;
@@ -192,6 +243,7 @@ test('dialog cancel and duplicate confirmation cannot issue a second halt', asyn
     await new Promise(resolve => setImmediate(resolve));
     const open = select('#kill-open');
     const confirm = select('#kill-confirm');
+    assert.equal(select('#kill-banner').hidden, true);
     open.onclick();
     assert.equal(dialog.open, true);
     select('#kill-cancel').onclick();
@@ -204,12 +256,16 @@ test('dialog cancel and duplicate confirmation cannot issue a second halt', asyn
     assert.equal(dialog.open, false);
     await confirm.onclick();
     assert.equal(posts, 1);
+    assert.equal(select('#kill-banner').hidden, true, 'an unconfirmed POST cannot announce a halt');
     release(Response.json({ kill_switch_active: true }));
     await first;
     assert.equal(open.disabled, true);
     assert.match(select('#kill-feedback').textContent, /Verify cancellations and fills/);
     await new Promise(resolve => setImmediate(resolve));
     assert.equal(select('#live-state').textContent, 'Halted');
+    assert.equal(select('#kill-banner').hidden, false);
+    assert.match(select('#kill-cause').textContent, /Manual halt/);
+    assert.equal(select('#execution-link').textContent, 'Halted');
   } finally {
     globalThis.fetch = originalFetch;
     delete globalThis.document;

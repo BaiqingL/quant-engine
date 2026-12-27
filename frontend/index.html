@@ -654,6 +654,14 @@
     .entry-chart-box { height: clamp(230px, 41dvh, 340px); }
   }
   /* Execution controls */
+  #execution-link[data-halted="true"] { color: #ffb3bd; background: #421c29; font-weight: 700; }
+  #kill-banner:not([hidden]) {
+    display: flex; align-items: center; gap: 12px; padding: 12px 14px; margin-bottom: 14px;
+    color: #ffb3bd; border: 1px solid #a54156; border-radius: 8px; background: #381521;
+  }
+  #kill-banner svg { flex: none; }
+  #kill-banner h3 { color: #ffe6ea; font-size: 15px; line-height: 1.4; margin: 0; }
+  #kill-banner p { color: #ffd0d7; font-size: 13px; line-height: 1.5; margin: 3px 0 0; }
   #live-state[data-tone="alert"] { color: var(--red); }
   .execution-row > div { min-width: 0; overflow-wrap: anywhere; }
   .execution-row .strip-k { line-height: 1.5; }
@@ -713,6 +721,7 @@
     .kpi-grid article:nth-child(n+3) { border-top: 1px solid var(--border); }
   }
   @media (max-width: 680px) {
+    #kill-banner:not([hidden]) { align-items: start; gap: 8px; padding: 10px; }
     .wrap { gap: 10px; padding: 10px; }
     .nav, .feed-strip { padding-inline: 12px; }
     .nav-title { gap: 7px; }
@@ -776,7 +785,7 @@
       <span class="badge badge-blue mono" id="mode-badge">Checking…</span>
     </div>
     <nav aria-label="Desk sections" class="nav-links">
-      <a class="jump-link" href="#sec-live">Execution</a>
+      <a class="jump-link" href="#sec-live" id="execution-link">Execution</a>
       <a class="jump-link" href="#sec-equity">Equity</a>
       <a class="jump-link" href="#sec-positions">Positions</a>
       <a class="jump-link" href="#sec-blotter">Blotter</a>
@@ -798,6 +807,16 @@
     <div id="execution-status" role="alert" class="card" hidden style="color:var(--red);border-color:rgba(244,63,94,0.5);"></div>
 
     <section class="panel execution" id="sec-live" aria-labelledby="live-title">
+      <div id="kill-banner" role="alert" aria-atomic="true" hidden>
+        <svg aria-hidden="true" width="24" height="24" viewBox="0 0 24 24" fill="none">
+          <path d="M8 2h8l6 6v8l-6 6H8l-6-6V8Z" stroke="currentColor" stroke-width="1.8"/>
+          <rect x="8" y="8" width="8" height="8" rx="1" fill="currentColor"/>
+        </svg>
+        <div>
+          <h3>Kill switch engaged</h3>
+          <p><span id="kill-cause"></span>New entries blocked. Verify orders and positions on Hyperliquid.</p>
+        </div>
+      </div>
       <div class="execution-row">
         <div>
           <h2 class="panel-title" id="live-title">Live execution</h2>

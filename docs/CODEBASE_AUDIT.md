@@ -34,9 +34,9 @@ The [build commands](../README.md#build-and-verify) cover the core checks. For a
 | Rust | 338 tests in both development and release. Formatting, all-target Clippy with warnings denied, documentation with warnings denied and the release build passed. The original native timing bound remains in place. |
 | Numerical parity | The required [CS18 fixture](../rust_core/tests/fixtures/cs18_o1.json) covers 954 comparisons at absolute error below 1e−12. EIP-712 SDK vectors pass. The action declarations and encoding region match the baseline byte for byte. |
 | Execution | [Eighteen scripted loopback scenarios](../rust_core/src/hl_exchange/simulation.rs) exercise account reads, signed actions, partial and rejected results, native fills, interlocks and recovery. They use the existing public SDK fixture. |
-| Browser code | Strict TypeScript, production build and 57 Node tests passed. All 98 existing HTML IDs are retained. The HTTP test serves the compiled modules from disk. |
+| Browser code | Strict TypeScript, production build and 58 Node tests passed. All 98 existing HTML IDs are retained. The HTTP test serves the compiled modules from disk. |
 | Browser behavior | Local Chromium checks at 320, 390, 540, 820, 1,061, 1,280 and 1,440 px exercised chart ranges, benchmark controls, scanner filters and 14-leg inspection. The frozen curve showed $50,000.00 and $51,800.09 at its endpoints. |
-| Operator controls | A local Rust server required authentication, exposed PAPER and blocked LIVE states and accepted a single confirmed halt per scenario. Escape and Cancel submitted nothing. Both the refreshed page and the socket reflected the halt. |
+| Operator controls | A local Rust server required authentication, exposed PAPER and blocked LIVE states and accepted a single confirmed halt per scenario. Escape and Cancel submitted nothing. Both the refreshed page and the socket reflected the halt. Chromium also verified the manual and daily halt banner, sticky navigation marker and disconnect behavior in a simulated desk at all seven widths. |
 | Frozen replay | The [171.50h replay](EXPERIMENT_HISTORY_AND_LEARNINGS.md#reproducing-the-checks) covered 2,058 five-minute and 686 fifteen-minute bars. All 24 comparisons tied each predecessor. |
 | Archived studies | 1,329 local tests passed, including 22 using the frozen validator described below. |
 

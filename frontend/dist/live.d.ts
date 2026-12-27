@@ -20,6 +20,7 @@ export declare function readiness(t: LiveExecution, now?: number): {
 };
 interface HaltReport {
     kill_switch_active: boolean;
+    reason?: string;
     halt_persisted?: boolean;
     wallet_configured?: boolean;
     exchange_clear?: boolean;
