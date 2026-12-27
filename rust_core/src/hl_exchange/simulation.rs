@@ -655,3 +655,130 @@ fn entry_hold_survives_restart_and_cannot_move_to_another_network_or_account() {
     assert!(restored.restore_guard(&path).is_err());
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+fn unified_usdc(total: f64, hold: f64, available: f64) -> Value {
+    json!({
+        "balances":[{"coin":"USDC","token":0,"total":total.to_string(),"hold":hold.to_string()}],
+        "tokenToAvailableAfterMaintenance":[[0,available.to_string()]]
+    })
+}
+
+#[test]
+fn inspection_queries_funded_parent_and_returns_only_masked_identities() {
+    let agent = format!("0x{}", "cd".repeat(20));
+    let parent = format!("0x{}", "ab".repeat(20));
+    let (venue, mut exec) = Venue::start(vec![
+        json!({"role":"agent","data":{"user":parent}}),
+        json!([{"address":agent,"validUntil":4_102_444_800_000u64}]),
+        json!("unifiedAccount"),
+        account(0.0),
+        unified_usdc(1250.0, 100.0, 1150.0),
+        json!([]),
+    ]);
+    exec.signer = None;
+    exec.account_address = None;
+    exec.requested_mode = "PAPER".into();
+    let report = serde_json::to_value(exec.inspect_agent(&agent).unwrap()).unwrap();
+    assert_eq!(report["read_only"], true);
+    assert_eq!(report["fresh_ledger_base_usd"], 1150.0);
+    assert_eq!(report["total_usdc"], 1250.0);
+    assert!(!report.to_string().contains(&agent));
+    assert!(!report.to_string().contains(&parent));
+    assert!(exec.last_snapshot.read().unwrap().is_none());
+    assert!(exec.day_anchor.lock().unwrap().is_none());
+    let requests = venue.requests();
+    assert_eq!(
+        types(&requests),
+        [
+            "userRole",
+            "extraAgents",
+            "userAbstraction",
+            "clearinghouseState",
+            "spotClearinghouseState",
+            "openOrders"
+        ]
+    );
+    assert_eq!(requests[0]["user"], agent);
+    assert!(requests[1..].iter().all(|r| r["user"] == parent));
+}
+
+#[test]
+fn unified_holds_limit_spend_without_triggering_a_false_drawdown() {
+    let mode = json!("unifiedAccount");
+    let (venue, mut exec) = Venue::start(vec![
+        mode.clone(),
+        account(0.0),
+        unified_usdc(1500.0, 0.0, 1500.0),
+        mode.clone(),
+        account(1.0),
+        unified_usdc(1500.0, 600.0, 850.0),
+        mode,
+        account(1.0),
+        json!({}),
+        json!("portfolioMargin"),
+        account(1.0),
+    ]);
+    exec.unified = true;
+    exec.sync_clearinghouse_state(now_epoch_seconds()).unwrap();
+    let held = exec.sync_clearinghouse_state(now_epoch_seconds()).unwrap();
+    assert_eq!(held.positions.len(), 1);
+    assert_eq!(held.withdrawable_usd, 850.0);
+    assert_eq!(exec.build_telemetry().daily_loss_pct, Some(0.0));
+    assert_eq!(
+        exec.build_telemetry().account_mode.as_deref(),
+        Some("UNIFIED")
+    );
+    assert!(exec
+        .check_order_budget("ETH", 850.0, now_epoch_seconds())
+        .is_ok());
+    assert!(exec
+        .check_order_budget("ETH", 850.01, now_epoch_seconds())
+        .is_err());
+    assert!(exec.sync_clearinghouse_state(now_epoch_seconds()).is_err());
+    assert!(exec
+        .check_order_budget("ETH", 10.0, now_epoch_seconds())
+        .is_err());
+    assert!(exec.sync_clearinghouse_state(now_epoch_seconds()).is_err());
+    let position = exec.protection_snapshot(now_epoch_seconds()).unwrap();
+    assert!(position.positions.contains_key("SOL"));
+    assert!(exec.last_snapshot.read().unwrap().is_none());
+    assert!(!exec.kill_switch_active());
+    assert_eq!(venue.requests().len(), 11);
+}
+
+#[test]
+fn unified_breaker_uses_total_usdc_and_still_attempts_emergency_reduction() {
+    let mode = json!("unifiedAccount");
+    let (venue, mut exec) = Venue::start(vec![
+        mode.clone(),
+        account(0.0),
+        unified_usdc(1000.0, 0.0, 1000.0),
+        mode,
+        account(-1.0),
+        unified_usdc(980.0, 100.0, 880.0),
+        json!([]),
+        account(-1.0),
+        json!({"SOL":"100"}),
+        fill(1.0),
+        json!([]),
+        account(0.0),
+    ]);
+    exec.unified = true;
+    exec.sync_clearinghouse_state(now_epoch_seconds()).unwrap();
+    exec.sync_clearinghouse_state(now_epoch_seconds()).unwrap();
+    assert!(exec.kill_switch_active());
+    let reqs = venue.requests();
+    assert_eq!(
+        &types(&reqs)[6..],
+        &[
+            "openOrders",
+            "clearinghouseState",
+            "allMids",
+            "order",
+            "openOrders",
+            "clearinghouseState"
+        ]
+    );
+    assert_eq!(reqs[9]["orders"][0]["r"], true);
+    assert_eq!(reqs[9]["orders"][0]["b"], true);
+}

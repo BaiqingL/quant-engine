@@ -16,7 +16,10 @@ use std::sync::{Mutex, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::schema::HlLiveExecutionTelemetry;
+use zeroize::Zeroizing;
 
+mod account;
+mod credentials;
 mod emergency;
 mod entry;
 mod exit;
@@ -25,6 +28,7 @@ mod response;
 mod risk;
 #[cfg(test)]
 mod simulation;
+pub use account::AccountCheck;
 use response::{order_status, resting_order, OrderStatus};
 
 pub const HL_MAINNET_API_BASE: &str = "https://api.hyperliquid.xyz";
@@ -389,9 +393,10 @@ impl HlAgentSigner {
                 hex_part.len()
             ));
         }
-        let raw =
-            hex::decode(hex_part).map_err(|e| format!("invalid Agent private key hex: {e}"))?;
-        let signing_key = SigningKey::from_slice(&raw)
+        let mut raw = Zeroizing::new([0u8; 32]);
+        hex::decode_to_slice(hex_part, &mut *raw)
+            .map_err(|_| "invalid Agent private key hex".to_string())?;
+        let signing_key = SigningKey::from_slice(&*raw)
             .map_err(|e| format!("invalid secp256k1 private key: {e}"))?;
         let verify_key = signing_key.verifying_key();
         let encoded_pt = verify_key.to_encoded_point(false);
@@ -498,6 +503,7 @@ pub struct HlLiveExecutor {
     vault_address: Option<[u8; 20]>,
     vault_address_hex: Option<String>,
     signer: Option<HlAgentSigner>,
+    unified: bool,
     max_daily_loss_pct: f64,
     config_blocker: Option<String>,
     kill_switch_active: AtomicBool,
@@ -544,11 +550,28 @@ impl HlLiveExecutor {
                 .filter(|s| !s.is_empty())
         };
         let raw_acct = nonempty("HL_ACCOUNT_ADDRESS");
-        let raw_key = nonempty("HL_AGENT_PRIVATE_KEY");
+        let raw_key = get("HL_AGENT_PRIVATE_KEY")
+            .map(Zeroizing::new)
+            .filter(|s| !s.trim().is_empty());
         let raw_vault = nonempty("HL_VAULT_ADDRESS");
 
         let mut blocker = (!matches!(requested_mode.as_str(), "PAPER" | "LIVE"))
             .then(|| "EXECUTION_MODE must be PAPER or LIVE".to_string());
+        let unified = match nonempty("HL_ACCOUNT_MODE")
+            .map(|s| s.to_ascii_uppercase())
+            .as_deref()
+        {
+            None | Some("STANDARD") => false,
+            Some("UNIFIED") if raw_vault.is_none() => true,
+            Some("UNIFIED") => {
+                blocker = Some("Unified account support requires a direct account.".into());
+                false
+            }
+            Some(_) => {
+                blocker = Some("HL_ACCOUNT_MODE must be STANDARD or UNIFIED.".into());
+                false
+            }
+        };
         if network.socket_mismatch() {
             blocker = Some("HL_WS_URL and HL_API_BASE_URL select different networks".into());
         }
@@ -615,6 +638,7 @@ impl HlLiveExecutor {
             vault_address,
             vault_address_hex,
             signer,
+            unified,
             max_daily_loss_pct,
             config_blocker: blocker,
             kill_switch_active: AtomicBool::new(false),
@@ -713,6 +737,7 @@ impl HlLiveExecutor {
             api_base_url: self.api_base_url.clone(),
             wallet_configured: self.wallet_configured(),
             account_address_masked: self.account_address.as_deref().map(mask_eth_address),
+            account_mode: Some(if self.unified { "UNIFIED" } else { "STANDARD" }.into()),
             agent_address: self.signer.as_ref().map(|s| s.agent_address().to_string()),
             kill_switch_active: ks_active,
             kill_switch_reason: ks_reason,
@@ -814,9 +839,11 @@ impl HlLiveExecutor {
             .as_deref()
             .or(self.account_address.as_deref())
             .ok_or_else(|| "HL_ACCOUNT_ADDRESS not configured".to_string())?;
-        let result = self
-            .post_info(&json!({"type": "clearinghouseState", "user": user}))
-            .and_then(|val| HlClearinghouseSnapshot::parse(&val, now_epoch));
+        let result = if self.unified {
+            self.read_unified(user, now_epoch)
+        } else {
+            self.read_perps(user, now_epoch)
+        };
         let snap = match result {
             Ok(snap) => snap,
             Err(err) => {
@@ -958,7 +985,7 @@ impl HlLiveExecutor {
             .cloned();
         let snapshot = match observed {
             Some(current) => current,
-            None => self.sync_clearinghouse_state(now)?,
+            None => self.protection_snapshot(now)?,
         };
         if !snapshot
             .positions

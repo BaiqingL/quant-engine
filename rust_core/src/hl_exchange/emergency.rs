@@ -52,7 +52,7 @@ impl HlLiveExecutor {
 
         let mut attempts = 0;
         let mut fills = Vec::new();
-        if let Ok(snapshot) = self.sync_clearinghouse_state(now_epoch_seconds()) {
+        if let Ok(snapshot) = self.protection_snapshot(now_epoch_seconds()) {
             let mids = if snapshot.positions.is_empty() {
                 Value::Null
             } else {
@@ -87,7 +87,7 @@ impl HlLiveExecutor {
             .post_info(&orders_query)
             .ok()
             .and_then(|orders| orders.as_array().map(Vec::len));
-        let after = self.sync_clearinghouse_state(now_epoch_seconds()).ok();
+        let after = self.protection_snapshot(now_epoch_seconds()).ok();
         let remaining_positions = after.as_ref().map(|s| s.positions.len());
         report["remaining_orders"] = json!(remaining_orders);
         report["remaining_positions"] = json!(remaining_positions);

@@ -100,6 +100,24 @@ For example, a fresh $500 canary starts at `2.50 × 500 / 10,000 = 0.125` before
 3. Provision only the agent key through a secret manager or a service environment file restricted to its service user. Avoid shell history, command-line arguments, screenshots, browser storage, repository files and logs. Use a separate agent for each writer so independent nonce streams cannot collide.
 4. Record the agent’s public address for comparison. The agent is delegated trading power and can create losses. The executor has no withdrawal workflow. Revoke an obsolete or compromised delegation at the venue and reconcile all exposure before replacing it.
 
+### Read-only Unified account check
+
+The [account checker](../rust_core/src/bin/hl_account_check.rs) verifies an existing named API wallet and prints a masked JSON report. It does not start the daemon, write state, sign requests or call `/exchange`. Use it only where Hyperliquid permits access. Keep any agent file outside source control.
+
+The checker accepts a private text file containing only `WALLET_ADDR` (the public **agent** address) and `PRIVATE_KEY` (its delegated key). It accepts quoted values, blank lines and comments on separate lines. On Unix the file must be a regular file owned by the invoking user with no group or other permissions. Never source the file as shell code or pass the key as an argument.
+
+From the repo root, after the release build, run the following with the path to that file.
+
+```sh
+./rust_core/target/release/hl_account_check /private/path/to/creds.env
+```
+
+The checker discards the signer before the public requests. It resolves the funded parent with `userRole`, checks the named agent and expiry with `extraAgents`, then queries the parent for balances, positions and orders. Review any other active API wallets in the official interface. Revoke exposed keys even after creating a replacement. The report verifies neither order acceptance nor permission to trade from a particular location.
+
+For [Unified accounts](https://hyperliquid.gitbook.io/hyperliquid-docs/trading/account-abstraction-modes), a perps-only summary can show zero even with available USDC. The [account reader](../rust_core/src/hl_exchange/account.rs) verifies `userAbstraction` and takes token 0 USDC from `spotClearinghouseState`. The daily reference uses total USDC. Available funds are capped by both total minus holds and the venue's amount available after maintenance. A hold by itself must not trip the breaker. The validator perp DEX supplies positions and open orders. Other tokens are excluded. This check does not inventory every spot or builder-deployed market.
+
+`fresh_ledger_base_usd` reports the available amount rounded down to cents for a flat account with no outstanding perp orders and at least $100 available. It is informational. Neither an existing ledger nor a service configuration is changed. A new ledger still uses its explicit capital setting. The daemon never loads the checker file automatically.
+
 ### 3. Configure the process
 
 The executor reads the **process environment**. A local dotenv file used by dashboard authentication is insufficient to configure the executor.
@@ -108,6 +126,7 @@ The executor reads the **process environment**. A local dotenv file used by dash
 | --- | --- |
 | `EXECUTION_MODE` | PAPER by default. LIVE requests exchange trading when wallet configuration passes. |
 | `HL_ACCOUNT_ADDRESS` | Funded parent Ethereum-style address, 20 bytes. |
+| `HL_ACCOUNT_MODE` | `STANDARD` by default. `UNIFIED` reads Unified USDC on a direct account. A mode mismatch, missing collateral data or an unsupported vault combination blocks entries. The durable guard distinguishes the two balance sources. |
 | `HL_AGENT_PRIVATE_KEY` | Delegated signing key, 32 bytes encoded as 64 hex characters, optional 0x prefix. Never use the owner key. |
 | `HL_VAULT_ADDRESS` | Optional authorized vault address. Leave unset for a direct account. Verify the vault separately since the panel masks the parent identity. |
 | `HL_API_BASE_URL` | [Shared base](../rust_core/src/hl_network.rs) for `/info`, candles and `/exchange`. Defaults to `https://api.hyperliquid.xyz`. Use `https://api.hyperliquid-testnet.xyz` for testnet. The signer selects testnet when the base contains `testnet`. |

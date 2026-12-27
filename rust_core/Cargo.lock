@@ -1154,6 +1154,7 @@ dependencies = [
  "sha3",
  "tungstenite",
  "ureq",
+ "zeroize",
 ]
 
 [[package]]

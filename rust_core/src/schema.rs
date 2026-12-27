@@ -1137,6 +1137,8 @@ pub struct HlLiveExecutionTelemetry {
     pub requested_mode: String,
     pub active_mode: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ledger_capital_usd: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub entries_blocked: Option<bool>,

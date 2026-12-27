@@ -25,9 +25,11 @@ export function readiness(t: LiveExecution, now = Date.now() / 1000) {
     ? loss : null;
   const value = t.exchange_account_value_usd;
   const available = t.exchange_withdrawable_usd;
+  const unified = t.account_mode === 'UNIFIED';
   const balances = synced && typeof value === 'number' && Number.isFinite(value)
-    ? 'Exchange value ' + usd.format(value) +
-      (typeof available === 'number' && Number.isFinite(available) ? ' · Withdrawable ' + usd.format(available) : '')
+    ? (unified ? 'Unified USDC ' : 'Exchange value ') + usd.format(value) +
+      (typeof available === 'number' && Number.isFinite(available)
+        ? (unified ? ' · Available ' : ' · Withdrawable ') + usd.format(available) : '')
     : '';
   const base = t.ledger_capital_usd;
   const baseKnown = typeof base === 'number' && Number.isFinite(base) && base >= 100;

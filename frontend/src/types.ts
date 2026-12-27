@@ -400,6 +400,7 @@ declare global {
 export interface LiveExecution {
   requested_mode: string;
   active_mode: 'LIVE' | 'PAPER';
+  account_mode?: 'STANDARD' | 'UNIFIED' | null;
   ledger_capital_usd?: number;
   entries_blocked?: boolean;
   mainnet: boolean;

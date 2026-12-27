@@ -29,6 +29,15 @@ test('masks both identities and distinguishes configured, stale, blocked and hal
   assert.throws(() => readiness({}));
 });
 
+test('Unified collateral distinguishes available USDC from held funds and ledger sizing', () => {
+  const snapshot = { ...live, account_mode: 'UNIFIED', ledger_capital_usd: 1000,
+    exchange_account_value_usd: 2500, exchange_withdrawable_usd: 1850.25 };
+  assert.equal(readiness(snapshot, 105).balances,
+    'Ledger base $1,000.00 · Unified USDC $2,500.00 · Available $1,850.25');
+  assert.equal(readiness(snapshot, 161).balances, 'Ledger base $1,000.00');
+  assert.doesNotMatch(readiness({ ...snapshot, exchange_withdrawable_usd: null }, 105).balances, /Available/);
+});
+
 test('loss and balances require fresh exchange observations and a current UTC anchor', () => {
   const sample = {
     ...live, daily_loss_pct: 1.5, exchange_account_value_usd: 49250,

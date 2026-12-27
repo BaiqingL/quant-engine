@@ -19,13 +19,16 @@ struct Guard {
 impl HlLiveExecutor {
     // Identify the trading account, not the replaceable agent. A ledger and its
     // day anchor cannot be transferred silently to another account or network.
-    fn account_tag(&self) -> Option<String> {
+    pub(super) fn account_tag(&self) -> Option<String> {
         let user = self
             .vault_address_hex
             .as_ref()
             .or(self.account_address.as_ref())?;
+        // Keep existing Standard guards compatible. A Unified USDC anchor
+        // cannot be applied to the separate perps balance or vice versa.
+        let scope = if self.unified { "unified:" } else { "" };
         Some(hex::encode(super::keccak256(
-            format!("{}:{user}", self.is_mainnet).as_bytes(),
+            format!("{scope}{}:{user}", self.is_mainnet).as_bytes(),
         )))
     }
 

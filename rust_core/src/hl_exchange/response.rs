@@ -5,13 +5,15 @@ use super::{HlAssetMeta, HlClearinghouseSnapshot, HlRemotePosition};
 use serde_json::Value;
 use std::collections::HashMap;
 
-pub(super) fn number(row: &Value, key: &str) -> Result<f64, String> {
-    let value = &row[key];
+pub(super) fn amount(value: &Value) -> Option<f64> {
     value
         .as_f64()
         .or_else(|| value.as_str()?.parse().ok())
         .filter(|v| v.is_finite())
-        .ok_or_else(|| format!("missing or invalid exchange field {key}"))
+}
+
+pub(super) fn number(row: &Value, key: &str) -> Result<f64, String> {
+    amount(&row[key]).ok_or_else(|| format!("missing or invalid exchange field {key}"))
 }
 
 fn positive(row: &Value, key: &str) -> Result<f64, String> {

@@ -231,7 +231,7 @@ impl HlLiveExecutor {
             return Err("Live execution disabled".into());
         }
         let already_halted = self.kill_switch_active();
-        let snap = self.sync_clearinghouse_state(now_epoch)?;
+        let snap = self.protection_snapshot(now_epoch)?;
         let Some(remote) = snap.positions.get(coin) else {
             return Ok(HlLiveExitExecution {
                 filled_sz: 0.0,
