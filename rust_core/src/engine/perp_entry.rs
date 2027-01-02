@@ -1,13 +1,13 @@
-//! Keep attempts outside the trade ledger. A rejected IOC carries no fee,
-//! position or strategy PnL. A partial IOC carries exactly its confirmed fill.
+//! Plan every live candidate before the first venue round trip. Orders
+//! remain serial so a fill gets its protection before the next entry.
+//! Paper fills keep their original sequential cash and book observations.
 
 use super::HftExecutionEngine;
-use crate::hl_exchange::HlLiveEntryExecution;
-use crate::hl_perp::{
-    HlCandidateSignal, HlEntryFill, HL_SLEEVE_A_ADAPTIVE_L2_CAP_BPS,
-    HL_SLEEVE_B_ADAPTIVE_L2_CAP_BPS, STRATEGY_SLEEVE_A,
-};
-use crate::schema::{HlIocReport, IocOutcome, PortfolioState};
+use crate::config::{MAX_CONCURRENT_SCALPS, MIN_CASH_RESERVE_USD};
+use crate::hl_exchange::{EntryBudget, HlLiveEntryExecution};
+use crate::hl_perp::{hl_token_key, HlCandidateSignal, HlEntryFill};
+use crate::schema::{HlIocReport, IocOutcome, IocSkipReason, PortfolioState};
+use crate::util::now_epoch_seconds;
 
 pub(super) struct PerpEntry {
     pub fill: HlEntryFill,
@@ -15,57 +15,205 @@ pub(super) struct PerpEntry {
     pub report: Option<HlIocReport>,
 }
 
+struct LivePlan {
+    fill: Option<HlEntryFill>,
+    report: HlIocReport,
+}
+
+enum BatchState {
+    Initial,
+    Recheck,
+    RefreshAccount,
+    Blocked,
+}
+
+pub(super) struct PerpEntries<'a> {
+    engine: &'a HftExecutionEngine,
+    pending: std::vec::IntoIter<(HlCandidateSignal, Option<LivePlan>)>,
+    stage: BatchState,
+    base: f64,
+    budget: EntryBudget,
+    decision: f64,
+}
+
+fn available(cash: f64) -> f64 {
+    (cash - MIN_CASH_RESERVE_USD).max(0.0)
+}
+
 impl HftExecutionEngine {
-    pub(super) fn open_perp_entry(
+    pub(super) fn prepare_perp_entries(
         &self,
-        state: &mut PortfolioState,
-        sig: &HlCandidateSignal,
-        cash: f64,
+        signals: Vec<HlCandidateSignal>,
         base: f64,
-        equity: f64,
-        now: f64,
-    ) -> Option<PerpEntry> {
-        let mut depth = self.hl_live.depth_limit(equity);
-        let plan = self
-            .hl_perp
-            .plan_entry_with_depth(sig, cash, base, now, depth.as_mut());
-        if !self.hl_live.is_live_active() {
-            return Some(PerpEntry {
-                fill: plan?,
-                live: None,
-                report: None,
-            });
+        budget: EntryBudget,
+        decision: f64,
+    ) -> PerpEntries<'_> {
+        let live = self.hl_live.is_live_active();
+        let pending = signals
+            .into_iter()
+            .map(|sig| {
+                let plan = live.then(|| {
+                    let mut depth = self.hl_live.depth_limit(budget.equity);
+                    let fill = self.hl_perp.plan_entry_with_depth(
+                        &sig,
+                        available(budget.cash),
+                        base,
+                        decision,
+                        depth.as_mut(),
+                    );
+                    let mut report = HlIocReport {
+                        coin: sig.coin.clone(),
+                        side: sig.side.as_str().into(),
+                        decision_epoch: decision,
+                        planned_qty: depth.map_or_else(
+                            || fill.as_ref().map_or(0., |p| p.size_coins),
+                            |d| d.original_qty,
+                        ),
+                        depth_qty: fill.as_ref().map(|p| p.size_coins),
+                        decision_mid_px: fill.as_ref().map(|p| p.mark_mid_px),
+                        ..Default::default()
+                    };
+                    if fill.is_none() {
+                        if depth.is_some_and(|d| d.reduced()) {
+                            report.outcome = IocOutcome::DepthSkipped;
+                        } else {
+                            report.skip_reason = Some(IocSkipReason::Plan);
+                        }
+                    }
+                    LivePlan { fill, report }
+                });
+                (sig, plan)
+            })
+            .collect::<Vec<_>>()
+            .into_iter();
+        PerpEntries {
+            engine: self,
+            pending,
+            stage: BatchState::Initial,
+            base,
+            budget,
+            decision,
         }
-        let mut report = HlIocReport {
-            coin: sig.coin.clone(),
-            side: sig.side.as_str().into(),
-            decision_epoch: now,
-            planned_qty: depth.map_or_else(
-                || plan.as_ref().map_or(0., |p| p.size_coins),
-                |d| d.original_qty,
-            ),
-            ..Default::default()
-        };
-        let Some(mut fill) = plan else {
-            if depth.is_some_and(|d| d.reduced()) {
-                report.outcome = IocOutcome::DepthSkipped;
-                eprintln!(
-                    "[HlLiveExecutor] {} skipped after proportional depth limit",
-                    sig.coin
-                );
-                state.record_entry_attempt(report);
+    }
+}
+
+impl PerpEntries<'_> {
+    /// The caller books each returned fill into state before asking for the
+    /// next one. A failed refresh cancels the rest of this decision only.
+    pub(super) fn next(
+        &mut self,
+        state: &mut PortfolioState,
+    ) -> Option<(HlCandidateSignal, PerpEntry)> {
+        while let Some((sig, plan)) = self.pending.next() {
+            if state.hft_positions.len() >= MAX_CONCURRENT_SCALPS {
+                break;
             }
+            if state.hft_positions.contains_key(&hl_token_key(&sig.coin)) {
+                continue;
+            }
+            if let Some(LivePlan { fill, mut report }) = plan {
+                let result = fill.and_then(|mut fill| {
+                    let live = self.open_live(state, &sig, &mut fill, &mut report)?;
+                    Some((fill, live))
+                });
+                eprintln!(
+                    "[HlLiveExecutor] {} {:?} planned={} submitted={} confirmed={:?} skip={:?}",
+                    sig.coin,
+                    report.outcome,
+                    report.planned_qty,
+                    report.submitted_qty,
+                    report.filled_qty,
+                    report.skip_reason
+                );
+                state.record_entry_attempt(report.clone());
+                if let Some((fill, live)) = result {
+                    state.mode = "LIVE".to_string();
+                    return Some((
+                        sig,
+                        PerpEntry {
+                            fill,
+                            live: Some(live),
+                            report: Some(report),
+                        },
+                    ));
+                }
+            } else {
+                let cash = available(state.balances.hft_cash_usd.min(self.budget.cash));
+                if let Some(fill) = self.engine.hl_perp.plan_hl_entry_for_capital(
+                    &sig,
+                    cash,
+                    self.base,
+                    self.decision,
+                ) {
+                    return Some((
+                        sig,
+                        PerpEntry {
+                            fill,
+                            live: None,
+                            report: None,
+                        },
+                    ));
+                }
+            }
+        }
+        None
+    }
+
+    fn current_budget(&mut self, state: &PortfolioState) -> Option<EntryBudget> {
+        let live = &self.engine.hl_live;
+        match self.stage {
+            BatchState::Initial => return Some(self.budget),
+            BatchState::Blocked => return None,
+            BatchState::RefreshAccount => {
+                let now = now_epoch_seconds();
+                live.check_opening_enabled(now).ok()?;
+                live.sync_clearinghouse_state(now).ok()?;
+                self.stage = BatchState::Recheck;
+            }
+            BatchState::Recheck => {}
+        }
+        let fresh = live
+            .entry_budget(state, self.base, now_epoch_seconds())
+            .ok()?;
+        Some(EntryBudget {
+            cash: self.budget.cash.min(fresh.cash),
+            equity: self.budget.equity.min(fresh.equity),
+        })
+    }
+
+    fn open_live(
+        &mut self,
+        state: &PortfolioState,
+        sig: &HlCandidateSignal,
+        fill: &mut HlEntryFill,
+        report: &mut HlIocReport,
+    ) -> Option<HlLiveEntryExecution> {
+        let Some(budget) = self.current_budget(state) else {
+            self.stage = BatchState::Blocked;
+            report.skip_reason = Some(IocSkipReason::Account);
             return None;
         };
-        let cap = if sig.strategy_id == STRATEGY_SLEEVE_A {
-            HL_SLEEVE_A_ADAPTIVE_L2_CAP_BPS
+        let cash = available(budget.cash);
+        let live = &self.engine.hl_live;
+        let recheck = if matches!(self.stage, BatchState::Initial) {
+            None
         } else {
-            HL_SLEEVE_B_ADAPTIVE_L2_CAP_BPS
+            // Never look up the current book using the earlier decision
+            // clock. Require both plans and intersect their IOC bounds.
+            let mut depth = live.depth_limit(budget.equity);
+            let Some(plan) = self.engine.hl_perp.plan_entry_with_depth(
+                sig,
+                cash,
+                self.base,
+                now_epoch_seconds(),
+                depth.as_mut(),
+            ) else {
+                report.skip_reason = Some(IocSkipReason::Recheck);
+                return None;
+            };
+            Some(plan)
         };
-        let max_slip = (cap + fill.spread_bps * 0.5).max(5.0);
-        report.decision_mid_px = Some(fill.mark_mid_px);
-        // Previous activity only selects the faster read-before-write path.
-        // A fresh exchange response still has to confirm isolated leverage.
+        // A fresh exchange response must still confirm isolated leverage.
         let seen = state
             .hl_entry_attempts
             .iter()
@@ -74,36 +222,47 @@ impl HftExecutionEngine {
                 .trade_log
                 .iter()
                 .any(|r| r.mode == "LIVE" && r.symbol.as_ref() == Some(&sig.coin));
-        let result =
-            self.hl_live
-                .execute_planned_entry(sig, &mut fill, max_slip, cash, seen, &mut report);
-        eprintln!(
-            "[HlLiveExecutor] {} {:?} planned={} submitted={} confirmed={:?}",
-            sig.coin, report.outcome, report.planned_qty, report.submitted_qty, report.filled_qty
-        );
-        state.record_entry_attempt(report.clone());
-        let live = result
+        let result = live.execute_planned_entry(sig, fill, recheck.as_ref(), cash, seen, report);
+        self.stage = if report.sent_epoch.is_some() {
+            BatchState::RefreshAccount
+        } else {
+            report.skip_reason.get_or_insert(IocSkipReason::Preflight);
+            BatchState::Recheck
+        };
+        result
             .inspect_err(|e| {
                 eprintln!("[HlLiveExecutor] entry skipped on {}: {e}", sig.coin);
             })
-            .ok()??;
-        state.mode = "LIVE".to_string();
-        Some(PerpEntry {
-            fill,
-            live: Some(live),
-            report: Some(report),
-        })
+            .ok()?
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::hl_exchange::simulation::{reply, types, Venue};
+    use crate::hl_exchange::simulation::{account, reply, types, unified_usdc, Venue};
     use crate::hl_perp::{HlBookSnapshot, HlCoinCtx, PerpSide, STRATEGY_SLEEVE_B};
-    use crate::util::now_epoch_seconds;
     use serde_json::{json, Value};
     use std::sync::Arc;
+
+    fn open_one(
+        engine: &HftExecutionEngine,
+        state: &mut PortfolioState,
+        now: f64,
+    ) -> Option<PerpEntry> {
+        engine
+            .prepare_perp_entries(
+                vec![candidate()],
+                500.,
+                EntryBudget {
+                    cash: 460.,
+                    equity: 500.,
+                },
+                now,
+            )
+            .next(state)
+            .map(|(_, entry)| entry)
+    }
 
     fn candidate() -> HlCandidateSignal {
         HlCandidateSignal {
@@ -200,9 +359,7 @@ mod tests {
             300.,
             |engine, state, now| {
                 previous_order(state);
-                let entry = engine
-                    .open_perp_entry(state, &candidate(), 460., 500., 500., now)
-                    .unwrap();
+                let entry = open_one(engine, state, now).unwrap();
                 let fill = entry.fill;
                 let report = entry.report.unwrap();
                 assert_eq!(report.outcome, IocOutcome::Partial);
@@ -260,9 +417,7 @@ mod tests {
                 |engine, state, now| {
                     previous_order(state);
                     let balances = state.balances.clone();
-                    assert!(engine
-                        .open_perp_entry(state, &candidate(), 460., 500., 500., now)
-                        .is_none());
+                    assert!(open_one(engine, state, now).is_none());
                     let view = engine.hl_live.readiness_for(state, 500., now);
                     let report = &view.recent_entry_attempts[0];
                     assert_eq!(report.outcome, IocOutcome::NoFill);
@@ -287,9 +442,7 @@ mod tests {
         for size in [4., 200.] {
             let sent = with_venue("skip", vec![], size, |engine, state, now| {
                 for i in 0..40 {
-                    assert!(engine
-                        .open_perp_entry(state, &candidate(), 460., 500., 500., now)
-                        .is_none());
+                    assert!(open_one(engine, state, now).is_none());
                     state.hl_entry_attempts.last_mut().unwrap().decision_epoch = f64::from(i);
                 }
                 let revived: PortfolioState = serde_json::from_value(json!(state)).unwrap();
@@ -323,9 +476,7 @@ mod tests {
                 vec![json!({"status":"ok"}), reply(json!([row]))],
                 500.,
                 |engine, state, now| {
-                    assert!(engine
-                        .open_perp_entry(state, &candidate(), 460., 500., 500., now)
-                        .is_none());
+                    assert!(open_one(engine, state, now).is_none());
                     let report = state.hl_entry_attempts.last().unwrap();
                     assert_eq!(report.outcome, outcome);
                     let held = outcome == IocOutcome::Unconfirmed;
@@ -343,6 +494,323 @@ mod tests {
         }
     }
 
+    fn second_book(engine: &HftExecutionEngine, at: f64, mid: f64, qty: f64) {
+        engine.hl_perp.update_book(HlBookSnapshot {
+            coin: "HYPE".into(),
+            bids: vec![(mid - 0.01, qty)],
+            asks: vec![(mid + 0.01, qty)],
+            updated_at_epoch: at,
+            mid_px: mid,
+            spread_bps: 2.0,
+            ..Default::default()
+        });
+    }
+
+    fn pair<'a>(
+        engine: &'a HftExecutionEngine,
+        state: &mut PortfolioState,
+        at: f64,
+        side: PerpSide,
+    ) -> PerpEntries<'a> {
+        state.balances.hft_cash_usd = 500.;
+        engine
+            .hl_perp
+            .books
+            .write()
+            .unwrap()
+            .get_mut("SOL")
+            .unwrap()
+            .updated_at_epoch = at;
+        second_book(engine, at, 100., 350.);
+        engine.hl_perp.update_coin_ctx(HlCoinCtx {
+            coin: "HYPE".into(),
+            sz_decimals: 2,
+            max_leverage: 10,
+            ..Default::default()
+        });
+        let other = HlCandidateSignal {
+            coin: "HYPE".into(),
+            side,
+            ..candidate()
+        };
+        engine.prepare_perp_entries(
+            vec![candidate(), other],
+            500.,
+            EntryBudget {
+                cash: 500.,
+                equity: 500.,
+            },
+            at,
+        )
+    }
+
+    fn miss() -> Value {
+        reply(json!([{"error":"Order could not immediately match against any resting orders."}]))
+    }
+
+    #[test]
+    fn second_signal_after_a_miss_checks_fresh_cash_and_never_widens_either_limit() {
+        for (side, mid, qty) in [
+            (PerpSide::Long, 100.04, 300.),
+            (PerpSide::Short, 99.96, 300.),
+            (PerpSide::Long, 99.96, 500.),
+            (PerpSide::Short, 100.04, 500.),
+        ] {
+            let sent = with_venue(
+                "second",
+                vec![
+                    json!({"status":"ok"}),
+                    miss(),
+                    json!("unifiedAccount"),
+                    account(0.),
+                    unified_usdc(500., 0., 500.),
+                    json!({"status":"ok"}),
+                    miss(),
+                ],
+                500.,
+                |engine, state, now| {
+                    let at = now - 3.;
+                    let mut entries = pair(engine, state, at, side);
+                    // A BBO that arrives while awaiting the first IOC is too
+                    // far in the future for the original decision clock.
+                    second_book(engine, now, mid, qty);
+                    assert!(!engine.hl_perp.books.read().unwrap()["HYPE"].is_fresh_at(at));
+                    assert!(entries.next(state).is_none());
+                    let [first, second] = state.hl_entry_attempts.as_slice() else {
+                        panic!("missing attempt")
+                    };
+                    assert_eq!(first.outcome, IocOutcome::NoFill);
+                    assert_eq!(second.outcome, IocOutcome::NoFill);
+                    assert_eq!(second.coin, "HYPE");
+                    assert_eq!(second.decision_epoch, at);
+                    assert_eq!(second.decision_mid_px, Some(100.));
+                    assert_eq!(second.depth_qty, Some(3.5));
+                    assert_eq!(second.submitted_qty, (qty / 100.).min(3.5));
+                    let px = second.limit_px.unwrap();
+                    if side == PerpSide::Long {
+                        assert!(px <= 100.06 && px <= mid * 1.0006);
+                    } else {
+                        assert!(px >= 99.94 && px >= mid * 0.9994);
+                    }
+                    assert!(state.trade_log.is_empty() && state.hft_positions.is_empty());
+                    assert_eq!(state.balances.hft_cash_usd, 500.);
+                },
+            );
+            assert_eq!(
+                types(&sent[3..]),
+                [
+                    "updateLeverage",
+                    "order",
+                    "userAbstraction",
+                    "clearinghouseState",
+                    "spotClearinghouseState",
+                    "updateLeverage",
+                    "order"
+                ]
+            );
+            assert_eq!(sent[4]["orders"][0]["a"], 5);
+            assert_eq!(sent[9]["orders"][0]["a"], 17);
+            assert_eq!(sent[9]["orders"][0]["b"], side == PerpSide::Long);
+        }
+    }
+
+    #[test]
+    fn second_signal_needs_an_unambiguous_first_result_and_a_matching_account() {
+        for (row, refresh) in [
+            (reply(json!([])), vec![]),
+            (miss(), vec![json!("unexpected")]),
+            (
+                miss(),
+                vec![
+                    json!("unifiedAccount"),
+                    account(1.),
+                    unified_usdc(500., 0., 500.),
+                ],
+            ),
+            (
+                miss(),
+                vec![
+                    json!("unifiedAccount"),
+                    account(0.),
+                    unified_usdc(500., 500., 0.),
+                ],
+            ),
+        ] {
+            let mut script = vec![json!({"status":"ok"}), row];
+            let expected_requests = 5 + refresh.len();
+            script.extend(refresh);
+            let sent = with_venue("blocked", script, 500., |engine, state, now| {
+                let mut entries = pair(engine, state, now, PerpSide::Short);
+                assert!(entries.next(state).is_none());
+                let second = &state.hl_entry_attempts[1];
+                assert_eq!(second.skip_reason, Some(IocSkipReason::Account));
+                assert!(second.sent_epoch.is_none() && second.filled_qty.is_none());
+            });
+            assert_eq!(sent.len(), expected_requests);
+        }
+    }
+
+    #[test]
+    fn book_deterioration_or_insufficient_free_cash_skips_the_queued_order() {
+        for free in [500., 1.] {
+            let sent = with_venue(
+                "recheck",
+                vec![
+                    json!({"status":"ok"}),
+                    miss(),
+                    json!("unifiedAccount"),
+                    account(0.),
+                    unified_usdc(500., 0., free),
+                ],
+                500.,
+                |engine, state, now| {
+                    let mut entries = pair(engine, state, now - 3., PerpSide::Long);
+                    if free == 500. {
+                        second_book(engine, now, 100., 20.);
+                    }
+                    assert!(entries.next(state).is_none());
+                    assert_eq!(
+                        state.hl_entry_attempts[1].skip_reason,
+                        Some(IocSkipReason::Recheck)
+                    );
+                },
+            );
+            assert_eq!(sent.len(), 8);
+        }
+    }
+
+    #[test]
+    fn a_fill_is_protected_and_reconciled_before_the_next_entry() {
+        for protected in [true, false] {
+            let mut script = vec![
+                json!({"status":"ok"}),
+                reply(json!([{"filled":{"oid":1,"totalSz":"1.5","avgPx":"100"}}])),
+                if protected {
+                    reply(json!([{"resting":{"oid":2}}]))
+                } else {
+                    reply(json!([{"error":"stop rejected"}]))
+                },
+                json!({"status":"ok"}),
+                reply(json!([{"resting":{"oid":3}}])),
+            ];
+            if protected {
+                script.extend([
+                    json!("unifiedAccount"),
+                    account(1.5),
+                    unified_usdc(500., 60., 440.),
+                    json!({"status":"ok"}),
+                    miss(),
+                ]);
+            }
+            let sent = with_venue("protected", script, 500., |engine, state, now| {
+                let mut entries = pair(engine, state, now, PerpSide::Short);
+                let (sig, first) = entries.next(state).unwrap();
+                assert_eq!(sig.coin, "SOL");
+                let live = first.live.unwrap();
+                assert_eq!(live.sl_oid.is_some(), protected);
+                state.balances.hft_cash_usd -= first.fill.margin_usd + first.fill.entry_fee_usd;
+                state.balances.hft_invested_usd += first.fill.margin_usd;
+                state.hft_positions.insert(
+                    hl_token_key("SOL"),
+                    crate::schema::HftPosition {
+                        chain: "hyperliquid".into(),
+                        execution_mode: "LIVE".into(),
+                        symbol: sig.coin,
+                        side: Some("LONG".into()),
+                        size_coins: Some(first.fill.size_coins),
+                        hl_sl_oid: live.sl_oid,
+                        hl_tp_oid: live.tp_oid,
+                        ..Default::default()
+                    },
+                );
+                assert!(entries.next(state).is_none());
+                let second = &state.hl_entry_attempts[1];
+                if protected {
+                    // The entry fee reduces equity and therefore the depth share.
+                    assert_eq!(second.submitted_qty, 3.49);
+                    assert_eq!(second.outcome, IocOutcome::NoFill);
+                } else {
+                    assert_eq!(second.skip_reason, Some(IocSkipReason::Account));
+                }
+            });
+            assert_eq!(
+                types(&sent[3..8]),
+                [
+                    "updateLeverage",
+                    "order",
+                    "order",
+                    "updateIsolatedMargin",
+                    "order"
+                ]
+            );
+            assert_eq!(sent.len(), if protected { 13 } else { 8 });
+        }
+    }
+
+    #[test]
+    fn an_unplannable_candidate_has_a_local_reason_and_no_order_or_fee() {
+        let sent = with_venue("missing", vec![], 500., |engine, state, now| {
+            engine.hl_perp.books.write().unwrap().clear();
+            assert!(open_one(engine, state, now).is_none());
+            let attempt = &state.hl_entry_attempts[0];
+            assert_eq!(attempt.skip_reason, Some(IocSkipReason::Plan));
+            assert!(attempt.sent_epoch.is_none() && attempt.filled_qty.is_none());
+            assert!(state.trade_log.is_empty());
+        });
+        assert_eq!(sent.len(), 3);
+    }
+
+    #[test]
+    fn a_breaker_trip_between_signals_suppresses_the_next_order() {
+        let sent = with_venue(
+            "breaker",
+            vec![
+                json!({"status":"ok"}),
+                miss(),
+                json!("unifiedAccount"),
+                account(0.),
+                unified_usdc(490., 0., 490.),
+                json!([]),
+                account(0.),
+                json!([]),
+                account(0.),
+            ],
+            500.,
+            |engine, state, now| {
+                let mut entries = pair(engine, state, now, PerpSide::Short);
+                assert!(entries.next(state).is_none());
+                assert!(engine.hl_live.kill_switch_active());
+                let second = &state.hl_entry_attempts[1];
+                assert_eq!(second.skip_reason, Some(IocSkipReason::Account));
+                assert!(second.sent_epoch.is_none());
+            },
+        );
+        assert_eq!(
+            types(&sent[8..]),
+            [
+                "openOrders",
+                "clearinghouseState",
+                "openOrders",
+                "clearinghouseState"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_newer_book_cannot_renew_an_expired_second_decision() {
+        let sent = with_venue("expired-pair", vec![], 500., |engine, state, now| {
+            let mut entries = pair(engine, state, now - 30., PerpSide::Short);
+            second_book(engine, now, 100., 500.);
+            assert!(entries.next(state).is_none());
+            assert_eq!(state.hl_entry_attempts.len(), 2);
+            for report in &state.hl_entry_attempts {
+                assert_eq!(report.skip_reason, Some(IocSkipReason::Expired));
+                assert!(report.sent_epoch.is_none());
+            }
+        });
+        assert_eq!(sent.len(), 3);
+    }
+
     #[test]
     fn expired_plan_never_sends_an_order() {
         let sent = with_venue("expired", vec![], 500., |engine, state, now| {
@@ -354,9 +822,7 @@ mod tests {
                 .get_mut("SOL")
                 .unwrap()
                 .updated_at_epoch = now - 30.;
-            assert!(engine
-                .open_perp_entry(state, &candidate(), 460., 500., 500., now - 30.)
-                .is_none());
+            assert!(open_one(engine, state, now - 30.).is_none());
             let report = state.hl_entry_attempts.last().unwrap();
             assert_eq!(report.outcome, IocOutcome::Skipped);
             assert!(report.sent_epoch.is_none());

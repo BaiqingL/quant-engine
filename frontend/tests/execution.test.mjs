@@ -16,6 +16,34 @@ const snapshot = {
   recent_entry_attempts: [fill],
 };
 
+test('same-decision rechecks separate the original depth reduction from a second cut', () => {
+  const row = recentEntries([{ ...fill, depth_qty: 6 }])[0];
+  assert.match(row.details, /Depth cap 50.25 → 6 · After recheck 5.1 · Filled 0.25 of 5.1/);
+  for (const depth_qty of [Infinity, -1, 100, 1, null]) {
+    assert.deepEqual(orderMetrics({ ...fill, depth_qty }), orderMetrics(fill));
+  }
+});
+
+test('local skips explain the check without rendering untrusted reasons or implying a fill', () => {
+  const skip = {
+    coin: 'HYPE', side: 'SHORT', decision_epoch: 100, planned_qty: 0, submitted_qty: 0, outcome: 'skipped',
+  };
+  for (const [skip_reason, label] of Object.entries({
+    account: /Account or protection/, plan: /Book, size or cost/, recheck: /Updated book/,
+    expired: /quote expired/, preflight: /final risk check/,
+  })) {
+    const [row] = recentEntries([{ ...skip, skip_reason }]);
+    assert.match(row.title, /Skipped before submission/);
+    assert.match(row.details, label);
+    assert.match(row.details, /No order sent/);
+    assert.doesNotMatch(row.details, /Filled|Sent \d|ms/);
+  }
+  for (const skip_reason of ['__proto__', 'unknown', '<script>', null]) {
+    assert.deepEqual(orderMetrics({ ...skip, skip_reason }), ['No order sent']);
+  }
+  assert.deepEqual(orderMetrics({ ...fill, skip_reason: 'account' }), orderMetrics(fill));
+});
+
 test('the desk displays only a current executor depth share and preserves older snapshots', () => {
   assert.equal(readiness(snapshot, 101).depth, '1.99% of eligible depth · $50,000 reference');
   assert.doesNotMatch(readiness(snapshot, 161).depth, /%/);

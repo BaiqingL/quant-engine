@@ -25,6 +25,14 @@ impl Venue {
         let (venue, mut exec) = Self::start(scripts);
         exec.unified = true;
         exec.depth_reference_usd = Some(50_000.);
+        exec.asset_map.get_mut().unwrap().insert(
+            "HYPE".into(),
+            HlAssetMeta {
+                asset_index: 17,
+                sz_decimals: 2,
+                max_leverage: 10,
+            },
+        );
         exec.sync_clearinghouse_state(now_epoch_seconds()).unwrap();
         (venue, exec)
     }
@@ -127,7 +135,7 @@ impl Drop for Venue {
     }
 }
 
-fn account(szi: f64) -> Value {
+pub(crate) fn account(szi: f64) -> Value {
     let positions = if szi == 0.0 {
         json!([])
     } else {
@@ -693,7 +701,7 @@ fn entry_hold_survives_restart_and_cannot_move_to_another_network_or_account() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
-fn unified_usdc(total: f64, hold: f64, available: f64) -> Value {
+pub(crate) fn unified_usdc(total: f64, hold: f64, available: f64) -> Value {
     json!({
         "balances":[{"coin":"USDC","token":0,"total":total.to_string(),"hold":hold.to_string()}],
         "tokenToAvailableAfterMaintenance":[[0,available.to_string()]]

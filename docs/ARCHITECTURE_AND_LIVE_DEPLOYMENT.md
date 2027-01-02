@@ -31,6 +31,8 @@ streamer.rs ──→ hl_perp.rs ──→ engine.rs ──→ paper fills
 
 ### Network listings and warmup
 
+At each bar boundary the poller allows two seconds for publication. Up to six HTTP workers collect the listed markets and discard open candles. The poller joins the workers and publishes a batch. At a shared boundary the 15m pass precedes 5m. In LIVE, `[HlCandles]` records the interval, close epoch, count of markets with that close and time from the close to the in-memory update in milliseconds. Exchange setup and order acknowledgments take additional time.
+
 CS18 defines the 18 scanner rows and the research universe. The venue determines which of them can actually stream. An aligned `metaAndAssetCtxs` response replaces the prior catalog as a unit. Missing and delisted markets drop out of candle, funding and book requests. The socket subscribes to `l2Book` and `bbo` for each listed symbol, starting with SOL when available, and reconnects when membership changes. During an initial REST outage the official mainnet socket can still request CS18 quotes for exits. Testnet waits for metadata because an absent symbol can interrupt subsequent subscriptions.
 
 `warmup_ready` marks completion of the initial history pass and startup watermark seeding. Check fresh books, 5m and 15m counts and each market's filters separately. A warm feed alone does not establish trade eligibility. The [public testnet rehearsal](CODEBASE_AUDIT.md#public-testnet-rehearsal) saw 14 listed symbols. All 14 had warm candles and none cleared the $5 million volume floor.
@@ -205,6 +207,12 @@ The [service template](../rust_core/deploy/quant-engine-live.service) runs a sin
 
 The model applies 4.5 bp to ordinary IOC fills and models funding in the engine. Native close evidence carries the reported fee. Account polling and order acknowledgments do not constitute a complete exchange accounting feed. Compare fills, funding, margin changes, fees and transfers to the venue ledger before relying on realized LIVE figures.
 
+### Several signals on one decision
+
+The [entry queue](../rust_core/src/engine/perp_entry.rs) plans all selected LIVE signals against the decision clock and starting budget before the first exchange call. It submits one order at a time. For a fill it finishes the stop, margin and target sequence and books the confirmed size before considering the next market.
+
+After any submitted IOC, including an explicit miss, another candidate needs a fresh account read. The engine checks the daily breaker, available cash, observed positions and local protection IDs again. A failed read, mismatch or hold prevents another submission on that decision. A newer book is evaluated against the current clock. The order uses the smaller permitted quantity and the tighter directional bound from both plans. A buy takes the lower ceiling, a sell the higher floor. Both quotes must remain fresh at submission. An expired plan is never renewed by the second check. PAPER continues to apply its sequential cash and book checks.
+
 ## Dashboard protocol
 
 | Interface | Contract |
@@ -234,7 +242,7 @@ Links under **Positions** and **Blotter** show trade levels and recorded exit ma
 
 ### Understanding order evidence
 
-The authenticated `hl_live_execution` object includes the optional `depth_reference_usd` and the current `depth_share_pct` when the opening budget is valid. The entry panel lists up to five checks from the newest 32 saved in `hl_entry_attempts`. The history begins with this version. Older ledgers load with an empty list. The panel tracks plans reaching live execution and depth reductions that fail a later check. It does not count every market scan, filter rejection or ineligible bar.
+The authenticated `hl_live_execution` object includes the optional `depth_reference_usd` and the current `depth_share_pct` when the opening budget is valid. The entry panel lists up to five checks from the newest 32 saved in `hl_entry_attempts`. Older ledgers load with an empty list. The panel tracks selected LIVE candidates reaching order planning. A market that failed the signal filters or lost the slot ranking will have no attempt.
 
 | Outcome | Meaning |
 | --- | --- |
@@ -243,7 +251,9 @@ The authenticated `hl_live_execution` object includes the optional `depth_refere
 | `unconfirmed` | The acknowledgment was missing or ambiguous. Quantity remains unknown. Check the venue and entry hold before taking action. |
 | `partial` / `filled` | The venue acknowledged a positive quantity. Only this quantity sets the ledger position, margin and protection. |
 
-New confirmed IOC trade events also contain `diagnostics.hl_ioc`. Compare planned, sent and filled base units, decision mid, limit and average execution price. Decision-to-send includes checks and setup. Response time includes network and venue processing. Both use local timestamps. Use venue fill history for the actual fill time. Stop overshoot reports the adverse distance from the decision stop in basis points, rounded to the exchange tick for LIVE when precision is known.
+An optional `skip_reason` narrows a local skip to initial book, size or cost checks (`plan`), account or protection checks (`account`), a new book or cash constraint (`recheck`), quote age (`expired`) or other setup and submission checks (`preflight`). Missing timing and fill data on a local skip mean no IOC was sent. A zero initial quantity can mean planning failed before a size was available.
+
+New confirmed IOC trade events also contain `diagnostics.hl_ioc`. Compare planned, post-depth (`depth_qty`), sent and filled base units, decision mid, limit and average execution price. Decision-to-send includes earlier orders on the same tick, checks and setup. Response time includes network and venue processing. Both use local timestamps. Use venue fill history for the actual fill time. Stop overshoot reports the adverse distance from the decision stop in basis points, rounded to the exchange tick for LIVE when precision is known.
 
 ## Emergency response
 

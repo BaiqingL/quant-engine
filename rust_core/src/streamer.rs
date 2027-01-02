@@ -17,6 +17,10 @@ use std::time::{Duration, Instant};
 use tungstenite::stream::MaybeTlsStream;
 use tungstenite::{connect, Message, WebSocket};
 
+// Three requests per worker for CS18. Publish a complete pass on one
+// clock at a time so the 15m update still precedes the 5m update.
+const HL_CANDLE_WORKERS: usize = 6;
+
 const DEFAULT_SOLANA_PUBLICNODE_WS_URL: &str = "wss://solana-rpc.publicnode.com";
 const DEFAULT_SOLANA_FALLBACK_WS_URL: &str = "wss://api.mainnet-beta.solana.com";
 
@@ -1771,6 +1775,7 @@ impl MultiChainPushStreamer {
 
     fn run_hyperliquid_ctx_and_candles_loop(&self) {
         let agent = ureq::AgentBuilder::new()
+            .max_idle_connections_per_host(HL_CANDLE_WORKERS)
             .timeout_connect(Duration::from_secs(5))
             .timeout_read(Duration::from_secs(10))
             .timeout_write(Duration::from_secs(5))
@@ -1937,8 +1942,7 @@ impl MultiChainPushStreamer {
                 }
             }
 
-            // Sync 15m closed candles BEFORE 5m sync (`sec_into_15m >= 2` matches `sec_into_5m >= 2`)
-            // using 3 parallel scoped HTTP workers (~1.2s total instead of ~12.5s serial polling).
+            // Preserve the two-second close delay and 15m-before-5m ordering.
             let cur_15m_slot = now_sec / 900;
             let sec_into_15m = now_sec.rem_euclid(900);
             let mut synced_15m_this_pass = false;
@@ -1983,11 +1987,14 @@ impl MultiChainPushStreamer {
                 self.engine.sync_portfolio_on_tick(eval_now);
             }
 
-            for _ in 0..10 {
+            let mut remaining = candle_poll_delay(now_epoch_seconds());
+            while !remaining.is_zero() {
                 if self.stop_flag.load(Ordering::Relaxed) {
                     return;
                 }
-                std::thread::sleep(Duration::from_millis(100));
+                let sleep = remaining.min(Duration::from_millis(100));
+                std::thread::sleep(sleep);
+                remaining -= sleep;
             }
         }
     }
@@ -2028,9 +2035,9 @@ impl MultiChainPushStreamer {
                 .unwrap_or_default()
         };
         let underwarmed_ref = &underwarmed;
-        let chunk_sz = universe.len().div_ceil(3).max(1);
+        let chunk_sz = universe.len().div_ceil(HL_CANDLE_WORKERS).max(1);
         std::thread::scope(|s| {
-            let mut handles = Vec::with_capacity(3);
+            let mut handles = Vec::with_capacity(HL_CANDLE_WORKERS);
             for chunk in universe.chunks(chunk_sz) {
                 handles.push(s.spawn(move || {
                     let mut fetched = Vec::with_capacity(chunk.len());
@@ -2083,6 +2090,14 @@ impl MultiChainPushStreamer {
             self.engine
                 .hl_perp
                 .upsert_candles_batch(is_15m, &batch_refs);
+            if self.engine.hl_live.is_live_active() && ok_count >= 2 {
+                let close = cutoff_sec.div_euclid(period_sec) * period_sec;
+                let lag_ms = (now_epoch_seconds() - close as f64) * 1_000.0;
+                eprintln!(
+                    "[HlCandles] {interval} close={close} current={ok_count}/{} lag_ms={lag_ms:.0}",
+                    universe.len()
+                );
+            }
             ok_count
         })
     }
@@ -2273,6 +2288,17 @@ impl MultiChainPushStreamer {
     }
 }
 
+// Both clocks close on a 5m boundary. Shorten only the last polling
+// interval before the existing two-second exchange publication allowance.
+fn candle_poll_delay(now: f64) -> Duration {
+    let elapsed = now.rem_euclid(300.0);
+    if (1.0..2.0).contains(&elapsed) {
+        Duration::from_secs_f64(2.0 - elapsed)
+    } else {
+        Duration::from_secs(1)
+    }
+}
+
 /// Candidate work fits inside its start-to-start period. An overrun starts a
 /// new full quiet period after completion instead of attempting catch-up RPCs.
 /// Held-position refresh retains its existing completion-to-start delay.
@@ -2295,6 +2321,23 @@ fn mask_api_key(url: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn candle_poll_wakes_at_the_existing_two_second_gate_on_both_clocks() {
+        for close in [300., 900., 3600., 86_400., 1_798_903_800.] {
+            for (offset, ms) in [
+                (-0.25, 1000),
+                (0., 1000),
+                (1., 1000),
+                (1.125, 875),
+                (1.875, 125),
+                (2., 1000),
+                (3., 1000),
+            ] {
+                assert_eq!(candle_poll_delay(close + offset), Duration::from_millis(ms));
+            }
+        }
+    }
 
     #[test]
     fn live_book_and_sensor_keep_advancing_while_the_ledger_is_locked() {

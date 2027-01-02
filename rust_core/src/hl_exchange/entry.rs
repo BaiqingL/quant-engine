@@ -8,9 +8,10 @@ use super::{
 };
 use crate::hl_perp::{
     HlCandidateSignal, HlEntryFill, PerpSide, HL_CANARY_MIN_MARGIN_USD, HL_ISO_MARGIN_DIVISOR,
-    HL_MAKER_FEE_RATE, HL_MAX_BOOK_STALENESS_SECONDS, HL_TAKER_FEE_RATE,
+    HL_MAKER_FEE_RATE, HL_MAX_BOOK_STALENESS_SECONDS, HL_SLEEVE_A_ADAPTIVE_L2_CAP_BPS,
+    HL_SLEEVE_B_ADAPTIVE_L2_CAP_BPS, HL_TAKER_FEE_RATE, STRATEGY_SLEEVE_A,
 };
-use crate::schema::{HlIocReport, IocOutcome};
+use crate::schema::{HlIocReport, IocOutcome, IocSkipReason};
 use crate::util::{now_epoch_seconds, round2};
 use serde_json::json;
 
@@ -26,6 +27,7 @@ struct Entry<'a> {
     target: f64,
     signal: Option<&'a HlCandidateSignal>,
     quote_epoch: Option<f64>,
+    recheck: Option<&'a HlEntryFill>,
     check_isolation: bool,
 }
 
@@ -37,11 +39,15 @@ struct ConfirmedEntry {
 }
 
 impl Entry<'_> {
-    fn check_quote(&self, now: f64) -> Result<(), &'static str> {
+    fn check_quote(&self, now: f64, report: &mut HlIocReport) -> Result<(), &'static str> {
+        // A newer book can constrain a queued signal, never extend its life.
         if self
             .quote_epoch
-            .is_some_and(|t| !(-1.0..=HL_MAX_BOOK_STALENESS_SECONDS).contains(&(now - t)))
+            .into_iter()
+            .chain(self.recheck.map(|p| p.quote_observed_at_epoch))
+            .any(|t| !(-1.0..=HL_MAX_BOOK_STALENESS_SECONDS).contains(&(now - t)))
         {
+            report.skip_reason = Some(IocSkipReason::Expired);
             return Err("entry quote expired before submission");
         }
         Ok(())
@@ -59,6 +65,15 @@ impl Entry<'_> {
             }
         }
     }
+}
+
+fn max_slip_bps(sig: &HlCandidateSignal, fill: &HlEntryFill) -> f64 {
+    let cap = if sig.strategy_id == STRATEGY_SLEEVE_A {
+        HL_SLEEVE_A_ADAPTIVE_L2_CAP_BPS
+    } else {
+        HL_SLEEVE_B_ADAPTIVE_L2_CAP_BPS
+    };
+    (cap + fill.spread_bps * 0.5).max(5.0)
 }
 
 fn filled_margin(notional: f64, max_leverage: u32) -> f64 {
@@ -113,6 +128,7 @@ impl HlLiveExecutor {
                 target: tp_px,
                 signal: None,
                 quote_epoch: None,
+                recheck: None,
                 check_isolation: false,
             },
             &mut HlIocReport::default(),
@@ -124,7 +140,7 @@ impl HlLiveExecutor {
         &self,
         sig: &HlCandidateSignal,
         fill: &mut HlEntryFill,
-        max_slip_bps: f64,
+        recheck: Option<&HlEntryFill>,
         cash_limit: f64,
         check_isolation: bool,
         report: &mut HlIocReport,
@@ -132,15 +148,16 @@ impl HlLiveExecutor {
         let request = Entry {
             coin: &sig.coin,
             buy: sig.side == PerpSide::Long,
-            size: fill.size_coins,
+            size: recheck.map_or(fill.size_coins, |p| fill.size_coins.min(p.size_coins)),
             mid: fill.mark_mid_px,
-            max_slip_bps,
-            target_margin: fill.margin_usd,
+            max_slip_bps: max_slip_bps(sig, fill),
+            target_margin: recheck.map_or(fill.margin_usd, |p| fill.margin_usd.min(p.margin_usd)),
             cash_limit,
             stop: fill.stop_px_usd,
             target: fill.tp_px_usd,
             signal: Some(sig),
             quote_epoch: Some(fill.quote_observed_at_epoch),
+            recheck,
             check_isolation,
         };
         let Some(ConfirmedEntry {
@@ -208,17 +225,31 @@ impl HlLiveExecutor {
             return Err("invalid live entry parameters".into());
         }
         let now = now_epoch_seconds();
-        plan.check_quote(now)?;
+        plan.check_quote(now, report)?;
         self.check_order_budget(plan.coin, plan.target_margin, now)?;
         let meta = self.get_asset_meta(plan.coin)?;
         let sz = quantize_hl_perp_sz(plan.size, meta.sz_decimals);
         let slip = (plan.max_slip_bps / 10_000.0).clamp(0.0002, 0.01);
-        let bound = plan.mid * if plan.buy { 1.0 + slip } else { 1.0 - slip };
+        let mut bound = plan.mid * if plan.buy { 1.0 + slip } else { 1.0 - slip };
+        let mut worst_value = sz * plan.mid * (1.0 + slip);
+        if let (Some(sig), Some(current)) = (plan.signal, plan.recheck) {
+            // Apply the tighter directional bound before rounding, even if
+            // the book moved while protecting the preceding fill.
+            let slip = (max_slip_bps(sig, current) / 10_000.0).clamp(0.0002, 0.01);
+            let high = current.mark_mid_px * (1.0 + slip);
+            let low = current.mark_mid_px * (1.0 - slip);
+            bound = if plan.buy {
+                bound.min(high)
+            } else {
+                bound.max(low)
+            };
+            worst_value = worst_value.max(sz * current.mark_mid_px * (1.0 + slip));
+        }
         let cap = price_limit(bound, meta.sz_decimals, plan.buy);
         if sz <= 0.0 || cap <= 0.0 || sz * cap < 10.2 {
             return Ok(None);
         }
-        let worst_notional = round2(sz * plan.mid * (1.0 + slip));
+        let worst_notional = round2(worst_value);
         let cost = round2(
             filled_margin(worst_notional, meta.max_leverage).max(plan.target_margin)
                 + round2(worst_notional * HL_TAKER_FEE_RATE),
@@ -246,7 +277,7 @@ impl HlLiveExecutor {
             cloid: None,
         };
         let now = now_epoch_seconds();
-        plan.check_quote(now)?;
+        plan.check_quote(now, report)?;
         self.check_order_budget(plan.coin, cost, now)?;
         report.submitted_qty = sz;
         report.limit_px = Some(cap);

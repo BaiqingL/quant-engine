@@ -12,6 +12,14 @@ const outcomes = {
   filled: 'Filled',
 } satisfies Record<HlIocReport['outcome'], string>;
 
+const skipReasons = {
+  plan: 'Book, size or cost check failed',
+  account: 'Account or protection check failed',
+  recheck: 'Updated book or available cash ruled out the trade',
+  expired: 'Decision quote expired',
+  preflight: 'Order setup or final risk check failed',
+} satisfies Record<NonNullable<HlIocReport['skip_reason']>, string>;
+
 function positive(n?: number | null): n is number {
   return typeof n === 'number' && Number.isFinite(n) && n > 0;
 }
@@ -26,9 +34,18 @@ function elapsed(start?: number | null, end?: number | null): string | undefined
 export function orderMetrics(r?: HlIocReport | null): string[] {
   if (!r || !Object.hasOwn(outcomes, r.outcome)) return [];
   const fields: string[] = [];
+  if (r.outcome === 'skipped' && r.skip_reason && Object.hasOwn(skipReasons, r.skip_reason)) {
+    fields.push(skipReasons[r.skip_reason]);
+  }
   if (positive(r.submitted_qty)) {
-    if (positive(r.planned_qty) && r.planned_qty > r.submitted_qty + 1e-12) {
-      fields.push('Depth cap ' + units.format(r.planned_qty) + ' → ' + units.format(r.submitted_qty));
+    // Older ledgers only recorded the initial plan and the order actually sent.
+    const depth = positive(r.depth_qty) && r.depth_qty >= r.submitted_qty && r.depth_qty <= r.planned_qty
+      ? r.depth_qty : r.submitted_qty;
+    if (positive(r.planned_qty) && r.planned_qty > depth + 1e-12) {
+      fields.push('Depth cap ' + units.format(r.planned_qty) + ' → ' + units.format(depth));
+    }
+    if (depth > r.submitted_qty + 1e-12) {
+      fields.push('After recheck ' + units.format(r.submitted_qty));
     }
     if (r.filled_qty === 0 || positive(r.filled_qty)) {
       fields.push('Filled ' + units.format(r.filled_qty) + ' of ' + units.format(r.submitted_qty));
@@ -37,6 +54,8 @@ export function orderMetrics(r?: HlIocReport | null): string[] {
     }
   } else if (positive(r.planned_qty)) {
     fields.push('Planned ' + units.format(r.planned_qty) + ' · no order sent');
+  } else if (r.outcome === 'skipped') {
+    fields.push('No order sent');
   }
   if (positive(r.decision_mid_px)) fields.push('Mid ' + fmtPx(r.decision_mid_px));
   if (positive(r.limit_px)) fields.push('Limit ' + fmtPx(r.limit_px));

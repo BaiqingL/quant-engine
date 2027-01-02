@@ -25,6 +25,7 @@ mod entry;
 mod exit;
 pub(crate) use exit::CloseRequest;
 mod readiness;
+pub(crate) use readiness::EntryBudget;
 mod response;
 mod risk;
 #[cfg(test)]

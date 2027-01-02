@@ -646,6 +646,18 @@ pub enum IocOutcome {
     Filled,
 }
 
+/// Local reasons stay separate from exchange acknowledgements. Never put
+/// arbitrary error strings, account details or signed actions on the wire.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum IocSkipReason {
+    Plan,
+    Account,
+    Recheck,
+    Expired,
+    Preflight,
+}
+
 /// No signatures, account identifiers or raw venue responses are persisted.
 /// Submission and response are local timestamps, not exchange fill times.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
@@ -657,6 +669,11 @@ pub struct HlIocReport {
     pub planned_qty: f64,
     pub submitted_qty: f64,
     pub outcome: IocOutcome,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub skip_reason: Option<IocSkipReason>,
+    /// Size after the original depth limit, before any same-tick recheck.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub depth_qty: Option<f64>,
     pub decision_mid_px: Option<f64>,
     pub limit_px: Option<f64>,
     pub sent_epoch: Option<f64>,

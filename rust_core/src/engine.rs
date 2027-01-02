@@ -1477,27 +1477,10 @@ impl HftExecutionEngine {
                     &state.hft_positions,
                     &state.hft_token_cooldowns,
                 );
-                for sig in hl_signals {
-                    if state.hft_positions.len() >= MAX_CONCURRENT_SCALPS {
-                        break;
-                    }
+                let mut entries =
+                    self.prepare_perp_entries(hl_signals, initial_cap, budget, now_epoch);
+                while let Some((sig, entry)) = entries.next(&mut state) {
                     let tok_key = crate::hl_perp::hl_token_key(&sig.coin);
-                    if state.hft_positions.contains_key(&tok_key) {
-                        continue;
-                    }
-                    let avail_cash = (state.balances.hft_cash_usd.min(budget.cash)
-                        - MIN_CASH_RESERVE_USD)
-                        .max(0.0);
-                    let Some(entry) = self.open_perp_entry(
-                        &mut state,
-                        &sig,
-                        avail_cash,
-                        initial_cap,
-                        budget.equity,
-                        now_epoch,
-                    ) else {
-                        continue;
-                    };
                     let fill = entry.fill;
                     let pool_key = crate::hl_perp::hl_pool_key(&sig.coin);
                     let cur_hour = now_epoch.floor() as i64 / 3_600;

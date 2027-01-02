@@ -8,7 +8,7 @@ use crate::util::round2;
 
 const MAX_SYNC_AGE_SECONDS: f64 = 60.0;
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct EntryBudget {
     pub equity: f64,
     pub cash: f64,
@@ -97,7 +97,7 @@ impl HlLiveExecutor {
         self.requested_mode == "PAPER" && !self.kill_switch_active()
     }
 
-    fn check_opening_enabled(&self, now: f64) -> Result<(), &'static str> {
+    pub(crate) fn check_opening_enabled(&self, now: f64) -> Result<(), &'static str> {
         if self.kill_switch_active() {
             return Err("Kill switch active.");
         }

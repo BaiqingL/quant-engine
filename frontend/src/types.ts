@@ -86,6 +86,8 @@ export interface HlIocReport {
   planned_qty: number;
   submitted_qty: number;
   outcome: 'skipped' | 'depth_skipped' | 'unconfirmed' | 'rejected' | 'no_fill' | 'partial' | 'filled';
+  skip_reason?: 'plan' | 'account' | 'recheck' | 'expired' | 'preflight' | null;
+  depth_qty?: number | null;
   decision_mid_px?: number | null;
   limit_px?: number | null;
   sent_epoch?: number | null;
