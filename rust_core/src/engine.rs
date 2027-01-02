@@ -9020,6 +9020,57 @@ mod tests {
     }
 
     #[test]
+    fn restarting_the_engine_preserves_live_entry_attempts_through_migration() {
+        use crate::schema::{HlIocReport, IocOutcome, IocSkipReason};
+
+        let (engine, dir) = execution_test_engine("restore-live-attempts");
+        let attempts = vec![
+            HlIocReport {
+                coin: "ETH".into(),
+                side: "SHORT".into(),
+                decision_epoch: 1_765_000_000.25,
+                outcome: IocOutcome::NoFill,
+                planned_qty: 2.,
+                submitted_qty: 1.,
+                filled_qty: Some(0.),
+                sent_epoch: Some(1_765_000_001.25),
+                ..Default::default()
+            },
+            HlIocReport {
+                coin: "SOL".into(),
+                side: "LONG".into(),
+                decision_epoch: 1_765_000_000.25,
+                skip_reason: Some(IocSkipReason::Account),
+                planned_qty: 10.,
+                depth_qty: Some(8.),
+                ..Default::default()
+            },
+        ];
+        {
+            let mut state = engine.state.write().unwrap();
+            state.mode = "LIVE".into();
+            state.hl_entry_attempts.clone_from(&attempts);
+        }
+        engine.save_state().unwrap();
+        let restored =
+            HftExecutionEngine::new_with_mirror(&engine.state_path, &engine.shm_state_path);
+        let disk = HftExecutionEngine::load_or_init_state(&restored.state_path);
+        let mirror = HftExecutionEngine::load_or_init_state(&restored.shm_state_path);
+        std::fs::remove_dir_all(dir).unwrap();
+        for state in [disk, mirror] {
+            assert_eq!(state.hl_entry_attempts, attempts);
+            assert!(state.trade_log.is_empty());
+            assert_eq!(state.balances, engine.state.read().unwrap().balances);
+            let view = restored.hl_live.readiness_for(
+                &state,
+                DEFAULT_INITIAL_CAPITAL_USD,
+                now_epoch_seconds(),
+            );
+            assert!(view.recent_entry_attempts.iter().eq(attempts.iter().rev()));
+        }
+    }
+
+    #[test]
     fn rolled_trade_suffix_is_anchored_to_the_posted_balance() {
         let (engine, dir) = execution_test_engine("peak-suffix");
         {

@@ -75,7 +75,7 @@ Trading equity sums available cash, invested capital, open PnL and profit reserv
 
 | File | Role and recovery |
 | --- | --- |
-| `data/portfolio_state.json` or `STATE_PATH` | Durable state, balances, trade log, position protections and cooldowns. Startup reuses an existing portfolio. Changing the capital variable does not reset it. |
+| `data/portfolio_state.json` or `STATE_PATH` | Durable state, balances, trade log, the last 32 LIVE entry attempts, position protections and cooldowns. Startup reuses an existing portfolio. Changing the capital variable does not reset it. |
 | `/dev/shm/q5_portfolio_state.json` | Shared mirror where available, otherwise a sibling `.mirror`. Even distinct disk paths can share this name. |
 | `equity_history.json` alongside state | Recorded total and, on new samples, `trading_equity_usd`. A backfill uses realized events when the retained log supports an origin. |
 | `<STATE_PATH>.live-risk` | Daemon guard for the day anchor, account/network fingerprint, entry hold and kill latch. Contains no signing key. Created on the first anchor, hold or halt. |

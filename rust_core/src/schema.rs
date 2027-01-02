@@ -8,6 +8,7 @@ use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+const RETAINED_ENTRY_ATTEMPTS: usize = 32;
 const STATE_FIELDS: &[&str] = &[
     "version",
     "architecture",
@@ -19,6 +20,7 @@ const STATE_FIELDS: &[&str] = &[
     "yield_sweep_state",
     "tokens_bought_once",
     "trade_log",
+    "hl_entry_attempts",
     "hft_token_cooldowns",
     "hft_token_strikes",
     "cross_chain_sensor",
@@ -884,7 +886,10 @@ impl Default for PortfolioState {
 impl PortfolioState {
     pub(crate) fn record_entry_attempt(&mut self, report: HlIocReport) {
         self.hl_entry_attempts.push(report);
-        let expired = self.hl_entry_attempts.len().saturating_sub(32);
+        let expired = self
+            .hl_entry_attempts
+            .len()
+            .saturating_sub(RETAINED_ENTRY_ATTEMPTS);
         self.hl_entry_attempts.drain(..expired);
     }
 
@@ -1340,7 +1345,7 @@ fn normalize_portfolio_value_inner(state: &mut Value) -> Result<(), String> {
         if let Some(val) = obj.get(key) {
             if is_nonempty_json_value(val) {
                 return Err(
-                    "Portfolio contains retired strategy exposure; reconcile it before running Solana HFT"
+                    "Portfolio contains retired strategy exposure; reconcile it before starting the trading engine"
                         .to_string(),
                 );
             }
@@ -1354,7 +1359,7 @@ fn normalize_portfolio_value_inner(state: &mut Value) -> Result<(), String> {
             let chain = p.get("chain").and_then(Value::as_str).unwrap_or("solana");
             if !matches!(chain, "solana" | "hyperliquid") || k.starts_with("L2:") {
                 return Err(
-                    "Portfolio contains retired strategy exposure; reconcile it before running Solana HFT"
+                    "Portfolio contains retired strategy exposure; reconcile it before starting the trading engine"
                         .to_string(),
                 );
             }
@@ -1394,7 +1399,7 @@ fn normalize_portfolio_value_inner(state: &mut Value) -> Result<(), String> {
         for &k in RETIRED_INVESTED_BALANCE_KEYS {
             if parse_f64(b_obj.get(k)) != 0.0 {
                 return Err(
-                    "Portfolio contains retired invested capital; reconcile it before running Solana HFT"
+                    "Portfolio contains retired invested capital; reconcile it before starting the trading engine"
                         .to_string(),
                 );
             }
@@ -1431,6 +1436,14 @@ fn normalize_portfolio_value_inner(state: &mut Value) -> Result<(), String> {
     }
 
     obj.retain(|k, _| STATE_FIELDS.contains(&k.as_str()));
+    // Apply the same diagnostic retention on import and on the next write.
+    if let Some(entries) = obj
+        .get_mut("hl_entry_attempts")
+        .and_then(Value::as_array_mut)
+    {
+        let expired = entries.len().saturating_sub(RETAINED_ENTRY_ATTEMPTS);
+        entries.drain(..expired);
+    }
 
     if let Some(hft_pos) = obj.get_mut("hft_positions").and_then(Value::as_object_mut) {
         for pos in hft_pos.values_mut() {
@@ -1590,6 +1603,26 @@ pub fn equity_history_points(history: &[EquityPoint]) -> Vec<EquityPoint> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn migration_bounds_entry_evidence_and_accepts_older_ledgers_without_it() {
+        let mut snapshot = json!(PortfolioState::default());
+        assert!(snapshot.get("hl_entry_attempts").is_none());
+        normalize_portfolio_value(&mut snapshot).unwrap();
+        let old: PortfolioState = serde_json::from_value(snapshot.clone()).unwrap();
+        assert!(old.hl_entry_attempts.is_empty());
+        snapshot["hl_entry_attempts"] = Value::Array(
+            (0..40)
+                .map(|n| json!({"coin":"SOL","decision_epoch":n,"outcome":"no_fill"}))
+                .collect(),
+        );
+        normalize_portfolio_value(&mut snapshot).unwrap();
+        let restored: PortfolioState = serde_json::from_value(snapshot).unwrap();
+        assert_eq!(restored.hl_entry_attempts.len(), 32);
+        assert_eq!(restored.hl_entry_attempts[0].decision_epoch, 8.);
+        assert_eq!(restored.hl_entry_attempts[31].decision_epoch, 39.);
+        assert_eq!(old.balances, restored.balances);
+    }
 
     #[test]
     fn atomic_tick_telemetry_is_64_byte_cache_line_aligned() {
