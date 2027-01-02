@@ -74,6 +74,11 @@ impl HlClearinghouseSnapshot {
 }
 
 impl HlLiveExecutor {
+    pub(crate) fn depth_limit(&self, equity: f64) -> Option<crate::hl_perp::DepthLimit> {
+        self.depth_reference_usd
+            .filter(|_| self.is_live_active())
+            .map(|reference| crate::hl_perp::DepthLimit::new(equity, reference))
+    }
     /// The exchange curve must never inherit paper accruals or a stale balance.
     pub(crate) fn exchange_mark(&self, now: f64) -> Option<crate::schema::ExchangeMark> {
         if !self.is_live_active() {
@@ -219,23 +224,39 @@ impl HlLiveExecutor {
     ) -> HlLiveExecutionTelemetry {
         let mut view = self.build_telemetry();
         view.ledger_capital_usd = Some(base);
+        if self.is_live_active() || state.mode == "LIVE" {
+            view.recent_entry_attempts = state
+                .hl_entry_attempts
+                .iter()
+                .rev()
+                .take(5)
+                .cloned()
+                .collect();
+        }
         if !view.kill_switch_active {
-            if let Err(blocker) = self.entry_budget(state, base, now) {
-                view.entries_blocked = Some(true);
-                if self.is_live_active() || self.requested_mode == "PAPER" {
-                    view.blocker_reason = self
-                        .entry_hold
-                        .read()
-                        .ok()
-                        .and_then(|hold| hold.clone())
-                        .or_else(|| Some(blocker.into()));
+            match self.entry_budget(state, base, now) {
+                Err(blocker) => {
+                    view.entries_blocked = Some(true);
+                    if self.is_live_active() || self.requested_mode == "PAPER" {
+                        view.blocker_reason = self
+                            .entry_hold
+                            .read()
+                            .ok()
+                            .and_then(|hold| hold.clone())
+                            .or_else(|| Some(blocker.into()));
+                    }
                 }
-            } else {
-                view.entries_blocked = Some(false);
+                Ok(budget) => {
+                    view.entries_blocked = Some(false);
+                    view.depth_share_pct = self
+                        .depth_limit(budget.equity)
+                        .map(|limit| limit.share_pct());
+                }
             }
         }
         if state.execution_blocked_reason.is_some() || state.persistence_error.is_some() {
             view.entries_blocked = Some(true);
+            view.depth_share_pct = None;
             if !view.kill_switch_active {
                 view.blocker_reason = Some("Ledger validation or publication is pending.".into());
             }
@@ -249,6 +270,58 @@ mod tests {
     use super::*;
     use crate::schema::HftPosition;
     use std::collections::HashMap;
+
+    #[test]
+    fn depth_setting_is_live_only_and_invalid_values_block_startup() {
+        let configured = |mode: &str, reference: &str| {
+            HlLiveExecutor::from_settings(|key| match key {
+                "EXECUTION_MODE" => Some(mode.into()),
+                "HL_LIVE_DEPTH_REFERENCE_USD" => Some(reference.into()),
+                _ => None,
+            })
+        };
+        for invalid in ["", "0", "99.99", "NaN", "inf", "invalid"] {
+            let exec = configured("LIVE", invalid);
+            assert_eq!(
+                exec.config_blocker.as_deref(),
+                Some("Invalid HL_LIVE_DEPTH_REFERENCE_USD.")
+            );
+            assert!(exec.is_live_requested_but_blocked());
+        }
+        assert_eq!(
+            configured("LIVE", "50000").depth_reference_usd,
+            Some(50_000.)
+        );
+        let paper = configured("PAPER", "50000");
+        assert!(paper.depth_reference_usd.is_none() && paper.depth_limit(500.).is_none());
+    }
+
+    #[test]
+    fn displayed_depth_share_uses_the_constrained_budget_and_expires_with_it() {
+        let (venue, exec) = super::super::simulation::Venue::unified_flat(vec![]);
+        let now = crate::util::now_epoch_seconds();
+        let mut state = PortfolioState {
+            mode: "LIVE".into(),
+            ..Default::default()
+        };
+        state.balances.hft_cash_usd = 550.;
+        assert_eq!(
+            exec.readiness_for(&state, 500., now).depth_share_pct,
+            Some(1.)
+        );
+        state.balances.hft_cash_usd = 250.;
+        assert_eq!(
+            exec.readiness_for(&state, 500., now).depth_share_pct,
+            Some(0.5)
+        );
+        assert_eq!(
+            exec.readiness_for(&state, 500., now + 61.).depth_share_pct,
+            None
+        );
+        state.persistence_error = Some("pending".into());
+        assert_eq!(exec.readiness_for(&state, 500., now).depth_share_pct, None);
+        assert_eq!(venue.requests().len(), 3);
+    }
 
     fn account() -> HlClearinghouseSnapshot {
         HlClearinghouseSnapshot {

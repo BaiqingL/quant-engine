@@ -78,7 +78,24 @@ export interface TokenSecurityVerdict {
   checked_at_epoch: number;
 }
 
+/** Local decision, send and response times. The exchange fill time can differ. */
+export interface HlIocReport {
+  coin: string;
+  side: 'LONG' | 'SHORT';
+  decision_epoch: number;
+  planned_qty: number;
+  submitted_qty: number;
+  outcome: 'skipped' | 'depth_skipped' | 'unconfirmed' | 'rejected' | 'no_fill' | 'partial' | 'filled';
+  decision_mid_px?: number | null;
+  limit_px?: number | null;
+  sent_epoch?: number | null;
+  ack_epoch?: number | null;
+  filled_qty?: number | null;
+  avg_px?: number | null;
+}
+
 export interface TradeDiagnostics {
+  hl_ioc?: HlIocReport | null;
   decision_epoch: number;
   mark_px_usd: number;
   quote_observed_at_epoch: number;
@@ -299,6 +316,8 @@ export interface HlCoinTelemetry {
 export interface HlDashboardTelemetry {
   warmup_ready: boolean;
   fresh_books_count: number;
+  recent_depth_count?: number;
+  full_depth_count?: number;
   total_universe_count: number;
   warm_5m_count: number;
   warm_15m_count: number;
@@ -399,6 +418,9 @@ declare global {
 
 /** Fields used from both /live_readiness and the summary stream. */
 export interface LiveExecution {
+  depth_reference_usd?: number | null;
+  depth_share_pct?: number | null;
+  recent_entry_attempts?: HlIocReport[];
   requested_mode: string;
   active_mode: 'LIVE' | 'PAPER';
   account_mode?: 'STANDARD' | 'UNIFIED' | null;

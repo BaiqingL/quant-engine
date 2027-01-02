@@ -23,11 +23,12 @@ mod credentials;
 mod emergency;
 mod entry;
 mod exit;
+pub(crate) use exit::CloseRequest;
 mod readiness;
 mod response;
 mod risk;
 #[cfg(test)]
-mod simulation;
+pub(crate) mod simulation;
 pub use account::AccountCheck;
 use response::{order_status, resting_order, OrderStatus};
 
@@ -493,6 +494,7 @@ pub struct HlLiveExitExecution {
     pub filled_sz: f64,
     pub avg_px: Option<f64>,
     pub already_flat_on_exchange: bool,
+    pub ioc: Option<crate::schema::HlIocReport>,
 }
 
 pub struct HlLiveExecutor {
@@ -506,6 +508,7 @@ pub struct HlLiveExecutor {
     /// Named file signers are checked against the funded parent at startup.
     agent_valid_until_ms: Option<u64>,
     unified: bool,
+    depth_reference_usd: Option<f64>,
     max_daily_loss_pct: f64,
     config_blocker: Option<String>,
     kill_switch_active: AtomicBool,
@@ -517,6 +520,7 @@ pub struct HlLiveExecutor {
     opening_order: Mutex<()>,
     last_nonce_ms: AtomicU64,
     asset_map: RwLock<HashMap<String, HlAssetMeta>>,
+    snapshot_generation: AtomicU64,
     last_snapshot: RwLock<Option<HlClearinghouseSnapshot>>,
     day_anchor: Mutex<Option<(i64, f64)>>,
     fill_checks: Mutex<HashMap<String, f64>>,
@@ -560,6 +564,18 @@ impl HlLiveExecutor {
 
         let mut blocker = (!matches!(requested_mode.as_str(), "PAPER" | "LIVE"))
             .then(|| "EXECUTION_MODE must be PAPER or LIVE".to_string());
+        let depth_reference_usd = get("HL_LIVE_DEPTH_REFERENCE_USD")
+            .filter(|_| requested_mode == "LIVE")
+            .and_then(|s| {
+                let value =
+                    s.trim().parse::<f64>().ok().filter(|n| {
+                        n.is_finite() && *n >= crate::hl_perp::HL_CANARY_MIN_CAPITAL_USD
+                    });
+                if value.is_none() {
+                    blocker = Some("Invalid HL_LIVE_DEPTH_REFERENCE_USD.".into());
+                }
+                value
+            });
         let unified = match nonempty("HL_ACCOUNT_MODE")
             .map(|s| s.to_ascii_uppercase())
             .as_deref()
@@ -649,6 +665,7 @@ impl HlLiveExecutor {
             signer,
             agent_valid_until_ms: None,
             unified,
+            depth_reference_usd,
             max_daily_loss_pct,
             config_blocker: blocker,
             kill_switch_active: AtomicBool::new(false),
@@ -660,6 +677,7 @@ impl HlLiveExecutor {
             opening_order: Mutex::new(()),
             last_nonce_ms: AtomicU64::new(0),
             asset_map: RwLock::new(HashMap::new()),
+            snapshot_generation: AtomicU64::new(0),
             last_snapshot: RwLock::new(None),
             day_anchor: Mutex::new(None),
             fill_checks: Mutex::new(HashMap::new()),
@@ -729,6 +747,9 @@ impl HlLiveExecutor {
             self.config_blocker.clone()
         };
         HlLiveExecutionTelemetry {
+            depth_reference_usd: self.depth_reference_usd,
+            depth_share_pct: None,
+            recent_entry_attempts: Vec::new(),
             requested_mode: self.requested_mode.clone(),
             active_mode,
             ledger_capital_usd: None,
@@ -841,37 +862,44 @@ impl HlLiveExecutor {
             .as_deref()
             .or(self.account_address.as_deref())
             .ok_or_else(|| "HL_ACCOUNT_ADDRESS not configured".to_string())?;
+        let generation = self.snapshot_generation.load(Ordering::Acquire);
         let result = if self.unified {
             self.read_unified(user, now_epoch)
         } else {
             self.read_perps(user, now_epoch)
         };
-        let snap = match result {
-            Ok(snap) => snap,
-            Err(err) => {
-                self.invalidate_account();
-                return Err(err);
-            }
-        };
-        {
-            let mut current = self
-                .last_snapshot
-                .write()
-                .map_err(|_| "account lock poisoned")?;
-            if current
-                .as_ref()
-                .is_some_and(|s| s.observed_at_epoch > now_epoch)
-            {
-                return Err("superseded clearinghouse response".into());
-            }
-            *current = Some(snap.clone());
-        }
+        let snap = self.publish_account(generation, now_epoch, result)?;
         self.check_daily_loss(now_epoch, snap.account_value_usd);
         Ok(snap)
     }
 
+    /// A multi-request balance read can straddle an IOC. Even if its response
+    /// arrived last, it must never restore a pre-order budget or flat position.
+    fn publish_account(
+        &self,
+        generation: u64,
+        now: f64,
+        result: Result<HlClearinghouseSnapshot, String>,
+    ) -> Result<HlClearinghouseSnapshot, String> {
+        let mut current = self
+            .last_snapshot
+            .write()
+            .map_err(|_| "account lock poisoned")?;
+        if generation != self.snapshot_generation.load(Ordering::Acquire)
+            || current.as_ref().is_some_and(|s| s.observed_at_epoch > now)
+        {
+            return Err("superseded clearinghouse response".into());
+        }
+        *current = result.as_ref().ok().cloned();
+        if result.is_err() {
+            self.snapshot_generation.fetch_add(1, Ordering::Release);
+        }
+        result
+    }
+
     fn invalidate_account(&self) {
         if let Ok(mut current) = self.last_snapshot.write() {
+            self.snapshot_generation.fetch_add(1, Ordering::Release);
             *current = None;
         }
     }

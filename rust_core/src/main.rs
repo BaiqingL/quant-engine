@@ -154,6 +154,7 @@ fn main() {
                 if engine_hb.hl_live.is_live_active() {
                     let _ = engine_hb.hl_live.sync_clearinghouse_state(now);
                 }
+                let now = now_epoch_seconds();
                 let outcome = engine_hb.sync_portfolio_on_tick(now);
                 write_live_status_markdown(&engine_hb, &report_path);
                 let summary = engine_hb.get_portfolio_summary();

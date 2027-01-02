@@ -1,4 +1,5 @@
-import { setText } from './html.js';
+import { escapeHtml, setText, updateMarkup } from './html.js';
+import { recentEntries } from './ioc.js';
 const usd = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD' });
 export function currentBalance(t, now = Date.now() / 1000) {
     const epoch = t?.last_clearinghouse_sync_epoch;
@@ -63,6 +64,13 @@ export function readiness(t, now = Date.now() / 1000) {
                 ? (unified ? ' · Available ' : ' · Withdrawable ') + usd.format(available) : '')
         : '';
     const base = t.ledger_capital_usd;
+    const ref = t.depth_reference_usd;
+    const share = t.depth_share_pct;
+    const shareLabel = sameDay && !t.entries_blocked && !t.kill_switch_active &&
+        typeof share === 'number' && Number.isFinite(share) && share > 0 && share <= 100
+        ? share.toFixed(2) + '% of eligible depth' : 'Proportional depth cap';
+    const depth = live && typeof ref === 'number' && Number.isFinite(ref) && ref >= 100
+        ? shareLabel + ' · ' + usd.format(ref).replace(/\.00$/, '') + ' reference' : '';
     const baseKnown = typeof base === 'number' && Number.isFinite(base) && base >= 100;
     // The previous daemon does not report the base and may floor it at $10k.
     const checkSizing = live && synced && !baseKnown && typeof value === 'number' && Number.isFinite(value) && value < 10_000;
@@ -77,7 +85,7 @@ export function readiness(t, now = Date.now() / 1000) {
         balances: [baseKnown && 'Ledger base ' + usd.format(base), balances].filter(Boolean).join(' · '),
         wallet: t.wallet_configured ? 'Configured' : 'Incomplete',
         breaker: t.max_daily_loss_pct.toFixed(2).replace(/0$/, '') + '% daily',
-        levels,
+        levels, depth, entries: live ? recentEntries(t.recent_entry_attempts) : [],
         loss: observedLoss === null ? 'No current reading' : observedLoss.toFixed(2) + '% loss',
         sync: synced ? Math.floor(age) + 's ago · ' + (t.exchange_open_positions ?? '—') + ' open'
             : t.last_clearinghouse_sync_epoch ? 'Stale' : 'No sync',
@@ -174,6 +182,17 @@ function renderExecution(data) {
     setText('mode-badge', view?.mode ?? 'Unknown');
     setText('live-balances', view?.balances ?? '');
     setText('live-levels', view?.levels ?? '');
+    setText('live-depth', view?.depth ?? '');
+    const attempts = document.getElementById('live-attempts');
+    if (attempts) {
+        const entries = view?.entries ?? [];
+        const latest = entries[0];
+        attempts.hidden = !latest;
+        setText('live-attempt-summary', latest ? latest.title + ' · ' + latest.time : '');
+        const list = document.getElementById('live-attempt-list');
+        if (list)
+            updateMarkup(list, entries.map(r => `<li><span>${escapeHtml(r.title)}</span><time>${escapeHtml(r.time)}</time><div>${escapeHtml(r.details)}</div></li>`).join(''));
+    }
     for (const key of ['state', 'network', 'account', 'agent', 'wallet', 'breaker', 'sync', 'loss']) {
         setText('live-' + key, view?.[key] ?? '—');
     }

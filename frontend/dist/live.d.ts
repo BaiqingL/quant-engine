@@ -14,6 +14,12 @@ export declare function readiness(t: LiveExecution, now?: number): {
     wallet: string;
     breaker: string;
     levels: string;
+    depth: string;
+    entries: {
+        title: string;
+        time: string;
+        details: string;
+    }[];
     loss: string;
     sync: string;
     note: string;

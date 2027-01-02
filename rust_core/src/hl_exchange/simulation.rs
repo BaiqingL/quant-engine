@@ -7,13 +7,29 @@ use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
 use std::thread::{spawn, JoinHandle};
 
-struct Venue {
+mod batches;
+
+pub(crate) struct Venue {
     address: std::net::SocketAddr,
     thread: Option<JoinHandle<Vec<Value>>>,
 }
 
 impl Venue {
-    fn start(replies: Vec<Value>) -> (Self, HlLiveExecutor) {
+    pub(crate) fn unified_flat(replies: Vec<Value>) -> (Self, HlLiveExecutor) {
+        let mut scripts = vec![
+            json!("unifiedAccount"),
+            account(0.),
+            unified_usdc(500., 0., 500.),
+        ];
+        scripts.extend(replies);
+        let (venue, mut exec) = Self::start(scripts);
+        exec.unified = true;
+        exec.depth_reference_usd = Some(50_000.);
+        exec.sync_clearinghouse_state(now_epoch_seconds()).unwrap();
+        (venue, exec)
+    }
+
+    pub(crate) fn start(replies: Vec<Value>) -> (Self, HlLiveExecutor) {
         let server = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = server.local_addr().unwrap();
         let thread = spawn(move || {
@@ -96,7 +112,7 @@ impl Venue {
         )
     }
 
-    fn requests(mut self) -> Vec<Value> {
+    pub(crate) fn requests(mut self) -> Vec<Value> {
         drop(TcpStream::connect(self.address).unwrap());
         self.thread.take().unwrap().join().unwrap()
     }
@@ -122,7 +138,7 @@ fn account(szi: f64) -> Value {
            "withdrawable":"460"})
 }
 
-fn reply(rows: Value) -> Value {
+pub(crate) fn reply(rows: Value) -> Value {
     json!({"status":"ok","response":{"data":{"statuses":rows}}})
 }
 
@@ -130,7 +146,7 @@ fn fill(size: f64) -> Value {
     reply(json!([{"filled":{"oid":900,"totalSz":size,"avgPx":"100"}}]))
 }
 
-fn types(requests: &[Value]) -> Vec<&str> {
+pub(crate) fn types(requests: &[Value]) -> Vec<&str> {
     requests
         .iter()
         .map(|row| row["type"].as_str().unwrap())
@@ -287,6 +303,27 @@ fn kill_reports_only_confirmed_cancels_and_verified_closes() {
         assert_eq!(sent[4]["orders"][0]["r"], true);
         assert_eq!(sent[4]["orders"][0]["b"], true);
     }
+}
+
+#[test]
+fn account_read_in_flight_during_a_fill_cannot_restore_a_spent_budget() {
+    let (venue, exec) = Venue::start(vec![account(0.), account(1.)]);
+    let now = now_epoch_seconds();
+    let version = exec.snapshot_generation.load(Ordering::Acquire);
+    let before = exec.sync_clearinghouse_state(now).unwrap();
+    exec.invalidate_account();
+    assert!(exec
+        .publish_account(version, now, Ok(before.clone()))
+        .is_err());
+    assert!(exec.check_order_budget("SOL", 40., now).is_err());
+    exec.sync_clearinghouse_state(now).unwrap();
+    assert!(exec.publish_account(version, now, Ok(before)).is_err());
+    assert!(exec
+        .publish_account(version, now, Err("delayed error".into()))
+        .is_err());
+    assert_eq!(exec.build_telemetry().exchange_open_positions, Some(1));
+    assert!(exec.check_order_budget("SOL", 40., now).is_err());
+    assert_eq!(venue.requests().len(), 2);
 }
 
 #[test]

@@ -20,6 +20,7 @@ Environment=DASHBOARD_HOST=127.0.0.1
 Environment=DASHBOARD_PORT=18080
 Environment=HL_ACCOUNT_MODE=UNIFIED
 Environment=HL_MAX_DAILY_LOSS_PCT=2.0
+Environment=HL_LIVE_DEPTH_REFERENCE_USD=50000
 EnvironmentFile=/etc/quant-engine/desk.env
 LoadCredentialEncrypted=hl-agent:/etc/quant-engine/agent.cred
 LoadCredential=dashboard:/etc/quant-engine/dashboard

@@ -6,10 +6,32 @@ use super::{
     HlBulkCancel, HlBulkOrder, HlCancelWire, HlL1Action, HlLimitWire, HlLiveExecutor,
     HlLiveExitExecution, HlOrderTypeWire, HlOrderWire, OrderStatus,
 };
-use crate::schema::HftPosition;
-use crate::util::round2;
+use crate::schema::{HftPosition, HlIocReport};
+use crate::util::{now_epoch_seconds, round2};
 use serde_json::{json, Value};
 use std::collections::HashSet;
+
+pub(crate) struct CloseRequest<'a> {
+    pub coin: &'a str,
+    pub short: bool,
+    pub size: f64,
+    pub mid: f64,
+    pub stop: Option<u64>,
+    pub target: Option<u64>,
+}
+
+type CloseResult = Result<HlLiveExitExecution, String>;
+
+fn protective_orders(
+    asset: u32,
+    stop: Option<u64>,
+    target: Option<u64>,
+) -> impl Iterator<Item = HlCancelWire> {
+    [stop, target]
+        .into_iter()
+        .flatten()
+        .map(move |oid| HlCancelWire { asset, oid })
+}
 
 #[derive(Debug)]
 pub(crate) struct NativeExit {
@@ -120,23 +142,43 @@ impl HlLiveExecutor {
         }))?;
         let exit = confirmed_native_exit(&rows, pos, now)?;
         if let Ok(meta) = self.get_asset_meta(&pos.symbol) {
-            self.cancel_protection(&meta, pos.hl_sl_oid, pos.hl_tp_oid);
+            self.cancel_protection(
+                protective_orders(meta.asset_index, pos.hl_sl_oid, pos.hl_tp_oid).collect(),
+            );
         } else {
             self.hold_entries("Close confirmed. Check for remaining protection orders.");
         }
         Ok(Some(exit))
     }
 
-    fn cancel_protection(&self, meta: &HlAssetMeta, stop: Option<u64>, target: Option<u64>) {
-        let cancels: Vec<_> = [stop, target]
-            .into_iter()
-            .flatten()
-            .map(|oid| HlCancelWire {
-                asset: meta.asset_index,
-                oid,
-            })
-            .collect();
+    fn open_order_ids(&self) -> Option<HashSet<u64>> {
+        let user = self
+            .vault_address_hex
+            .as_ref()
+            .or(self.account_address.as_ref());
+        let query = if self.unified {
+            "frontendOpenOrders"
+        } else {
+            "openOrders"
+        };
+        let response = self.post_info(&json!({"type":query, "user":user})).ok()?;
+        response
+            .as_array()?
+            .iter()
+            .map(|order| order["oid"].as_u64())
+            .collect()
+    }
+
+    /// Only fully closed positions contribute IDs. One query covers the entire
+    /// batch, including trigger orders removed automatically when flat.
+    fn cancel_protection(&self, mut cancels: Vec<HlCancelWire>) {
+        if self.unified && !cancels.is_empty() {
+            if let Some(open) = self.open_order_ids() {
+                cancels.retain(|c| open.contains(&c.oid));
+            }
+        }
         let count = cancels.len();
+        let ids: Vec<_> = cancels.iter().map(|c| c.oid).collect();
         if count == 0
             || self
                 .post_exchange(&HlL1Action::Cancel(HlBulkCancel { cancels }))
@@ -146,31 +188,22 @@ impl HlLiveExecutor {
         }
         // A native fill or automatic reduce-only cleanup may have consumed the
         // order already. Verify its absence before allowing the next entry.
-        let user = self
-            .vault_address_hex
-            .as_ref()
-            .or(self.account_address.as_ref());
-        if let Ok(Value::Array(orders)) = self.post_info(&json!({"type":"openOrders", "user":user}))
+        if self
+            .open_order_ids()
+            .is_some_and(|open| ids.iter().all(|id| !open.contains(id)))
         {
-            if orders.iter().all(|order| {
-                order["oid"]
-                    .as_u64()
-                    .is_some_and(|oid| Some(oid) != stop && Some(oid) != target)
-            }) {
-                return;
-            }
+            return;
         }
         self.hold_entries("Close confirmed. Check for remaining protection orders.");
     }
 
-    pub(super) fn reduce_ioc(
-        &self,
+    fn reduction(
         meta: &HlAssetMeta,
         buy: bool,
         size: f64,
         ref_px: f64,
         band: f64,
-    ) -> Result<HlLiveExitExecution, String> {
+    ) -> Result<HlOrderWire, String> {
         let sz = quantize_hl_perp_sz(size, meta.sz_decimals);
         let limit = quantize_hl_perp_px(
             ref_px * if buy { 1.0 + band } else { 1.0 - band },
@@ -179,7 +212,7 @@ impl HlLiveExecutor {
         if sz <= 0.0 || (sz - size).abs() > 1e-12 || limit <= 0.0 {
             return Err("invalid reduce-only size or price".into());
         }
-        let order = HlOrderWire {
+        Ok(HlOrderWire {
             asset: meta.asset_index,
             is_buy: buy,
             limit_px: float_to_wire(limit)?,
@@ -187,18 +220,15 @@ impl HlLiveExecutor {
             reduce_only: true,
             order_type: HlOrderTypeWire::Limit(HlLimitWire { tif: "Ioc".into() }),
             cloid: None,
-        };
-        let response = self.post_exchange(&HlL1Action::Order(HlBulkOrder {
-            orders: vec![order],
-            grouping: "na".into(),
-            builder: None,
-        }));
-        self.invalidate_account();
+        })
+    }
+
+    fn confirmed_reduction(status: OrderStatus, meta: &HlAssetMeta, sz: f64) -> CloseResult {
         let OrderStatus::Filled {
             size: filled,
             price,
             ..
-        } = order_status(&response?)?
+        } = status
         else {
             return Err("reduce-only IOC has no fill".into());
         };
@@ -211,7 +241,26 @@ impl HlLiveExecutor {
             filled_sz: filled,
             avg_px: Some(price),
             already_flat_on_exchange: false,
+            ioc: None,
         })
+    }
+
+    pub(super) fn reduce_ioc(
+        &self,
+        meta: &HlAssetMeta,
+        buy: bool,
+        size: f64,
+        ref_px: f64,
+        band: f64,
+    ) -> CloseResult {
+        let order = Self::reduction(meta, buy, size, ref_px, band)?;
+        let response = self.post_exchange(&HlL1Action::Order(HlBulkOrder {
+            orders: vec![order],
+            grouping: "na".into(),
+            builder: None,
+        }));
+        self.invalidate_account();
+        Self::confirmed_reduction(order_status(&response?)?, meta, size)
     }
 
     /// Close a matching live position. Resting protection survives partial or
@@ -227,20 +276,73 @@ impl HlLiveExecutor {
         tp_oid: Option<u64>,
         now_epoch: f64,
     ) -> Result<HlLiveExitExecution, String> {
+        let request = CloseRequest {
+            coin,
+            short: is_short_pos,
+            size: sz,
+            mid: ref_mid_px,
+            stop: sl_oid,
+            target: tp_oid,
+        };
+        self.execute_live_exits(&[request], now_epoch)?
+            .pop()
+            .ok_or("missing close result")?
+    }
+
+    /// One account read and one reduce-only IOC batch per decision. Results
+    /// retain request order even if a position disappeared before submission.
+    pub(crate) fn execute_live_exits(
+        &self,
+        requests: &[CloseRequest<'_>],
+        now_epoch: f64,
+    ) -> Result<Vec<CloseResult>, String> {
         if !self.is_live_active() {
             return Err("Live execution disabled".into());
         }
+        let mut seen = HashSet::new();
+        if requests.is_empty() || requests.iter().any(|req| !seen.insert(req.coin)) {
+            return Err("empty or duplicate close request".into());
+        }
         let already_halted = self.kill_switch_active();
         let snap = self.protection_snapshot(now_epoch)?;
-        let Some(remote) = snap.positions.get(coin) else {
-            return Ok(HlLiveExitExecution {
-                filled_sz: 0.0,
-                avg_px: None,
-                already_flat_on_exchange: true,
+        let mut results = Vec::with_capacity(requests.len());
+        let mut submitted = Vec::new();
+        let mut orders = Vec::new();
+        for (idx, req) in requests.iter().enumerate() {
+            let Some(remote) = snap.positions.get(req.coin) else {
+                results.push(Ok(HlLiveExitExecution {
+                    filled_sz: 0.0,
+                    avg_px: None,
+                    already_flat_on_exchange: true,
+                    ioc: None,
+                }));
+                continue;
+            };
+            if !remote.matches(req.short, req.size) {
+                results.push(Err(
+                    "exchange side or quantity differs from the ledger".into()
+                ));
+                continue;
+            }
+            let prepared = self.get_asset_meta(req.coin).and_then(|meta| {
+                let order = Self::reduction(&meta, req.short, req.size, req.mid, 0.025)?;
+                Ok((meta, order))
             });
-        };
-        if !remote.matches(is_short_pos, sz) {
-            return Err("exchange side or quantity differs from the ledger".into());
+            match prepared {
+                Ok((meta, order)) => {
+                    let limit = order
+                        .limit_px
+                        .parse::<f64>()
+                        .map_err(|_| "invalid close limit")?;
+                    submitted.push((idx, meta, limit));
+                    orders.push(order);
+                    results.push(Err("missing close acknowledgement".into()));
+                }
+                Err(error) => results.push(Err(error)),
+            }
+        }
+        if orders.is_empty() {
+            return Ok(results);
         }
         let _orders = self
             .opening_order
@@ -249,12 +351,55 @@ impl HlLiveExecutor {
         if !already_halted && self.kill_switch_active() {
             return Err("account changed during emergency close, awaiting a fresh sync".into());
         }
-        let meta = self.get_asset_meta(coin)?;
-        let exit = self.reduce_ioc(&meta, is_short_pos, sz, ref_mid_px, 0.025)?;
-        if (sz - exit.filled_sz).abs() <= 1e-12 {
-            self.cancel_protection(&meta, sl_oid, tp_oid);
+        let sent = now_epoch_seconds();
+        let response = self.post_exchange(&HlL1Action::Order(HlBulkOrder {
+            orders,
+            grouping: "na".into(),
+            builder: None,
+        }));
+        let ack = now_epoch_seconds();
+        self.invalidate_account();
+        let reply = response?;
+        let rows = reply["response"]["data"]["statuses"]
+            .as_array()
+            .filter(|rows| rows.len() == submitted.len())
+            .ok_or("close acknowledgement count mismatch")?;
+        let mut fills = HashSet::new();
+        if rows
+            .iter()
+            .filter_map(|r| r["filled"]["oid"].as_u64())
+            .any(|id| !fills.insert(id))
+        {
+            return Err("duplicate close acknowledgement".into());
         }
-        Ok(exit)
+        let mut cleanup = Vec::new();
+        for ((idx, meta, limit), row) in submitted.into_iter().zip(rows) {
+            let req = &requests[idx];
+            let result = response::order_row(row)
+                .and_then(|status| Self::confirmed_reduction(status, &meta, req.size));
+            results[idx] = result.and_then(|mut exit| {
+                let mut report = HlIocReport {
+                    coin: req.coin.into(),
+                    side: if req.short { "SHORT" } else { "LONG" }.into(),
+                    planned_qty: req.size,
+                    submitted_qty: req.size,
+                    decision_epoch: now_epoch,
+                    decision_mid_px: Some(req.mid),
+                    limit_px: Some(limit),
+                    sent_epoch: Some(sent),
+                    ack_epoch: Some(ack),
+                    ..Default::default()
+                };
+                report.confirm(exit.filled_sz, exit.avg_px.ok_or("missing IOC price")?);
+                exit.ioc = Some(report);
+                if (req.size - exit.filled_sz).abs() <= 1e-12 {
+                    cleanup.extend(protective_orders(meta.asset_index, req.stop, req.target));
+                }
+                Ok(exit)
+            });
+        }
+        self.cancel_protection(cleanup);
+        Ok(results)
     }
 }
 

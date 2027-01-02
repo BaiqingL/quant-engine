@@ -51,6 +51,8 @@ For a [public testnet rehearsal](docs/CODEBASE_AUDIT.md#public-testnet-rehearsal
 
 The mainnet balance card and LIVE curve show exchange observations. The strategy ledger tracks trading PnL separately. Deposits and withdrawals affect the venue balance and can affect the [daily circuit breaker](docs/ARCHITECTURE_AND_LIVE_DEPLOYMENT.md#daily-breaker-and-recovery). A stale feed hides the current exchange reading. The chart never substitutes modeled sweep income for missing venue data.
 
+**Comparing PAPER and LIVE.** Use the same UTC interval, remove modeled carry and external transfers, and normalize both returns to starting trading equity. Match entries by market, side and decision time. A smaller account can take a larger fraction of the same order book. The supplied LIVE unit [caps participation](docs/ARCHITECTURE_AND_LIVE_DEPLOYMENT.md#proportional-depth-limit) against a $50,000 reference. The execution panel shows the current cap, market depth coverage and up to five recent entry attempts. A missed order has no trade PnL. See the [comparison method and feed replay](docs/CODEBASE_AUDIT.md#paper-and-live-execution-comparison).
+
 ## Evidence at a glance
 
 | Evaluation | Outcome | Interpretation |

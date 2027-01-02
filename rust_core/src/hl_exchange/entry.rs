@@ -8,9 +8,11 @@ use super::{
 };
 use crate::hl_perp::{
     HlCandidateSignal, HlEntryFill, PerpSide, HL_CANARY_MIN_MARGIN_USD, HL_ISO_MARGIN_DIVISOR,
-    HL_MAKER_FEE_RATE, HL_TAKER_FEE_RATE,
+    HL_MAKER_FEE_RATE, HL_MAX_BOOK_STALENESS_SECONDS, HL_TAKER_FEE_RATE,
 };
+use crate::schema::{HlIocReport, IocOutcome};
 use crate::util::{now_epoch_seconds, round2};
+use serde_json::json;
 
 struct Entry<'a> {
     coin: &'a str,
@@ -23,6 +25,8 @@ struct Entry<'a> {
     stop: f64,
     target: f64,
     signal: Option<&'a HlCandidateSignal>,
+    quote_epoch: Option<f64>,
+    check_isolation: bool,
 }
 
 struct ConfirmedEntry {
@@ -33,6 +37,16 @@ struct ConfirmedEntry {
 }
 
 impl Entry<'_> {
+    fn check_quote(&self, now: f64) -> Result<(), &'static str> {
+        if self
+            .quote_epoch
+            .is_some_and(|t| !(-1.0..=HL_MAX_BOOK_STALENESS_SECONDS).contains(&(now - t)))
+        {
+            return Err("entry quote expired before submission");
+        }
+        Ok(())
+    }
+
     fn protection(&self, price: f64) -> (f64, f64) {
         match self.signal {
             None => (self.stop, self.target),
@@ -86,18 +100,23 @@ impl HlLiveExecutor {
         sl_px: f64,
         tp_px: f64,
     ) -> Result<Option<HlLiveEntryExecution>, String> {
-        self.open_isolated(&Entry {
-            coin,
-            buy: is_buy,
-            size: desired_sz,
-            mid: ref_mid_px,
-            max_slip_bps,
-            target_margin: target_margin_usd,
-            cash_limit: f64::INFINITY,
-            stop: sl_px,
-            target: tp_px,
-            signal: None,
-        })
+        self.open_isolated(
+            &Entry {
+                coin,
+                buy: is_buy,
+                size: desired_sz,
+                mid: ref_mid_px,
+                max_slip_bps,
+                target_margin: target_margin_usd,
+                cash_limit: f64::INFINITY,
+                stop: sl_px,
+                target: tp_px,
+                signal: None,
+                quote_epoch: None,
+                check_isolation: false,
+            },
+            &mut HlIocReport::default(),
+        )
         .map(|result| result.map(|confirmed| confirmed.execution))
     }
 
@@ -107,6 +126,8 @@ impl HlLiveExecutor {
         fill: &mut HlEntryFill,
         max_slip_bps: f64,
         cash_limit: f64,
+        check_isolation: bool,
+        report: &mut HlIocReport,
     ) -> Result<Option<HlLiveEntryExecution>, String> {
         let request = Entry {
             coin: &sig.coin,
@@ -119,13 +140,15 @@ impl HlLiveExecutor {
             stop: fill.stop_px_usd,
             target: fill.tp_px_usd,
             signal: Some(sig),
+            quote_epoch: Some(fill.quote_observed_at_epoch),
+            check_isolation,
         };
         let Some(ConfirmedEntry {
             execution: exec,
             margin,
             stop,
             target,
-        }) = self.open_isolated(&request)?
+        }) = self.open_isolated(&request, report)?
         else {
             return Ok(None);
         };
@@ -145,7 +168,28 @@ impl HlLiveExecutor {
         Ok(Some(exec))
     }
 
-    fn open_isolated(&self, plan: &Entry<'_>) -> Result<Option<ConfirmedEntry>, String> {
+    /// Only a fresh positive response for this exact market and funded account
+    /// can replace a redundant updateLeverage. Never rely on a previous trade.
+    fn isolated_at(&self, coin: &str, leverage: u32) -> bool {
+        let Some(user) = self.account_address.as_deref().filter(|_| self.unified) else {
+            return false;
+        };
+        self.post_info(&json!({"type":"activeAssetData", "user":user, "coin":coin}))
+            .is_ok_and(|r| {
+                r["coin"] == coin
+                    && r["user"]
+                        .as_str()
+                        .is_some_and(|s| s.eq_ignore_ascii_case(user))
+                    && r["leverage"]["type"] == "isolated"
+                    && r["leverage"]["value"].as_u64() == Some(leverage.into())
+            })
+    }
+
+    fn open_isolated(
+        &self,
+        plan: &Entry<'_>,
+        report: &mut HlIocReport,
+    ) -> Result<Option<ConfirmedEntry>, String> {
         let _entry = self
             .opening_order
             .lock()
@@ -163,7 +207,9 @@ impl HlLiveExecutor {
         {
             return Err("invalid live entry parameters".into());
         }
-        self.check_order_budget(plan.coin, plan.target_margin, now_epoch_seconds())?;
+        let now = now_epoch_seconds();
+        plan.check_quote(now)?;
+        self.check_order_budget(plan.coin, plan.target_margin, now)?;
         let meta = self.get_asset_meta(plan.coin)?;
         let sz = quantize_hl_perp_sz(plan.size, meta.sz_decimals);
         let slip = (plan.max_slip_bps / 10_000.0).clamp(0.0002, 0.01);
@@ -182,11 +228,14 @@ impl HlLiveExecutor {
         }
         self.check_order_budget(plan.coin, cost, now_epoch_seconds())?;
         let lev_int = 3_u32.min(meta.max_leverage);
-        self.post_exchange(&HlL1Action::UpdateLeverage(HlUpdateLeverage {
-            asset: meta.asset_index,
-            is_cross: false,
-            leverage: lev_int,
-        }))?;
+        if !plan.check_isolation || !self.isolated_at(plan.coin, lev_int) {
+            self.check_order_budget(plan.coin, cost, now_epoch_seconds())?;
+            self.post_exchange(&HlL1Action::UpdateLeverage(HlUpdateLeverage {
+                asset: meta.asset_index,
+                is_cross: false,
+                leverage: lev_int,
+            }))?;
+        }
         let entry_order = HlOrderWire {
             asset: meta.asset_index,
             is_buy: plan.buy,
@@ -196,7 +245,13 @@ impl HlLiveExecutor {
             order_type: HlOrderTypeWire::Limit(HlLimitWire { tif: "Ioc".into() }),
             cloid: None,
         };
-        self.check_order_budget(plan.coin, cost, now_epoch_seconds())?;
+        let now = now_epoch_seconds();
+        plan.check_quote(now)?;
+        self.check_order_budget(plan.coin, cost, now)?;
+        report.submitted_qty = sz;
+        report.limit_px = Some(cap);
+        report.outcome = IocOutcome::Unconfirmed;
+        report.sent_epoch = Some(now_epoch_seconds());
         let reply = self.post_exchange(&HlL1Action::Order(HlBulkOrder {
             orders: vec![entry_order],
             grouping: "na".into(),
@@ -208,7 +263,17 @@ impl HlLiveExecutor {
         let reply = reply.inspect_err(|_| {
             self.hold_entries("Entry acknowledgement unavailable. Reconcile orders and positions.");
         })?;
-        if reply["response"]["data"]["statuses"][0]["error"].is_string() {
+        report.ack_epoch = Some(now_epoch_seconds());
+        if let Some(error) = super::response::single_rejection(&reply) {
+            report.outcome = if error
+                .to_ascii_lowercase()
+                .contains("could not immediately match")
+            {
+                IocOutcome::NoFill
+            } else {
+                IocOutcome::Rejected
+            };
+            report.filled_qty = Some(0.);
             return Ok(None);
         }
         let Ok(OrderStatus::Filled { oid, size, price }) = order_status(&reply) else {
@@ -223,6 +288,7 @@ impl HlLiveExecutor {
             return Err("invalid IOC fill for requested lot".into());
         }
 
+        report.confirm(size, price);
         let (stop, target) = plan.protection(price);
         let sl_oid = self
             .place_trigger_sl(meta.asset_index, meta.sz_decimals, !plan.buy, size, stop)

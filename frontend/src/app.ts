@@ -1,4 +1,5 @@
 import { DashboardFeed } from './feed.js';
+import { depthCoverage } from './ioc.js';
 import { finiteNumber, marketGate, nearestBand, scannerTags, unavailableMarket } from './scanner.js';
 import { renderLegs } from './legs.js';
 import { balanceSeries, bindExecution, currentBalance, showExecution } from './live.js';
@@ -555,7 +556,9 @@ function renderTradeBlotterRows(allReversedTrades: TradeEvent[]): void {
               swapFee >= 0 &&
               swapFee < 10_000
             ) {
-              diagnosticParts.push(`${perp ? 'Execution fee' : 'Modeled swap fee'} ${swapFee.toFixed(2)} bps`);
+              const feeLabel = !perp ? 'Modeled swap fee' : source === 'HYPERLIQUID_USER_FILLS'
+                ? 'Exchange fee' : 'Modeled execution fee';
+              diagnosticParts.push(`${feeLabel} ${swapFee.toFixed(2)} bps`);
             }
             const economics = diagnostics.entry_economics;
             if (
@@ -630,6 +633,7 @@ export function applySnapshot(d: PortfolioSummary): void {
   if (d.hl_live_execution) showExecution(d.hl_live_execution);
 
   const hl = d.hl_telemetry || null;
+  setText('live-feed-depth', depthCoverage(hl));
   const isHlPerpMode = hl !== null || String(d.architecture || '').includes('Hyperliquid Perp CLOB');
   const sc = d.quant_scorecard;
   setText('sc-activity-label', isHlPerpMode ? 'Completed trades' : 'Wave TP hit rate');

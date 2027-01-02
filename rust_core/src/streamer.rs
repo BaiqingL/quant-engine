@@ -11,7 +11,8 @@ use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::mpsc::{sync_channel, RecvTimeoutError, SyncSender};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 use tungstenite::stream::MaybeTlsStream;
 use tungstenite::{connect, Message, WebSocket};
@@ -259,6 +260,7 @@ pub struct MultiChainPushStreamer {
     pub active_solana_ws_url: RwLock<String>,
     pub l2_updates_received: AtomicU64,
     last_hl_held_sync_ms: AtomicU64,
+    live_ticks: OnceLock<SyncSender<()>>,
     last_ws_telemetry_ms: AtomicU64,
     pub solana_slot_events: AtomicU64,
     pub latest_solana_slot: AtomicU64,
@@ -343,6 +345,7 @@ impl MultiChainPushStreamer {
             active_solana_ws_url: RwLock::new(primary_sol_ws),
             l2_updates_received: AtomicU64::new(0),
             last_hl_held_sync_ms: AtomicU64::new(0),
+            live_ticks: OnceLock::new(),
             last_ws_telemetry_ms: AtomicU64::new(0),
             solana_slot_events: AtomicU64::new(0),
             latest_solana_slot: AtomicU64::new(0),
@@ -396,12 +399,19 @@ impl MultiChainPushStreamer {
     /// fresh `l2Book` or `8 Hz` `bbo` quote arrives for an actively held `HL:<COIN>` position.
     fn maybe_sync_held_hl_position(&self, coin_name: &str, now_epoch: f64) {
         let tok_key = crate::hl_perp::hl_token_key(coin_name);
-        let is_held = self
-            .engine
-            .state
-            .read()
-            .ok()
-            .is_some_and(|st| st.hft_positions.contains_key(&tok_key));
+        let is_held = if self.live_ticks.get().is_some() {
+            // The writer may be adding this position. Let the worker check
+            // again after publication instead of freezing the whole feed.
+            self.engine
+                .state
+                .try_read()
+                .map_or(true, |st| st.hft_positions.contains_key(&tok_key))
+        } else {
+            self.engine
+                .state
+                .read()
+                .is_ok_and(|st| st.hft_positions.contains_key(&tok_key))
+        };
         if !is_held {
             return;
         }
@@ -409,9 +419,42 @@ impl MultiChainPushStreamer {
         let prev_ms = self.last_hl_held_sync_ms.load(Ordering::Relaxed);
         if prev_ms == 0 || now_ms < prev_ms || now_ms >= prev_ms + 50 {
             self.last_hl_held_sync_ms.store(now_ms, Ordering::Relaxed);
-            self.refresh_ws_telemetry(now_epoch);
-            self.engine.sync_portfolio_on_tick(now_epoch);
+            if let Some(tx) = self.live_ticks.get() {
+                // The current book lives in HlPerpStore. One pending wakeup
+                // covers any number of updates, including simultaneous exits.
+                let _ = tx.try_send(());
+            } else {
+                self.refresh_ws_telemetry(now_epoch);
+                self.engine.sync_portfolio_on_tick(now_epoch);
+            }
         }
+    }
+
+    fn start_live_ticks(self: &Arc<Self>) -> std::thread::JoinHandle<()> {
+        let (tx, rx) = sync_channel(1);
+        self.live_ticks.set(tx).expect("one live decision worker");
+        let streamer = Arc::clone(self);
+        std::thread::Builder::new()
+            .name("q5-hl-decisions".into())
+            .spawn(move || {
+                while !streamer.stop_flag.load(Ordering::Relaxed) {
+                    match rx.recv_timeout(Duration::from_millis(200)) {
+                        Ok(()) => {
+                            let engine = &streamer.engine;
+                            let held = engine
+                                .state
+                                .read()
+                                .is_ok_and(|st| !st.hft_positions.is_empty());
+                            if held && !streamer.stop_flag.load(Ordering::Relaxed) {
+                                engine.sync_portfolio_on_tick(now_epoch_seconds());
+                            }
+                        }
+                        Err(RecvTimeoutError::Timeout) => continue,
+                        Err(RecvTimeoutError::Disconnected) => break,
+                    }
+                }
+            })
+            .expect("spawn live decision worker")
     }
 
     fn maybe_refresh_ws_telemetry(&self, now_epoch: f64) {
@@ -1088,7 +1131,7 @@ impl MultiChainPushStreamer {
                     .and_then(|value| serde_json::to_value(value).ok())
             });
 
-        if let Ok(mut st) = self.engine.state.write() {
+        if let Some(mut st) = self.engine.stream_state() {
             st.ws_stream_telemetry.solana_rpc_snapshot = rpc_snapshot_timing;
             st.ws_stream_telemetry.status = Some("CONNECTED_SUBSECOND_PUSH".to_string());
             let mut endpoints = vec![self.hl_ws_url.clone(), active_sol];
@@ -1506,6 +1549,9 @@ impl MultiChainPushStreamer {
 
     pub fn start_background_threads(self: &Arc<Self>) -> Vec<std::thread::JoinHandle<()>> {
         let mut handles = Vec::with_capacity(6);
+        if self.engine.hl_live.is_live_active() && !self.engine.solana_cpmm_entries_enabled() {
+            handles.push(self.start_live_ticks());
+        }
 
         // RPC never runs on a stream reader: a slow request must not queue newer
         // account frames behind it. Open positions get a dedicated fallback worker.
@@ -1645,8 +1691,14 @@ impl MultiChainPushStreamer {
             if index != 0 {
                 std::thread::sleep(Duration::from_millis(5));
             }
-            for kind in ["l2Book", "bbo"] {
-                let sub = json!({"method":"subscribe", "subscription":{"type":kind, "coin":coin}});
+            // The default depth stream can be tens of seconds apart even as
+            // BBOs arrive. Replacing L1 alone cannot restore consumed levels.
+            for subscription in [
+                json!({"type":"l2Book", "coin":coin}),
+                json!({"type":"l2Book", "coin":coin, "fast":true}),
+                json!({"type":"bbo", "coin":coin}),
+            ] {
+                let sub = json!({"method":"subscribe", "subscription":subscription});
                 if ws.send(Message::Text(sub.to_string())).is_err() {
                     return false;
                 }
@@ -2245,6 +2297,57 @@ mod tests {
     use super::*;
 
     #[test]
+    fn live_book_and_sensor_keep_advancing_while_the_ledger_is_locked() {
+        use crate::hl_exchange::simulation::Venue;
+        let dir = std::env::temp_dir().join(format!("hl-reader-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (venue, exec) = Venue::start(vec![]);
+        let mut engine =
+            HftExecutionEngine::new_with_mirror(dir.join("ledger"), dir.join("mirror"));
+        engine.set_solana_cpmm_entries_enabled(false);
+        engine.hl_live = Arc::new(exec);
+        let engine = Arc::new(engine);
+        let stream = Arc::new(MultiChainPushStreamer::new(Arc::clone(&engine)));
+        let worker = stream.start_live_ticks();
+        let writer = engine.state.write().unwrap();
+        let (tx, rx) = sync_channel(1);
+        let reader = Arc::clone(&stream);
+        let feeder = std::thread::spawn(move || {
+            for (t, mid) in [(100_000, 100.), (103_000, 101.)] {
+                let frame = json!({"channel":"l2Book","data":{
+                    "coin":"SOL","time":t,
+                    "levels":[
+                        (1..=5).map(|i|json!({"px":mid-0.01*f64::from(i),"sz":"10"})).collect::<Vec<_>>(),
+                        (1..=5).map(|i|json!({"px":mid+0.01*f64::from(i),"sz":"10"})).collect::<Vec<_>>()
+                    ]
+                }});
+                assert!(reader.handle_hyperliquid_l2_msg(&frame.to_string(), f64::from(t) / 1000.));
+            }
+            let bbo = json!({"channel":"bbo","data":{"coin":"SOL","time":103_100,
+                "bbo":[{"px":"101.00","sz":"10"},{"px":"101.02","sz":"10"}]}});
+            tx.send(reader.handle_hyperliquid_l2_msg(&bbo.to_string(), 103.1))
+                .unwrap();
+        });
+        let updated = rx.recv_timeout(Duration::from_secs(2));
+        stream.stop_flag.store(true, Ordering::Relaxed);
+        drop(writer);
+        feeder.join().unwrap();
+        worker.join().unwrap();
+        assert!(updated.unwrap());
+        assert_eq!(
+            engine.hl_perp.books.read().unwrap()["SOL"].updated_at_epoch,
+            103.1
+        );
+        engine.sync_portfolio_on_tick(103.2);
+        let state = engine.state.read().unwrap();
+        assert_eq!(state.cross_chain_sensor.updated_at_epoch, 103.1);
+        assert_eq!(state.cross_chain_sensor.sol_perp_3s_impulse_pct, 1.01);
+        assert!(state.trade_log.is_empty());
+        assert!(venue.requests().is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn subscriptions_send_only_listed_book_pairs_with_sol_first_when_available() {
         use std::io::Cursor;
         use tungstenite::protocol::Role;
@@ -2287,9 +2390,9 @@ mod tests {
         ] {
             let mut expected = Vec::new();
             for coin in ordered {
-                for kind in ["l2Book", "bbo"] {
-                    expected.push(json!({"type": kind, "coin":coin}));
-                }
+                expected.push(json!({"type":"l2Book", "coin":coin}));
+                expected.push(json!({"type":"l2Book", "coin":coin, "fast":true}));
+                expected.push(json!({"type":"bbo", "coin":coin}));
             }
             assert_eq!(subscriptions(socket, markets), expected);
         }

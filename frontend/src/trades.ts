@@ -1,6 +1,7 @@
 import type { TradeEvent } from './types.js';
 import { fmtUsd } from './chart.js';
 import { fmtPx } from './html.js';
+import { orderMetrics } from './ioc.js';
 
 export function isPartialExit(action: string): boolean {
   return action === 'HL_PERP_PARTIAL_EXIT' || action === 'HFT_WAVE_TP_60PCT_AT_8_5PCT';
@@ -121,6 +122,7 @@ export function executionMetrics(event: TradeEvent): string[] {
     ['Spread', d?.spread_bps], ['Funding/h', d?.funding_rate_1h_bps],
     ['Basis', d?.premium_bps], ['Stop overshoot', d?.stop_overshoot_bps],
   ] as const;
-  return fields.flatMap(([label, n]) =>
+  const metrics = fields.flatMap(([label, n]) =>
     typeof n === 'number' && Number.isFinite(n) ? [label + ' ' + n.toFixed(2) + ' bp'] : []);
+  return metrics.concat(orderMetrics(d?.hl_ioc));
 }

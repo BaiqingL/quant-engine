@@ -584,6 +584,9 @@ pub struct WhaleFlowMetrics {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Default)]
 #[serde(default)]
 pub struct TradeDiagnostics {
+    /// Separate the decision quote from the eventual IOC acknowledgement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hl_ioc: Option<HlIocReport>,
     pub decision_epoch: f64,
     pub mark_px_usd: f64,
     pub quote_observed_at_epoch: f64,
@@ -628,6 +631,50 @@ pub struct TradeDiagnostics {
     pub funding_rate_1h_bps: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub premium_bps: Option<f64>,
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum IocOutcome {
+    #[default]
+    Skipped,
+    DepthSkipped,
+    Unconfirmed,
+    Rejected,
+    NoFill,
+    Partial,
+    Filled,
+}
+
+/// No signatures, account identifiers or raw venue responses are persisted.
+/// Submission and response are local timestamps, not exchange fill times.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct HlIocReport {
+    pub coin: String,
+    pub side: String,
+    pub decision_epoch: f64,
+    pub planned_qty: f64,
+    pub submitted_qty: f64,
+    pub outcome: IocOutcome,
+    pub decision_mid_px: Option<f64>,
+    pub limit_px: Option<f64>,
+    pub sent_epoch: Option<f64>,
+    pub ack_epoch: Option<f64>,
+    pub filled_qty: Option<f64>,
+    pub avg_px: Option<f64>,
+}
+
+impl HlIocReport {
+    pub(crate) fn confirm(&mut self, qty: f64, price: f64) {
+        self.outcome = if qty + 1e-12 < self.submitted_qty {
+            IocOutcome::Partial
+        } else {
+            IocOutcome::Filled
+        };
+        self.filled_qty = Some(qty);
+        self.avg_px = Some(price);
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Default)]
@@ -773,6 +820,9 @@ pub struct PortfolioState {
     pub yield_sweep_state: YieldSweepState,
     pub tokens_bought_once: Vec<String>,
     pub trade_log: Vec<TradeEvent>,
+    /// Entry attempts stay separate from fills and never affect accounting.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hl_entry_attempts: Vec<HlIocReport>,
     #[serde(default)]
     pub hft_token_cooldowns: BTreeMap<String, f64>,
     #[serde(default)]
@@ -803,6 +853,7 @@ impl Default for PortfolioState {
             yield_sweep_state: YieldSweepState::default(),
             tokens_bought_once: Vec::new(),
             trade_log: Vec::new(),
+            hl_entry_attempts: Vec::new(),
             hft_token_cooldowns: BTreeMap::new(),
             hft_token_strikes: BTreeMap::new(),
             cross_chain_sensor: CrossChainSensor::default(),
@@ -814,6 +865,12 @@ impl Default for PortfolioState {
 }
 
 impl PortfolioState {
+    pub(crate) fn record_entry_attempt(&mut self, report: HlIocReport) {
+        self.hl_entry_attempts.push(report);
+        let expired = self.hl_entry_attempts.len().saturating_sub(32);
+        self.hl_entry_attempts.drain(..expired);
+    }
+
     pub fn validate_financial_state(&self) -> Result<(), String> {
         self.balances.validate_financial_state()?;
         for (token, position) in &self.hft_positions {
@@ -1090,6 +1147,11 @@ pub struct HlCoinTelemetry {
 pub struct HlDashboardTelemetry {
     pub warmup_ready: bool,
     pub fresh_books_count: usize,
+    /// A BBO alone cannot refresh either depth clock.
+    #[serde(default)]
+    pub recent_depth_count: usize,
+    #[serde(default)]
+    pub full_depth_count: usize,
     pub total_universe_count: usize,
     pub warm_5m_count: usize,
     pub warm_15m_count: usize,
@@ -1144,6 +1206,12 @@ pub struct HlDashboardTelemetry {
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct HlLiveExecutionTelemetry {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub depth_reference_usd: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub depth_share_pct: Option<f64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recent_entry_attempts: Vec<HlIocReport>,
     pub requested_mode: String,
     pub active_mode: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]

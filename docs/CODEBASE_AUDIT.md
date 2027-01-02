@@ -25,16 +25,45 @@ This review compares the local revision with `59ac13a`. It covers the daemon, ex
 | Frontend | A quiet socket could suppress polling indefinitely. Late replies, mode changes, unmatched exits and reserve transfers could misstate the desk. | [Feed](../frontend/src/feed.ts), [readiness](../frontend/src/live.ts), [accounting](../frontend/src/positions.ts) and [blotter](../frontend/src/trades.ts) handle stream silence, stale responses and missing evidence. The UTC calculation uses a nearby prior trading mark or labels a reconstructible fallback as estimated. |
 | Repository | Generated state and old deployment assumptions were mixed with source. | Runtime JSON files were removed from the index. [Ignore rules](../.gitignore) cover state, guards, credentials, caches and build outputs. The browser's compiled assets remain tracked. Production needs no Python. |
 
+## PAPER and LIVE execution comparison
+
+Start both series at the same UTC instant. Compare trading equity excluding modeled carry. Reconcile deposits, withdrawals, transfers, funding and fees to venue records and identify open risk at both boundaries. A profitable all-time paper ledger can have a losing subperiod. A green scanner cell describes eligibility, while an entry requires a signal, budget, price and actual match.
+
+For a flat-to-flat window let `s` be initial live equity divided by initial paper trading equity. Match trades by market, direction, sleeve and decision time. Link the venue order IDs to individual fills and aggregate partial quantities before pairing closes. For paper round-trip net `P`, paper base quantity `q`, requested quantity `r`, live filled quantity `f` and actual live round-trip net `L`, use this attribution.
+
+| Component | Shared trade | Paper trade missed live |
+| --- | ---: | ---: |
+| Scaled paper contribution | `s × P` | `s × P` |
+| Miss | 0 | `−s × P` |
+| Requested size | `(r/q − s) × P` | 0 |
+| Partial fill | `(f − r) × P / q` | 0 |
+| Prices, fees, funding and rounding | `L − f × P / q` | 0 |
+
+Sum across matched trades and add any LIVE-only trades separately. The total should reconcile to net live trading PnL. If quantity was reconstructed from a rounded notional, the split between components is approximate. The identity measures historical differences. It cannot predict fills or the effect of a sizing rule on future returns.
+
+### Public order book replay · January 2, 2027 UTC
+
+One public connection acknowledged 54 subscriptions across CS18. A three-minute sample contained 180 ordinary 20-level frames, 5,977 fast five-level frames and 8,602 best-price updates. The two replays processed the same price events in arrival order. The comparison measures age since the last accepted L2 timestamp at each BBO, excluding network delivery time. It does not measure age of every deep level.
+
+| Replay | Median L2 age | 95th percentile | Maximum |
+| --- | ---: | ---: | ---: |
+| Ordinary depth and BBO | 8.919 s | 17.250 s | 18.602 s |
+| Ordinary and fast depth with BBO | 0.304 s | 0.542 s | 0.613 s |
+
+The [depth tests](../rust_core/src/hl_perp/depth.rs) check lot floors, VWAP repricing, both trade directions, collisions, crossed levels and expiration. In the public sample, buy and sell probes at every BBO produced 17,204 comparisons per replay. The participation limit never increased quantity relative to the uncapped planner on the **same book**. Different book observations can change the uncapped plan in either direction. These probes used representative sizes and lot increments, with no signed network actions. Neither stream cadence nor profitability is guaranteed. The recording and private account records are outside the repository.
+
+The [concurrency test](../rust_core/src/streamer.rs) holds the ledger lock while processing live book and sensor frames. [Loopback entry tests](../rust_core/src/engine/perp_entry.rs) cover reduced tickets, partial protection, expiry, explicit misses and unconfirmed orders. [Batch exit tests](../rust_core/src/hl_exchange/simulation/batches.rs) exercise mixed results, malformed acknowledgments and two stops on a single engine tick. After a fill, an account read begun before the order cannot restore the prior position snapshot.
+
 ## Verification record
 
 The [build commands](../README.md#build-and-verify) cover the core checks. For a clean review, export the Git index to a temporary directory, install from lockfiles, compile the frontend with an empty `dist/` and compare all generated files. Run Rust commands from `rust_core/` so Cargo loads the intended target flags.
 
 | Check | Evidence |
 | --- | --- |
-| Rust | 338 tests in both development and release. Formatting, all-target Clippy with warnings denied, documentation with warnings denied and the release build passed. The original native timing bound remains in place. |
+| Rust | 358 tests in both development and release. Formatting, all-target Clippy with warnings denied, documentation with warnings denied and the release build passed. The original native timing bound remains in place. |
 | Numerical parity | The required [CS18 fixture](../rust_core/tests/fixtures/cs18_o1.json) covers 954 comparisons at absolute error below 1e−12. EIP-712 SDK vectors pass. The action declarations and encoding region match the baseline byte for byte. |
-| Execution | [Eighteen scripted loopback scenarios](../rust_core/src/hl_exchange/simulation.rs) exercise account reads, signed actions, partial and rejected results, native fills, interlocks and recovery. They use the existing public SDK fixture. |
-| Browser code | Strict TypeScript, production build and 58 Node tests passed. All 98 existing HTML IDs are retained. The HTTP test serves the compiled modules from disk. |
+| Execution | [Scripted loopback scenarios](../rust_core/src/hl_exchange/simulation.rs) exercise account reads, signed actions, partial and rejected results, native fills, interlocks and recovery. They use the existing public SDK fixture. |
+| Browser code | Strict TypeScript, production build and 63 Node tests passed. The HTTP test serves the compiled modules from disk. Local Chromium verified the entry panel at 320, 390, 768 and 1,366 px, with cancel sending no halt request. |
 | Browser behavior | Local Chromium checks at 320, 390, 540, 820, 1,061, 1,280 and 1,440 px exercised chart ranges, benchmark controls, scanner filters and 14-leg inspection. The frozen curve showed $50,000.00 and $51,800.09 at its endpoints. |
 | Operator controls | A local Rust server required authentication, exposed PAPER and blocked LIVE states and accepted a single confirmed halt per scenario. Escape and Cancel submitted nothing. Both the refreshed page and the socket reflected the halt. Chromium also verified the manual and daily halt banner, sticky navigation marker and disconnect behavior in a simulated desk at all seven widths. |
 | Frozen replay | The [171.50h replay](EXPERIMENT_HISTORY_AND_LEARNINGS.md#reproducing-the-checks) covered 2,058 five-minute and 686 fifteen-minute bars. All 24 comparisons tied each predecessor. |

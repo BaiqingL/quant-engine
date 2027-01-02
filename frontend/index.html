@@ -679,6 +679,16 @@
   #kill-feedback { color: var(--amber); }
   #live-balances, #live-levels { color: var(--fg); margin-top: 8px; font-size: 12px; overflow-wrap: anywhere; }
   #kill-feedback:empty, #live-balances:empty, #live-levels:empty { display: none; }
+  .depth-readout { display: flex; flex-wrap: wrap; gap: 5px 24px; color: var(--muted); font-size: 12px; }
+  .depth-readout > :not(:empty) { margin-top: 8px; }
+  .depth-readout > :empty { display: none; }
+  #live-attempts { border-top: 1px solid var(--border); padding-top: 7px; }
+  #live-attempt-summary { margin-inline-start: 8px; color: var(--fg); overflow-wrap: anywhere; }
+  #live-attempt-list { list-style: none; margin: 6px 0; padding: 0; }
+  #live-attempt-list li { background: var(--card-alt); border-radius: 6px; margin: 4px 0; padding: 8px 10px;
+    display: flex; flex-wrap: wrap; align-items: baseline; gap: 3px 12px; overflow-wrap: anywhere; }
+  #live-attempt-list li span { font-weight: 600; color: var(--fg); }
+  #live-attempt-list li div { flex-basis: 100%; font-size: 11px; line-height: 1.65; }
   .breaker-guide { color: var(--muted); font-size: 12px; margin-top: 8px; line-height: 1.55; }
   .breaker-guide summary { color: var(--blue); cursor: pointer; width: fit-content; padding: 3px 0; }
   .breaker-guide p { max-width: 90ch; margin: 4px 0; }
@@ -830,8 +840,18 @@
       </div>
       <div id="live-balances" class="mono"></div>
       <div id="live-levels" class="mono"></div>
+      <div class="depth-readout mono">
+        <span id="live-depth" title="Maximum share of visible liquidity within the strategy’s price impact limit"></span>
+        <span id="live-feed-depth" title="Markets with a recent depth update and markets with a current full-depth snapshot. Best-price quotes alone do not refresh depth."></span>
+      </div>
       <div id="live-note" role="status">Checking agent-wallet readiness…</div>
       <div id="kill-feedback" role="alert"></div>
+      <details class="breaker-guide" id="live-attempts" hidden>
+        <summary>Recent entry attempts <span class="mono" id="live-attempt-summary"></span></summary>
+        <ol class="mono" id="live-attempt-list"></ol>
+        <p>Quantities are in base units. The depth cap limits how much of the visible book the account can take. A smaller order may fall below the strategy minimum.</p>
+        <p>Immediate-or-cancel orders can fill partially or expire. Only confirmed fills enter the ledger. Response time runs from submission to the exchange reply.</p>
+      </details>
       <details class="breaker-guide">
         <summary>How the daily circuit breaker works</summary>
         <p>In live mode the first positive exchange balance each UTC day sets the reference. Unified accounts use total USDC, including holds. Withdrawals can count as losses.</p>

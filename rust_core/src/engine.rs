@@ -30,6 +30,7 @@ use crate::config::DEFAULT_ARCHITECTURE as ARCHITECTURE_NAME;
 use crate::config::DEFAULT_JITO_BUNDLE_URL as JITO_BUNDLE_URL;
 use crate::config::DEFAULT_TOTAL_CAPITAL_USD as DEFAULT_INITIAL_CAPITAL_USD;
 
+mod perp_entry;
 mod perp_exit;
 
 const RETAINED_TRADE_EVENTS: usize = 300;
@@ -329,6 +330,9 @@ pub struct HftExecutionEngine {
     pub equity_history_path: PathBuf,
     pub shm_state_path: PathBuf,
     pub state: RwLock<PortfolioState>,
+    // A live order can hold the portfolio lock over several HTTP requests.
+    // Keep only the latest sensor observation for the next decision.
+    pending_sensor: Mutex<Option<CrossChainSensor>>,
     pub equity_history: RwLock<Vec<EquityPoint>>,
     pub candidates: RwLock<Vec<DiscoveredTokenCandidate>>,
     pub security_cache: RwLock<HashMap<String, SecurityStatus>>,
@@ -461,6 +465,7 @@ impl HftExecutionEngine {
             }
         }
         let engine = Self {
+            pending_sensor: Mutex::new(None),
             decision_lock: Mutex::new(()),
             publication_lock: Mutex::new(()),
             pending_notifications: Mutex::new(Vec::new()),
@@ -668,23 +673,35 @@ impl HftExecutionEngine {
         {
             return;
         }
-        if let Ok(mut st) = self.state.write() {
-            st.cross_chain_sensor = CrossChainSensor {
-                updated_at_epoch: observed_epoch,
-                sol_perp_3s_impulse_pct: impulse_3s_pct,
-                sol_perp_l2_obi: l2_obi,
-                impulse_window_seconds: impulse_window_seconds
-                    .filter(|window| window.is_finite() && (3.0..=4.0).contains(window)),
-                sol_mid_px_usd: if sol_mid_usd.is_finite() && sol_mid_usd > 0.0 {
-                    Some(sol_mid_usd)
-                } else {
-                    None
-                },
-                sol_15m_chg_pct: sol_15m_chg_pct.filter(|v| v.is_finite()),
-                sol_1h_chg_pct: sol_1h_chg_pct.filter(|v| v.is_finite()),
-                sol_drawdown_6h_pct: sol_drawdown_6h_pct.filter(|v| v.is_finite()),
-                veto_active: Some(impulse_3s_pct <= -0.60 || l2_obi < -0.45),
-            };
+        let sensor = CrossChainSensor {
+            updated_at_epoch: observed_epoch,
+            sol_perp_3s_impulse_pct: impulse_3s_pct,
+            sol_perp_l2_obi: l2_obi,
+            impulse_window_seconds: impulse_window_seconds
+                .filter(|window| window.is_finite() && (3.0..=4.0).contains(window)),
+            sol_mid_px_usd: if sol_mid_usd.is_finite() && sol_mid_usd > 0.0 {
+                Some(sol_mid_usd)
+            } else {
+                None
+            },
+            sol_15m_chg_pct: sol_15m_chg_pct.filter(|v| v.is_finite()),
+            sol_1h_chg_pct: sol_1h_chg_pct.filter(|v| v.is_finite()),
+            sol_drawdown_6h_pct: sol_drawdown_6h_pct.filter(|v| v.is_finite()),
+            veto_active: Some(impulse_3s_pct <= -0.60 || l2_obi < -0.45),
+        };
+        if let Some(mut st) = self.stream_state() {
+            st.cross_chain_sensor = sensor;
+        } else if let Ok(mut slot) = self.pending_sensor.lock() {
+            *slot = Some(sensor);
+        }
+    }
+
+    /// A market-data reader must never wait for live order acknowledgements.
+    pub(crate) fn stream_state(&self) -> Option<std::sync::RwLockWriteGuard<'_, PortfolioState>> {
+        if self.hl_live.is_live_active() {
+            self.state.try_write().ok()
+        } else {
+            self.state.write().ok()
         }
     }
 
@@ -836,7 +853,11 @@ impl HftExecutionEngine {
         }
         // Serialize financial decisions through publication. Otherwise a second
         // tick can trade after the first releases state but before its I/O fails.
+        let waiting_since = self.hl_live.is_live_active().then(Instant::now);
         let _decision = self.decision_lock.lock().expect("decision lock poisoned");
+        // A tick may have waited behind an order or an account refresh.
+        // Recheck quote age against the time we actually get the lock.
+        let now_epoch = waiting_since.map_or(now_epoch, |t| now_epoch + t.elapsed().as_secs_f64());
         let publication_pending = self
             .state
             .read()
@@ -862,6 +883,11 @@ impl HftExecutionEngine {
             };
         }
         let mut state = self.state.write().expect("state lock poisoned");
+        if let Some(sensor) = self.pending_sensor.lock().ok().and_then(|mut v| v.take()) {
+            if sensor.updated_at_epoch > state.cross_chain_sensor.updated_at_epoch {
+                state.cross_chain_sensor = sensor;
+            }
+        }
         let tape = self.live_tape.read().expect("tape lock poisoned");
         let candidates = self.candidates.read().expect("candidates lock poisoned");
         let sec_cache = self.security_cache.read().expect("security lock poisoned");
@@ -934,8 +960,13 @@ impl HftExecutionEngine {
         let mut pending_events: Vec<TradeEvent> = Vec::new();
 
         // ---------------------------------------------------------------------
-        // STEP A: Evaluate open Solana HFT positions (`evaluate_hft_scalp_tick`)
+        // STEP A: Confirm live perp fills before settling individual positions.
         // ---------------------------------------------------------------------
+        let mut live_exits = if self.hl_live.is_live_active() {
+            self.live_perp_exits(&mut state.hft_positions, now_epoch)
+        } else {
+            Default::default()
+        };
         let open_addrs: Vec<String> = state.hft_positions.keys().cloned().collect();
         for t_addr in open_addrs {
             // A mode change must never simulate a close of a real trade, or
@@ -954,8 +985,14 @@ impl HftExecutionEngine {
                 let Some(pos) = state.hft_positions.get_mut(&t_addr) else {
                     continue;
                 };
-                let stop_before = pos.stop_loss_px_usd;
-                let Some(settlement) = self.evaluate_perp_exit(pos, now_epoch) else {
+                let outcome = if self.hl_live.is_live_active() {
+                    live_exits.remove(&t_addr)
+                } else {
+                    let previous = pos.stop_loss_px_usd;
+                    self.evaluate_paper_exit(pos, now_epoch)
+                        .map(|s| (previous, s))
+                };
+                let Some((stop_before, settlement)) = outcome else {
                     continue;
                 };
                 let dec = &settlement.decision;
@@ -997,6 +1034,7 @@ impl HftExecutionEngine {
                     .and_modify(|exp| *exp = exp.max(exit_cd_exp))
                     .or_insert(exit_cd_exp);
                 let diagnostics = TradeDiagnostics {
+                    hl_ioc: settlement.ioc.clone(),
                     decision_epoch: now_epoch,
                     mark_px_usd: dec.exit_px_usd,
                     quote_observed_at_epoch: dec.quote_observed_at_epoch,
@@ -1016,7 +1054,7 @@ impl HftExecutionEngine {
                     entry_economics: None,
                     stop_before_px_usd: stop_before,
                     stop_after_px_usd: dec.new_stop_px_usd,
-                    stop_overshoot_bps: None,
+                    stop_overshoot_bps: settlement.stop_overshoot(&closed_pos),
                     cost_sold_usd: Some(cost_sold),
                     position_realized_pnl_usd: closed_pos.realized_pnl_usd,
                     security_check: None,
@@ -1450,38 +1488,17 @@ impl HftExecutionEngine {
                     let avail_cash = (state.balances.hft_cash_usd.min(budget.cash)
                         - MIN_CASH_RESERVE_USD)
                         .max(0.0);
-                    let Some(mut fill) = self.hl_perp.plan_hl_entry_for_capital(
+                    let Some(entry) = self.open_perp_entry(
+                        &mut state,
                         &sig,
                         avail_cash,
                         initial_cap,
+                        budget.equity,
                         now_epoch,
                     ) else {
                         continue;
                     };
-                    let mut live_oids: (Option<u64>, Option<u64>, Option<u64>) = (None, None, None);
-                    if self.hl_live.is_live_active() {
-                        let max_slip = if sig.strategy_id == crate::hl_perp::STRATEGY_SLEEVE_A {
-                            crate::hl_perp::HL_SLEEVE_A_ADAPTIVE_L2_CAP_BPS + fill.spread_bps * 0.5
-                        } else {
-                            crate::hl_perp::HL_SLEEVE_B_ADAPTIVE_L2_CAP_BPS + fill.spread_bps * 0.5
-                        };
-                        match self.hl_live.execute_planned_entry(
-                            &sig,
-                            &mut fill,
-                            max_slip.max(5.0),
-                            avail_cash,
-                        ) {
-                            Ok(Some(exec)) => {
-                                live_oids = (exec.entry_oid, exec.sl_oid, exec.tp_oid);
-                                state.mode = "LIVE".to_string();
-                            }
-                            Ok(None) => continue,
-                            Err(e) => {
-                                eprintln!("[HlLiveExecutor] entry skipped on {}: {e}", sig.coin);
-                                continue;
-                            }
-                        }
-                    }
+                    let fill = entry.fill;
                     let pool_key = crate::hl_perp::hl_pool_key(&sig.coin);
                     let cur_hour = now_epoch.floor() as i64 / 3_600;
                     let mut pos = HftPosition {
@@ -1523,9 +1540,9 @@ impl HftExecutionEngine {
                         v1015_r_ac1_24_72_o1: sig.v1015_r_ac1_24_72_o1,
                         v1015_n_nt_ac1_72_o1: sig.v1015_n_nt_ac1_72_o1,
                         v1015_n_p_imp12_72_o1: sig.v1015_n_p_imp12_72_o1,
-                        hl_entry_oid: live_oids.0,
-                        hl_sl_oid: live_oids.1,
-                        hl_tp_oid: live_oids.2,
+                        hl_entry_oid: entry.live.as_ref().and_then(|v| v.entry_oid),
+                        hl_sl_oid: entry.live.as_ref().and_then(|v| v.sl_oid),
+                        hl_tp_oid: entry.live.as_ref().and_then(|v| v.tp_oid),
                         sleeve_b_is_rollover: (sig.strategy_id
                             == crate::hl_perp::STRATEGY_SLEEVE_B)
                             .then_some(sig.sleeve_b_is_rollover),
@@ -1620,6 +1637,7 @@ impl HftExecutionEngine {
                         fee_paid_usd: Some(fill.entry_fee_usd),
                         reason: Some(sig.reason),
                         diagnostics: Some(TradeDiagnostics {
+                            hl_ioc: entry.report,
                             decision_epoch: now_epoch,
                             mark_px_usd: fill.mark_mid_px,
                             quote_observed_at_epoch: fill.quote_observed_at_epoch,

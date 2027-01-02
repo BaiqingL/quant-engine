@@ -10,6 +10,9 @@ use std::collections::{HashMap, VecDeque};
 use std::io::Read;
 use std::sync::{Mutex, RwLock};
 
+mod depth;
+pub(crate) use depth::DepthLimit;
+
 pub const HL_INFO_URL: &str = "https://api.hyperliquid.xyz/info";
 pub const HL_TRADE_ENDPOINT: &str = "https://api.hyperliquid.xyz/exchange";
 pub const HL_TAKER_FEE_BPS: f64 = 4.5;
@@ -1904,11 +1907,41 @@ pub struct HlExitDecision {
     pub premium_bps: f64,
 }
 
+#[derive(Clone, Copy)]
+struct DepthClock {
+    latest: f64,
+    full: Option<f64>,
+}
+
+impl DepthClock {
+    fn valid_full(self, at: f64) -> Option<f64> {
+        self.full
+            .filter(|t| (0.0..=HL_MAX_BOOK_STALENESS_SECONDS).contains(&(at - t)))
+    }
+
+    /// BBO pruning can move older tail levels into the first five slots.
+    /// Once the underlying full snapshot expires keep just the live quote
+    /// until another L2 frame replaces the prefix.
+    fn usable_levels(self, at: f64) -> usize {
+        if at - self.latest > HL_MAX_BOOK_STALENESS_SECONDS
+            || self
+                .full
+                .is_some_and(|t| at - t > HL_MAX_BOOK_STALENESS_SECONDS)
+        {
+            1
+        } else if self.full.is_none() {
+            5
+        } else {
+            20
+        }
+    }
+}
+
 pub struct HlPerpStore {
     pub books: RwLock<HashMap<String, HlBookSnapshot>>,
     // Time of the last L2 snapshot or explicit withdrawal. After a withdrawal
     // the book is absent and only strictly newer L2 depth can repopulate it.
-    depth_epoch: RwLock<HashMap<String, f64>>,
+    depth_epoch: RwLock<HashMap<String, DepthClock>>,
     book_ewma: RwLock<HashMap<String, (f64, f64, f64)>>,
     pub ctxs: RwLock<HashMap<String, HlCoinCtx>>,
     pub bars_5m: RwLock<HashMap<String, VecDeque<HlCandleBar>>>,
@@ -2140,15 +2173,21 @@ impl HlPerpStore {
         if books
             .get(coin)
             .is_some_and(|b| b.updated_at_epoch > observed)
-            || clock.get(coin).is_some_and(|&t| t > observed)
+            || clock.get(coin).is_some_and(|t| t.latest > observed)
         {
             return;
         }
         books.remove(coin);
-        clock.insert(coin.to_owned(), observed);
+        clock.insert(
+            coin.to_owned(),
+            DepthClock {
+                latest: observed,
+                full: None,
+            },
+        );
     }
 
-    fn store_book(&self, snap: HlBookSnapshot, require_monotone: bool) -> bool {
+    fn store_book(&self, mut snap: HlBookSnapshot, require_monotone: bool) -> bool {
         if snap.coin.is_empty()
             || snap.mid_px <= 0.0
             || !snap.mid_px.is_finite()
@@ -2167,13 +2206,33 @@ impl HlPerpStore {
                 Some(book) => book.updated_at_epoch > snap.updated_at_epoch,
                 None => clock
                     .get(&snap.coin)
-                    .is_some_and(|&t| t >= snap.updated_at_epoch),
+                    .is_some_and(|t| t.latest >= snap.updated_at_epoch),
             };
             if delayed {
                 return false;
             }
         }
-        if snap.spread_bps.is_finite() && snap.spread_bps > 0.0 && snap.obi_5.is_finite() {
+        let last = clock.get(&snap.coin).copied();
+        let at = snap.updated_at_epoch;
+        // The fast subscription supplies five levels, the ordinary one up to
+        // twenty. Neither carries a subscription ID. A fresh five-level prefix
+        // replaces the previous five levels, never their combined quantities.
+        let full = if require_monotone && snap.bids.len() == 5 && snap.asks.len() == 5 {
+            let full = last.and_then(|c| c.valid_full(at));
+            if let Some(prev) = books.get(&snap.coin).filter(|_| full.is_some()) {
+                depth::extend_prefix(&mut snap.bids, &prev.bids, false);
+                depth::extend_prefix(&mut snap.asks, &prev.asks, true);
+            }
+            full
+        } else {
+            Some(at)
+        };
+        let duplicate = require_monotone && last.is_some_and(|c| c.latest == at);
+        if !duplicate
+            && snap.spread_bps.is_finite()
+            && snap.spread_bps > 0.0
+            && snap.obi_5.is_finite()
+        {
             if let Ok(mut ewma_map) = self.book_ewma.write() {
                 let next = match ewma_map.get(&snap.coin).copied() {
                     Some((prev_spr, prev_obi, prev_t))
@@ -2191,7 +2250,7 @@ impl HlPerpStore {
                 ewma_map.insert(snap.coin.clone(), next);
             }
         }
-        clock.insert(snap.coin.clone(), snap.updated_at_epoch);
+        clock.insert(snap.coin.clone(), DepthClock { latest: at, full });
         books.insert(snap.coin.clone(), snap);
         true
     }
@@ -2214,20 +2273,20 @@ impl HlPerpStore {
         {
             return false;
         }
-        let l2_fresh = self
-            .depth_epoch
-            .read()
-            .ok()
-            .and_then(|m| m.get(&bbo.coin).copied())
-            .is_some_and(|l2_ts| {
-                (-0.5..=HL_MAX_BOOK_STALENESS_SECONDS).contains(&(bbo.updated_at_epoch - l2_ts))
-            });
-        if !l2_fresh {
-            return false;
-        }
         let Ok(mut map) = self.books.write() else {
             return false;
         };
+        let depth = self
+            .depth_epoch
+            .read()
+            .ok()
+            .and_then(|m| m.get(&bbo.coin).copied());
+        let Some(depth) = depth.filter(|t| {
+            (-0.5..=HL_MAX_BOOK_STALENESS_SECONDS).contains(&(bbo.updated_at_epoch - t.latest))
+        }) else {
+            return false;
+        };
+        let depth_limit = depth.usable_levels(bbo.updated_at_epoch);
         let Some(prev) = map.get(&bbo.coin) else {
             return false;
         };
@@ -2265,6 +2324,7 @@ impl HlPerpStore {
         bids.extend(
             prev.bids
                 .iter()
+                .take(depth_limit)
                 .skip(1)
                 .map(|&(px, sz)| (px * bid_shift, sz))
                 .filter(|&(px, _)| px < bbo.bid_px)
@@ -2275,6 +2335,7 @@ impl HlPerpStore {
         asks.extend(
             prev.asks
                 .iter()
+                .take(depth_limit)
                 .skip(1)
                 .map(|&(px, sz)| (px * ask_shift, sz))
                 .filter(|&(px, _)| px > bbo.ask_px)
@@ -3693,6 +3754,30 @@ impl HlPerpStore {
         base_capital_usd: f64,
         now_epoch: f64,
     ) -> Option<HlEntryFill> {
+        self.plan_entry_with_depth(sig, available_cash_usd, base_capital_usd, now_epoch, None)
+    }
+
+    fn entry_book(&self, coin: &str, now: f64) -> Option<HlBookSnapshot> {
+        let books = self.books.read().ok()?;
+        let mut book = books.get(coin)?.clone();
+        if let Some(clock) = self.depth_epoch.read().ok()?.get(coin) {
+            let limit = clock.usable_levels(now);
+            book.bids.truncate(limit);
+            book.asks.truncate(limit);
+        }
+        Some(book)
+    }
+
+    /// A live execution limit may shrink a plan on the same immutable book.
+    /// Signal generation, paper sizing and all original cost gates stay shared.
+    pub(crate) fn plan_entry_with_depth(
+        &self,
+        sig: &HlCandidateSignal,
+        available_cash_usd: f64,
+        base_capital_usd: f64,
+        now_epoch: f64,
+        depth: Option<&mut DepthLimit>,
+    ) -> Option<HlEntryFill> {
         let is_canary = base_capital_usd.is_finite()
             && (HL_CANARY_MIN_CAPITAL_USD..5_000.0).contains(&base_capital_usd);
         let min_des_usd = if is_canary {
@@ -3712,7 +3797,7 @@ impl HlPerpStore {
         };
         let min_tp_pnl_usd = if is_canary { 0.15 } else { 1.0 };
 
-        let book = self.books.read().ok()?.get(&sig.coin)?.clone();
+        let book = self.entry_book(&sig.coin, now_epoch)?;
         if !book.is_fresh_at(now_epoch) || book.mid_px <= 0.0 {
             return None;
         }
@@ -3761,12 +3846,28 @@ impl HlPerpStore {
             max_impact_bps,
             min_notional_floor,
         )?;
+        let (qty, fill_vwap_px) = match depth {
+            Some(limit) => limit.apply(
+                entry_levels,
+                book.mid_px,
+                ctx.sz_decimals,
+                max_impact_bps,
+                (qty, fill_vwap_px),
+            )?,
+            None => (qty, fill_vwap_px),
+        };
+        // Reapply the same planning floor after a proportional reduction,
+        // before clamping margin against a potentially sub-minimum order.
+        if qty * fill_vwap_px < min_notional_floor {
+            return None;
+        }
         let notional_usd = round2(qty * fill_vwap_px);
+        if notional_usd < min_ntl_usd {
+            return None;
+        }
         let margin_usd = round2((notional_usd / eff_lev).clamp(min_mgn_usd, notional_usd));
         let entry_fee_usd = round2(notional_usd * HL_TAKER_FEE_RATE);
-        if notional_usd < min_ntl_usd
-            || round2(margin_usd + entry_fee_usd) > round2(available_cash_usd)
-        {
+        if round2(margin_usd + entry_fee_usd) > round2(available_cash_usd) {
             return None;
         }
 
@@ -5841,9 +5942,22 @@ impl HlPerpStore {
         let sc_margin = round2(sc_notional / HL_ISO_MARGIN_DIVISOR);
         let sc_risk = round2(HL_SLEEVE_B_BASE_RISK_USD * sc_eff_scale);
 
+        let mut recent_depth_count = 0;
+        let mut full_depth_count = 0;
+        if let Ok(depth) = self.depth_epoch.read() {
+            for &coin in HL_PERP_UNIVERSE {
+                if let Some(clock) = depth.get(coin).filter(|_| books.contains_key(coin)) {
+                    recent_depth_count +=
+                        usize::from((-0.5..=2.).contains(&(now_epoch - clock.latest)));
+                    full_depth_count += usize::from(clock.valid_full(now_epoch).is_some());
+                }
+            }
+        }
         crate::schema::HlDashboardTelemetry {
             warmup_ready: self.is_warmup_ready(),
             fresh_books_count,
+            recent_depth_count,
+            full_depth_count,
             total_universe_count: HL_PERP_UNIVERSE.len(),
             warm_5m_count,
             warm_15m_count,

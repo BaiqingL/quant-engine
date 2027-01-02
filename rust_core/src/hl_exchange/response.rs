@@ -113,6 +113,17 @@ pub(super) enum OrderStatus {
     Resting(u64),
 }
 
+/// An error next to a fill or an unexpected second row is ambiguous.
+pub(super) fn single_rejection(reply: &Value) -> Option<&str> {
+    let [row] = reply["response"]["data"]["statuses"].as_array()?.as_slice() else {
+        return None;
+    };
+    if row.get("filled").is_some() || row.get("resting").is_some() {
+        return None;
+    }
+    row["error"].as_str()
+}
+
 pub(super) fn order_status(reply: &Value) -> Result<OrderStatus, String> {
     let rows = reply["response"]["data"]["statuses"]
         .as_array()
@@ -120,6 +131,10 @@ pub(super) fn order_status(reply: &Value) -> Result<OrderStatus, String> {
     let [status] = rows.as_slice() else {
         return Err("expected one order acknowledgement".into());
     };
+    order_row(status)
+}
+
+pub(super) fn order_row(status: &Value) -> Result<OrderStatus, String> {
     if let Some(error) = status["error"].as_str() {
         return Err(format!("Hyperliquid order rejected: {error}"));
     }

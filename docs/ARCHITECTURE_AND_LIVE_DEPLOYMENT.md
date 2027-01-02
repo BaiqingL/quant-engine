@@ -37,6 +37,22 @@ CS18 defines the 18 scanner rows and the research universe. The venue determines
 
 The header compares fresh books with listed markets. **Market data** also reports coverage of the full CS18 universe. NO BOOK means there is no usable two-sided quote. A fresh L2 snapshot with an empty side or a BBO with a null side retires the previous quote immediately. The daemon waits for strictly newer two-sided depth. STALE BOOK means the last quote is outside the freshness window. A missing book can interrupt price-based local exit checks. Verify resting protection at the venue for any held symbol.
 
+### Market data during an order
+
+The [stream reader](../rust_core/src/streamer.rs) requests ordinary `l2Book`, `l2Book` with `fast: true` and `bbo` on one socket. The three streams serve different purposes.
+
+| Observation | How the store uses it |
+| --- | --- |
+| Ordinary depth | Replace the book with up to 20 levels per side. Start a separate clock for the deeper levels. |
+| Fast depth | The observed feed supplies five levels per side. Replace the first five levels completely. Keep at most 15 surviving levels strictly beyond the new fifth price, while the prior full snapshot is fresh. |
+| Best bid and offer | Replace L1 and prune crossed levels. This can refresh the executable quote without refreshing either depth clock. |
+
+The venue frame contains no subscription ID. A five-by-five snapshot receives the conservative prefix treatment. Equal-time depth frames update spread and imbalance averages once. A delayed frame cannot roll back the book. If a mixed book outlives its full snapshot, the entry planner can use only the top quote until L2 refreshes. The next five-level update can stand on its own. The [tests](../rust_core/src/hl_perp/depth.rs) check crossings, duplicate timestamps, gaps, withdrawals and both arrival orders.
+
+The dashboard separates fresh quotes from depth. `recent_depth_count` counts markets with an L2 update in the last two seconds. `full_depth_count` measures current full snapshots within 25 seconds. Two seconds is a monitoring interval. The existing 25-second book age check still applies. The streams can sample different spreads at different moments, so two instances can generate different plans despite identical coefficients.
+
+In LIVE the socket keeps consuming data while a single decision worker handles held-position ticks. The queue holds one wake-up. Further frames replace the stored market state, and the worker reads the latest book. A pending SOL sensor update is applied on the next decision if newer. Decisions remain serialized through ledger publication. Quotes can still move between a decision and its acknowledgment.
+
 ### Closed-bar and numerical contract
 
 | Input | Bound and treatment |
@@ -91,6 +107,21 @@ The daemon publishes the configured base on first startup. On restart it recover
 
 For example, a fresh $500 canary starts at `2.50 × 500 / 10,000 = 0.125` before other adjustments. A $5,000 ledger is outside that branch. The engine caps LIVE sizing inputs at the lesser of ledger trading equity and exchange value, and the lesser of spendable cash and withdrawable margin. A fresh account must cover the selected base. A standard ledger cannot trade on a sub-$5,000 equity observation. A base is a sizing input, never a guaranteed limit on trading losses.
 
+### Proportional depth limit
+
+An equity-scaled risk budget alone cannot scale the quantity available at the venue. A thin book might support the entire small account order and only a fraction of the reference order. The [LIVE service](../rust_core/deploy/quant-engine-live.service) sets `HL_LIVE_DEPTH_REFERENCE_USD=50000` to limit this effect. The setting applies only to new LIVE entries. It leaves the reference PAPER planner and reduce-only exits unchanged.
+
+Let **E** be the lesser of trading equity and observed account value. Let **R** be the reference in USD, **Q** the original quantity in integer lots after risk, cash and depth checks, and **D** the largest visible quantity in lots within the existing VWAP impact limit on that same side of that same book.
+
+```text
+share          = min(1, E / R)
+submitted lots ≤ min(Q, floor(D × share))
+```
+
+The [implementation](../rust_core/src/hl_perp/depth.rs) searches only as far as needed to prove Q fits. For example, at $5,000 constrained equity and $50,000 reference the share is 10%. A 40-lot plan stays 40 lots when eligible capacity is 500 lots. With 300 lots it falls to 30. This scales capacity once. The planner reprices the smaller fill, checks margin, costs, minimum profit and ticket size again, and skips if any check fails. The existing $250 adaptive floor still applies when the original desired notional is at least $250. Smaller plans retain their tier floor.
+
+This limit can reduce or skip both winners and losers. Actual fills can be smaller again. Separate books, timing, compounding and lot rounding prevent exact PAPER replication. The setting neither caps account-wide losses nor replaces the daily breaker.
+
 ### 1. Isolate and secure the operator environment
 
 1. Build and test using the [root instructions](../README.md#build-and-verify). Run from the repository root with a dedicated non-root service identity, a private writable state directory, accurate UTC clock and one writer per account and shared-memory namespace.
@@ -137,6 +168,7 @@ The executor reads the **process environment**. A local dotenv file used by dash
 | `HL_API_BASE_URL` | [Shared base](../rust_core/src/hl_network.rs) for `/info`, candles and `/exchange`. Defaults to `https://api.hyperliquid.xyz`. Use `https://api.hyperliquid-testnet.xyz` for testnet. The signer selects testnet when the base contains `testnet`. |
 | `HL_WS_URL` | Leave unset for the corresponding official WebSocket. A conflicting official socket blocks LIVE. Custom sockets use the legacy SOL-only feed. Check any dotenv override. |
 | `HL_MAX_DAILY_LOSS_PCT` | Percent, default 2.0. Finite values 0.25 through 20.0 accepted. Invalid values fall back to 2.0. |
+| `HL_LIVE_DEPTH_REFERENCE_USD` | Supplied LIVE unit uses 50000. Absent disables the optional participation limit. A blank, nonfinite or sub-$100 value blocks LIVE. PAPER ignores it. |
 | `INITIAL_CAPITAL_USD` | Defaults to $50,000 when absent. Explicit invalid, nonfinite or sub-$100 values abort startup. Applied only when creating state. |
 | `STATE_PATH`, `FRONTEND_DIR` | Durable ledger location and static asset directory. Defaults are `data/portfolio_state.json` and `frontend`. |
 | `DASHBOARD_HOST`, `DASHBOARD_PORT` | Default `127.0.0.1` and `8080`. |
@@ -165,10 +197,10 @@ The [service template](../rust_core/deploy/quant-engine-live.service) runs a sin
 1. Load `meta` and map each coin to its asset index, leverage limit and `szDecimals`. The native signer uses `rmp-serde` named MsgPack, Keccak256 and `k256`. Preserve `HlOrderWire` order **a, b, p, s, r, t, c** and `HlTriggerWire` order **isMarket, triggerPx, tpsl**. Reordering fields changes the hash.
 2. Append the monotone millisecond nonce in big-endian order, vault marker and optional address, then optional expiry marker and timestamp. Hash the bytes into `connectionId`. EIP-712 uses domain Exchange, version 1, chain ID 1337, zero verifying contract and Agent source a for mainnet or b for testnet. Existing SDK vectors check the exact 65-byte signature on both networks.
 3. [Verify the opening budget](../rust_core/src/hl_exchange/readiness.rs) against both ledger and venue. The snapshot must be ≤60 seconds old, on the current UTC day, with a matching positive day reference and loss below the limit. A failed account read invalidates it. A live ledger must match every exchange position by coin, side and size, with both local protection IDs. Those IDs alone cannot establish that the orders remain open. A paper ledger with activity cannot be reused for LIVE.
-4. [Submit an entry](../rust_core/src/hl_exchange/entry.rs) using isolated `updateLeverage` up to integer leverage 3. Recheck the cash cost and breaker immediately before the IOC. Round the cap toward the permitted side of the bound. Invalidate the account observation after submission. An ambiguous fill acknowledgment suspends new entries for reconciliation.
+4. [Submit an entry](../rust_core/src/hl_exchange/entry.rs) using isolated `updateLeverage` up to integer leverage 3. For previously traded or attempted Unified markets, the executor can omit the write only when a fresh `activeAssetData` read confirms the owner, coin, isolated mode and exact integer leverage. Recheck quote age, cash and breaker before the IOC. Round the cap toward the permitted side of the bound. A missed IOC expires without a wider replacement. Ambiguous acknowledgment suspends new entries. Submission invalidates the account observation and any account poll already in flight.
 5. After a confirmed fill, recompute size, notional, estimated fees and protection levels from executed quantity and price. Place a reduce-only market-trigger stop first. Attempt `updateIsolatedMargin` when the positive top-up toward target leverage is at least $0.50, then post a reduce-only `Alo` target. Failure in this sequence retains the fill and latches an entry hold. Inspect the actual protection and margin immediately.
 6. Use `BatchModify` to tighten a known stop on a matching position. A rejected change leaves the existing trigger in place if still working and calls for operator verification. The executor does not blindly cancel or resubmit an unidentified stop.
-7. [Close using a reduce-only IOC](../rust_core/src/hl_exchange/exit.rs) after checking the current venue position. Preserve protection through failed or partial exits. A partial close releases proportional cost and funding and records `HL_PERP_PARTIAL_EXIT`. Count a completed round-trip only on the final sale. After a full fill, cancel remaining protection and check open orders if cancellation is uncertain.
+7. [Close using reduce-only IOCs](../rust_core/src/hl_exchange/exit.rs) after checking each side and size against one fresh position snapshot. Simultaneous decisions share one batch. Verify response cardinality and unique fill IDs, then settle each result separately. Preserve protection through rejected or partial exits. A partial close releases proportional cost and funding and records `HL_PERP_PARTIAL_EXIT`. Count a completed round-trip only on the final sale. Unified cleanup checks `frontendOpenOrders` once for all completed exits, cancels surviving protection IDs and checks again on uncertainty.
 8. If the position has disappeared, require complete `userFillsByTime` evidence for the stored order IDs, symbol, direction, time, quantity, unique trade IDs and USDC fees. [Settlement](../rust_core/src/engine/perp_exit.rs) uses the fill-weighted price. A flat snapshot alone produces no realized PnL. Missing evidence or a size mismatch requires reconciliation.
 
 The model applies 4.5 bp to ordinary IOC fills and models funding in the engine. Native close evidence carries the reported fee. Account polling and order acknowledgments do not constitute a complete exchange accounting feed. Compare fills, funding, margin changes, fees and transfers to the venue ledger before relying on realized LIVE figures.
@@ -199,6 +231,19 @@ The [readiness panel](../frontend/src/live.ts) shows the configured threshold, l
 In **Scanner**, the optional `listing_status` is `ACTIVE`, `UNLISTED` (absent from the catalog) or `DELISTED` (flagged by the venue). Unavailable rows retain any held side and cooldowns. Their cached quotes and features are hidden. READY means the engine's market filters passed for those sleeves. A and B share a cooldown display. C has a separate clock. The selected instrument's 14 fields report current observations and a dash indicates missing data. A market link here opens session VWAP and breakout bands.
 
 Links under **Positions** and **Blotter** show trade levels and recorded exit marks where available. Perpetual `bullet_usd` is margin. `proceeds_usd` is returned cash, including released margin. The blotter uses the recorded exit price and leaves it blank when unavailable.
+
+### Understanding order evidence
+
+The authenticated `hl_live_execution` object includes the optional `depth_reference_usd` and the current `depth_share_pct` when the opening budget is valid. The entry panel lists up to five checks from the newest 32 saved in `hl_entry_attempts`. The history begins with this version. Older ledgers load with an empty list. The panel tracks plans reaching live execution and depth reductions that fail a later check. It does not count every market scan, filter rejection or ineligible bar.
+
+| Outcome | Meaning |
+| --- | --- |
+| `depth_skipped` / `skipped` | The reduced plan failed a size or cost gate, or the executor stopped before sending an IOC. No position is booked. |
+| `no_fill` / `rejected` | The venue explicitly reported that the IOC could not immediately match or returned another order rejection. Confirmed quantity is zero. |
+| `unconfirmed` | The acknowledgment was missing or ambiguous. Quantity remains unknown. Check the venue and entry hold before taking action. |
+| `partial` / `filled` | The venue acknowledged a positive quantity. Only this quantity sets the ledger position, margin and protection. |
+
+New confirmed IOC trade events also contain `diagnostics.hl_ioc`. Compare planned, sent and filled base units, decision mid, limit and average execution price. Decision-to-send includes checks and setup. Response time includes network and venue processing. Both use local timestamps. Use venue fill history for the actual fill time. Stop overshoot reports the adverse distance from the decision stop in basis points, rounded to the exchange tick for LIVE when precision is known.
 
 ## Emergency response
 

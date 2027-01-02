@@ -2,17 +2,20 @@
 //! In particular, the remaining margin and funding survive a partial close.
 
 use super::HftExecutionEngine;
+use crate::hl_exchange::{CloseRequest, HlLiveExitExecution};
 use crate::hl_perp::{
     estimate_hl_liquidation, HlExitDecision, HL_TAKER_FEE_BPS, HL_TAKER_FEE_RATE,
 };
-use crate::schema::HftPosition;
+use crate::schema::{HftPosition, HlIocReport};
 use crate::util::round2;
+use std::collections::BTreeMap;
 
 pub(super) struct Settlement {
     pub decision: HlExitDecision,
     pub cost_sold: f64,
     pub remaining_size: Option<f64>,
     pub native: bool,
+    pub ioc: Option<HlIocReport>,
 }
 
 impl Settlement {
@@ -63,7 +66,32 @@ impl Settlement {
             cost_sold,
             remaining_size,
             native,
+            ioc: None,
         })
+    }
+
+    pub(super) fn stop_overshoot(&self, pos: &HftPosition) -> Option<f64> {
+        let d = &self.decision;
+        if !matches!(
+            d.reason,
+            "Hard stop-loss" | "Price-ratchet stop" | "Exchange trigger stop"
+        ) {
+            return None;
+        }
+        let trigger = if pos.execution_mode == "LIVE" {
+            pos.sz_decimals.map_or(d.new_stop_px_usd, |decimals| {
+                crate::hl_exchange::quantize_hl_perp_px(d.new_stop_px_usd, decimals)
+            })
+        } else {
+            d.new_stop_px_usd
+        };
+        if trigger <= 0. || !trigger.is_finite() {
+            return None;
+        }
+        let sign = if pos.is_short() { -1. } else { 1. };
+        Some(round2(
+            (sign * (1. - d.exit_px_usd / trigger) * 10_000.).max(0.),
+        ))
     }
 
     pub(super) fn residual(&self, position: &HftPosition) -> Option<HftPosition> {
@@ -81,80 +109,140 @@ impl Settlement {
 }
 
 impl HftExecutionEngine {
-    pub(super) fn evaluate_perp_exit(&self, pos: &mut HftPosition, now: f64) -> Option<Settlement> {
-        if !self.hl_live.is_live_active() {
-            let decision = self.hl_perp.evaluate_open_position(pos, now)?;
-            return decision.should_exit.then_some(Settlement {
-                decision,
-                cost_sold: pos.remaining_cost_usd,
-                remaining_size: None,
-                native: false,
-            });
-        }
-
-        let size = pos.size_coins?;
-        match self.hl_live.reconcile_native_exit(pos, now) {
-            Ok(Some(exit)) => {
-                let decision = HlExitDecision {
-                    should_exit: true,
-                    mark_mid_px: exit.price,
-                    exit_px_usd: exit.price,
-                    exit_fee_usd: exit.fee,
-                    fee_bps: 0.0,
-                    net_pnl_usd: 0.0,
-                    proceeds_usd: 0.0,
-                    new_stop_px_usd: pos.stop_loss_px_usd,
-                    reason: exit.reason,
-                    quote_observed_at_epoch: exit.time,
-                    depth_usd: pos.liquidity_usd,
-                    spread_bps: 0.0,
-                    funding_1h_bps: 0.0,
-                    premium_bps: 0.0,
-                };
-                return Settlement::confirmed(pos, decision, size, exit.price, exit.fee, true);
-            }
-            Err(_) => return None, // flat without complete evidence
-            Ok(None) => {}
-        }
-        let previous_stop = pos.stop_loss_px_usd;
+    pub(super) fn evaluate_paper_exit(
+        &self,
+        pos: &mut HftPosition,
+        now: f64,
+    ) -> Option<Settlement> {
         let decision = self.hl_perp.evaluate_open_position(pos, now)?;
-        if !decision.should_exit {
-            if (decision.new_stop_px_usd - previous_stop).abs() > 1e-12
+        decision.should_exit.then_some(Settlement {
+            decision,
+            cost_sold: pos.remaining_cost_usd,
+            remaining_size: None,
+            native: false,
+            ioc: None,
+        })
+    }
+
+    /// Evaluate all held markets before the first discretionary close. A
+    /// second stopped position must not wait behind the first one's cleanup.
+    pub(super) fn live_perp_exits(
+        &self,
+        positions: &mut BTreeMap<String, HftPosition>,
+        now: f64,
+    ) -> BTreeMap<String, (f64, Settlement)> {
+        let mut settled = BTreeMap::new();
+        let mut pending = Vec::new();
+        let mut ratchets = Vec::new();
+        for (key, pos) in positions.iter_mut() {
+            if pos.chain != "hyperliquid" || pos.execution_mode != "LIVE" {
+                continue;
+            }
+            let Some(size) = pos.size_coins else { continue };
+            let previous = pos.stop_loss_px_usd;
+            match self.hl_live.reconcile_native_exit(pos, now) {
+                Ok(Some(exit)) => {
+                    let decision = HlExitDecision {
+                        should_exit: true,
+                        mark_mid_px: exit.price,
+                        exit_px_usd: exit.price,
+                        exit_fee_usd: exit.fee,
+                        fee_bps: 0.0,
+                        net_pnl_usd: 0.0,
+                        proceeds_usd: 0.0,
+                        new_stop_px_usd: pos.stop_loss_px_usd,
+                        reason: exit.reason,
+                        quote_observed_at_epoch: exit.time,
+                        depth_usd: pos.liquidity_usd,
+                        spread_bps: 0.0,
+                        funding_1h_bps: 0.0,
+                        premium_bps: 0.0,
+                    };
+                    if let Some(s) =
+                        Settlement::confirmed(pos, decision, size, exit.price, exit.fee, true)
+                    {
+                        settled.insert(key.clone(), (previous, s));
+                    }
+                    continue;
+                }
+                Err(_) => continue, // flat without complete evidence
+                Ok(None) => {}
+            }
+            let Some(decision) = self.hl_perp.evaluate_open_position(pos, now) else {
+                continue;
+            };
+            if decision.should_exit {
+                pending.push((key.clone(), size, previous, decision));
+            } else if (decision.new_stop_px_usd - previous).abs() > 1e-12
                 && pos.hl_sl_oid.is_some()
                 && !self.hl_live.kill_switch_active()
             {
-                match self.hl_live.ratchet_live_stop(
-                    &pos.symbol,
-                    pos.is_short(),
-                    size,
-                    previous_stop,
-                    decision.new_stop_px_usd,
-                    pos.hl_sl_oid,
-                ) {
-                    Ok(Some(oid)) => pos.hl_sl_oid = Some(oid),
-                    _ => self
-                        .hl_live
-                        .hold_entries("Stop change unconfirmed. Verify exchange protection."),
+                ratchets.push((key.clone(), size, previous, decision.new_stop_px_usd));
+            }
+        }
+        if !pending.is_empty() {
+            let requests: Vec<_> = pending
+                .iter()
+                .map(|(key, size, _, decision)| {
+                    let pos = &positions[key];
+                    CloseRequest {
+                        coin: &pos.symbol,
+                        short: pos.is_short(),
+                        size: *size,
+                        mid: decision.mark_mid_px,
+                        stop: pos.hl_sl_oid,
+                        target: pos.hl_tp_oid,
+                    }
+                })
+                .collect();
+            match self.hl_live.execute_live_exits(&requests, now) {
+                Err(err) => eprintln!("[HlLiveExecutor] exits deferred: {err}"),
+                Ok(results) => {
+                    for ((key, _, previous, decision), result) in pending.into_iter().zip(results) {
+                        let pos = &positions[&key];
+                        if let Some(s) = self.settle_ioc(pos, decision, result) {
+                            settled.insert(key, (previous, s));
+                        }
+                    }
                 }
             }
-            return None;
         }
+        for (key, size, previous, next) in ratchets {
+            let Some(pos) = positions.get_mut(&key) else {
+                continue;
+            };
+            match self.hl_live.ratchet_live_stop(
+                &pos.symbol,
+                pos.is_short(),
+                size,
+                previous,
+                next,
+                pos.hl_sl_oid,
+            ) {
+                Ok(Some(oid)) => pos.hl_sl_oid = Some(oid),
+                _ => self
+                    .hl_live
+                    .hold_entries("Stop change unconfirmed. Verify exchange protection."),
+            }
+        }
+        settled
+    }
 
-        match self.hl_live.execute_live_exit(
-            &pos.symbol,
-            pos.is_short(),
-            size,
-            decision.mark_mid_px,
-            pos.hl_sl_oid,
-            pos.hl_tp_oid,
-            now,
-        ) {
+    fn settle_ioc(
+        &self,
+        pos: &HftPosition,
+        decision: HlExitDecision,
+        result: Result<HlLiveExitExecution, String>,
+    ) -> Option<Settlement> {
+        match result {
             Ok(execution) => {
                 let price = execution.avg_px?;
                 let fee = round2(execution.filled_sz * price * HL_TAKER_FEE_RATE);
-                let settlement =
+                let mut settlement =
                     Settlement::confirmed(pos, decision, execution.filled_sz, price, fee, false);
-                if settlement.is_none() {
+                if let Some(s) = &mut settlement {
+                    s.ioc = execution.ioc;
+                } else {
                     self.hl_live
                         .hold_entries("Exit quantity requires manual ledger reconciliation.");
                 }
